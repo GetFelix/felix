@@ -46,6 +46,15 @@ where
         }
     }
 
+    /// The state machine has applied every entry below `next`. Entries from
+    /// `next` up stay in memory past the tail cache's capacity, up to a
+    /// bound, so apply reads them without a read of the segments. Only
+    /// moves up. Until a state machine reports, the cache keeps only its
+    /// capacity.
+    pub fn applied_below(&self, next: Offset) {
+        self.shared.tail.applied_below(next);
+    }
+
     /// The first page of entries in `start..end`, below the purged id too.
     /// A re-formed voter's purged id sits at the gap's end with the base
     /// still on disk below it, which it serves to a learner that pulls it.
