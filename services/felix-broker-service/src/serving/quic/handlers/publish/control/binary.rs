@@ -64,7 +64,7 @@ pub(crate) async fn handle_binary_publish_batch_control(
         }
     };
     let auth_ctx = auth_ctx.ok_or_else(|| anyhow!("auth required"))?;
-    if auth_ctx.tenant_id != batch.tenant_id {
+    if auth_ctx.tenant_id() != batch.tenant_id {
         return Err(anyhow!("tenant mismatch"));
     }
     if !auth_ctx.allows_stream(Action::StreamPublish, &batch.namespace, &batch.stream) {
@@ -279,7 +279,7 @@ pub(crate) async fn handle_acked_binary_publish_batch_control(
         reply_error(ClientError::unauthenticated("auth required")).await?;
         return Ok(());
     };
-    if auth_ctx.tenant_id != batch.tenant_id {
+    if auth_ctx.tenant_id() != batch.tenant_id {
         count_publish("error");
         reply_error(ClientError::forbidden("tenant mismatch")).await?;
         return Ok(());

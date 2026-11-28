@@ -32,7 +32,7 @@ pub(super) async fn authorize_stream(
         .await?;
         return Ok(false);
     };
-    if auth_ctx.tenant_id != tenant_id {
+    if auth_ctx.tenant_id() != tenant_id {
         send_control_error(
             ctx.out_ack_tx,
             ctx.out_ack_depth,
@@ -90,7 +90,7 @@ pub(super) async fn authorize_stream_simple(
         .await?;
         return Ok(false);
     };
-    if auth_ctx.tenant_id != tenant_id {
+    if auth_ctx.tenant_id() != tenant_id {
         send_control_error(
             ctx.out_ack_tx,
             ctx.out_ack_depth,
@@ -132,11 +132,11 @@ pub(super) async fn authorize_group(
 ) -> Result<bool> {
     let refused = match auth_ctx {
         None => ClientError::unauthenticated("auth required"),
-        Some(auth_ctx) if auth_ctx.tenant_id != tenant_id => {
+        Some(auth_ctx) if auth_ctx.tenant_id() != tenant_id => {
             ClientError::forbidden("tenant mismatch")
         }
         Some(auth_ctx)
-            if auth_ctx.matcher.allows_group(
+            if auth_ctx.matcher().allows_group(
                 action,
                 &TenantId::new(tenant_id),
                 &Namespace::new(namespace),
@@ -175,11 +175,11 @@ pub(super) async fn authorize_cache(
 ) -> Result<bool> {
     let refused = match auth_ctx {
         None => ClientError::unauthenticated("auth required"),
-        Some(auth_ctx) if auth_ctx.tenant_id != tenant_id => {
+        Some(auth_ctx) if auth_ctx.tenant_id() != tenant_id => {
             ClientError::forbidden("tenant mismatch")
         }
         Some(auth_ctx)
-            if auth_ctx.matcher.allows_cache_keys(
+            if auth_ctx.matcher().allows_cache_keys(
                 action,
                 &TenantId::new(tenant_id),
                 &Namespace::new(namespace),

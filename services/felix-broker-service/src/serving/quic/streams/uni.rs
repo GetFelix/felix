@@ -179,7 +179,7 @@ pub(super) async fn run_uni_loop<S: FrameSource + ?Sized>(
                     tracing::debug!("closing uni stream after unauthenticated publish");
                     break;
                 };
-                if auth_ctx.tenant_id != tenant_id {
+                if auth_ctx.tenant_id() != tenant_id {
                     tracing::debug!("closing uni stream after tenant mismatch");
                     break;
                 }
@@ -216,7 +216,7 @@ pub(super) async fn run_uni_loop<S: FrameSource + ?Sized>(
                     tracing::debug!("closing uni stream after unauthenticated publish batch");
                     break;
                 };
-                if auth_ctx.tenant_id != tenant_id {
+                if auth_ctx.tenant_id() != tenant_id {
                     tracing::debug!("closing uni stream after tenant mismatch");
                     break;
                 }

@@ -323,8 +323,10 @@ async fn a_raft_cache_watch_ends_when_its_credential_is_revoked() -> Result<()> 
     let cache = RaftCache::start().await;
     let revocations = Arc::new(crate::serving::revocation::Revocations::default());
     let owner = crate::serving::auth::AuthContext {
-        tenant_id: "t1".to_string(),
-        matcher: felix_authz::PermissionMatcher::from_strings(&[]).expect("matcher"),
+        scope: crate::serving::auth::Scope::new(
+            "t1".to_string(),
+            felix_authz::PermissionMatcher::from_strings(&[]).expect("matcher"),
+        ),
         token: "token".into(),
         subject: "alice".to_string(),
         actor: None,
@@ -340,7 +342,6 @@ async fn a_raft_cache_watch_ends_when_its_credential_is_revoked() -> Result<()> 
             100,
         ),
         client_chain: None,
-        publish_grants: Default::default(),
     };
     let (started, events) = open_watch(
         &cache.broker,

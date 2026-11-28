@@ -119,8 +119,7 @@ fn make_auth_ctx(tenant_id: &str, perms: &[&str]) -> AuthContext {
         subject: "test-principal".to_string(),
         actor: None,
         publisher: Some(bytes::Bytes::from_static(b"test-principal")),
-        tenant_id: tenant_id.to_string(),
-        matcher,
+        scope: crate::serving::auth::Scope::new(tenant_id.to_string(), matcher),
         token: "test-token".into(),
         issued_at: 0,
         expires_at: i64::MAX,
@@ -133,7 +132,6 @@ fn make_auth_ctx(tenant_id: &str, perms: &[&str]) -> AuthContext {
             0,
         ),
         client_chain: None,
-        publish_grants: Default::default(),
     }
 }
 

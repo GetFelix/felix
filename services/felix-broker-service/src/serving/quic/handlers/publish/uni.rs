@@ -50,7 +50,7 @@ pub(crate) async fn handle_binary_publish_batch_uni(
         Some(ctx) => ctx,
         None => return Ok(false),
     };
-    if auth_ctx.tenant_id != batch.tenant_id {
+    if auth_ctx.tenant_id() != batch.tenant_id {
         return Ok(false);
     }
     if !auth_ctx.allows_stream(Action::StreamPublish, &batch.namespace, &batch.stream) {
