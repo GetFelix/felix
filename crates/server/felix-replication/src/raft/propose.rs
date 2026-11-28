@@ -27,6 +27,7 @@ use super::cache::{self, CacheCommand};
 use super::group::Pace;
 use super::lead::Leadership;
 use super::machine::{Cache, Machine};
+use super::read_rounds::Reading;
 use super::types::{Command, CondPlace, ProducerMark, ShardTypes};
 use super::wire;
 use crate::engine::{CommitError, Written};
@@ -807,13 +808,17 @@ async fn until_stopped<T>(work: impl Future<Output = T>, stop: &CancellationToke
 /// and nothing changes place. A write that is refused all the same was not
 /// appended. It is not sent again: later calls may be on their way, and it
 /// would land behind them.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Lease {
     /// openraft's lease: `election_max`.
     pub(crate) length: Duration,
     /// How often the heartbeat is asked for again while no majority has
     /// answered. One can be lost.
     pub(crate) again: Duration,
+    /// The group's count of waits on a heartbeat's answer. A renewal joins
+    /// it, so its heartbeats skip the batch window: the write waits on
+    /// their answer.
+    pub(crate) reading: Arc<Reading>,
 }
 
 impl Lease {
@@ -845,6 +850,7 @@ impl Lease {
     async fn renew(&self, raft: &Raft<ShardTypes, Machine>) {
         use openraft::async_runtime::watch::WatchReceiver;
         let mut metrics = raft.metrics();
+        let _alone = self.stale(raft).then(|| self.reading.enter());
         let answered = async {
             while self.stale(raft) && raft.trigger().heartbeat().await.is_ok() {
                 let changed =

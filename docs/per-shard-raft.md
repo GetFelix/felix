@@ -2283,7 +2283,8 @@ heartbeats about that far apart, so its first write after a pause could be
 refused. Before a call, the task checks how old the majority's last answer
 is. If it is older than half the lease, the task asks for a heartbeat,
 again every heartbeat interval, and waits up to one lease for a majority
-to answer. The batches behind
+to answer. Those heartbeats go on their own, as a waiting read's do,
+without the batch window ("Heartbeats sent together"). The batches behind
 wait in the queue, so nothing is proposed twice and nothing changes
 place. A leader that is the only voter needs no answer and is not held. If
 no majority answers, the write is sent and openraft refuses it, with
@@ -3298,6 +3299,9 @@ carries entries never waits.
   `raft/read_rounds.rs`, `Beat::alone`), answered whenever the member
   answers. In a batch, members answering 200 to 800 ms late under bulk shard
   creation counted as not answered, and lease reads took 2 to 3 s (#3032).
+  The same goes for a write that renews openraft's write lease before it is
+  proposed: it waits on that heartbeat's answer
+  (`a_lease_renewal_heartbeat_skips_the_batch_window`).
 - **Off.** `beat_window` zero sends each heartbeat on its own. It must be
   shorter than `heartbeat`; the runtime refuses a config where it is not.
 

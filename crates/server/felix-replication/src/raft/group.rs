@@ -2671,6 +2671,7 @@ impl Group {
                 propose::Lease {
                     length: Duration::from_millis(timers.election_max),
                     again: Duration::from_millis(timers.heartbeat),
+                    reading: Arc::clone(&self.reading),
                 },
                 self.cache.clone().map(|cache| Stamper {
                     #[cfg(test)]

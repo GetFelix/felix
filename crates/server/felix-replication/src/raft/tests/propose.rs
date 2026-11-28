@@ -309,6 +309,41 @@ async fn a_leader_no_majority_answers_refuses_and_appends_nothing() {
     cluster.stop().await;
 }
 
+/// **A write on a leader whose majority last answered over half a lease ago
+/// renews the lease with heartbeats that go alone**, not held for the batch
+/// window behind other groups' heartbeats: the write waits on their answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_renewal_heartbeat_skips_the_batch_window() {
+    use openraft::Instant as _;
+    use openraft::async_runtime::watch::WatchReceiver;
+    // Idle soon, with idle heartbeats far enough apart that the majority's
+    // last answer ages past half the lease between two of them.
+    let idle = RuntimeConfig {
+        idle_after: Duration::from_millis(300),
+        idle_heartbeat: Duration::from_millis(1900),
+        ..timers()
+    };
+    let (mut cluster, leader, engine, _) = led_with(idle).await;
+    let group = cluster.runtime(&leader.broker).group(&shard(0));
+    let group = group.expect("group");
+    let half = timers().election_max / 2;
+    eventually(|| {
+        let metrics = group.raft().metrics();
+        let acked = metrics.borrow_watched().last_quorum_acked;
+        let stale = acked.is_some_and(|acked| acked.elapsed() >= half + Duration::from_millis(100));
+        stale.then_some(())
+    })
+    .await;
+    let alone = cluster.net.alone_beats.load(Relaxed);
+    let written = engine.propose(&shard(0), batch(&[b"after a pause"], AckAt::Written));
+    written.await.expect("written");
+    assert!(
+        cluster.net.alone_beats.load(Relaxed) > alone,
+        "the renewal's heartbeats waited for the batch window"
+    );
+    cluster.stop().await;
+}
+
 /// A leader that has been deposed and has heard of its successor refuses,
 /// and appends nothing anywhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
