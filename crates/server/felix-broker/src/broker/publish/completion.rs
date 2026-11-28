@@ -776,6 +776,12 @@ const LOG_PAGE_BYTES: usize = 1 << 20;
 /// offsets below it that hold no record reported as skipped, as the leader
 /// reports them.
 ///
+/// How far behind a follower with a state view and no subscribers may be and
+/// still read the gap rather than jump it. Fixed, not the ring's size: the
+/// ring is sized by bytes and can hold far more, and a follower nobody reads
+/// from gains nothing by filling it.
+const JUMP_PAST_RECORDS: u64 = 1024;
+
 /// The caller holds the stream's `log_pass`.
 pub(crate) async fn deliver_from_log(handle: &StreamHandle) -> Result<LogDelivery> {
     let state = &handle.state;
@@ -811,7 +817,7 @@ pub(crate) async fn deliver_from_log(handle: &StreamHandle) -> Result<LogDeliver
     // reads, so the sequence moves to the bound and the log is not read. A
     // subscriber registers under the ring lock this takes, so it either joins
     // above the jump and reads below it from the log, or stops the jump.
-    let far = bound.saturating_sub(next) > log_capacity as u64;
+    let far = bound.saturating_sub(next) > JUMP_PAST_RECORDS;
     if state.jump_unwatched(bound, far) {
         return Ok(LogDelivery::CaughtUp);
     }

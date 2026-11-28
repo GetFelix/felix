@@ -281,3 +281,125 @@ async fn durable_broker() -> (tempfile::TempDir, Broker) {
         .expect("stream");
     (dir, broker)
 }
+
+/// A ring of small records keeps them up to its byte bound, not to a fixed
+/// count, and a resume inside it is served whole from memory: the part the
+/// subscribe does not copy under the log lock is paged from the ring, and
+/// the pages meet the backlog with no gap and no duplicate.
+#[tokio::test]
+async fn a_resume_inside_a_ring_of_small_records_reads_no_disk() {
+    const RECORDS: u64 = 20_000;
+    let (_dir, broker) = durable_broker().await;
+    let payloads: Vec<Bytes> = (0..RECORDS).map(|n| Bytes::from(format!("r{n}"))).collect();
+    for chunk in payloads.chunks(500) {
+        broker
+            .publish_batch("t1", "ns", "orders", 0, chunk)
+            .await
+            .expect("publish");
+    }
+    let resumed = broker
+        .subscribe_from("t1", "ns", "orders", 0, StartPosition::Offset(0))
+        .await
+        .expect("subscribe");
+    // The whole ring is not copied under the lock.
+    let history = resumed.history.expect("history below the copied backlog");
+    assert_eq!(history.from_offset, 0);
+    assert_eq!(history.until_offset, resumed.backlog_start);
+    assert!(resumed.backlog_start > 0);
+
+    let mut offsets = Vec::new();
+    let mut next = 0;
+    while next < history.until_offset {
+        let page = broker
+            .read_page(("t1", "ns", "orders", 0), next, 64 * 1024, true)
+            .await
+            .expect("read");
+        let super::Page::Ring(records) = page else {
+            panic!("offset {next} went to disk though the ring holds it");
+        };
+        for record in records {
+            if record.offset >= history.until_offset {
+                break;
+            }
+            assert_eq!(record.payload, payloads[record.offset as usize]);
+            offsets.push(record.offset);
+            next = record.offset + 1;
+        }
+    }
+    offsets.extend(resumed.backlog.iter().map(|record| record.offset));
+    assert_eq!(offsets, (0..RECORDS).collect::<Vec<_>>());
+}
+
+/// What the ring serves for a range is what the log serves for it.
+#[tokio::test]
+async fn a_page_from_the_ring_matches_the_log() {
+    let (_dir, broker) = durable_broker().await;
+    let payloads: Vec<Bytes> = (0..50u32).map(|n| Bytes::from(format!("p{n}"))).collect();
+    broker
+        .publish_batch("t1", "ns", "orders", 0, &payloads)
+        .await
+        .expect("publish");
+    let ring = broker
+        .read_replay("t1", "ns", "orders", 0, 10, 1 << 20)
+        .await
+        .expect("ring");
+    let log = broker
+        .read_committed("t1", "ns", "orders", 0, 10, 1 << 20)
+        .await
+        .expect("log");
+    assert_eq!(ring.len(), 40);
+    assert_eq!(ring.len(), log.len());
+    for (ring, log) in ring.iter().zip(&log) {
+        assert_eq!(ring.offset, log.offset);
+        assert_eq!(ring.payload, log.payload);
+        assert_eq!(ring.publisher, log.publisher);
+        assert_eq!(ring.timestamp_micros, Some(log.timestamp_micros));
+    }
+}
+
+/// An in-memory stream pages a resume from its ring too, and once the ring
+/// has let go of where the page starts the answer is too old, never a page
+/// from further on.
+#[tokio::test]
+async fn an_in_memory_page_the_ring_dropped_is_too_old() {
+    let broker = Broker::new(EphemeralCache::new().into()).with_replay_ring_max_bytes(1 << 20, 0);
+    broker.register_tenant("t1").await.expect("tenant");
+    broker
+        .register_namespace("t1", "ns")
+        .await
+        .expect("namespace");
+    broker
+        .register_stream("t1", "ns", "orders", StreamMetadata::default())
+        .await
+        .expect("stream");
+    let payload = Bytes::from(vec![7u8; 4096]);
+    for _ in 0..200 {
+        broker
+            .publish("t1", "ns", "orders", payload.clone())
+            .await
+            .expect("publish");
+    }
+    let page = broker
+        .read_replay("t1", "ns", "orders", 0, 0, 64 * 1024)
+        .await
+        .expect("in the ring");
+    assert_eq!(page.first().map(|record| record.offset), Some(0));
+    for _ in 0..400 {
+        broker
+            .publish("t1", "ns", "orders", payload.clone())
+            .await
+            .expect("publish");
+    }
+    match broker
+        .read_replay("t1", "ns", "orders", 0, 16, 64 * 1024)
+        .await
+    {
+        Err(BrokerError::CursorTooOld {
+            oldest, requested, ..
+        }) => {
+            assert_eq!(requested, 16);
+            assert!(oldest > 16);
+        }
+        other => panic!("expected too old, got {other:?}"),
+    }
+}

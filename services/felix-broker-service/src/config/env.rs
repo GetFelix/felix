@@ -354,7 +354,10 @@ impl BrokerConfig {
         );
         let replay_ring_max_bytes =
             bytes("FELIX_REPLAY_RING_MAX_BYTES", DEFAULT_REPLAY_RING_MAX_BYTES);
-        let replay_ring_max_bytes_total = bytes("FELIX_REPLAY_RING_MAX_BYTES_TOTAL", 0);
+        let replay_ring_max_bytes_total = bytes(
+            "FELIX_REPLAY_RING_MAX_BYTES_TOTAL",
+            DEFAULT_REPLAY_RING_MAX_BYTES_TOTAL,
+        );
         let cache_watch_max_bytes =
             bytes("FELIX_CACHE_WATCH_MAX_BYTES", DEFAULT_CACHE_WATCH_MAX_BYTES);
         let cache_watch_max_bytes_total = bytes("FELIX_CACHE_WATCH_MAX_BYTES_TOTAL", 0);

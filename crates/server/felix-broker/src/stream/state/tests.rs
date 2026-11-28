@@ -7,7 +7,7 @@
 //! subscriber than the one the caller meant — because if it can, the victim is
 //! a subscriber that did nothing wrong and cannot tell it was unsubscribed.
 use super::*;
-use crate::stream::SubQueuePolicy;
+use crate::stream::{ENTRY_OVERHEAD, SubQueuePolicy};
 
 fn stream() -> StreamState {
     StreamState::new(
@@ -275,7 +275,7 @@ fn a_batch_the_ring_cannot_hold_still_moves_the_tail() {
         8,
         SubQueuePolicy::DropNew,
         Default::default(),
-        &crate::stream::RingBytes::new(0, 4),
+        &crate::stream::RingBytes::new(0, ENTRY_OVERHEAD + 1),
         None,
         Default::default(),
     );
@@ -320,7 +320,7 @@ fn append_with_block(stream: &StreamState, payload: &'static [u8], block: Option
 /// the budget a batch is admitted under.
 #[test]
 fn a_batch_whose_blocks_exceed_the_budget_is_not_kept() {
-    let stream = ring_stream(0, 20);
+    let stream = ring_stream(0, 20 + ENTRY_OVERHEAD);
     append_with_block(&stream, b"ab", Some(Bytes::from(vec![1u8; 30])));
     assert_eq!(stream.tail_seq(), 1);
     assert_eq!(stream.oldest_seq(), 1, "the block did not fit");
@@ -332,7 +332,7 @@ fn a_batch_whose_blocks_exceed_the_budget_is_not_kept() {
 
 #[test]
 fn blocks_count_toward_the_per_ring_bound() {
-    let stream = ring_stream(40, 0);
+    let stream = ring_stream(40 + 2 * ENTRY_OVERHEAD, 0);
     for _ in 0..4 {
         append_with_block(&stream, b"ab", Some(Bytes::from(vec![1u8; 18])));
     }
@@ -343,7 +343,7 @@ fn blocks_count_toward_the_per_ring_bound() {
 
 #[test]
 fn recovered_blocks_count_toward_the_budget() {
-    let stream = ring_stream(0, 20);
+    let stream = ring_stream(0, 20 + ENTRY_OVERHEAD);
     let record = |offset| felix_storage::log::LogRecord {
         generation: None,
         offset,
@@ -393,4 +393,103 @@ fn a_blanked_batch_of_three_releases_three_offsets() {
     let state = stream.log_state.lock();
     assert_eq!(state.next_seq, 7);
     assert_eq!(state.generation_start_run, Some((7, 3)));
+}
+
+fn append_at(stream: &StreamState, first: u64, payloads: &[&'static [u8]]) {
+    let payloads: Vec<Bytes> = payloads.iter().map(|p| Bytes::from_static(p)).collect();
+    stream.append_batch_at(
+        &payloads,
+        Some(first),
+        None,
+        None,
+        16,
+        None,
+        None,
+        None,
+        None,
+    );
+}
+
+/// The binary search finds what the scan it replaced found, below, inside,
+/// across the holes of and past the ring, and on an empty one.
+#[test]
+fn register_clamped_matches_a_scan_of_the_ring() {
+    let empty = stream();
+    let clamped = empty.register_clamped(3, None);
+    assert!(clamped.backlog.is_empty());
+    assert_eq!((clamped.ring_start, clamped.backlog_start), (3, 3));
+    let clamped = empty.register_clamped(0, None);
+    assert_eq!((clamped.ring_start, clamped.backlog_start), (0, 0));
+
+    let stream = stream();
+    append_at(&stream, 2, &[b"c", b"d"]);
+    append_at(&stream, 6, &[b"g"]);
+    append_at(&stream, 7, &[b"h", b"i"]);
+    let ring: Vec<(u64, Bytes)> = {
+        let state = stream.log_state.lock();
+        state
+            .log
+            .iter()
+            .map(|entry| (entry.seq, entry.payload.clone()))
+            .collect()
+    };
+    assert_eq!(
+        ring.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+        [2, 3, 6, 7, 8]
+    );
+    for from in 0..12 {
+        let start = from.max(2);
+        let expected: Vec<_> = ring
+            .iter()
+            .filter(|(seq, _)| *seq >= start)
+            .cloned()
+            .collect();
+        let expected_start = expected.first().map_or(9u64.max(start), |(seq, _)| *seq);
+        let clamped = stream.register_clamped(from, None);
+        let got: Vec<_> = clamped
+            .backlog
+            .into_iter()
+            .map(|record| (record.offset, record.payload))
+            .collect();
+        assert_eq!(got, expected, "from {from}");
+        assert_eq!(clamped.backlog_start, expected_start, "from {from}");
+        assert_eq!(clamped.ring_start, start, "from {from}");
+        stream.remove_subscriber(clamped.subscriber_id);
+    }
+}
+
+/// A resume copies only the newest 1 MiB of the ring under the lock, on an
+/// in-memory stream too. The copy runs to the tail, and `ring_start` says
+/// where the part left for the caller to page begins.
+#[test]
+fn a_resume_copies_only_the_newest_part_of_the_ring() {
+    let stream = stream();
+    let payload = Bytes::from(vec![0u8; 4096]);
+    for n in 0..1024u64 {
+        stream.append_batch_at(
+            std::slice::from_ref(&payload),
+            Some(n),
+            None,
+            None,
+            usize::MAX,
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+    let clamped = stream.register_clamped(0, None);
+    let offsets: Vec<u64> = clamped.backlog.iter().map(|record| record.offset).collect();
+    let first = clamped.backlog_start;
+    assert!(first > 0 && offsets.len() < 1024);
+    assert_eq!(offsets, (first..1024).collect::<Vec<_>>());
+    assert!(offsets.len() * (4096 + ENTRY_OVERHEAD) <= BACKLOG_MAX_BYTES);
+    assert_eq!(clamped.ring_start, 0);
+    // The rest pages from the ring, contiguous up to the copy.
+    let page = stream.ring_page(0, first, 64 * 1024).expect("in the ring");
+    assert_eq!(page.first().map(|record| record.offset), Some(0));
+    assert!(
+        page.windows(2)
+            .all(|pair| pair[1].offset == pair[0].offset + 1)
+    );
 }
