@@ -269,7 +269,7 @@ fn zoned(id: &str, zone: &str) -> Node {
 /// Six brokers in three zones, three copies a shard: balancing the stream's
 /// leaders keeps every shard in three zones.
 #[test]
-#[ignore = "on Raft placement moves a leader to another zone and back (#1820)"]
+#[ignore = "on Raft placement moves a leader to another zone and back (#3434)"]
 fn balancing_across_zones_keeps_each_shard_spread() {
     let ids = ["a-0", "b-0", "c-0", "a-1", "b-1", "c-1"];
     let nodes: Vec<Node> = ids.iter().map(|id| zoned(id, &id[..1])).collect();
@@ -310,7 +310,7 @@ fn three_copies_on_five_brokers_balance() {
 /// A broker joining a balanced cluster takes its share of every stream, and
 /// no shard moves twice.
 #[test]
-#[ignore = "on Raft placement also moves leaders between the old brokers (#1820)"]
+#[ignore = "on Raft placement also moves leaders between the old brokers (#3434)"]
 fn a_joining_broker_takes_its_share_without_thrash() {
     let ids = ["broker-0", "broker-1", "broker-2", "broker-3"];
     let streams = vec![quorum("s", 12), quorum("t", 6), quorum("u", 3)];
