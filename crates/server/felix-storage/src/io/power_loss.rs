@@ -44,8 +44,10 @@ use super::writeback::crash_contents;
 pub(crate) use super::writeback::{PAGE, SplitMix64, Writeback};
 
 /// Files up to this size are re-read whole at every flush, since they may be
-/// rewritten in place. Larger ones are taken to only grow (segments), so a
-/// flush reads from the page holding the previously captured length on.
+/// rewritten in place. A larger one is read from the page holding the lower
+/// of the previously captured length and the first byte written through the
+/// `io` seam since, so an append-only segment costs only its new pages and a
+/// file overwritten in place (the mark log) is still captured.
 const WHOLE_FILE_UP_TO: u64 = 64 * 1024;
 
 /// Live observers. A flush consults this only while one is installed.
@@ -86,6 +88,10 @@ struct Durable {
     /// its read must not be replaced by the other's.
     file_tickets: HashMap<Inode, u64>,
     dir_tickets: HashMap<PathBuf, u64>,
+    /// Per file, the lowest offset written through the `io` seam since a
+    /// capture last covered it, and the ticket of the latest such write. A
+    /// capture clears it only if no write was noted after its own ticket.
+    written_from: HashMap<Inode, (u64, u64)>,
     next_ticket: u64,
     counts: SyncCounts,
 }
@@ -245,16 +251,24 @@ impl PowerLoss {
         // Through the descriptor rather than the path, so a file renamed or
         // unlinked since it was opened is still the one captured.
         let path = format!("/proc/self/fd/{}", file.as_raw_fd());
-        let (ticket, captured) = {
+        let (ticket, captured, written) = {
             let mut state = self.state.lock();
-            (state.ticket(), state.files.get(&inode).map(Vec::len))
+            (
+                state.ticket(),
+                state.files.get(&inode).map(Vec::len),
+                state
+                    .written_from
+                    .get(&inode)
+                    .map(|&(from, _)| from as usize),
+            )
         };
         // Only a file that has not shrunk is read from where the last capture
-        // ended. The segment writer truncates only to rewind a failed append,
-        // which the harness heals with a restart and a fresh observer.
+        // ended, or from the first byte written since if that is lower. The
+        // segment writer truncates only to rewind a failed append, which the
+        // harness heals with a restart and a fresh observer.
         let from = match captured {
             Some(len) if meta.len() > WHOLE_FILE_UP_TO && meta.len() >= len as u64 => {
-                len / PAGE * PAGE
+                len.min(written.unwrap_or(len)) / PAGE * PAGE
             }
             _ => 0,
         };
@@ -277,6 +291,13 @@ impl PowerLoss {
             return;
         }
         state.file_tickets.insert(inode, ticket);
+        if state
+            .written_from
+            .get(&inode)
+            .is_some_and(|&(_, noted)| noted < ticket)
+        {
+            state.written_from.remove(&inode);
+        }
         let spliced = match state.files.get_mut(&inode) {
             Some(bytes) if from > 0 && bytes.len() >= from => {
                 bytes.truncate(from);
@@ -297,6 +318,15 @@ impl PowerLoss {
             };
             state.files.insert(inode, whole);
         }
+    }
+
+    fn note_write(&self, file: &File, offset: u64) {
+        let Ok(meta) = file.metadata() else { return };
+        let inode = Inode::of(&meta, file);
+        let mut state = self.state.lock();
+        let ticket = state.ticket();
+        let entry = state.written_from.entry(inode).or_insert((offset, ticket));
+        *entry = (entry.0.min(offset), ticket);
     }
 
     fn capture_dir(&self, dir: &Path) {
@@ -363,6 +393,20 @@ pub(crate) fn observe_file(file: &File, kind: SyncKind) {
     };
     for observer in observers.iter().filter(|o| o.owns(&path)) {
         observer.capture_file(file, kind);
+    }
+}
+
+/// Called by `io` once a write that began at `offset` has landed.
+pub(crate) fn observe_write(file: &File, offset: u64) {
+    let observers = live_observers();
+    if observers.is_empty() {
+        return;
+    }
+    let Ok(path) = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())) else {
+        return;
+    };
+    for observer in observers.iter().filter(|o| o.owns(&path)) {
+        observer.note_write(file, offset);
     }
 }
 
