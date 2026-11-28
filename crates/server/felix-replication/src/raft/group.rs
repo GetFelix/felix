@@ -2252,16 +2252,15 @@ impl Group {
                 index,
             });
         let reports = Arc::clone(&self.reports);
-        if early.is_some() {
-            // Here, not in the arm below: the commit is polled first and
-            // can win before that arm ever runs.
-            reports.want();
-        }
+        // Here, not in the arm below: the commit is polled first and can
+        // win before that arm ever runs.
+        let wanted = early.map(|_| reports.want());
         let answered = Arc::clone(&self.answered);
         let raft = self.raft.clone();
         let me = self.member.clone();
         let root = self.root.clone();
         async move {
+            let _wanted = wanted;
             let Some(at) = early else {
                 return commit.await;
             };

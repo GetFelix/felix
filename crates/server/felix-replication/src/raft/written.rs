@@ -11,7 +11,8 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use felix_storage::raft_log::LogPoint;
 use felix_storage::waiters::Queue;
@@ -19,6 +20,7 @@ use openraft::type_config::alias::LogIdOf;
 use openraft::{Raft, ServerState};
 use parking_lot::Mutex;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use super::machine::Machine;
 use super::network::Ask;
@@ -28,12 +30,23 @@ use super::types::{MemberId, ShardTypes};
 /// on the wire. It bounds what peers can make this broker hold.
 const KEPT: usize = 64;
 
+/// How long appends still ask for reports after the last wait on them
+/// ended. A wait is made once its write is on the leader's log, which can
+/// be after the append that carries the write has gone, so under steady
+/// traffic a write leans on the waits before it.
+pub(crate) const LINGER: Duration = Duration::from_secs(5);
+
 /// The written positions this member was told, one per sender.
 pub(crate) struct Reports {
-    /// Set by the first wait. A leader asks its followers for reports only
-    /// once a publisher has waited on one, so a shard whose writes never
-    /// wait this way costs its followers no message.
-    wanted: AtomicBool,
+    /// Writes that wait on reports, or are about to. A leader asks its
+    /// followers for reports only while one does, or for [`LINGER`] after,
+    /// so a shard whose writes do not wait this way costs its followers no
+    /// message and no marker sync per append.
+    waiting: AtomicUsize,
+    /// When the last wait ended, in nanoseconds after `origin`. Zero for
+    /// never.
+    ended: AtomicU64,
+    origin: Instant,
     heard: watch::Sender<Vec<(MemberId, LogPoint)>>,
     /// `ranks[n - 1]` wakes the waits that need `n` senders at or past
     /// their entry, keyed by the `n`th furthest position heard. A write
@@ -64,28 +77,37 @@ pub(crate) enum Look {
 impl Reports {
     pub(crate) fn new() -> Self {
         Self {
-            wanted: AtomicBool::new(false),
+            waiting: AtomicUsize::new(0),
+            ended: AtomicU64::new(0),
+            origin: Instant::now(),
             heard: watch::Sender::default(),
             ranks: Mutex::new(Vec::new()),
         }
     }
 
-    /// A `Quorum` write is about to wait on reports, so appends ask for
-    /// them from here on. Called when the wait is made, not from inside
-    /// it: a write that commits before its wait is first polled never
-    /// reaches the count, and the next write's appends would still go out
-    /// unasked and be acknowledged only at their commit.
-    pub(crate) fn want(&self) {
-        self.wanted.store(true, Ordering::Relaxed);
+    /// A `Quorum` write waits on reports, so appends ask for them until the
+    /// guard is dropped and for [`LINGER`] after. Taken when the wait is
+    /// made, not from inside it: a write that commits before its wait is
+    /// first polled never reaches the count, and the next write's appends
+    /// would go out unasked and be acknowledged only at their commit.
+    pub(crate) fn want(self: &Arc<Self>) -> Wanted {
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        Wanted(Arc::clone(self))
     }
 
     /// What a leader's append that carries entries asks the follower for.
     pub(crate) fn ask(&self) -> Ask {
-        if self.wanted.load(Ordering::Relaxed) {
-            Ask::Written
-        } else {
-            Ask::Nothing
+        if self.waiting.load(Ordering::Acquire) > 0 {
+            return Ask::Written;
         }
+        let ended = self.ended.load(Ordering::Acquire);
+        let lingers = ended != 0 && self.since_origin().saturating_sub(ended) < nanos(LINGER);
+        if lingers { Ask::Written } else { Ask::Nothing }
+    }
+
+    fn since_origin(&self) -> u64 {
+        // At least 1, so a wait that ended at once is not read as never.
+        nanos(self.origin.elapsed()).max(1)
     }
 
     /// `from` says the last entry it has written is `at`. The furthest
@@ -166,7 +188,6 @@ impl Reports {
         at: LogPoint,
     ) {
         use openraft::async_runtime::watch::WatchReceiver;
-        self.want();
         let mut metrics = raft.metrics();
         loop {
             let wrote = self
@@ -236,6 +257,25 @@ impl Reports {
         let found = heard.iter().find(|(from, _)| from == member);
         found.map(|(_, at)| *at)
     }
+}
+
+/// A write counted as waiting on [`Reports`] until dropped.
+pub(crate) struct Wanted(Arc<Reports>);
+
+impl Drop for Wanted {
+    fn drop(&mut self) {
+        let reports = &self.0;
+        // Stamped before the count drops, so an ask in between still
+        // finds the wait or its linger.
+        reports
+            .ended
+            .fetch_max(reports.since_origin(), Ordering::AcqRel);
+        reports.waiting.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Whether a majority of every voter set has written the entry at `at`,

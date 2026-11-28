@@ -217,8 +217,8 @@ impl RaftEngine {
     /// membership change across a change of leader have not finished
     /// (`docs/formal/README.md`).
     ///
-    /// The first such wait on a shard makes its leader ask the followers
-    /// for their written positions from then on.
+    /// While such a wait runs on a shard, and for a few seconds after, its
+    /// leader asks the followers for their written positions.
     pub fn await_quorum_ack(
         &self,
         shard: &ShardKey,
