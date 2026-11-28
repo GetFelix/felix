@@ -2,9 +2,7 @@
 //! the refusal.
 
 use anyhow::Result;
-use felix_authz::{
-    Action, CacheKeys, CacheScope, GroupName, Namespace, StreamName, TenantId, stream_resource,
-};
+use felix_authz::{Action, CacheKeys, CacheScope, GroupName, Namespace, StreamName, TenantId};
 
 use super::responder::{Responder, send_control_error};
 use crate::serving::auth::AuthContext;
@@ -46,12 +44,7 @@ pub(super) async fn authorize_stream(
         .await?;
         return Ok(false);
     }
-    let resource = stream_resource(
-        &TenantId::new(tenant_id),
-        &Namespace::new(namespace),
-        &StreamName::new(stream),
-    );
-    if auth_ctx.matcher.allows(action, &resource) {
+    if auth_ctx.allows_stream(action, namespace, stream) {
         return Ok(true);
     }
     let outgoing = match request_id {
@@ -109,12 +102,7 @@ pub(super) async fn authorize_stream_simple(
         .await?;
         return Ok(false);
     }
-    let resource = stream_resource(
-        &TenantId::new(tenant_id),
-        &Namespace::new(namespace),
-        &StreamName::new(stream),
-    );
-    if auth_ctx.matcher.allows(action, &resource) {
+    if auth_ctx.allows_stream(action, namespace, stream) {
         return Ok(true);
     }
     send_control_error(

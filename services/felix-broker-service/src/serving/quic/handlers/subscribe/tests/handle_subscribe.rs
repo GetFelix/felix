@@ -1088,7 +1088,7 @@ async fn cut_mid_replay(end: Option<u64>, records: u64, cut: Cut) -> Result<CutR
     let owner = crate::serving::auth::AuthContext {
         tenant_id: "t1".to_string(),
         matcher: felix_authz::PermissionMatcher::from_strings(&[]).expect("matcher"),
-        token: "token".to_string(),
+        token: "token".into(),
         subject: "alice".to_string(),
         actor: None,
         publisher: None,
@@ -1103,6 +1103,7 @@ async fn cut_mid_replay(end: Option<u64>, records: u64, cut: Cut) -> Result<CutR
             100,
         ),
         client_chain: None,
+        publish_grants: Default::default(),
     };
 
     let (server_config, cert) = make_server_config()?;

@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use felix_authz::{Action, Namespace, StreamName, TenantId, stream_resource};
+use felix_authz::Action;
 use felix_broker::Broker;
 use felix_wire::Frame;
 
@@ -53,12 +53,7 @@ pub(crate) async fn handle_binary_publish_batch_uni(
     if auth_ctx.tenant_id != batch.tenant_id {
         return Ok(false);
     }
-    let resource = stream_resource(
-        &TenantId::new(batch.tenant_id.as_str()),
-        &Namespace::new(batch.namespace.as_str()),
-        &StreamName::new(batch.stream.as_str()),
-    );
-    if !auth_ctx.matcher.allows(Action::StreamPublish, &resource) {
+    if !auth_ctx.allows_stream(Action::StreamPublish, &batch.namespace, &batch.stream) {
         return Ok(false);
     }
     #[cfg(feature = "telemetry")]

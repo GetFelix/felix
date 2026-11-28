@@ -23,7 +23,7 @@ fn caller(perms: &[&str]) -> AuthContext {
     AuthContext {
         tenant_id: "t1".to_string(),
         matcher: PermissionMatcher::from_strings(&perms).expect("perms"),
-        token: "caller-token".to_string(),
+        token: "caller-token".into(),
         subject: "node-a".to_string(),
         actor: None,
         publisher: None,
@@ -38,6 +38,7 @@ fn caller(perms: &[&str]) -> AuthContext {
             1_000,
         ),
         client_chain: None,
+        publish_grants: Default::default(),
     }
 }
 

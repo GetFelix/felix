@@ -325,7 +325,7 @@ async fn a_raft_cache_watch_ends_when_its_credential_is_revoked() -> Result<()> 
     let owner = crate::serving::auth::AuthContext {
         tenant_id: "t1".to_string(),
         matcher: felix_authz::PermissionMatcher::from_strings(&[]).expect("matcher"),
-        token: "token".to_string(),
+        token: "token".into(),
         subject: "alice".to_string(),
         actor: None,
         publisher: None,
@@ -340,6 +340,7 @@ async fn a_raft_cache_watch_ends_when_its_credential_is_revoked() -> Result<()> 
             100,
         ),
         client_chain: None,
+        publish_grants: Default::default(),
     };
     let (started, events) = open_watch(
         &cache.broker,

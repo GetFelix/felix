@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, anyhow};
-use felix_authz::{Action, Namespace, StreamName, TenantId, stream_resource};
+use felix_authz::Action;
 use felix_broker::Broker;
 use felix_wire::Frame;
 use tokio::sync::{mpsc, watch};
@@ -67,12 +67,7 @@ pub(crate) async fn handle_binary_publish_batch_control(
     if auth_ctx.tenant_id != batch.tenant_id {
         return Err(anyhow!("tenant mismatch"));
     }
-    let resource = stream_resource(
-        &TenantId::new(batch.tenant_id.as_str()),
-        &Namespace::new(batch.namespace.as_str()),
-        &StreamName::new(batch.stream.as_str()),
-    );
-    if !auth_ctx.matcher.allows(Action::StreamPublish, &resource) {
+    if !auth_ctx.allows_stream(Action::StreamPublish, &batch.namespace, &batch.stream) {
         return Err(anyhow!("forbidden"));
     }
     #[cfg(feature = "telemetry")]
@@ -289,12 +284,7 @@ pub(crate) async fn handle_acked_binary_publish_batch_control(
         reply_error(ClientError::forbidden("tenant mismatch")).await?;
         return Ok(());
     }
-    let resource = stream_resource(
-        &TenantId::new(batch.tenant_id.as_str()),
-        &Namespace::new(batch.namespace.as_str()),
-        &StreamName::new(batch.stream.as_str()),
-    );
-    if !auth_ctx.matcher.allows(Action::StreamPublish, &resource) {
+    if !auth_ctx.allows_stream(Action::StreamPublish, &batch.namespace, &batch.stream) {
         count_publish("error");
         reply_error(ClientError::forbidden("forbidden")).await?;
         return Ok(());

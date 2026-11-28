@@ -28,8 +28,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use dashmap::DashMap;
 use felix_authz::{
-    AuthzError, AuthzResult, FelixTokenVerifier, Jwks, PermissionMatcher, TenantId, TenantKeyCache,
-    TenantKeyStore, TenantVerificationKey,
+    Action, AuthzError, AuthzResult, FelixTokenVerifier, Jwks, Namespace, PermissionMatcher,
+    StreamName, TenantId, TenantKeyCache, TenantKeyStore, TenantVerificationKey, stream_resource,
 };
 use felix_broker::Broker;
 use jsonwebtoken::Algorithm;
@@ -385,7 +385,7 @@ impl BrokerAuth {
         Ok(AuthContext {
             tenant_id: tenant_id.to_string(),
             matcher,
-            token: token.to_string(),
+            token: Arc::from(token),
             publisher: publisher_of(&claims.sub),
             subject: claims.sub,
             actor,
@@ -394,6 +394,7 @@ impl BrokerAuth {
             lease_token,
             revocable,
             client_chain: None,
+            publish_grants: PublishGrants::default(),
         })
     }
 }
@@ -431,7 +432,7 @@ pub struct AuthContext {
     pub matcher: PermissionMatcher,
     /// The token itself, kept so a request this broker forwards carries it
     /// and the owner can verify it again. Never logged.
-    pub token: String,
+    pub token: Arc<str>,
     /// The principal the token was issued to (`sub`).
     pub subject: String,
     /// Who may present the token for `subject` (`act.sub`), when the control
@@ -450,9 +451,64 @@ pub struct AuthContext {
     /// The certificate chain the client presented, leaf first, so a request
     /// this broker forwards carries it for the owner to check.
     pub client_chain: Option<Arc<[bytes::Bytes]>>,
+    /// Streams `matcher` allowed this context to publish to.
+    pub(crate) publish_grants: PublishGrants,
 }
 
+/// The last few streams a context was allowed to publish to, so a stream's
+/// repeated publishes skip formatting its resource and scanning the grants.
+///
+/// Exact for the context's life: it is filled only from the context's own
+/// matcher, which is never reassigned. Revocation and expiry end the session
+/// through `revocable` without consulting it, and a new token is a new
+/// context with an empty memo.
+#[derive(Default)]
+pub(crate) struct PublishGrants(parking_lot::Mutex<Vec<(Box<str>, Box<str>)>>);
+
+/// Empty, so a context built from a clone with another matcher
+/// (`..ctx.clone()`) cannot inherit grants it does not hold.
+impl Clone for PublishGrants {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// More than a producer usually writes to on one stream; past it the oldest
+/// is forgotten.
+const PUBLISH_GRANTS: usize = 4;
+
 impl AuthContext {
+    /// Whether `matcher` allows `action` on `namespace/stream` of this
+    /// context's tenant; the caller has checked the request names that
+    /// tenant. A publish allowed once is answered from [`PublishGrants`].
+    pub(crate) fn allows_stream(&self, action: Action, namespace: &str, stream: &str) -> bool {
+        let publish = action == Action::StreamPublish;
+        if publish
+            && self
+                .publish_grants
+                .0
+                .lock()
+                .iter()
+                .any(|(ns, st)| &**ns == namespace && &**st == stream)
+        {
+            return true;
+        }
+        let resource = stream_resource(
+            &TenantId::new(self.tenant_id.as_str()),
+            &Namespace::new(namespace),
+            &StreamName::new(stream),
+        );
+        let allowed = self.matcher.allows(action, &resource);
+        if publish && allowed {
+            let mut grants = self.publish_grants.0.lock();
+            if grants.len() == PUBLISH_GRANTS {
+                grants.remove(0);
+            }
+            grants.push((namespace.into(), stream.into()));
+        }
+        allowed
+    }
+
     /// This connection as a publisher.
     pub(crate) fn publishing_as(&self) -> crate::serving::quic::handlers::publish::PublishAs {
         crate::serving::quic::handlers::publish::PublishAs {
