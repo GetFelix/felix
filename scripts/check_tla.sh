@@ -122,6 +122,7 @@ module_of() {
     FelixRaftSessions*) echo FelixRaftSessions ;;
     FelixRaftStreamPurge*) echo FelixRaftStreamPurge ;;
     FelixRaftElect*) echo FelixRaftElect ;;
+    FelixRaftPipeline*) echo FelixRaftPipeline ;;
     FelixRaft*) echo FelixRaft ;;
     FelixShardMoveGiveUp*) echo FelixShardMoveGiveUp ;;
     *) echo "no module for configuration $1" >&2; exit 1 ;;
@@ -298,6 +299,11 @@ expectations=(
   "FelixRaftWrittenReformVouchDeadFive violates NeverLosesCommitted"
   "FelixRaftWrittenReformReplacedByBroker violates BaseAgrees"
   "FelixRaftWrittenReformReplacedHappens violates NoDeposedAppend"
+  "FelixRaftPipeline pass"
+  "FelixRaftPipelineAcceptGap violates LogMatching"
+  "FelixRaftPipelineEveryConflict violates ConflictAboveMatch"
+  "FelixRaftPipelineReachTwo violates NeverTwoInFlight"
+  "FelixRaftPipelineReachQuiet violates NeverQuietEnd"
   "FelixRaftBatch pass"
   "FelixRaftBatchKeepsCut pass"
   "FelixRaftBatchEachRecord violates BatchExactlyOnce"
