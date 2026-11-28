@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795881775990,
+  "lastUpdate": 1795886175488,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -95766,6 +95766,72 @@ window.BENCHMARK_DATA = {
             "range": "28.66",
             "unit": "us",
             "extra": "trials: 5\nmedian: 273.00\nmean: 279.00\nstdev: 28.66\ncv: 10.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "251593350e4fe5a3b9b27fe1887cb30a6d350465",
+          "message": "ci: the PR test job runs the lib and integration tests of affected crates (#3424, #3273) (#3432)\n\nCoverage's result lands about 90 minutes after the push. The test job now\nruns every lib and integration target of the affected crates (not\nfelix-cluster), so a broken test fails in minutes. Lint also checks each\nbroker-service feature alone.\n\nSpec-Unaffected: CI and task configuration only",
+          "timestamp": "2026-11-28T09:02:45-08:00",
+          "tree_id": "f36d6e509b5aedc84676858278461adece392ff0",
+          "url": "https://github.com/GetFelix/felix/commit/251593350e4fe5a3b9b27fe1887cb30a6d350465"
+        },
+        "date": 1795886156717,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 106,
+            "range": "3.42",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 106.00\nmean: 107.80\nstdev: 3.42\ncv: 3.17%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 152,
+            "range": "6.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 152.00\nmean: 153.20\nstdev: 6.14\ncv: 4.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 202,
+            "range": "265.94",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 202.00\nmean: 311.60\nstdev: 265.94\ncv: 85.35%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 128,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 128.00\nmean: 128.40\nstdev: 1.14\ncv: 0.89%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 274,
+            "range": "13.20",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 274.00\nmean: 275.80\nstdev: 13.20\ncv: 4.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 520,
+            "range": "269.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 520.00\nmean: 592.80\nstdev: 269.07\ncv: 45.39%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
