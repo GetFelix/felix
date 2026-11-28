@@ -46,6 +46,7 @@ async fn before_the_finalize_a_cache_is_at_0_and_its_delete_names_nothing(
         .delete_cache(&key(NAMESPACE, "early"))
         .await
         .expect("delete");
+    crate::store::contract::shards::stop_deleted_groups(store).await;
     let deleted = change(store, since, "early", CacheChangeOp::Deleted).await;
     assert_eq!(deleted.deleted_through, None);
     assert!(deleted.cache.is_none(), "{:?}", deleted.cache);
@@ -152,6 +153,7 @@ async fn a_names_incarnations_only_increase(store: &dyn ControlPlaneStore) {
             .delete_cache(&key(NAMESPACE, NAME))
             .await
             .expect("delete");
+        crate::store::contract::shards::stop_deleted_groups(store).await;
         let deleted = change(store, since, NAME, CacheChangeOp::Deleted).await;
         assert_eq!(deleted.deleted_through, Some(incarnation));
         assert_eq!(
@@ -180,6 +182,7 @@ async fn a_batch_create_answers_the_incarnation_it_stored(store: &dyn ControlPla
         .delete_cache(&key(NAMESPACE, "batched"))
         .await
         .expect("delete");
+    crate::store::contract::shards::stop_deleted_groups(store).await;
     let (_, created) = store
         .create_resources(Vec::new(), vec![cache(NAMESPACE, "batched", 5)])
         .await
@@ -204,6 +207,7 @@ async fn a_cache_from_before_the_finalize_is_deleted_through_0(store: &dyn Contr
         .delete_cache(&key(NAMESPACE, "legacy"))
         .await
         .expect("delete");
+    crate::store::contract::shards::stop_deleted_groups(store).await;
     let deleted = change(store, since, "legacy", CacheChangeOp::Deleted).await;
     assert_eq!(deleted.deleted_through, Some(0));
     assert!(
@@ -324,6 +328,8 @@ async fn an_assignment_names_the_incarnation_it_was_written_for(store: &dyn Cont
         .delete_cache(&key(NAMESPACE, AGAIN))
         .await
         .expect("delete");
+
+    crate::store::contract::shards::stop_deleted_groups(store).await;
     let second = store
         .create_cache(cache(NAMESPACE, AGAIN, 2))
         .await
@@ -385,6 +391,8 @@ async fn a_recreated_cache_never_repeats_a_generation(store: &dyn ControlPlaneSt
         .delete_cache(&key(NAMESPACE, REUSED))
         .await
         .expect("delete");
+
+    crate::store::contract::shards::stop_deleted_groups(store).await;
     store
         .create_cache(cache(NAMESPACE, REUSED, 2))
         .await
@@ -431,6 +439,7 @@ async fn an_assignment_racing_a_recreate_names_the_cache_it_landed_on(
                     .delete_cache(&key(NAMESPACE, RACED))
                     .await
                     .expect("delete");
+                crate::store::contract::shards::stop_deleted_groups(&*store).await;
                 store
                     .create_cache(cache(NAMESPACE, RACED, round + 2))
                     .await
@@ -609,6 +618,7 @@ async fn after_the_finalize_a_deleted_name_is_created_again(store: &dyn ControlP
         .delete_cache(&key(NAMESPACE, "late"))
         .await
         .expect("delete");
+    crate::store::contract::shards::stop_deleted_groups(store).await;
     assert!(
         !store
             .deleted_cache_names()
