@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795894606825,
+  "lastUpdate": 1795901951950,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -75556,6 +75556,58 @@ window.BENCHMARK_DATA = {
             "range": "9438.11",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 806489.72\nmean: 811133.38\nstdev: 9438.11\ncv: 1.16%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "84788836c59b54ae7017fbf37c50e09a8b33541a",
+          "message": "test(cluster): drop the fleet-feature helpers a start from the view no longer calls (#3435, #3438) (#3458)\n\n#3435 removed the last callers of reported_features and\nfinalize_election_features; the merge with #3438 left them dead and\nworkspace clippy failed on main.\n\nSpec-Unaffected: test-only dead code",
+          "timestamp": "2026-11-28T21:31:16Z",
+          "tree_id": "e9785e8ba803e131df89f4ef71f398420d3b718f",
+          "url": "https://github.com/GetFelix/felix/commit/84788836c59b54ae7017fbf37c50e09a8b33541a"
+        },
+        "date": 1795901951194,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 429546.12,
+            "range": "28968.62",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 429546.12\nmean: 441023.10\nstdev: 28968.62\ncv: 6.57%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 429546.12,
+            "range": "28968.62",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 429546.12\nmean: 441023.10\nstdev: 28968.62\ncv: 6.57%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 106232,
+            "range": "1001.81",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 106232.00\nmean: 106103.00\nstdev: 1001.81\ncv: 0.94%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1062320,
+            "range": "10018.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1062320.00\nmean: 1061030.01\nstdev: 10018.08\ncv: 0.94%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
