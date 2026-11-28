@@ -68,6 +68,23 @@ impl Broker {
         None
     }
 
+    /// How far this broker has durably recorded the control plane's delete
+    /// of a stream's incarnations: a registration of one at or below it is
+    /// refused from then on, across restarts. `None` when none is recorded.
+    pub async fn stream_deleted_through(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+    ) -> Result<Option<u64>> {
+        let key = StreamKey::new(tenant_id, namespace, stream);
+        let marked = match self.stream_marker(&key).await? {
+            MarkerRead::Valid(marker) => marker.deleted,
+            MarkerRead::Absent | MarkerRead::Unreadable => None,
+        };
+        Ok(marked.max(self.stream_floor(&key).await?))
+    }
+
     /// Make the stream's marker name `incarnation` and nothing deleted, as a
     /// restore to a backup point does: the control plane was put back to the
     /// point, so the incarnation the point names is the stream's again, even
