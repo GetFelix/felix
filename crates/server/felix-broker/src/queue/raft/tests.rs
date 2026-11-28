@@ -1370,3 +1370,68 @@ async fn an_ack_that_writes_nothing_takes_a_read_index() {
         "a deposed leader answered a no-op ack: {answered:?}"
     );
 }
+
+/// A deposed leader whose tracker still looks current skips the read index,
+/// but the entries its ack writes are bound to the old term and refused, so
+/// the ack fails and the table takes nothing.
+#[tokio::test]
+async fn a_deposed_leaders_writing_ack_fails() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
+    let deposed = fx.fake().state.lock().term();
+    fx.set(|s| s.stale_leading = Some(deposed));
+    fx.fake().new_term();
+    let before = fx.fake().written().len();
+    // 0 closes a run (an advance), 2 is above a gap (an ack of its own).
+    for offset in [0, 2] {
+        let answered = fx.groups.ack(&key(G), offset, later()).await;
+        assert!(
+            answered.is_err(),
+            "a deposed leader's ack of {offset} answered {answered:?}"
+        );
+    }
+    assert_eq!(
+        fx.fake().written().len(),
+        before,
+        "an old term's write applied"
+    );
+    assert_eq!(fx.cursor(G), Some(0));
+}
+
+/// A successor seeks the group back over a record the deposed leader's
+/// tracker holds settled. The deposed leader's ack of it writes nothing,
+/// and must not answer OK from its own stale table.
+#[tokio::test]
+async fn a_deposed_leaders_ack_after_a_seek_back_fails() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
+    fx.groups.ack(&key(G), 0, later()).await.expect("ack");
+    assert_eq!(fx.cursor(G), Some(1));
+    let deposed = fx.fake().state.lock().term();
+    fx.set(|s| s.stale_leading = Some(deposed));
+    fx.fake().new_term();
+    // The successor's seek back to 0, committed but not yet applied here.
+    fx.set(|s| {
+        s.next_index += 1;
+        let at = Proposed {
+            term: s.term(),
+            index: s.next_index,
+        };
+        let seek = GroupEntry {
+            group: G.to_owned(),
+            op: GroupOp::Seek {
+                to: 0,
+                if_new: false,
+            },
+        };
+        s.pending.push_back((at, seek));
+    });
+    let answered = fx.groups.ack(&key(G), 0, later()).await;
+    assert!(
+        answered.is_err(),
+        "a deposed leader acked a record its successor owes again: {answered:?}"
+    );
+    assert_eq!(fx.cursor(G), Some(0), "the seek back applied");
+}
