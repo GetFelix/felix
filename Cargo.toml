@@ -116,6 +116,7 @@ mod_module_files = "warn"
 
 [workspace.dependencies]
 anyhow = "1"
+mimalloc = { version = "0.1", default-features = false }
 # Test-time key generation for the control plane auth tests; the same crate rustls uses.
 aws-lc-rs = "1"
 thiserror = "2"
