@@ -1110,12 +1110,14 @@ struct GroupMember {
     ledger: usize,
 }
 
-/// Note that every member reached `stage`.
+/// Note that every member reached `stage`. An injected delay runs once for
+/// the group.
 fn mark_members(stage: felix_storage::hops::Stage, members: &[GroupMember]) {
     if felix_storage::hops::on() {
-        for member in members {
-            felix_storage::hops::mark(stage, member.ledger);
-        }
+        let keys: Vec<usize> = members.iter().map(|member| member.ledger).collect();
+        felix_storage::hops::mark_all(stage, &keys);
+    } else {
+        felix_storage::hops::delay(stage);
     }
 }
 
@@ -1124,6 +1126,7 @@ fn mark_members(stage: felix_storage::hops::Stage, members: &[GroupMember]) {
 fn answered(member: &GroupMember, offset: Option<u64>) {
     use felix_storage::hops;
     if !hops::on() || member.ledger == 0 {
+        hops::delay(hops::Stage::Answered);
         return;
     }
     hops::mark(hops::Stage::Answered, member.ledger);

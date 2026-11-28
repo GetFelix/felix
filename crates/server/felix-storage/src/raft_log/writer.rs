@@ -192,6 +192,8 @@ where
                     let key = shared.codec.ledger_key(data);
                     crate::hops::mark(crate::hops::Stage::AppendBegin, key);
                     ledger_keys.push(key);
+                } else {
+                    crate::hops::delay(crate::hops::Stage::AppendBegin);
                 }
                 if let Some(token) = shared.codec.written_token(data) {
                     tokens.push((token, point));

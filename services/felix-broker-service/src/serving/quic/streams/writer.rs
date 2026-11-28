@@ -117,6 +117,7 @@ pub(super) async fn run_writer_loop(
                 let failed = write_ready(&mut send, &mut ready, &mut chunks)
                     .await
                     .is_err();
+                felix_storage::hops::delay(felix_storage::hops::Stage::AckSent);
                 for (request_id, offset) in acks {
                     felix_storage::hops::ack_sent(request_id, offset);
                 }

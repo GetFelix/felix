@@ -27,6 +27,10 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use parking_lot::Mutex;
 
+mod inject;
+
+pub use inject::{delay, init_from_env as init_delay_inject};
+
 /// A point on a publish's way, in the order a single-voter Raft publish
 /// passes them. Not every engine or ack level passes every one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +133,7 @@ pub fn key(payload: &Bytes) -> usize {
 
 /// Start following the publish whose first payload is at `key`.
 pub fn start(key: usize) {
+    delay(Stage::Enqueued);
     if !on() || key == 0 {
         return;
     }
@@ -154,16 +159,19 @@ pub fn start(key: usize) {
     }
 }
 
-/// Note that the publish at `key` reached `stage`.
+/// Note that the publish at `key` reached `stage`, after any injected
+/// delay for it.
 #[inline]
 pub fn mark(stage: Stage, key: usize) {
+    delay(stage);
     if on() && key != 0 {
         mark_slow(stage, key);
     }
 }
 
-/// [`mark`] for each key.
+/// [`mark`] for each key. An injected delay runs once, not per key.
 pub fn mark_all(stage: Stage, keys: &[usize]) {
+    delay(stage);
     if on() {
         for &key in keys {
             if key != 0 {
@@ -197,6 +205,7 @@ pub fn expect_ack(key: usize, request_id: u64, offset: u64) {
 }
 
 /// The ack for `request_id` at `offset` was written: finish its publish.
+/// No delay: the stream writer calls [`delay`] once per write.
 pub fn ack_sent(request_id: u64, offset: u64) {
     if !on() {
         return;
@@ -499,6 +508,7 @@ impl Ledger {
             "in_flight": self.live.load(Ordering::Relaxed),
             "abandoned": self.abandoned.load(Ordering::Relaxed),
             "stage_order": NAMES,
+            "delay_inject": inject::json(),
             "idle": self.idle.json(),
             "busy": self.busy.json(),
         })

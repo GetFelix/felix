@@ -2276,6 +2276,29 @@ process id.
 export FELIX_LATENCY_LEDGER_OUT="/tmp/ledger/"
 ```
 
+### `FELIX_DELAY_INJECT`
+
+**Description**: Add a fixed delay at named stages of the publish path, for
+causal profiling: how much a delay at one stage moves end-to-end latency and
+throughput says how much speeding that stage up would help. Takes
+`<stage>:<micros>` pairs separated by commas, using the stage names of
+`FELIX_LATENCY_LEDGER` (`turn`, `log_acked`, `apply_begin`, ...). Each pass
+through a named stage waits that long on the thread that reached it. A bad
+value stops the broker at startup. See `scripts/perf/delay-sweep.md`.
+
+**Type**: String
+
+**Default**: unset (no delay)
+
+**Example**:
+```bash
+export FELIX_DELAY_INJECT="log_acked:50,turn:20"
+```
+
+**Note**: The wait is a busy spin, so on a tokio worker it also holds every
+task queued behind it on that worker. That is part of what it measures. For
+measurement builds only.
+
 ### `FELIX_STORAGE_IO_URING`
 
 **Description**: Submit device flushes through `io_uring` (`IORING_OP_FSYNC`) on

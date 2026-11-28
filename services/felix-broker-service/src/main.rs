@@ -7,6 +7,11 @@ use felix_broker_service::node::run_with_shutdown;
 use felix_common::lifecycle;
 
 fn main() -> Result<()> {
+    let delays = felix_storage::hops::init_delay_inject()
+        .map_err(|err| anyhow::anyhow!("FELIX_DELAY_INJECT: {err}"))?;
+    if !delays.is_empty() {
+        eprintln!("FELIX_DELAY_INJECT active: {delays:?}");
+    }
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .on_thread_park(name_runtime_worker)

@@ -1058,12 +1058,14 @@ impl RaftStateMachine<ShardTypes> for Machine {
                     break;
                 }
             };
-            if felix_storage::hops::on()
-                && let EntryPayload::Normal(command) = &entry.payload
-            {
-                let key = felix_storage::hops::key(&command.payload);
-                felix_storage::hops::mark(felix_storage::hops::Stage::ApplyBegin, key);
-                ledger_keys.push(key);
+            if let EntryPayload::Normal(command) = &entry.payload {
+                if felix_storage::hops::on() {
+                    let key = felix_storage::hops::key(&command.payload);
+                    felix_storage::hops::mark(felix_storage::hops::Stage::ApplyBegin, key);
+                    ledger_keys.push(key);
+                } else {
+                    felix_storage::hops::delay(felix_storage::hops::Stage::ApplyBegin);
+                }
             }
             if let (Some(cache), EntryPayload::Normal(command)) = (&self.cache, &entry.payload) {
                 // An entry this build cannot read stops the member. Skipping
