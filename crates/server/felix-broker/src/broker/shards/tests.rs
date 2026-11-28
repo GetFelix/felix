@@ -1041,9 +1041,10 @@ mod engine_log {
                 joined = Some(handle.state.register_clamped(0, None));
             })
             .await;
-        let (backlog, backlog_start, _, mut receiver) = joined.expect("answered");
-        assert!(backlog.is_empty());
-        assert_eq!(backlog_start, 0);
+        let joined = joined.expect("answered");
+        let mut receiver = joined.receiver;
+        assert!(joined.backlog.is_empty());
+        assert_eq!(joined.backlog_start, 0);
         assert_eq!(batch(&mut receiver).await, (0, 0, payloads(&["a"])));
         quiet(&mut receiver).await;
     }
