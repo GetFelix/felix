@@ -935,8 +935,9 @@ fi
 # states and queues of 52M to 90M left. Each is registered once a run gives
 # it an outcome.
 # FelixRaftReformBatchKeptEarlier* answer the same question at a scope that
-# ends (#3423). AllDeadNoEarlier violates at depth 14 in 2 minutes (run
-# 46163929099); the two passes are guesses until a run at this scope.
+# ends (#3423). In run 46177863342 AllDeadNoEarlier violates in 14 s,
+# OneDeadNoEarlier passes in 9 min (5.1M distinct) and AllDead in 14 min
+# (11.9M distinct).
 
 # Minutes each of the longer configurations takes on a four-core CI runner,
 # from the `Finished in` lines of a CI run (a new one is a guess until it has
@@ -975,8 +976,8 @@ weights=(
   "FelixRaftReformBatchAlone 7"
   "FelixRaftReformBatchAloneTwoCuts 7"
   "FelixRaftReformBatchKept 48"
-  "FelixRaftReformBatchKeptEarlierOneDeadNoEarlier 40"
-  "FelixRaftReformBatchKeptEarlierAllDead 40"
+  "FelixRaftReformBatchKeptEarlierOneDeadNoEarlier 10"
+  "FelixRaftReformBatchKeptEarlierAllDead 15"
   "FelixRaftReformBatchKeptEarlierAllDeadNoEarlier 2"
   "FelixRaftReformBatchAbandon 43"
   "FelixRaftEntriesSnapshotCrash 25"

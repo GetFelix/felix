@@ -183,6 +183,31 @@ The rotation carries both. The epoch record, the `raft-epoch` file and the
 bases the control plane keeps gain the first offset and the end of the lost
 range (see "What goes away").
 
+**The earlier epochs bound stays, for kept copies too (#3423).** A copy
+that started an epoch reserved through its first index and first offset,
+and a rotation carries that reservation. So while the re-form that closes
+an epoch reads one such copy, the reservations already reach the epoch's
+start and the bound adds nothing. It is needed when every copy that started
+the epoch is declared dead and the re-form reads only copies from before
+it. In the model: a broker is declared dead in epoch 0, the leader commits
+a record, the group re-forms on the other two, the dead broker returns with
+its epoch-0 copy, both copies of epoch 1 are declared dead, and a re-form
+reads only the returned copy. Without the bound epoch 2 starts at that
+copy's reservation, below the record epoch 1's base served
+(`FelixRaftReformBatchKeptEarlierAllDeadNoEarlier.cfg` violates
+`StartAboveEarlier` at depth 14). With the bound it passes
+(`...KeptEarlierAllDead.cfg`), and with one copy that started epoch 1
+still read it passes without the bound (`...KeptEarlierOneDeadNoEarlier.cfg`).
+
+These configs cover three brokers with kept copies and batch entries of one
+or two records: one write in epoch 0, at most one broker declared dead
+there, before any election, a return, one rotation and further deaths in
+epoch 1, which elects nobody, and a search that stops at depth 22 and at
+the second re-form. They leave out a second write, a power cut and an
+epoch-0 death after the election. The broader
+`FelixRaftReformBatchKept{TwoReforms,OldKept}` configs and their NoEarlier
+twins stay unregistered: none finished in six hours.
+
 Three places outside `vouch.rs` fold the two numbers into one today and must
 split them: `offset_floor` and `request`'s planned floor in
 `felix-broker-service` `shards/raft/alone_cluster.rs`, and the abandon bound
