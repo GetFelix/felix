@@ -36,7 +36,13 @@ class Selection(unittest.TestCase):
         out, ran = jobs("crates/server/felix-replication/src/raft/tests/election.rs")
         self.assertEqual(ran, {"test", "coverage"})
         self.assertEqual(out["test_packages"], "-p felix-replication")
-        self.assertEqual(out["test_lib_packages"], "")
+        self.assertNotIn("test_lib_packages", out)
+
+    def test_broker_service_integration_test_selects_the_crate(self):
+        # The test job runs that crate's `--lib --tests` on the pull request.
+        out, ran = jobs("services/felix-broker-service/tests/cache_watch.rs")
+        self.assertEqual(out["test_packages"], "-p felix-broker-service")
+        self.assertTrue({"test", "coverage"} <= ran, ran)
 
     def test_raft_code_change_runs_everything_downstream(self):
         _, ran = jobs("crates/server/felix-replication/src/raft/cache.rs")
