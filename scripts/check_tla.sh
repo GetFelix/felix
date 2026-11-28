@@ -592,6 +592,8 @@ expectations=(
   "FelixRaftReformBatchAloneIndexOne pass"
   "FelixRaftReformBatchAloneTwoCuts pass"
   "FelixRaftReformBatchKept pass"
+  "FelixRaftReformBatchKeptEarlierOneDeadNoEarlier pass"
+  "FelixRaftReformBatchKeptEarlierAllDead pass"
   "FelixRaftReformBatchAbandon pass"
   "FelixRaftReformOneReplicaLearner pass"
   "FelixRaftReformDead pass"
@@ -633,6 +635,7 @@ expectations=(
   "FelixRaftReformBatchAloneIndexReuse violates OffsetNeverReused"
   "FelixRaftReformBatchAloneLostNotReported violates LossReported"
   "FelixRaftReformBatchAbandonNoEarlier violates OffsetNeverReused"
+  "FelixRaftReformBatchKeptEarlierAllDeadNoEarlier violates StartAboveEarlier"
   "FelixRaftReformTwoRotatedOneVoter violates NeverOneVoterCommits"
   "FelixRaftReformTwoRotatedOffsetsPads violates NeverPads"
   "FelixRaftReformRejoinHappens violates NeverRetiredRejoins"
@@ -931,6 +934,8 @@ fi
 # 46104122614), with no violation at 196M, 165M, 123M and 185M distinct
 # states and queues of 52M to 90M left. Each is registered once a run gives
 # it an outcome.
+# FelixRaftReformBatchKeptEarlier* answer the same question at a scope that
+# ends (#3423); their weights are guesses until a run.
 
 # Minutes each of the longer configurations takes on a four-core CI runner,
 # from the `Finished in` lines of a CI run (a new one is a guess until it has
@@ -969,6 +974,9 @@ weights=(
   "FelixRaftReformBatchAlone 7"
   "FelixRaftReformBatchAloneTwoCuts 7"
   "FelixRaftReformBatchKept 48"
+  "FelixRaftReformBatchKeptEarlierOneDeadNoEarlier 45"
+  "FelixRaftReformBatchKeptEarlierAllDead 45"
+  "FelixRaftReformBatchKeptEarlierAllDeadNoEarlier 30"
   "FelixRaftReformBatchAbandon 43"
   "FelixRaftEntriesSnapshotCrash 25"
   "FelixRaftRestoreRepeatedBatch 11"
