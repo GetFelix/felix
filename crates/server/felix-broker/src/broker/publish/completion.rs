@@ -620,7 +620,14 @@ pub(super) async fn release_inline(handle: &StreamHandle) {
     if handle.state.subscriber_queue_policy == SubQueuePolicy::Block {
         return spawn_release(handle);
     }
-    release_passes(handle, Some(INLINE_PASSES)).await;
+    #[cfg(test)]
+    let passes = match handle.state.inline_passes.load(Ordering::Relaxed) {
+        0 => INLINE_PASSES,
+        passes => passes,
+    };
+    #[cfg(not(test))]
+    let passes = INLINE_PASSES;
+    release_passes(handle, Some(passes)).await;
 }
 
 /// Passes a release on a publisher's task makes before it hands the rest to
@@ -653,7 +660,10 @@ async fn release_passes(handle: &StreamHandle, inline: Option<usize>) {
     let log_capacity = state.held.log_capacity().unwrap_or(1);
     let mut passes = 0;
     loop {
-        if inline.is_some_and(|most| passes >= most) {
+        // Nothing queued: the pass below ends the release without a task.
+        if inline.is_some_and(|most| passes >= most) && state.held.holds_any() {
+            #[cfg(test)]
+            state.release_handoffs.fetch_add(1, Ordering::Relaxed);
             return spawn_release(handle);
         }
         state.held.begin_pass();
@@ -680,27 +690,41 @@ async fn release_passes(handle: &StreamHandle, inline: Option<usize>) {
         };
         passes += 1;
         for batch in ready {
-            if batch.gap {
-                state.restart_ring(gap_end(state, batch.gap_end));
-                continue;
-            }
-            if batch.blanks > 0 {
-                state.pass_blank(batch.first_offset, batch.blanks);
-                continue;
-            }
-            let mut completion = Completion::released(handle.clone(), batch, log_capacity);
-            if let Some(floor) = completion.trim {
-                let _ = completion.apply_trim(floor);
-                continue;
-            }
-            #[cfg(test)]
-            state.stall_release.wait().await;
-            // A released batch holds no turn. The append is refused only on
-            // an engine's log, for a batch left to the pass over that log.
-            if completion.append().is_ok() {
-                let _ = completion.deliver().await;
-            }
+            let bytes = batch.bytes();
+            release_one(handle, batch, log_capacity).await;
+            state.held.released(bytes);
         }
+    }
+}
+
+/// Append and fan out one batch a release took from the hold.
+async fn release_one(handle: &StreamHandle, batch: HeldBatch, log_capacity: usize) {
+    let state = &handle.state;
+    if batch.gap {
+        state.restart_ring(gap_end(state, batch.gap_end));
+        return;
+    }
+    if batch.blanks > 0 {
+        state.pass_blank(batch.first_offset, batch.blanks);
+        return;
+    }
+    let mut completion = Completion::released(handle.clone(), batch, log_capacity);
+    if let Some(floor) = completion.trim {
+        let _ = completion.apply_trim(floor);
+        return;
+    }
+    #[cfg(test)]
+    state.stall_release.wait().await;
+    let in_view = completion.ring_applied.is_some();
+    // A released batch holds no turn. The append is refused only on an
+    // engine's log, for a batch left to the pass over that log.
+    if completion.append().is_ok() {
+        // A commit's publisher waits for the append, maybe on this very
+        // task: it is answered before the fanout, not after.
+        if in_view {
+            tokio::task::yield_now().await;
+        }
+        let _ = completion.deliver().await;
     }
 }
 

@@ -1007,6 +1007,102 @@ mod engine_log {
         assert_eq!(backlog, vec![(0, Bytes::from_static(b"a"))]);
     }
 
+    /// **A reader registered right after a `complete_then` answer, before
+    /// the release that same task runs, gets the batch live.** The answer
+    /// comes before the ring append, so the registration lands under it.
+    #[tokio::test]
+    async fn a_reader_registered_at_the_answer_gets_the_batch_live() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = engine_log(dir.path(), 0).await;
+        let (broker, bound) = broker(ReadBound::Committed(0)).await;
+        let handle = open(&broker, &log).await;
+        assert!(
+            broker
+                .lead_from_tail("t1", "ns", "orders", 0)
+                .await
+                .expect("lead")
+        );
+        append(&log, &["a"], 7).await;
+        *bound.0.lock() = ReadBound::Committed(1);
+        let proposed = broker
+            .propose_publish(&handle, payloads(&["a"]), Duration::MAX, |_| async {
+                Ok::<_, ProposalFailed<()>>(ProposalCommitted {
+                    end: 1,
+                    skipped_before: 0,
+                })
+            })
+            .expect("handed over");
+        let mut joined = None;
+        proposed
+            .complete_then(|outcome| {
+                assert_eq!(outcome.expect("committed").offsets, Some((0, 0)));
+                assert_eq!(handle.tail_seq(), 0, "answered before the ring");
+                // Where `subscribe_from` registers a reader of offset 0.
+                joined = Some(handle.state.register_clamped(0, None));
+            })
+            .await;
+        let (backlog, backlog_start, _, mut receiver) = joined.expect("answered");
+        assert!(backlog.is_empty());
+        assert_eq!(backlog_start, 0);
+        assert_eq!(batch(&mut receiver).await, (0, 0, payloads(&["a"])));
+        quiet(&mut receiver).await;
+    }
+
+    /// **A pass over the log on a deposed leader waits while a batch it
+    /// answered is still in the hold, and then delivers it once.** The batch
+    /// left the order when it joined the hold. Read while the hold is busy,
+    /// the pass would deliver the batch and its release would too.
+    #[tokio::test]
+    async fn a_pass_waits_for_a_busy_hold_then_delivers_once() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = engine_log(dir.path(), 0).await;
+        let (broker, bound) = broker(ReadBound::Committed(0)).await;
+        let handle = open(&broker, &log).await;
+        assert!(
+            broker
+                .lead_from_tail("t1", "ns", "orders", 0)
+                .await
+                .expect("lead")
+        );
+        append(&log, &["a"], 7).await;
+        *bound.0.lock() = ReadBound::Committed(1);
+        handle.state.stall_release.set(true);
+        let proposed = broker
+            .propose_publish(&handle, payloads(&["a"]), Duration::MAX, |_| async {
+                Ok::<_, ProposalFailed<()>>(ProposalCommitted {
+                    end: 1,
+                    skipped_before: 0,
+                })
+            })
+            .expect("handed over");
+        proposed.complete().await.expect("committed");
+        for _ in 0..500 {
+            if handle.state.stall_release.holds() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(handle.state.stall_release.holds(), "no release to hold");
+        assert!(handle.state.proposals.is_idle());
+        assert!(handle.state.held.is_busy());
+
+        broker.follow_engine_log("t1", "ns", "orders", 0).await;
+        let (mut receiver, _guard) = {
+            let subscription = broker
+                .subscribe_from("t1", "ns", "orders", 0, StartPosition::Offset(0))
+                .await;
+            subscription.expect("subscribe").subscription.into_parts()
+        };
+        let pass = handle.deliver_from_log().await.expect("pass");
+        assert_eq!(pass, LogDelivery::Waiting, "read in under the hold");
+        handle.state.stall_release.set(false);
+        settled(&handle).await;
+        let pass = handle.deliver_from_log().await.expect("pass");
+        assert_eq!(pass, LogDelivery::CaughtUp);
+        assert_eq!(batch(&mut receiver).await, (0, 0, payloads(&["a"])));
+        quiet(&mut receiver).await;
+    }
+
     /// **A committed batch released as its term is deposed is not appended
     /// above offsets a reader who joined after the deposal still needs.**
     /// Whether the broker still leads is decided with the append, under the

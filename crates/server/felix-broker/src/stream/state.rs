@@ -101,6 +101,12 @@ pub(crate) struct StreamState {
     /// Holds a release just before its ring append, for a test to act there.
     #[cfg(test)]
     pub(crate) stall_release: Stall,
+    /// Passes a release on a publisher's task makes before handing over,
+    /// when not zero, and how many times one handed over for that.
+    #[cfg(test)]
+    pub(crate) inline_passes: AtomicUsize,
+    #[cfg(test)]
+    pub(crate) release_handoffs: std::sync::atomic::AtomicU64,
     /// Holds a trim's commit scan after it reads the log, for a test to act there.
     #[cfg(test)]
     pub(crate) stall_trim_scan: Stall,
@@ -236,6 +242,10 @@ impl StreamState {
             ring_moved: tokio::sync::Notify::new(),
             #[cfg(test)]
             stall_release: Stall::default(),
+            #[cfg(test)]
+            inline_passes: AtomicUsize::new(0),
+            #[cfg(test)]
+            release_handoffs: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             stall_trim_scan: Stall::default(),
             #[cfg(test)]

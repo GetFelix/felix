@@ -152,9 +152,12 @@ pub async fn publish_direct(
     {
         let proposed =
             proposed.map_err(|refused| DirectPublishError::NotWritten(refused.into_anyhow()))?;
-        return proposed
-            .complete()
-            .await
+        // The delivery is finished here too, rather than on a task spawned
+        // for it, before the caller hears.
+        let mut answer = None;
+        proposed.complete_then(|result| answer = Some(result)).await;
+        return answer
+            .expect("answered")
             .map_err(|err| DirectPublishError::OutcomeUnknown(err.into()));
     }
     let mut held = fenced;

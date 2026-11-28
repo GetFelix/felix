@@ -29,20 +29,20 @@ use crate::stream::HeldBatch;
 
 type Committing<E> =
     Pin<Box<dyn Future<Output = std::result::Result<ProposalCommitted, ProposalFailed<E>>> + Send>>;
-/// `Err(None)`: the error went to the publisher through the refusal
-/// channel, before the batch's turn. With it, the stream whose release the
-/// batch started, which is left to run after the answer.
-type Finishing<E> = Pin<
-    Box<
-        dyn Future<
-                Output = (
-                    std::result::Result<PublishOutcome, Option<E>>,
-                    Option<StreamHandle>,
-                ),
-            > + Send,
-    >,
->;
+type Finishing<E> = Pin<Box<dyn Future<Output = Finished<E>> + Send>>;
 type Releasing = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Where a batch's `finish` left it.
+struct Finished<E> {
+    /// `Err(None)`: the error went to the publisher through the refusal
+    /// channel, before the batch's turn.
+    outcome: std::result::Result<PublishOutcome, Option<E>>,
+    /// The stream whose release the batch started, left to run after the
+    /// answer.
+    release: Option<StreamHandle>,
+    /// A commit's answer waits for this: its state updates in the view.
+    in_view: Option<oneshot::Receiver<()>>,
+}
 
 impl Broker {
     /// Hand `payloads` to the shard's engine and take the batch's place in
@@ -639,9 +639,9 @@ impl<E: Send + 'static> ProposedPublish<E> {
         // hands it to a task, since a release cut short ends the stream's
         // delivery.
         if let Some(finishing) = self.finishing.as_mut() {
-            let (_, release) = finishing.await;
+            let finished = finishing.await;
             self.finishing = None;
-            self.releasing = release.map(releasing);
+            self.releasing = finished.release.map(releasing);
         }
         if let Some(releasing) = self.releasing.as_mut() {
             releasing.await;
@@ -665,6 +665,9 @@ impl<E: Send + 'static> ProposedPublish<E> {
             Some((end.checked_sub(count)?, end - 1))
         };
         let mut refusal = self.refusal.take();
+        // Set once `finishing` is done, so it is not run again.
+        let mut finished = false;
+        let release_slot = &mut self.releasing;
         let answered = async {
             let refused = async {
                 match refusal.as_mut() {
@@ -672,40 +675,51 @@ impl<E: Send + 'static> ProposedPublish<E> {
                     None => None,
                 }
             };
-            tokio::select! {
+            let done = tokio::select! {
                 biased;
                 // First: this is what sends `written` and the refusal, and a
                 // commit that is already known wins.
-                outcome = finishing => Ok(outcome),
-                Some(offsets) = written => Err(Early::Written(offsets)),
+                done = finishing => done,
+                Some(offsets) = written => return Err(Early::Written(offsets)),
                 // Held no offset, so nothing waits on its answer: the turn
                 // is still taken behind the earlier batches, on a task.
-                Some(error) = refused => Err(Early::Refused(error)),
+                Some(error) = refused => return Err(Early::Refused(error)),
+            };
+            finished = true;
+            // In its slot before anything waits, so a timeout leaves it to
+            // `Drop` rather than cutting it short.
+            *release_slot = done.release.map(releasing);
+            if let Some(in_view) = done.in_view {
+                in_view_driving(in_view, release_slot).await;
             }
+            Ok(done.outcome)
         };
         let answered = match self.answer_within.take() {
             None => answered.await,
             Some((timeout, timed_out)) => {
                 #[cfg(any(test, feature = "test-support"))]
                 crate::timer_probe::note_armed();
-                match tokio::time::timeout(timeout, answered).await {
+                let answered = tokio::time::timeout(timeout, answered).await;
+                if finished {
+                    self.finishing = None;
+                }
+                match answered {
                     Ok(answered) => answered,
                     // `Drop` finishes the batch on a task.
                     Err(_) => return Err(timed_out()),
                 }
             }
         };
+        if finished {
+            self.finishing = None;
+        }
         let batch_first = self.batch_first;
         let outcome = match answered {
-            Ok((outcome, release)) => {
-                self.finishing = None;
-                self.releasing = release.map(releasing);
-                outcome.map_err(|error| {
-                    error
-                        .or_else(|| refusal.and_then(|mut refusal| refusal.try_recv().ok()))
-                        .expect("a refusal sent is held until received")
-                })
-            }
+            Ok(outcome) => outcome.map_err(|error| {
+                error
+                    .or_else(|| refusal.and_then(|mut refusal| refusal.try_recv().ok()))
+                    .expect("a refusal sent is held until received")
+            }),
             // Not committed yet. `Drop` runs the rest on a task.
             Err(Early::Written(offsets)) => Ok(PublishOutcome {
                 subscribers: 0,
@@ -741,7 +755,7 @@ impl<E: Send + 'static> Drop for ProposedPublish<E> {
         let releasing = self.releasing.take();
         match self.finishing.take() {
             Some(finishing) => runtime.spawn(async move {
-                if let (_, Some(handle)) = finishing.await {
+                if let Some(handle) = finishing.await.release {
                     release_inline(&handle).await;
                 }
             }),
@@ -756,6 +770,24 @@ impl<E: Send + 'static> Drop for ProposedPublish<E> {
 /// The release a finished batch started, to run after its answer.
 fn releasing(handle: StreamHandle) -> Releasing {
     Box::pin(async move { release_inline(&handle).await })
+}
+
+/// Wait for a commit's state updates to reach the view, driving the
+/// release its batch started meanwhile, since that release is what appends
+/// it. Returns once the batch is appended: the release yields there, and
+/// the rest of it runs after the answer.
+async fn in_view_driving(mut in_view: oneshot::Receiver<()>, release: &mut Option<Releasing>) {
+    if let Some(running) = release.as_mut() {
+        let ended = tokio::select! {
+            biased;
+            _ = &mut in_view => return,
+            () = running => true,
+        };
+        if ended {
+            *release = None;
+        }
+    }
+    let _ = in_view.await;
 }
 
 /// Wait for the commit, then for the turn of the batch handed over before
@@ -782,10 +814,7 @@ async fn finish<E>(
     committed: Committing<E>,
     turn: CommitTurn<'static>,
     refuse: oneshot::Sender<E>,
-) -> (
-    std::result::Result<PublishOutcome, Option<E>>,
-    Option<StreamHandle>,
-) {
+) -> Finished<E> {
     // A refusal is answered before the turn: the batch took no offset, so
     // an earlier batch that never settles must not hold it. The turn below
     // is still taken, so the hold and the settle order are unchanged.
@@ -863,6 +892,9 @@ async fn finish<E>(
     // offset order, so the turn goes without waiting on the fanout. Joined
     // before it settles: a pass over the log checks the order and then the
     // hold, and must find the batch in one of them.
+    // Waited for with the turn held, so the batches behind wait too, as
+    // they did when the fanout ran under the turn.
+    state.held.room().await;
     let start = state.held.push(batch);
     state.proposals.settled();
     drop(turn);
@@ -876,18 +908,10 @@ async fn finish<E>(
     };
     // Nothing else was held, so the publisher's task releases the batch
     // once it is answered, rather than wake a task for it.
-    let release = start.then_some(handle);
-    match in_view.filter(|_| outcome.is_ok()) {
-        // The answer waits for the batch's state updates to reach the view,
-        // which the release does as it appends the batch.
-        Some(in_view) => {
-            if let Some(handle) = release {
-                release_inline(&handle).await;
-            }
-            let _ = in_view.await;
-            (outcome, None)
-        }
-        None => (outcome, release),
+    Finished {
+        in_view: in_view.filter(|_| outcome.is_ok()),
+        outcome,
+        release: start.then_some(handle),
     }
 }
 
