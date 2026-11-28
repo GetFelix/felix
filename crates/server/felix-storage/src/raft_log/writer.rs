@@ -147,7 +147,9 @@ where
         I: IntoIterator<Item = C::Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        crate::hops::mark(crate::hops::Stage::AppendBegin);
+        let ledger = crate::hops::on();
+        // The latency ledger's keys of the entries, when it is on.
+        let mut ledger_keys = Vec::new();
         let shared = &self.shared;
         let _timed = shared.slow.time(shared.log.label(), "append");
         // A batched log mark that stopped moving would let the log run ahead
@@ -185,10 +187,15 @@ where
                 index,
             };
             last = Some(point);
-            if let EntryPayload::Normal(data) = &entry.payload
-                && let Some(token) = shared.codec.written_token(data)
-            {
-                tokens.push((token, point));
+            if let EntryPayload::Normal(data) = &entry.payload {
+                if ledger {
+                    let key = shared.codec.ledger_key(data);
+                    crate::hops::mark(crate::hops::Stage::AppendBegin, key);
+                    ledger_keys.push(key);
+                }
+                if let Some(token) = shared.codec.written_token(data) {
+                    tokens.push((token, point));
+                }
             }
             if next.is_some_and(|next| next != index) {
                 return Err(invalid(format!(
@@ -328,7 +335,7 @@ where
         // Written, not yet on disk: the signal an acknowledgement that does
         // not wait for the fsync goes by.
         shared.positions.send_modify(|at| at.written = last);
-        crate::hops::mark(crate::hops::Stage::Written);
+        crate::hops::mark_all(crate::hops::Stage::Written, &ledger_keys);
         // After the position, so a proposer woken here finds it moved. A
         // write that failed returned above and dropped its tokens unresolved.
         for (token, at) in tokens {
@@ -343,6 +350,7 @@ where
             // Raft counts the entries from here; the reservation already
             // covers them.
             callback.io_completed(Ok(()));
+            crate::hops::mark_all(crate::hops::Stage::LogAcked, &ledger_keys);
             // `flushed` still waits for the log's own fsync.
             let mark = shared
                 .marking
@@ -400,6 +408,7 @@ where
                     shared.raise_flushed(last);
                 }
                 callback.io_completed(flushed);
+                crate::hops::mark_all(crate::hops::Stage::LogAcked, &ledger_keys);
             }
         };
         match flushed {

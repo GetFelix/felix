@@ -2240,12 +2240,13 @@ export FELIX_DURABLE_PREALLOCATE="false"
 **Note**: Disable on filesystems where reservations are expensive or where thin
 provisioning makes them counter-productive.
 
-### `FELIX_HOP_TRACE`
+### `FELIX_LATENCY_LEDGER`
 
-**Description**: Print how long a publish takes to reach each stage on its way
-through the broker, from the frame arriving to its ack being written to the stream. Every
-five seconds the broker writes one line per stage to stderr, starting with
-`hop`, with that stage's p50 and p99 in microseconds. For debugging latency.
+**Description**: Follow each publish through the broker and record when it
+reaches each stage, from the frame arriving to its ack being written, and how
+many tokio tasks it passes through. Stage times go into histograms, split by
+whether the publish was the only one in flight when it started (`idle`) or not
+(`busy`). For debugging latency.
 
 **Type**: Boolean (`1` to enable)
 
@@ -2253,11 +2254,27 @@ five seconds the broker writes one line per stage to stderr, starting with
 
 **Example**:
 ```bash
-export FELIX_HOP_TRACE="1"
+export FELIX_LATENCY_LEDGER="1"
 ```
 
-**Note**: The clock keeps one start time for the whole process, so it is exact
-only with one publish in flight. Under load the numbers mix publishes.
+**Note**: Without `FELIX_LATENCY_LEDGER_OUT` the ledger is printed to stderr
+once, at shutdown, as a line starting `LATENCY_LEDGER `.
+
+### `FELIX_LATENCY_LEDGER_OUT`
+
+**Description**: Where `FELIX_LATENCY_LEDGER` writes its JSON, every two
+seconds and at shutdown. A directory, or a path ending in `/`, gets one
+`ledger-<pid>.json` per broker; `{pid}` in a file name is replaced by the
+process id.
+
+**Type**: Path
+
+**Default**: unset (stderr at shutdown)
+
+**Example**:
+```bash
+export FELIX_LATENCY_LEDGER_OUT="/tmp/ledger/"
+```
 
 ### `FELIX_STORAGE_IO_URING`
 

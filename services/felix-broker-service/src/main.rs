@@ -13,6 +13,7 @@ fn main() -> Result<()> {
         .build()
         .context("start the async runtime")?
         .block_on(run());
+    felix_storage::hops::dump();
     // Log lines are written from their own thread, which does not outlive
     // `main`.
     felix_broker_service::observability::log_writer::flush();

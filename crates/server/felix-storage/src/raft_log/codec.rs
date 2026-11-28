@@ -45,6 +45,12 @@ pub trait EntryCodec<C: RaftTypeConfig>: Send + Sync + 'static {
         None
     }
 
+    /// The latency ledger's key for `data` (see [`crate::hops::key`]), 0
+    /// when it has none.
+    fn ledger_key(&self, _data: &C::D) -> usize {
+        0
+    }
+
     /// A membership as a [`RecordMark::Membership`] record's payload.
     fn encode_membership(&self, membership: &C::Membership) -> io::Result<Bytes>;
 

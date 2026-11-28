@@ -252,6 +252,12 @@ struct LaneWork {
 
 impl LaneWork {
     async fn run(self: &Arc<Self>, mut job: PublishJob, lane: LaneGuard) {
+        if let Some(first) = job.payloads.first() {
+            felix_storage::hops::mark(
+                felix_storage::hops::Stage::Laned,
+                felix_storage::hops::key(first),
+            );
+        }
         let held = job.fenced.take();
         if let PublishTarget::Resolved {
             shard: Some(shard), ..
@@ -404,6 +410,7 @@ impl LaneWork {
                 response,
                 acked_on_enqueue,
                 records: payloads.len(),
+                ledger: payloads.first().map_or(0, felix_storage::hops::key),
             }],
             fences: vec![fenced],
         };
@@ -426,12 +433,12 @@ impl LaneWork {
         metrics::histogram!(PUBLISH_CLAIM_JOBS).record(group.members.len() as f64);
         // The only ordered part: offsets are consumed here, so the order
         // claims return in is the order records land on disk.
-        felix_storage::hops::mark(felix_storage::hops::Stage::Handed);
+        mark_members(felix_storage::hops::Stage::Handed, &group.members);
         let claimed = self
             .broker
             .claim_publish(&handle, &payloads, publisher.as_ref(), headers.as_deref())
             .await;
-        felix_storage::hops::mark(felix_storage::hops::Stage::Written);
+        mark_members(felix_storage::hops::Stage::Written, &group.members);
         drop(lane);
         let claimed = match claimed {
             Ok(claimed) => claimed,
@@ -507,6 +514,7 @@ impl LaneWork {
                         response: next.response,
                         acked_on_enqueue: next.acked_on_enqueue,
                         records: next.payloads.len(),
+                        ledger: next.payloads.first().map_or(0, felix_storage::hops::key),
                     });
                     group.fences.push(fenced);
                     permits.extend(next.admission_permit);
@@ -618,6 +626,7 @@ impl LaneWork {
             response: job.response.take(),
             acked_on_enqueue: job.acked_on_enqueue,
             records: payloads.len(),
+            ledger: payloads.first().map_or(0, felix_storage::hops::key),
         }];
         let mut permits = Vec::new();
         // As on the hybrid, a publish with headers is proposed alone.
@@ -640,7 +649,7 @@ impl LaneWork {
             publisher: job.publisher.take(),
             headers: job.headers.take(),
         };
-        felix_storage::hops::mark(felix_storage::hops::Stage::Handed);
+        mark_members(felix_storage::hops::Stage::Handed, &members);
         let timeout = self.quorum_timeout;
         let proposed = match raft {
             Some(raft) => self.engine.publish_to_raft(
@@ -761,6 +770,7 @@ impl LaneWork {
                 response: next.response.take(),
                 acked_on_enqueue: next.acked_on_enqueue,
                 records: next.payloads.len(),
+                ledger: next.payloads.first().map_or(0, felix_storage::hops::key),
             });
             permits.extend(next.admission_permit.take());
             payloads.append(&mut next.payloads);
@@ -1096,6 +1106,35 @@ struct GroupMember {
     response: Option<super::PublishReply>,
     acked_on_enqueue: bool,
     records: usize,
+    /// The latency ledger's key of the member's first record.
+    ledger: usize,
+}
+
+/// Note that every member reached `stage`.
+fn mark_members(stage: felix_storage::hops::Stage, members: &[GroupMember]) {
+    if felix_storage::hops::on() {
+        for member in members {
+            felix_storage::hops::mark(stage, member.ledger);
+        }
+    }
+}
+
+/// Note a member's answer, and hand its trace to the stream writer when an
+/// ack for `offset` will go out.
+fn answered(member: &GroupMember, offset: Option<u64>) {
+    use felix_storage::hops;
+    if !hops::on() || member.ledger == 0 {
+        return;
+    }
+    hops::mark(hops::Stage::Answered, member.ledger);
+    let request_id = member
+        .response
+        .as_ref()
+        .and_then(super::PublishReply::request_id);
+    match (request_id, offset) {
+        (Some(request_id), Some(offset)) => hops::expect_ack(member.ledger, request_id, offset),
+        _ => hops::finish(member.ledger),
+    }
 }
 
 /// Answer a group's members in order from the group's result. On success
@@ -1108,6 +1147,7 @@ fn settle_group(members: Vec<GroupMember>, shard: Option<&ShardKey>, result: sup
             let mut next = first;
             for member in members {
                 let records = member.records as u64;
+                answered(&member, next);
                 settle(member.response, member.acked_on_enqueue, shard, Ok(next));
                 next = next.map(|offset| offset + records);
             }
@@ -1116,11 +1156,13 @@ fn settle_group(members: Vec<GroupMember>, shard: Option<&ShardKey>, result: sup
         // answered exactly as before claims were grouped.
         Err(err) if members.len() == 1 => {
             let member = members.into_iter().next().expect("one member");
+            answered(&member, None);
             settle(member.response, member.acked_on_enqueue, shard, Err(err));
         }
         Err(err) => {
             let shared = ClientError::from_anyhow(&err);
             for member in members {
+                answered(&member, None);
                 settle(
                     member.response,
                     member.acked_on_enqueue,
@@ -1308,7 +1350,6 @@ fn settle(
     shard: Option<&ShardKey>,
     result: super::PublishResult,
 ) {
-    felix_storage::hops::mark(felix_storage::hops::Stage::Answered);
     match (response, result) {
         (Some(response), result) => {
             response.send(result);

@@ -17,6 +17,11 @@
 #   brokers as they are.
 #   UP_LOG_DIR=<dir>       keeps the cluster's up.log there, gzipped, win or lose.
 #   Without ENGINE the side must carry no raft marker, so a baseline that ran on Raft fails.
+#   LEDGER_DIR=<dir>       turns on the brokers' latency ledger (FELIX_LATENCY_LEDGER) and
+#                          keeps each broker's JSON under <dir>/<side>-<cell>-r<round>/.
+#                          A build without the ledger ignores it. It costs the side it is on.
+#   LOADGEN_IN_FLIGHT, LOADGEN_CONCURRENCY override the ingest load (8 and 4), so a run can
+#                          measure one publish at a time (1 and 1).
 #   FANOUT_TOTAL=N         runs felix-loadgen's pubsub scenario instead of ingest: one
 #                          publisher sends N records unacked in <batch>-record batches to
 #                          FANOUT subscribers (default 4) and <secs> is ignored. msg_s is
@@ -36,6 +41,15 @@ cluster_pid=
 engine=${ENGINE:-}
 case "$engine" in ''|raft|hybrid) ;; *) echo "ENGINE must be raft or hybrid" >&2; exit 2 ;; esac
 [ -z "$engine" ] || export FELIX_SHARD_ENGINE=$engine
+if [ -n "${LEDGER_DIR:-}" ]; then
+  export FELIX_LATENCY_LEDGER=1 FELIX_LATENCY_LEDGER_OUT=$work/ledger/
+  mkdir -p "$work/ledger"
+fi
+keep_ledger() {
+  [ -n "${LEDGER_DIR:-}" ] && [ -d "$work/ledger" ] || return 0
+  local to="$LEDGER_DIR/$side-$cell-r$round"
+  mkdir -p "$to" && cp "$work"/ledger/*.json "$to/" 2>/dev/null || true
+}
 cleanup() {
   if [ -n "${UP_LOG_DIR:-}" ] && [ -f "$work/up.log" ]; then
     mkdir -p "$UP_LOG_DIR" && gzip -c "$work/up.log" > "$UP_LOG_DIR/$side-$cell-r$round.up.log.gz" || true
@@ -44,6 +58,8 @@ cleanup() {
     kill "$cluster_pid" 2>/dev/null || true
     wait "$cluster_pid" 2>/dev/null || true
   fi
+  # Again after the stop: a broker that shut down cleanly wrote its last copy.
+  keep_ledger
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -73,7 +89,7 @@ sleep 5
 if [ -n "${FANOUT_TOTAL:-}" ]; then
   load=(--scenario pubsub --fanout "${FANOUT:-4}" --warmup 2000 --total "$FANOUT_TOTAL")
 else
-  load=(--scenario ingest --in-flight 8 --concurrency 4 --duration-secs "$secs")
+  load=(--scenario ingest --in-flight "${LOADGEN_IN_FLIGHT:-8}" --concurrency "${LOADGEN_CONCURRENCY:-4}" --duration-secs "$secs")
 fi
 echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat "$bin/loadgen.version" 2>/dev/null || echo unknown)"
 "$bin/felix-loadgen" --brokers "$brokers" \
@@ -82,6 +98,8 @@ echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat 
   --stream perf --payload-bytes "$payload" --batch "$batch" "${load[@]}" \
   --environment "gate-$side-$cell" >"$work/loadgen.out" 2>"$work/loadgen.err" \
   || { tail -20 "$work/loadgen.err"; echo "loadgen failed" >&2; exit 1; }
+# The ledger is rewritten every two seconds.
+if [ -n "${LEDGER_DIR:-}" ]; then sleep 3; keep_ledger; fi
 
 markers=$(find "$work" -type f -name engine -exec grep -lx raft {} + 2>/dev/null | wc -l | tr -d ' ')
 echo "engine check: $side $cell round $round asked for ${engine:-the release default}, $markers shard directories carry the raft marker"

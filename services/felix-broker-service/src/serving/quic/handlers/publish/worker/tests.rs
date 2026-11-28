@@ -656,6 +656,7 @@ mod lane_claim {
                 response: Some(tx.into()),
                 acked_on_enqueue: false,
                 records: 1,
+                ledger: 0,
             });
             answers.push(rx);
         }
@@ -2317,6 +2318,7 @@ mod on_raft {
                         response: Some(tx.into()),
                         acked_on_enqueue: false,
                         records: 1,
+                        ledger: 0,
                     });
                     answers.push(rx);
                 }

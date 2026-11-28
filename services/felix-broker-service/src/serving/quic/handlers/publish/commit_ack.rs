@@ -489,6 +489,11 @@ impl CommitReply {
         }
     }
 
+    /// The request id this reply answers.
+    pub(crate) fn request_id(&self) -> Option<u64> {
+        self.slot.as_ref().map(|slot| slot.request_id)
+    }
+
     /// Answer the client with the publish's result, unless it was already
     /// answered (timed out, or refused by the control loop).
     pub(crate) fn send(mut self, result: PublishResult) {

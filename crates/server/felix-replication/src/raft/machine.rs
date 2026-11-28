@@ -1045,6 +1045,8 @@ impl RaftStateMachine<ShardTypes> for Machine {
         // Answered after the publish below, so a publisher woken by its
         // answer finds its commit already published and is not woken again.
         let mut answers = Vec::new();
+        // The latency ledger's keys of the entries applied, when it is on.
+        let mut ledger_keys = Vec::new();
         while let Some(next) = entries.next().await {
             // A long run gives the thread up now and then: on a group
             // thread the other groups' tasks wait behind it.
@@ -1056,6 +1058,13 @@ impl RaftStateMachine<ShardTypes> for Machine {
                     break;
                 }
             };
+            if felix_storage::hops::on()
+                && let EntryPayload::Normal(command) = &entry.payload
+            {
+                let key = felix_storage::hops::key(&command.payload);
+                felix_storage::hops::mark(felix_storage::hops::Stage::ApplyBegin, key);
+                ledger_keys.push(key);
+            }
             if let (Some(cache), EntryPayload::Normal(command)) = (&self.cache, &entry.payload) {
                 // An entry this build cannot read stops the member. Skipping
                 // it would leave this member's state unlike the others'.
@@ -1137,6 +1146,7 @@ impl RaftStateMachine<ShardTypes> for Machine {
         if skips.applied(bound, &skipped, || self.publish()) {
             self.wake();
         }
+        felix_storage::hops::mark_all(felix_storage::hops::Stage::ApplyEnd, &ledger_keys);
         for responder in answers {
             responder.send(Applied);
         }

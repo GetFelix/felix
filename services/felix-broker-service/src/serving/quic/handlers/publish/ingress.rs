@@ -139,7 +139,9 @@ async fn enqueue(
     record: bool,
     pending: &mut Option<PendingAck>,
 ) -> Result<Enqueued> {
-    felix_storage::hops::start();
+    if let Some(first) = job.payloads.first() {
+        felix_storage::hops::start(felix_storage::hops::key(first));
+    }
     // Byte-based admission gate, independent of the item-count queue depth: bounds total bytes
     // queued-or-processing so a handful of large payloads/batches can't blow past the intended
     // ingress memory budget. Three gates, narrowest first: the publishing identity's share of

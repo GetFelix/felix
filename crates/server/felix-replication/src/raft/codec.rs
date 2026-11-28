@@ -168,6 +168,10 @@ impl EntryCodec<ShardTypes> for ShardCodec {
         data.written.clone()
     }
 
+    fn ledger_key(&self, data: &Command) -> usize {
+        felix_storage::hops::key(&data.payload)
+    }
+
     fn encode_membership(&self, membership: &Membership) -> io::Result<Bytes> {
         serde_json::to_vec(&StoredMembership::of(membership))
             .map(Bytes::from)

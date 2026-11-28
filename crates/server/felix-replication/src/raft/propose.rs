@@ -407,6 +407,8 @@ pub(crate) struct Waiting<W = WrittenAt> {
     pub(super) first: Option<W>,
     pub(super) last: W,
     pub(super) answer: oneshot::Receiver<Result<Span, Unacknowledged>>,
+    /// The latency ledger's key of the batch's first record.
+    pub(super) ledger: usize,
 }
 
 /// Split `batch` into what is queued and what its publisher waits on.
@@ -603,6 +605,7 @@ fn queued(
         command.written = Some(token);
         at
     };
+    let ledger = felix_storage::hops::key(&commands[0].payload);
     let first = (count > 1).then(|| token(&mut commands[0]));
     let last = token(&mut commands[count - 1]);
     let (answer, answered) = oneshot::channel();
@@ -621,6 +624,7 @@ fn queued(
             first,
             last,
             answer: answered,
+            ledger,
         },
     ))
 }
@@ -708,7 +712,14 @@ pub(crate) async fn run(
             term,
             answers,
         } = drain(first, &mut queue, &mut held);
-        felix_storage::hops::mark(felix_storage::hops::Stage::Dequeued);
+        let ledger_keys: Vec<usize> = match felix_storage::hops::on() {
+            true => commands
+                .iter()
+                .map(|command| felix_storage::hops::key(&command.payload))
+                .collect(),
+            false => Vec::new(),
+        };
+        felix_storage::hops::mark_all(felix_storage::hops::Stage::Dequeued, &ledger_keys);
         // Every entry of a cache shard is a stamped command, and a stream's
         // are raw records. A mix would stamp the wrong entries and append
         // ones no member can apply. A cache write names no term: it is
@@ -731,6 +742,7 @@ pub(crate) async fn run(
         if until_stopped(lease.renew(&raft), &stop).await.is_none() {
             return;
         }
+        felix_storage::hops::mark_all(felix_storage::hops::Stage::Renewed, &ledger_keys);
         // Stamped after the renewal, which can take a whole lease.
         let term = match &mut stamper {
             None => term,
@@ -750,14 +762,17 @@ pub(crate) async fn run(
             drop(stamper.gate.shut.lock().await);
         }
         calls.fetch_add(1, Ordering::Relaxed);
-        let responders = respond(answers, term.is_some());
+        let mut responders = respond(answers, term.is_some());
+        for (responder, key) in responders.iter_mut().zip(&ledger_keys) {
+            responder.ledger = *key;
+        }
         // A write cut short by `stop` drops its responders, which answer
         // their batches as stopped.
         let Some(sent) = until_stopped(write(&raft, commands, responders, term), &stop).await
         else {
             return;
         };
-        felix_storage::hops::mark(felix_storage::hops::Stage::Proposed);
+        felix_storage::hops::mark_all(felix_storage::hops::Stage::Proposed, &ledger_keys);
         if let Err(fatal) = sent {
             // openraft dropped the call, and with it the responders, which
             // answer every batch as stopped.
@@ -883,6 +898,7 @@ pub(super) fn respond(
                 at: 0,
                 outcome: write_outcome,
                 done: false,
+                ledger: 0,
             });
             continue;
         }
@@ -897,6 +913,7 @@ pub(super) fn respond(
             at,
             outcome: write_outcome,
             done: false,
+            ledger: 0,
         }));
     }
     responders
@@ -914,6 +931,8 @@ pub(crate) struct Respond<T> {
     /// call's `bound`.
     outcome: fn(Option<T>, bool) -> Result<LogPoint, CommitError>,
     done: bool,
+    /// The latency ledger's key of the record, 0 when it has none.
+    ledger: usize,
 }
 
 /// Where a record's answer goes.
@@ -933,6 +952,9 @@ impl<T> Respond<T> {
         match &mut self.tally {
             Tallied::One { bound, to } => {
                 let applied = (self.outcome)(result, *bound);
+                if applied.is_ok() {
+                    felix_storage::hops::mark(felix_storage::hops::Stage::Settled, self.ledger);
+                }
                 if let Some(to) = to.take() {
                     // The publisher may have stopped waiting.
                     let _ = to.send(told(std::iter::once(applied)));
@@ -941,6 +963,9 @@ impl<T> Respond<T> {
             Tallied::Many(tally) => {
                 let mut tally = tally.lock();
                 let applied = (self.outcome)(result, tally.bound);
+                if applied.is_ok() {
+                    felix_storage::hops::mark(felix_storage::hops::Stage::Settled, self.ledger);
+                }
                 settle_write(&mut tally, self.at, applied);
             }
         }
@@ -985,13 +1010,10 @@ fn write_outcome(
     bound: bool,
 ) -> Result<LogPoint, CommitError> {
     match result {
-        Some(Ok(applied)) => {
-            felix_storage::hops::mark(felix_storage::hops::Stage::Applied);
-            Ok(LogPoint {
-                term: **applied.log_id.committed_leader_id(),
-                index: applied.log_id.index,
-            })
-        }
+        Some(Ok(applied)) => Ok(LogPoint {
+            term: **applied.log_id.committed_leader_id(),
+            index: applied.log_id.index,
+        }),
         // Refused before anything was appended: openraft answers an
         // appended entry only when it is applied, or with
         // `LogEntryDiscarded` when it is cut or purged, never on a
@@ -1114,6 +1136,7 @@ pub(crate) async fn acknowledged<W: Future<Output = Option<LogPoint>> + Send>(
         first,
         last,
         mut answer,
+        ledger,
     } = waiting;
     // Applied means committed: on a majority's disks, which is more than
     // either acknowledgement asks of this one.
@@ -1144,7 +1167,7 @@ pub(crate) async fn acknowledged<W: Future<Output = Option<LogPoint>> + Send>(
         biased;
         answered = &mut answer => return committed(answered),
         span = written => {
-            felix_storage::hops::mark(felix_storage::hops::Stage::WrittenSeen);
+            felix_storage::hops::mark(felix_storage::hops::Stage::WrittenSeen, ledger);
             span
         }
         why = leading.lost(None) => return Err(unled(why, true).into()),

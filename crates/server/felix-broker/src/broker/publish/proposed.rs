@@ -233,6 +233,7 @@ impl Broker {
                 answer_at: None,
                 answer_within: None,
                 batch_first: None,
+                ledger: 0,
             });
         }
         let timestamp_micros = crate::append_time_now();
@@ -243,6 +244,7 @@ impl Broker {
             })
             .map_err(|waited| BrokerError::ProposalsStalled { waited })?;
         let (refuse, refusal) = oneshot::channel();
+        let ledger = felix_storage::hops::key(&payloads[0]);
         Ok(ProposedPublish {
             refusal: Some(refusal),
             count: payloads.len() as u64,
@@ -265,6 +267,7 @@ impl Broker {
             ))),
             answer_within: None,
             batch_first: None,
+            ledger,
         })
     }
 }
@@ -556,6 +559,8 @@ pub struct ProposedPublish<E: Send + 'static> {
     /// Where the batch starts when these records are only the rest of it:
     /// the first offset of the start an earlier leader wrote.
     pub(super) batch_first: Option<u64>,
+    /// The latency ledger's key of the batch's first record.
+    ledger: usize,
 }
 
 type AnswerWithin<E> = (Duration, Box<dyn FnOnce() -> E + Send>);
@@ -671,6 +676,7 @@ impl<E: Send + 'static> ProposedPublish<E> {
                 }
             }
         };
+        felix_storage::hops::mark(felix_storage::hops::Stage::AnswerReady, self.ledger);
         let batch_first = self.batch_first;
         let outcome = match answered {
             Ok(outcome) => {
@@ -774,8 +780,10 @@ async fn finish<E>(
             "an engine's committed end is below its batch"
         );
     }
+    let ledger = payloads.first().map_or(0, felix_storage::hops::key);
     // Never reset, so a wait cannot be refused.
     let _ = turn.wait().await;
+    felix_storage::hops::mark(felix_storage::hops::Stage::Turn, ledger);
     let state = &handle.state;
     // A commit is answered once its state updates are in the view, so the
     // writer's next state read has them. Dropped unsent if a reset took the
@@ -821,7 +829,9 @@ async fn finish<E>(
     // task: a release task per publish is one more wake for each. It
     // settles only once delivered, since a pass over the log waits for the
     // order to empty and would otherwise read in under it.
-    if let Some(batch) = release_now(&handle, batch).await {
+    let held = release_now(&handle, batch).await;
+    felix_storage::hops::mark(felix_storage::hops::Stage::Released, ledger);
+    if let Some(batch) = held {
         let start = state.held.push(batch);
         state.proposals.settled();
         drop(turn);

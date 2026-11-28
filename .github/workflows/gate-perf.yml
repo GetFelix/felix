@@ -31,6 +31,10 @@ on:
         description: "Seconds each trial publishes"
         type: string
         default: "30"
+      ledger:
+        description: "Record head's latency ledger (slows head; for diagnosis, not a verdict)"
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       engine: { type: string, default: raft }
@@ -138,6 +142,7 @@ jobs:
           FELIX_DURABLE_FSYNC_MODE: periodic
           FELIX_DURABLE_FSYNC_INTERVAL_MS: "250"
           UP_LOG_DIR: /tmp/felix-gate/up-logs
+          LEDGER: ${{ inputs.ledger || false }}
         run: |
           set -euo pipefail
           results=/tmp/felix-gate/results.jsonl
@@ -161,7 +166,9 @@ jobs:
                   # Head's brokers run Raft. The baseline's own harness starts
                   # its brokers on whatever engine that release has.
                   if [ "$dir" = /tmp/felix-gate/head ]; then side_engine=raft; else side_engine=; fi
-                  ENGINE=$side_engine scripts/ci/gate-perf-cell.sh "$dir" "$side" "$name" "$rf" "$payload" "$batch" \
+                  # The ledger costs the side it runs on, so only head gets it.
+                  if [ "$LEDGER" = true ] && [ "$side" = head ]; then ledger_dir=/tmp/felix-gate/ledger; else ledger_dir=; fi
+                  LEDGER_DIR=$ledger_dir ENGINE=$side_engine scripts/ci/gate-perf-cell.sh "$dir" "$side" "$name" "$rf" "$payload" "$batch" \
                     "$SECONDS_PER_TRIAL" "$round" "$results" \
                     || echo "::warning::$side $name round $round failed"
                 done
@@ -207,6 +214,15 @@ jobs:
         with:
           name: gate-perf-cluster-logs
           path: /tmp/felix-gate/up-logs
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload the latency ledgers
+        if: always() && inputs.ledger
+        uses: actions/upload-artifact@v7
+        with:
+          name: gate-perf-latency-ledger
+          path: /tmp/felix-gate/ledger
           if-no-files-found: ignore
           retention-days: 14
 

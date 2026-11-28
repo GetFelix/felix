@@ -506,6 +506,7 @@ impl RaftEngine {
     ) -> impl FnOnce(u64) -> Settling + use<> {
         move |timestamp_micros| {
             let count = records.len() as u64;
+            let ledger = records.first().map_or(0, felix_storage::hops::key);
             let Attribution { publisher, headers } = attribution;
             let records = with_headers(records, headers, timestamp_micros);
             // Answered at the commit, which covers the flush
@@ -536,6 +537,7 @@ impl RaftEngine {
                 timeout,
                 on_lease,
                 on_majority,
+                ledger,
             };
             Box::pin(settled(batch, written))
         }
@@ -703,6 +705,7 @@ impl RaftEngine {
             timeout,
             on_lease: None,
             on_majority: None,
+            ledger: 0,
         };
         settled(batch, written)
     }
@@ -875,6 +878,8 @@ pub(super) struct Proposed {
     /// Told the batch's end once a majority of the voters has written it,
     /// as far as the [`AckAt`] asks.
     pub(super) on_majority: Option<(AckAt, oneshot::Sender<u64>)>,
+    /// The latency ledger's key of the batch's first record.
+    pub(super) ledger: usize,
 }
 
 /// What the broker is told of a proposed batch: committed and where, or
@@ -891,6 +896,7 @@ pub(super) async fn settled(
         timeout,
         on_lease,
         on_majority,
+        ledger,
     } = batch;
     // A batch written in part or in whole may commit. Readers resuming
     // below its end go to the log, or they would join live above records
@@ -915,6 +921,7 @@ pub(super) async fn settled(
     // would be: a `Leader` write never waits longer than a `Quorum` one.
     let on_majority = match on_lease {
         Some((_, on_lease)) if admit_local_ack_on(group.as_ref(), written).is_ok() => {
+            felix_storage::hops::mark(felix_storage::hops::Stage::Admitted, ledger);
             let _ = on_lease.send(written.end);
             None
         }
@@ -932,6 +939,7 @@ pub(super) async fn settled(
                 .await
                 .is_ok()
         {
+            felix_storage::hops::mark(felix_storage::hops::Stage::MajorityAcked, ledger);
             let _ = on_majority.send(written.end);
         }
         std::future::pending::<()>().await;
@@ -946,6 +954,7 @@ pub(super) async fn settled(
         () = majority => unreachable!("the majority wait never ends"),
     };
     committed.map_err(|err| ProposalFailed::written(err, written.end))?;
+    felix_storage::hops::mark(felix_storage::hops::Stage::Committed, ledger);
     // Everything below the batch is applied, and the claim, taken before
     // the proposal, kept its count.
     let first = written.end.saturating_sub(count);

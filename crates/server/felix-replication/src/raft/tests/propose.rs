@@ -1217,6 +1217,7 @@ fn waiting_on(ack: AckAt, heard: Heard) -> Signals {
         first: Some(first_at),
         last: last_at,
         answer: answered,
+        ledger: 0,
     };
     Signals {
         first: Some(first),

@@ -8291,7 +8291,7 @@ The same fsync sets single-node latency at low load, even where the ack
 does not wait for it. A `Quorum` or `Leader` publish on a `periodic`
 broker is answered once its entry is written, but its log still flushes
 behind every append, so with one publish in flight each publish shares the
-machine with the last one's flush. Measured with `FELIX_HOP_TRACE=1`, one
+machine with the last one's flush. Measured with the latency ledger (`FELIX_LATENCY_LEDGER=1`), one
 publish in flight, 1 KiB, on a Mac (microseconds, p50 / p99):
 
 | Engine, consistency | Append begins | Written | Ack written |

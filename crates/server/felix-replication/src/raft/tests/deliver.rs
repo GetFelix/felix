@@ -462,6 +462,7 @@ async fn a_reader_resuming_in_a_batch_written_in_part_goes_to_the_log() {
             timeout: PATIENCE,
             on_lease: None,
             on_majority: None,
+            ledger: 0,
         };
         settled(batch, written)
     });
@@ -597,6 +598,7 @@ fn publish_held(led: &Led, broker: &Broker, handle: &StreamHandle, payload: &'st
             timeout: PATIENCE,
             on_lease: Some((AckAt::Flushed, on_lease)),
             on_majority: None,
+            ledger: 0,
         };
         settled(batch, written)
     });
@@ -762,6 +764,7 @@ async fn a_batch_written_at_another_term_is_not_answered_on_the_lease() {
         timeout: PATIENCE,
         on_lease: Some((AckAt::Flushed, on_lease)),
         on_majority: None,
+        ledger: 0,
     };
     let admitted = led.engine.admit_local_ack(&shard(0), written.generation);
     admitted.expect("the lease holds");

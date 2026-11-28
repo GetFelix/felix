@@ -330,6 +330,15 @@ impl PublishReply {
         }
     }
 
+    /// The request id the ack answers, for the latency ledger.
+    pub(crate) fn request_id(&self) -> Option<u64> {
+        match self {
+            PublishReply::Ack(reply) => reply.request_id(),
+            #[cfg(test)]
+            PublishReply::Channel(_) => None,
+        }
+    }
+
     pub(crate) fn send(self, result: PublishResult) {
         match self {
             PublishReply::Ack(reply) => reply.send(result),

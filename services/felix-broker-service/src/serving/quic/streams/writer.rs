@@ -113,10 +113,13 @@ pub(super) async fn run_writer_loop(
                     ack_order.release(outgoing, &mut ready);
                     dequeued += 1;
                 }
+                let acks = ledger_acks(&ready);
                 let failed = write_ready(&mut send, &mut ready, &mut chunks)
                     .await
                     .is_err();
-                felix_storage::hops::mark(felix_storage::hops::Stage::AckSent);
+                for (request_id, offset) in acks {
+                    felix_storage::hops::ack_sent(request_id, offset);
+                }
                 // One decrement per dequeue, however many answers it released.
                 let mut depth_update: Option<(usize, usize)> = None;
                 for _ in 0..dequeued {
@@ -172,6 +175,26 @@ async fn sleep_until_or_never(deadline: Option<tokio::time::Instant>) {
 
 /// Encode every ready response and write them in one call. An error means the
 /// stream is unusable.
+/// The successful publish acks in `ready`, for the latency ledger. Empty
+/// when it is off.
+fn ledger_acks(ready: &[Outgoing]) -> Vec<(u64, u64)> {
+    if !felix_storage::hops::on() {
+        return Vec::new();
+    }
+    ready
+        .iter()
+        .filter_map(|outgoing| match outgoing {
+            Outgoing::PublishAck {
+                request_id,
+                error: None,
+                offset: Some(offset),
+                ..
+            } => Some((*request_id, *offset)),
+            _ => None,
+        })
+        .collect()
+}
+
 async fn write_ready(
     send: &mut SendStream,
     ready: &mut Vec<Outgoing>,
