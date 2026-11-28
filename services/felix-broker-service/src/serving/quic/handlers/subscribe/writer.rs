@@ -58,8 +58,10 @@ pub(super) async fn write_parts_many(
     Ok(total)
 }
 
+/// `write_chunk` hands quinn the shared frame itself; `write_all` would copy it
+/// once per subscriber.
 pub(super) async fn write_frame(send: &mut quinn::SendStream, frame: Bytes) -> Result<()> {
-    send.write_all(frame.as_ref())
+    send.write_chunk(frame)
         .await
         .context("write subscription frame")?;
     Ok(())
