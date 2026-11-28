@@ -39,7 +39,9 @@ impl Peer {
             state: tokio::sync::Mutex::new(PeerState::default()),
             inflight: Arc::new(Semaphore::new(max_inflight)),
             replication_inflight: Arc::new(Semaphore::new(max_inflight)),
-            raft_entries_inflight: Arc::new(Semaphore::new(max_inflight)),
+            raft_entries_inflight: Arc::new(Semaphore::new(
+                max_inflight.saturating_mul(super::super::RAFT_APPEND_WINDOW),
+            )),
             raft_control_inflight: Arc::new(Semaphore::new(max_inflight)),
         }
     }
