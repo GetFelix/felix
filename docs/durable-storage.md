@@ -1188,7 +1188,11 @@ If the fence is not complete within 20 seconds the delete answers `503`
 answers `503` `deleting` too, and a retried delete waits on the same fence
 instead of answering `404`. The fence is replicated control-plane state, so a
 control-plane leader change mid-delete keeps it. A stream in memory runs no
-group and has no fence. A cache is held the same way, under its own name. Below metadata level 57 a delete records none, as
+group and has no fence, and neither does a shard whose group never formed: a
+broker forms a group only on a target the control plane stored, so a shard
+with no target now or in its history, no reported voters and no epoch record
+has no member that could commit. A cache is held the same way, under its own
+name. Below metadata level 57 a delete records none, as
 before.
 
 **Each creation has its own directories.** After the finalize the control

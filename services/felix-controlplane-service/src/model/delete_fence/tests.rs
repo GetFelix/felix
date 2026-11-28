@@ -140,3 +140,29 @@ fn a_broker_declared_dead_counts_as_stopped() {
     assert!(!stopped(fence.clone(), &[]).complete(&dead));
     assert!(stopped(fence, &["a"]).complete(&dead));
 }
+
+#[test]
+fn a_shard_whose_group_never_formed_has_nothing_to_stop() {
+    let mut assignment = shard();
+    assignment.raft_target = None;
+    assignment.raft_voters = None;
+    assignment.raft_formed = None;
+    assignment.raft_bases = None;
+    assignment.raft_seed = None;
+    assert!(
+        of(assignment.incarnation, [&assignment]).is_none(),
+        "no target was ever stored, so no group formed"
+    );
+    // A target stored once and cleared since may have formed one.
+    let set: BTreeSet<String> = ["a", "b", "c"].iter().map(|n| n.to_string()).collect();
+    assert!(
+        StreamDeleteFence::of(
+            ShardKind::Stream,
+            &key(),
+            assignment.incarnation,
+            [&assignment],
+            |_| vec![set.clone()],
+        )
+        .is_some()
+    );
+}

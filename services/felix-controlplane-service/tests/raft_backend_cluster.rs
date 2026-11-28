@@ -596,6 +596,27 @@ async fn a_follower_answering_a_delete_reads_the_leaders_fence() {
         })
         .await
         .expect("assignment");
+    // Its broker names its copy, so a target is stored and a group can
+    // have formed: a shard that never had one has nothing to fence.
+    let b1 = store.get_node("b1").await.expect("b1").status;
+    store
+        .record_raft_copy_id(
+            &ShardKey {
+                tenant_id: "t1".to_string(),
+                namespace: "ns".to_string(),
+                stream: "orders".to_string(),
+                shard: 0,
+                kind: ShardKind::Stream,
+            },
+            "b1",
+            b1.registered_at_millis,
+            b1.incarnation,
+            1,
+            Some(stream.incarnation),
+            None,
+        )
+        .await
+        .expect("copy id");
 
     let follower = nodes
         .iter()

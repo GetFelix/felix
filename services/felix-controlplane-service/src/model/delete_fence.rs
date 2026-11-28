@@ -65,7 +65,11 @@ impl StreamDeleteFence {
             .into_iter()
             .filter(|assignment| assignment.incarnation == incarnation)
             .filter_map(|assignment| {
-                let voter_sets = voter_sets(assignment, issued(assignment));
+                let issued = issued(assignment);
+                if never_formed(assignment, &issued) {
+                    return None;
+                }
+                let voter_sets = voter_sets(assignment, issued);
                 (!voter_sets.is_empty()).then_some(FencedShard {
                     shard: assignment.key.shard,
                     voter_sets,
@@ -123,6 +127,20 @@ impl StreamDeleteFence {
             .flat_map(|fenced| &fenced.voter_sets)
             .any(|set| set.contains(node))
     }
+}
+
+/// Whether no group of the shard can have formed at its incarnation, so
+/// there is nothing to stop. A broker forms a group only on a target the
+/// control plane stored (`RaftShards::form`), and a re-formed epoch starts
+/// from one too. With no target stored now or in the history, no voters or
+/// formed mark reported, and no epoch base or seed, none ever was.
+fn never_formed(assignment: &ShardAssignment, issued: &[BTreeSet<String>]) -> bool {
+    issued.is_empty()
+        && assignment.raft_target.is_none()
+        && assignment.raft_voters.is_none()
+        && assignment.raft_formed.is_none()
+        && assignment.raft_bases.is_none()
+        && assignment.raft_seed.is_none()
 }
 
 /// Every set of voters a shard's group could be running: the placed set, the

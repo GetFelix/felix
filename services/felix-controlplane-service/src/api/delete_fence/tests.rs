@@ -33,7 +33,7 @@ async fn placed_with_keys() -> (
     Arc<InMemoryStore>,
     crate::auth::felix_token::TenantSigningKeys,
 ) {
-    let (store, keys) = crate::test_support::one_shard_cluster().await;
+    let (store, keys) = crate::test_support::one_shard_cluster_on("raft").await;
     // So a name can be created again once its fence completes.
     let features = [
         felix_common::fleet::STREAM_INCARNATIONS.name(),
@@ -57,10 +57,11 @@ async fn placed_with_keys() -> (
     assignment.raft_target = None;
     assignment.raft_voters = None;
     assignment.raft_copy_ids = Default::default();
-    store
+    let assignment = store
         .put_shard_assignment(assignment)
         .await
         .expect("assignment");
+    targeted(store.as_ref(), &assignment).await;
     (store, keys)
 }
 
@@ -74,6 +75,32 @@ async fn fenced_at(store: &InMemoryStore, key: &StreamKey) -> u64 {
         .find(|fence| fence.kind == ShardKind::Cache && fence.key() == *key)
         .expect("a fence")
         .incarnation
+}
+
+/// Both brokers name their copies, so the control plane stores the target
+/// a group forms on. A shard with no target never formed a group, and its
+/// delete waits on nothing.
+async fn targeted(store: &InMemoryStore, assignment: &crate::model::ShardAssignment) {
+    for (node, copy) in [("broker-x", 1), ("broker-y", 2)] {
+        let process = store.get_node(node).await.expect("node").status;
+        store
+            .record_raft_copy_id(
+                &assignment.key,
+                node,
+                process.registered_at_millis,
+                process.incarnation,
+                copy,
+                Some(assignment.incarnation),
+                None,
+            )
+            .await
+            .expect("copy id");
+    }
+    let stored = store
+        .get_shard_assignment(&assignment.key)
+        .await
+        .expect("assignment");
+    assert!(stored.raft_target.is_some(), "no target stored");
 }
 
 async fn send(
@@ -229,7 +256,7 @@ async fn a_stream_with_no_group_is_deleted_at_once() {
 
 /// `t1/ns/sessions`, a cache with shard 0 placed on `broker-x` and
 /// `broker-y`, beside the stream of [`placed`].
-async fn cache_placed(store: &InMemoryStore) -> StreamKey {
+async fn cache_placed(store: &Arc<InMemoryStore>) -> StreamKey {
     store
         .create_cache(crate::model::Cache {
             tenant_id: "t1".to_string(),
@@ -254,10 +281,11 @@ async fn cache_placed(store: &InMemoryStore) -> StreamKey {
     assignment.raft_target = None;
     assignment.raft_voters = None;
     assignment.raft_copy_ids = Default::default();
-    store
+    let assignment = store
         .put_shard_assignment(assignment)
         .await
         .expect("assignment");
+    targeted(store.as_ref(), &assignment).await;
     StreamKey {
         tenant_id: "t1".to_string(),
         namespace: "ns".to_string(),
