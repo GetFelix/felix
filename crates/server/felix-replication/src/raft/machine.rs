@@ -988,7 +988,16 @@ impl Machine {
     /// entry, folded from `reader`. Returns where it asks.
     pub(crate) fn purging(&mut self, reader: LogReader<ShardTypes, ShardCodec>) -> PurgeAt {
         self.reader = Some(reader);
+        self.report_applied();
         Arc::clone(&self.purge_at)
+    }
+
+    /// Let the log's tail cache keep what is still to be applied, so apply
+    /// reads it from memory and not back from the segments.
+    fn report_applied(&self) {
+        if let Some(reader) = &self.reader {
+            reader.applied_below(self.state.last_applied.map_or(0, |id| id.index + 1));
+        }
     }
 
     /// Fold part of the overlay a released cut left back into the live
@@ -1131,6 +1140,7 @@ impl RaftStateMachine<ShardTypes> for Machine {
             }
             answers.extend(responder);
         }
+        self.report_applied();
         // Once for the run, whatever ended it: a waiter is woken per append,
         // not per record.
         let skips = self.skips.clone();
@@ -1246,6 +1256,7 @@ impl RaftStateMachine<ShardTypes> for Machine {
             last_applied: meta.last_log_id,
             membership: meta.last_membership.clone(),
         };
+        self.report_applied();
         // Only the snapshot's last entry is known by term now.
         let applied = meta.last_log_id.as_ref().map(point);
         if Commits::resumed(applied).applied_end() > self.commits.applied_end() {
