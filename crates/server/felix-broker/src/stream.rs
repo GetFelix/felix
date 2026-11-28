@@ -27,4 +27,4 @@ pub(crate) use committed::{HeldBatch, Pass, ReadSource};
 pub(crate) use delivery::QueuedDelivery;
 pub(crate) use producers::Sequenced;
 pub(crate) use ring::{ENTRY_OVERHEAD, RingBytes};
-pub(crate) use state::{StreamState, SubscriberEntry};
+pub(crate) use state::{Clamped, StreamState, SubscriberEntry};

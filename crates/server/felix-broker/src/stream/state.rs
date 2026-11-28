@@ -937,15 +937,10 @@ impl StreamState {
     /// the offset the caller was told to read up to -- which is precisely the
     /// gap this whole path exists to prevent.
     ///
-    /// Returns `(backlog, backlog_start, subscriber_id, receiver)`, where
-    /// `backlog_start` is the offset of the first backlog entry. Everything from
-    /// `backlog_start` onward is either in `backlog` or will arrive on
-    /// `receiver`; nothing can fall between them.
-    pub(crate) fn register_clamped(
-        &self,
-        from_seq: u64,
-        queue_capacity: Option<usize>,
-    ) -> (Vec<RingRecord>, u64, u64, SubscriptionReceiver) {
+    /// Returns a [`Clamped`]. Everything from its `backlog_start` onward is
+    /// either in its `backlog` or will arrive on its `receiver`; nothing can
+    /// fall between them.
+    pub(crate) fn register_clamped(&self, from_seq: u64, queue_capacity: Option<usize>) -> Clamped {
         let state = self.log_state.lock();
         let oldest = state
             .log
@@ -959,17 +954,12 @@ impl StreamState {
         // the caller assume `start, start+1, start+2, ...`, which both mislabels
         // every offset after a hole and hides the missing record entirely.
         //
-        // On a durable stream only the newest `BACKLOG_MAX_BYTES` are copied
-        // here, under the lock every publish takes. The rest becomes the
-        // caller's history range, which `Broker::read_replay` serves from
-        // the ring while it still holds it. A deep resume, or many at once
-        // after a failover, then holds neither the lock nor a copy of the
-        // whole ring.
-        let budget = if self.durable.is_some() {
-            BACKLOG_MAX_BYTES
-        } else {
-            usize::MAX
-        };
+        // Only the newest `BACKLOG_MAX_BYTES` are copied here, under the lock
+        // every publish takes. The rest becomes the caller's history range,
+        // which `Broker::read_replay` pages from the ring with the lock let go
+        // between pages (and from disk, on a durable stream, once the ring has
+        // let it go). A deep resume, or many at once after a failover, then
+        // holds neither the lock nor a copy of the whole ring.
         let mut taken = 0usize;
         let mut backlog: Vec<RingRecord> = state
             .log
@@ -977,7 +967,7 @@ impl StreamState {
             .rev()
             .take_while(|entry| {
                 taken = taken.saturating_add(entry.bytes());
-                taken <= budget
+                taken <= BACKLOG_MAX_BYTES
             })
             .map(ring_record)
             .collect();
@@ -993,7 +983,13 @@ impl StreamState {
 
         let (subscriber_id, receiver) = self.register_subscriber_sized(queue_capacity);
         drop(state);
-        (backlog, backlog_start, subscriber_id, receiver)
+        Clamped {
+            ring_start: start,
+            backlog,
+            backlog_start,
+            subscriber_id,
+            receiver,
+        }
     }
 
     /// The ring's records from `from` on, below `until` and up to about
@@ -1285,6 +1281,19 @@ impl Stall {
     pub(crate) async fn wait(&self) {
         let _ = self.0.subscribe().wait_for(|stalled| !stalled).await;
     }
+}
+
+/// What [`StreamState::register_clamped`] registered.
+pub(crate) struct Clamped {
+    /// The oldest offset the ring held from the one asked for: everything
+    /// from here was in the ring as the subscriber registered.
+    pub(crate) ring_start: u64,
+    pub(crate) backlog: Vec<RingRecord>,
+    /// Offset of the first backlog entry, and of the live edge when the
+    /// backlog is empty.
+    pub(crate) backlog_start: u64,
+    pub(crate) subscriber_id: u64,
+    pub(crate) receiver: SubscriptionReceiver,
 }
 
 fn ring_record(entry: &LogEntry) -> RingRecord {

@@ -76,9 +76,9 @@ this order:
 1. reads the log's tail;
 2. registers the live subscriber, clamped to the oldest entry the replay ring
    still holds (`StreamState::register_clamped`), and takes the ring's
-   backlog from that point. On a durable stream it copies only the newest
-   1 MiB of it under the ring's lock, so a deep resume, or many at once after
-   a failover, neither holds publishers up nor copies the whole ring;
+   backlog from that point. It copies only the newest 1 MiB of it under the
+   ring's lock, so a deep resume, or many at once after a failover, neither
+   holds publishers up nor copies the whole ring;
 3. computes the history range still to serve, `[requested, backlog_start)`.
 
 Registering before reading history is the point. Once the subscriber is
@@ -95,7 +95,11 @@ and the nearest offset that would work.
 memory at a time. A page comes from the ring while the ring still holds its
 first offset, and stops at the first hole in it; otherwise it comes from disk,
 as `Broker::read_committed` reads it. Either way it holds the same records,
-cut at the same committed mark, so the two can alternate within one resume.
+cut at the same committed mark and refused below the same trim floor, checked
+after the copy, so the two can alternate within one resume. An in-memory
+stream has no disk behind its ring: if the ring lets go of records the replay
+has not written yet, the subscription ends with `subscription_lagged` from the
+first of them, as a queue drop ends one.
 Each page is written before the next is read, so a slow client slows the reading rather than growing a buffer. On a `Quorum` stream a
 page stops at the committed mark and the next one waits for it. The ring
 backlog follows.

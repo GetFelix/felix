@@ -479,7 +479,10 @@ the broker had read up to `end`.
 
 The last frame on the event stream of a durable-stream subscription that had
 records dropped, either by its queue on the broker or by the connection
-writer's queue for it. `resume_from` is the lowest offset either dropped, or
+writer's queue for it. It also ends an in-memory stream's resume whose replay
+ring let go of records before they were replayed; `resume_from` is then the
+ring sequence of the first one not sent, and a resume from it is refused as too
+old. `resume_from` is the lowest offset either dropped, or
 where a resumed subscription's catch-up ended when the drops before that were
 filled from disk. Nothing at or above it was sent: once the writer drops a
 frame, it drops every later one for that subscription too, and sends this frame

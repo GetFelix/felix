@@ -54,7 +54,7 @@ use crate::serving::quic::codec::write_message;
 use crate::serving::quic::telemetry::t_counter;
 use config::EventWriterConfig;
 use feeder::{SubscriberRevocation, run_lane_feeder};
-use replay::{CountingSink, EventFormat, ReplayRevoked, write_history, write_replay};
+use replay::{CountingSink, EventFormat, ReplayLagged, ReplayRevoked, write_history, write_replay};
 
 /// Application code on an event stream reset because this broker stopped
 /// serving the shard before the subscription went live.
@@ -489,6 +489,26 @@ pub(crate) async fn handle_subscribe_message(
                 );
                 if let Some(revocation) = revocation
                     && event_send.write_all(&revocation.last_frame).await.is_ok()
+                {
+                    let _ = event_send.finish();
+                }
+                return Ok(true);
+            }
+            Err(err) if err.downcast_ref::<ReplayLagged>().is_some() => {
+                let resume_from = err
+                    .downcast_ref::<ReplayLagged>()
+                    .map_or(0, |lagged| lagged.resume_from);
+                // A gap the client is told about, as a queue drop is: the
+                // stream ends with where to resume, never a silent skip.
+                drop(subscription);
+                subscriptions.release();
+                tracing::info!(
+                    subscription_id,
+                    resume_from,
+                    "ending a subscription: the replay ring dropped records before they were replayed"
+                );
+                if let Some(frame) = feeder::lagged_frame(subscription_id, resume_from)
+                    && event_send.write_all(&frame).await.is_ok()
                 {
                     let _ = event_send.finish();
                 }

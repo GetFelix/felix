@@ -397,7 +397,8 @@ FELIX_TENANT_PUBLISH_QUOTAS=acme:209715200:20000,batch:0:0
   bytes for its place in the ring, so small records are held to the bound too, and there is no
   separate record count. The oldest records go first; the newest is kept even when it alone is
   larger. A resume inside the ring reads no disk. `replay_ring_max_bytes_total` (env:
-  `FELIX_REPLAY_RING_MAX_BYTES_TOTAL`, default 1 GiB) bounds all rings together: a ring that
+  `FELIX_REPLAY_RING_MAX_BYTES_TOTAL`, default 1 GiB, per broker) bounds all rings on the broker
+  together; when it binds, rings keep less history and nothing else changes. A ring that
   finds the total full gives up its own oldest records for room. A ring with nothing left to give
   up keeps its newest batch anyway, so a busy stream cannot leave every other ring empty; the
   total is then exceeded by at most one batch per ring. A batch larger than the whole total is

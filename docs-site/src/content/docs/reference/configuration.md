@@ -534,7 +534,7 @@ replay_ring_max_bytes: 67108864
 
 #### `replay_ring_max_bytes_total`
 
-**Description**: Bytes all replay rings on the broker may keep together, counted as for `replay_ring_max_bytes`. A ring that finds the total full gives up its own oldest records, never another ring's. A ring with nothing left to give up keeps its newest batch anyway, so one busy stream cannot leave the others empty; the total can then be exceeded by at most one batch per ring. A batch larger than the whole total is not kept, and the ring stays empty until the next one. `0` turns the total off.
+**Description**: Bytes all replay rings on one broker may keep together, counted as for `replay_ring_max_bytes`. It is per broker, not per stream or cluster: with many busy shards the rings share it, and once it is full each ring keeps less history, so resumes from further back read from disk (or, on an in-memory stream, are refused as too old). Live delivery is not affected. A ring that finds the total full gives up its own oldest records, never another ring's. A ring with nothing left to give up keeps its newest batch anyway, so one busy stream cannot leave the others empty; the total can then be exceeded by at most one batch per ring. A batch larger than the whole total is not kept, and the ring stays empty until the next one. `0` turns the total off.
 
 **Type**: `usize` (bytes)
 

@@ -415,11 +415,11 @@ fn append_at(stream: &StreamState, first: u64, payloads: &[&'static [u8]]) {
 #[test]
 fn register_clamped_matches_a_scan_of_the_ring() {
     let empty = stream();
-    let (backlog, start, _, _) = empty.register_clamped(3, None);
-    assert!(backlog.is_empty());
-    assert_eq!(start, 3);
-    let (_, start, _, _) = empty.register_clamped(0, None);
-    assert_eq!(start, 0);
+    let clamped = empty.register_clamped(3, None);
+    assert!(clamped.backlog.is_empty());
+    assert_eq!((clamped.ring_start, clamped.backlog_start), (3, 3));
+    let clamped = empty.register_clamped(0, None);
+    assert_eq!((clamped.ring_start, clamped.backlog_start), (0, 0));
 
     let stream = stream();
     append_at(&stream, 2, &[b"c", b"d"]);
@@ -445,22 +445,24 @@ fn register_clamped_matches_a_scan_of_the_ring() {
             .cloned()
             .collect();
         let expected_start = expected.first().map_or(9u64.max(start), |(seq, _)| *seq);
-        let (backlog, backlog_start, id, _receiver) = stream.register_clamped(from, None);
-        let got: Vec<_> = backlog
+        let clamped = stream.register_clamped(from, None);
+        let got: Vec<_> = clamped
+            .backlog
             .into_iter()
             .map(|record| (record.offset, record.payload))
             .collect();
         assert_eq!(got, expected, "from {from}");
-        assert_eq!(backlog_start, expected_start, "from {from}");
-        stream.remove_subscriber(id);
+        assert_eq!(clamped.backlog_start, expected_start, "from {from}");
+        assert_eq!(clamped.ring_start, start, "from {from}");
+        stream.remove_subscriber(clamped.subscriber_id);
     }
 }
 
-/// Only a durable stream's resume copies just the newest part of the ring
-/// (see `a_resume_inside_a_ring_of_small_records_reads_no_disk`): an
-/// in-memory one has no disk to page the rest from, so it copies it all.
+/// A resume copies only the newest 1 MiB of the ring under the lock, on an
+/// in-memory stream too. The copy runs to the tail, and `ring_start` says
+/// where the part left for the caller to page begins.
 #[test]
-fn an_in_memory_resume_copies_the_whole_ring() {
+fn a_resume_copies_only_the_newest_part_of_the_ring() {
     let stream = stream();
     let payload = Bytes::from(vec![0u8; 4096]);
     for n in 0..1024u64 {
@@ -476,7 +478,18 @@ fn an_in_memory_resume_copies_the_whole_ring() {
             None,
         );
     }
-    let (backlog, start, id, _receiver) = stream.register_clamped(0, None);
-    assert_eq!((backlog.len(), start), (1024, 0));
-    stream.remove_subscriber(id);
+    let clamped = stream.register_clamped(0, None);
+    let offsets: Vec<u64> = clamped.backlog.iter().map(|record| record.offset).collect();
+    let first = clamped.backlog_start;
+    assert!(first > 0 && offsets.len() < 1024);
+    assert_eq!(offsets, (first..1024).collect::<Vec<_>>());
+    assert!(offsets.len() * (4096 + ENTRY_OVERHEAD) <= BACKLOG_MAX_BYTES);
+    assert_eq!(clamped.ring_start, 0);
+    // The rest pages from the ring, contiguous up to the copy.
+    let page = stream.ring_page(0, first, 64 * 1024).expect("in the ring");
+    assert_eq!(page.first().map(|record| record.offset), Some(0));
+    assert!(
+        page.windows(2)
+            .all(|pair| pair[1].offset == pair[0].offset + 1)
+    );
 }

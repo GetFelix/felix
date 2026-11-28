@@ -21,6 +21,16 @@ const MAX_CATCH_UP_PASSES: usize = 8;
 #[error("the subscription's credential was revoked during replay")]
 pub(super) struct ReplayRevoked;
 
+/// Why a replay stopped short: an in-memory stream's ring let go of records
+/// the replay had not written yet, and there is no disk to read them from.
+/// The caller ends the subscription as lagged, from `resume_from`, the first
+/// record not written, the way a queue drop ends one.
+#[derive(Debug, thiserror::Error)]
+#[error("the replay ring dropped records before they were replayed, from {resume_from}")]
+pub(super) struct ReplayLagged {
+    pub(super) resume_from: u64,
+}
+
 /// Where replayed events are written.
 ///
 /// A trait rather than the QUIC stream itself, so the rules below — paging
@@ -361,10 +371,21 @@ impl<S: EventSink> Replay<'_, S> {
             // than only checked. Dropping it mid-read writes nothing.
             let records = match self.revocable {
                 Some(revocable) => tokio::select! {
-                    records = read => records?,
+                    records = read => records,
                     () = revocable.revoked() => return Err(ReplayRevoked.into()),
                 },
-                None => read.await?,
+                None => read.await,
+            };
+            let records = match records {
+                // Only an in-memory stream's events go without offsets, and
+                // only there is the ring all the history there is.
+                Err(felix_broker::BrokerError::CursorTooOld { .. }) if !self.format.offsets => {
+                    return Err(ReplayLagged {
+                        resume_from: self.next,
+                    }
+                    .into());
+                }
+                records => records?,
             };
             if records.is_empty() {
                 break;

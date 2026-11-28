@@ -356,3 +356,50 @@ async fn a_page_from_the_ring_matches_the_log() {
         assert_eq!(ring.timestamp_micros, Some(log.timestamp_micros));
     }
 }
+
+/// An in-memory stream pages a resume from its ring too, and once the ring
+/// has let go of where the page starts the answer is too old, never a page
+/// from further on.
+#[tokio::test]
+async fn an_in_memory_page_the_ring_dropped_is_too_old() {
+    let broker = Broker::new(EphemeralCache::new().into()).with_replay_ring_max_bytes(1 << 20, 0);
+    broker.register_tenant("t1").await.expect("tenant");
+    broker
+        .register_namespace("t1", "ns")
+        .await
+        .expect("namespace");
+    broker
+        .register_stream("t1", "ns", "orders", StreamMetadata::default())
+        .await
+        .expect("stream");
+    let payload = Bytes::from(vec![7u8; 4096]);
+    for _ in 0..200 {
+        broker
+            .publish("t1", "ns", "orders", payload.clone())
+            .await
+            .expect("publish");
+    }
+    let page = broker
+        .read_replay("t1", "ns", "orders", 0, 0, 64 * 1024)
+        .await
+        .expect("in the ring");
+    assert_eq!(page.first().map(|record| record.offset), Some(0));
+    for _ in 0..400 {
+        broker
+            .publish("t1", "ns", "orders", payload.clone())
+            .await
+            .expect("publish");
+    }
+    match broker
+        .read_replay("t1", "ns", "orders", 0, 16, 64 * 1024)
+        .await
+    {
+        Err(BrokerError::CursorTooOld {
+            oldest, requested, ..
+        }) => {
+            assert_eq!(requested, 16);
+            assert!(oldest > 16);
+        }
+        other => panic!("expected too old, got {other:?}"),
+    }
+}

@@ -780,7 +780,7 @@ export FELIX_REPLAY_RING_MAX_BYTES="67108864"
 
 ### `FELIX_REPLAY_RING_MAX_BYTES_TOTAL`
 
-**Description**: Bytes all replay rings on the broker may keep together, counted as for `FELIX_REPLAY_RING_MAX_BYTES`. A ring that finds the total full gives up its own oldest records to make room, never another ring's. A ring with nothing left to give up keeps its newest batch anyway, so one busy stream cannot leave the others empty; the total can then be exceeded by at most one batch per ring. A batch larger than the whole total is not kept, and that ring is left empty until the next batch. `0` turns the total off, leaving memory to grow with the number of shards.
+**Description**: Bytes all replay rings on one broker may keep together, counted as for `FELIX_REPLAY_RING_MAX_BYTES`. It is per broker, not per stream or cluster: once it is full each ring keeps less history, so resumes from further back read from disk (or, on an in-memory stream, are refused as too old). Live delivery is not affected. A ring that finds the total full gives up its own oldest records to make room, never another ring's. A ring with nothing left to give up keeps its newest batch anyway, so one busy stream cannot leave the others empty; the total can then be exceeded by at most one batch per ring. A batch larger than the whole total is not kept, and that ring is left empty until the next batch. `0` turns the total off, leaving memory to grow with the number of shards.
 
 **Type**: Non-negative integer (bytes)
 

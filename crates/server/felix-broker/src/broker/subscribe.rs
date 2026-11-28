@@ -227,8 +227,13 @@ impl Broker {
             live,
         } = resolve_position(&stream_state, stream, shard, start).await?;
 
-        let (backlog, backlog_start, subscriber_id, receiver) =
-            stream_state.register_clamped(requested, queue_capacity);
+        let crate::stream::Clamped {
+            ring_start,
+            backlog,
+            backlog_start,
+            subscriber_id,
+            receiver,
+        } = stream_state.register_clamped(requested, queue_capacity);
         // Built the moment the subscriber exists, so every error path below
         // releases the registration by `Drop` instead of stranding a closed
         // sender in the registry for the publish path to reap later. Repeated
@@ -242,10 +247,12 @@ impl Broker {
         // Anything older than the ring has to come from disk, and only a
         // durable stream has any. For an in-memory stream this is the same
         // "your cursor is too old" condition `subscribe_with_cursor` reports.
+        // What lies between `ring_start` and the backlog was in the ring and
+        // is paged from it.
         let history = if requested < backlog_start {
-            if durable.is_none() {
+            if durable.is_none() && requested < ring_start {
                 return Err(BrokerError::CursorTooOld {
-                    oldest: backlog_start,
+                    oldest: ring_start,
                     requested,
                     trim_headers: None,
                 });
@@ -394,8 +401,13 @@ impl Broker {
     /// ring still holds `from_offset`, so a resume inside the ring reads no
     /// disk. What the ring holds at an offset is what the log holds there:
     /// it takes only records that are durable at the stream's ack level, and
-    /// the page is cut at the same committed mark. Where the ring no longer
-    /// holds `from_offset`, or has a hole there, the log is read.
+    /// the page is cut at the same committed mark and refused below the same
+    /// floor. Where the ring no longer holds `from_offset`, or has a hole
+    /// there, the log is read.
+    ///
+    /// An in-memory stream has only the ring: once it no longer holds
+    /// `from_offset` the records there are gone, and this fails with
+    /// [`BrokerError::CursorTooOld`] rather than skip them.
     pub async fn read_replay(
         &self,
         tenant_id: &str,
@@ -428,11 +440,21 @@ impl Broker {
         (tenant_id, namespace, stream, shard): (&str, &str, &str, u32),
         from_offset: u64,
         max_bytes: usize,
-        ring: bool,
+        mut ring: bool,
     ) -> Result<Page> {
         let handle = self
             .resolve_stream_handle(tenant_id, namespace, stream, shard)
             .await?;
+        if ring && handle.state.durable.is_none() {
+            return match handle.state.ring_page(from_offset, u64::MAX, max_bytes) {
+                Some(records) => Ok(Page::Ring(records)),
+                None => Err(BrokerError::CursorTooOld {
+                    oldest: handle.state.oldest_seq(),
+                    requested: from_offset,
+                    trim_headers: None,
+                }),
+            };
+        }
         let Some(log) = &handle.state.durable else {
             return Err(BrokerError::StreamNotDurable {
                 tenant_id: tenant_id.to_string(),
@@ -459,10 +481,22 @@ impl Broker {
             };
             if ring
                 && let Some(until) = below
-                && from_offset >= log.readable_base()
                 && let Some(records) = handle.state.ring_page(from_offset, until, max_bytes)
             {
-                return Ok(Page::Ring(records));
+                // Checked after the copy, against the floor `read_from`
+                // refuses below. The floor only rises, so a trim that landed
+                // before the copy ended is seen here even when the ring has
+                // not dropped its entries yet.
+                if from_offset >= log.readable_base()
+                    && log
+                        .raft_pending_trim_floor()
+                        .is_none_or(|floor| from_offset >= floor)
+                {
+                    return Ok(Page::Ring(records));
+                }
+                ring = false;
+                await_pending_trim(log, Some(from_offset), stream, shard).await?;
+                continue;
             }
             match bound {
                 ReadBound::Unbounded => {
