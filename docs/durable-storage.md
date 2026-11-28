@@ -1176,6 +1176,19 @@ data stays until a delete covers it
 (`an_older_catalog_never_replaces_the_live_incarnation`,
 `a_new_incarnation_replaces_the_registered_one`).
 
+**A delete reaches the brokers after it returns.** The control plane answers
+the delete once it has committed it. Each broker learns of it from its
+assignment feed and closes its member of the shard's Raft group on its next
+pass. Until those members have closed, the group still acknowledges
+publishes, at every ack level and fsync mode. So a publish sent
+just after the delete, or after a create of the same name, can be
+acknowledged by the deleted incarnation, and its record is deleted with it.
+To reuse a name safely, wait between the delete and the create until no
+broker reports a Raft member of the stream's shards (`shard_inspect` shows no
+`raft`, or a `stopped` one). The new incarnation never holds a deleted one's
+records either way (`a_recreated_quorum_stream_replicates_on_a_new_cluster`,
+issue #3378).
+
 **Data goes only on the control plane's word.** A broker deletes a stream's
 data on a `Deleted` change carrying `deleted_through` (or, without it, a
 payload naming a non-zero incarnation), a tombstone in the catalog snapshot,

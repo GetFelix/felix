@@ -92,7 +92,8 @@ async fn publish(cluster: &Cluster, values: &[&str], acks: &mut Acks) {
 /// A failure message's evidence for #3378: what every member says about the
 /// new shard, and what each member's own replay holds. A record missing from
 /// the serving leader's replay but held by another member is a replay race; one
-/// held by none was lost after its ack.
+/// held by none was lost after its ack, or was acknowledged by the deleted
+/// stream's group (see [`old_members_closed`]).
 async fn diagnose(cluster: &Cluster, acks: &Acks) -> String {
     let mut out = format!("acks (value, offset, entry broker): {acks:?}\n");
     for node in cluster.node_ids() {
@@ -149,6 +150,50 @@ async fn diagnose(cluster: &Cluster, acks: &Acks) -> String {
         out.push_str(&format!("{node}: {view}\n    log: [{replay}]\n"));
     }
     out
+}
+
+/// Wait until no broker holds a Raft member of the deleted stream. A delete
+/// reaches each broker through its assignment feed, and until the old group's
+/// members have closed, that group still acknowledges publishes: a publish
+/// sent right after the create can land in the deleted incarnation and go
+/// with it (#3378).
+async fn old_members_closed(cluster: &Cluster) {
+    felix_cluster::wait::until(
+        Duration::from_secs(30),
+        "every broker to close the deleted stream's Raft member",
+        || async {
+            for node in cluster.node_ids() {
+                let addr = cluster.node(&node).expect("node").client_addr;
+                let Ok(client) = felix_cluster::client::connect(
+                    addr,
+                    &cluster.tenant_id,
+                    &cluster.inspector_token(),
+                )
+                .await
+                else {
+                    return false;
+                };
+                let Ok(view) = client
+                    .inspect_shard(
+                        felix_client::ShardKind::Stream,
+                        &cluster.tenant_id,
+                        &cluster.namespace,
+                        STREAM,
+                        0,
+                    )
+                    .await
+                else {
+                    return false;
+                };
+                if view.raft.is_some_and(|raft| raft.role != "stopped") {
+                    return false;
+                }
+            }
+            true
+        },
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{err:#}"));
 }
 
 /// Every follower holds the leader's tail, and none halted.
@@ -224,6 +269,7 @@ async fn a_recreated_quorum_stream_replicates_on_a_new_cluster() {
     every_copy_level(&cluster).await;
 
     delete(&cluster).await;
+    old_members_closed(&cluster).await;
     let second = create(&cluster).await;
     assert!(second > first, "{second} after {first}");
     acks.clear();
