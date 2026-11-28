@@ -440,8 +440,23 @@ async fn run_subscription_dispatch_task(
                         let _ = ended.set(Ended::Reached);
                         return;
                     }
-                    Message::SubscriptionLagged { resume_from, .. } => {
+                    Message::SubscriptionLagged {
+                        resume_from: Some(resume_from),
+                        ..
+                    } => {
                         end.dropped(resume_from);
+                        break 'frames;
+                    }
+                    // An in-memory stream lost records and has no offset to
+                    // resume from: the subscription is over, with nothing
+                    // to resume.
+                    Message::SubscriptionLagged {
+                        resume_from: None, ..
+                    } => {
+                        end.broke(anyhow::Error::new(SubscriptionLost {
+                            reason: "the broker dropped records of this in-memory subscription"
+                                .to_string(),
+                        }));
                         break 'frames;
                     }
                     // The broker ended the subscription and said why, as when

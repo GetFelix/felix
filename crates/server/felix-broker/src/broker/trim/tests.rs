@@ -503,6 +503,38 @@ async fn a_resume_below_the_floor_is_refused_before_the_ring_drops() {
     );
 }
 
+/// **A history page from the ring is refused below a floor that moved
+/// between pages**, while the ring still holds the records: it answers as
+/// the log does, not with what the trim hides.
+#[tokio::test]
+async fn a_ring_page_after_a_trim_lands_is_too_old() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (broker, _bound, handle, _cursor, _trimming) = held_trim(dir.path()).await;
+    let page = broker
+        .read_replay("t1", "ns", "orders", 0, 0, 1)
+        .await
+        .expect("before the trim lands");
+    assert_eq!(page.iter().map(|r| r.offset).collect::<Vec<_>>(), [0]);
+
+    let log = handle.log().expect("log");
+    log.advance_commit_offset(11).await.expect("commit offset");
+    assert_eq!(log.readable_base(), 5);
+    assert_eq!(ring_front(&handle), Some(0), "the ring still holds 0");
+    assert_eq!(
+        too_old(
+            broker
+                .read_replay("t1", "ns", "orders", 0, 1, 1 << 20)
+                .await
+        ),
+        (5, headers())
+    );
+    let above = broker
+        .read_replay("t1", "ns", "orders", 0, 5, 1 << 20)
+        .await
+        .expect("above the floor");
+    assert_eq!(above.first().map(|r| r.offset), Some(5));
+}
+
 /// **A no-op trim on a `Quorum` stream waits for the mark.** The floor and
 /// the tail it answers from can be lost at a failover until the mark passes
 /// them.

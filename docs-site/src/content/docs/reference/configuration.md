@@ -520,7 +520,7 @@ subscriber_queue_max_bytes_total: 0
 
 #### `replay_ring_max_bytes`
 
-**Description**: Payload bytes each stream shard's replay ring keeps in memory for cursor replay, on top of its 1024 records. The oldest go first; the newest is kept even when it alone is larger. A resume from below the ring reads from disk on a durable stream and is refused as too old on an in-memory stream. Live delivery does not use the ring. `0` turns the byte bound off.
+**Description**: Bytes each stream shard's replay ring keeps in memory for cursor replay: each record's payload, its headers and about 100 bytes for its place in the ring, so small records are held to the bound as well. There is no separate record count. The oldest go first; the newest is kept even when it alone is larger. A resume from below the ring reads from disk on a durable stream and is refused as too old on an in-memory stream. Live delivery does not use the ring. `0` turns the byte bound off.
 
 **Type**: `usize` (bytes)
 
@@ -534,16 +534,16 @@ replay_ring_max_bytes: 67108864
 
 #### `replay_ring_max_bytes_total`
 
-**Description**: Payload bytes all replay rings on the broker may keep together. A ring that finds the total full gives up its own oldest records, never another ring's. A ring with nothing left to give up keeps its newest batch anyway, so one busy stream cannot leave the others empty; the total can then be exceeded by at most one batch per ring. A batch larger than the whole total is not kept, and the ring stays empty until the next one.
+**Description**: Bytes all replay rings on one broker may keep together, counted as for `replay_ring_max_bytes`. It is per broker, not per stream or cluster: with many busy shards the rings share it, and once it is full each ring keeps less history, so resumes from further back read from disk (or, on an in-memory stream, are refused as too old). Live delivery is not affected. A ring that finds the total full gives up its own oldest records, never another ring's. A ring with nothing left to give up keeps its newest batch anyway, so one busy stream cannot leave the others empty; the total can then be exceeded by at most one batch per ring. A batch larger than the whole total is not kept, and the ring stays empty until the next one. `0` turns the total off.
 
 **Type**: `usize` (bytes)
 
-**Default**: `0` (no bound)
+**Default**: `1073741824` (1 GiB)
 
 **Environment**: `FELIX_REPLAY_RING_MAX_BYTES_TOTAL`
 
 ```yaml
-replay_ring_max_bytes_total: 0
+replay_ring_max_bytes_total: 1073741824
 ```
 
 #### `cache_watch_max_bytes`

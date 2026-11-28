@@ -20,6 +20,12 @@ use crate::stream::{ReadBound, StreamState};
 /// every other stream behind it.
 const HYDRATE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
+/// How many records the startup refill reads back at most. The ring's own
+/// count is sized for its byte bound and can be large; reading that much per
+/// stream would slow every start, and a reader further back is served from
+/// disk.
+const HYDRATE_MAX_RECORDS: usize = 1024;
+
 /// How long [`Broker::lead_from_tail`] waits for a discarded hold's release
 /// task to end. Without a stuck fanout that takes one scheduling turn; the
 /// callers retry on a later pass.
@@ -672,9 +678,9 @@ impl Broker {
     /// subscriber reads "you are caught up" while records are missing. Losing
     /// history loudly is fine; losing it quietly is not.
     ///
-    /// So this pages forward to the tail and keeps the newest `log_capacity`
-    /// records, dropping older ones as it goes. Memory stays bounded by the
-    /// ring, and whatever the ring ends up holding is contiguous with
+    /// So this pages forward to the tail and keeps the newest
+    /// `HYDRATE_MAX_RECORDS` records (or `log_capacity`, if fewer), dropping
+    /// older ones as it goes. Memory stays bounded by the ring, and whatever the ring ends up holding is contiguous with
     /// `next_seq`. If the budget cannot cover even part of the window the ring
     /// is left empty, and every pre-restart cursor gets `CursorTooOld` — the
     /// honest answer.
@@ -682,7 +688,7 @@ impl Broker {
         let Some(log) = &state.durable else {
             return Ok(());
         };
-        let capacity = self.log_capacity;
+        let capacity = self.log_capacity.min(HYDRATE_MAX_RECORDS);
         // Entries past what the engine committed may be cut by a later
         // leader, so the stream must not count them, and the engine may not
         // be able to say yet. The ring starts empty and readers are served

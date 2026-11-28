@@ -1,7 +1,9 @@
 //! The replay ring: the newest records of a stream shard, kept in memory for
 //! cursor replay.
 //!
-//! Bounded by entries and by bytes (payloads and header blocks). The byte bound is per ring, and
+//! Bounded by bytes: payloads, header blocks and a fixed cost per entry
+//! ([`ENTRY_OVERHEAD`]), so a ring of tiny records is held to its byte bound
+//! too. An entry count applies only when one is set. The byte bound is per ring, and
 //! an optional budget is shared by every ring on the broker. Either way the
 //! oldest entries go first, so what is left is always the tail.
 //!
@@ -71,21 +73,30 @@ impl Ring {
         self.entries.back()
     }
 
+    #[cfg(test)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = &LogEntry> {
         self.entries.iter()
+    }
+
+    /// The entries from the first one at or above `seq`. The ring is ordered
+    /// by `seq`, so this is a binary search rather than a scan.
+    pub(crate) fn iter_from(&self, seq: u64) -> impl DoubleEndedIterator<Item = &LogEntry> {
+        let start = self.entries.partition_point(|entry| entry.seq < seq);
+        self.entries.range(start..)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Payload and headers bytes the ring holds.
+    /// Bytes the ring holds, as [`LogEntry::bytes`] counts them.
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.held.bytes()
     }
 
-    /// Make room for a batch of `bytes` under the broker-wide budget,
+    /// Make room for a batch of `bytes` (the sum of its entries'
+    /// [`LogEntry::charge`]) under the broker-wide budget,
     /// evicting this ring's oldest entries as needed. Once the ring is empty
     /// the batch goes in past the budget, so other rings filling it cannot
     /// starve this one. `false` only for a batch larger than the whole
@@ -184,11 +195,23 @@ pub(crate) struct LogEntry {
     pub(crate) timestamp_micros: Option<u64>,
 }
 
+/// What one entry costs the ring beside its payload and headers: the entry
+/// itself, in the ring's buffer.
+pub(crate) const ENTRY_OVERHEAD: usize = std::mem::size_of::<LogEntry>();
+
 impl LogEntry {
-    /// What the entry counts against the ring's byte bounds: the payload and
-    /// its headers block.
+    /// What an entry with this payload and headers block counts against the
+    /// ring's byte bounds.
+    pub(crate) fn charge(payload: usize, headers: usize) -> usize {
+        payload + headers + ENTRY_OVERHEAD
+    }
+
+    /// What the entry counts against the ring's byte bounds.
     pub(crate) fn bytes(&self) -> usize {
-        self.payload.len() + self.headers.as_deref().map_or(0, Bytes::len)
+        Self::charge(
+            self.payload.len(),
+            self.headers.as_deref().map_or(0, Bytes::len),
+        )
     }
 }
 

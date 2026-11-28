@@ -27,6 +27,10 @@ use crate::durable::StreamLog;
 use crate::error::BrokerError;
 use crate::handoff::{Ending, FeedEnd, ShardHandoff, ShardMoved};
 
+/// How much of the ring a durable stream's resume copies under the log lock,
+/// as [`LogEntry::bytes`] counts it. The rest is paged by the reader.
+const BACKLOG_MAX_BYTES: usize = 1024 * 1024;
+
 /// One stream shard's live state, shared by every handle to it.
 #[derive(Debug)]
 pub(crate) struct StreamState {
@@ -433,10 +437,10 @@ impl StreamState {
                 continue;
             }
             let record = crate::commit::client_record(record);
-            if !state
-                .log
-                .admit(record.payload.len() + record.headers.as_deref().map_or(0, Bytes::len))
-            {
+            if !state.log.admit(LogEntry::charge(
+                record.payload.len(),
+                record.headers.as_deref().map_or(0, Bytes::len),
+            )) {
                 continue;
             }
             state.log.push_back(LogEntry {
@@ -630,7 +634,10 @@ impl StreamState {
         };
         let start = first_seq.unwrap_or(state.next_seq);
         let mut seq = start;
-        let bytes = payloads.iter().map(Bytes::len).sum::<usize>()
+        let bytes = payloads
+            .iter()
+            .map(|payload| LogEntry::charge(payload.len(), 0))
+            .sum::<usize>()
             + headers.map_or(0, |headers| {
                 headers.iter().flatten().map(Bytes::len).sum::<usize>()
             });
@@ -906,8 +913,7 @@ impl StreamState {
         }
         let backlog = state
             .log
-            .iter()
-            .filter(|entry| entry.seq >= from_seq)
+            .iter_from(from_seq)
             .map(|entry| entry.payload.clone())
             .collect();
 
@@ -931,15 +937,10 @@ impl StreamState {
     /// the offset the caller was told to read up to -- which is precisely the
     /// gap this whole path exists to prevent.
     ///
-    /// Returns `(backlog, backlog_start, subscriber_id, receiver)`, where
-    /// `backlog_start` is the offset of the first backlog entry. Everything from
-    /// `backlog_start` onward is either in `backlog` or will arrive on
-    /// `receiver`; nothing can fall between them.
-    pub(crate) fn register_clamped(
-        &self,
-        from_seq: u64,
-        queue_capacity: Option<usize>,
-    ) -> (Vec<RingRecord>, u64, u64, SubscriptionReceiver) {
+    /// Returns a [`Clamped`]. Everything from its `backlog_start` onward is
+    /// either in its `backlog` or will arrive on its `receiver`; nothing can
+    /// fall between them.
+    pub(crate) fn register_clamped(&self, from_seq: u64, queue_capacity: Option<usize>) -> Clamped {
         let state = self.log_state.lock();
         let oldest = state
             .log
@@ -952,18 +953,25 @@ impl StreamState {
         // before reaching the ring leaves a hole. Returning bare payloads made
         // the caller assume `start, start+1, start+2, ...`, which both mislabels
         // every offset after a hole and hides the missing record entirely.
-        let backlog: Vec<RingRecord> = state
+        //
+        // Only the newest `BACKLOG_MAX_BYTES` are copied here, under the lock
+        // every publish takes. The rest becomes the caller's history range,
+        // which `Broker::read_replay` pages from the ring with the lock let go
+        // between pages (and from disk, on a durable stream, once the ring has
+        // let it go). A deep resume, or many at once after a failover, then
+        // holds neither the lock nor a copy of the whole ring.
+        let mut taken = 0usize;
+        let mut backlog: Vec<RingRecord> = state
             .log
-            .iter()
-            .filter(|entry| entry.seq >= start)
-            .map(|entry| RingRecord {
-                offset: entry.seq,
-                payload: entry.payload.clone(),
-                publisher: entry.publisher.clone(),
-                headers: entry.headers.as_deref().cloned(),
-                timestamp_micros: entry.timestamp_micros,
+            .iter_from(start)
+            .rev()
+            .take_while(|entry| {
+                taken = taken.saturating_add(entry.bytes());
+                taken <= BACKLOG_MAX_BYTES
             })
+            .map(ring_record)
             .collect();
+        backlog.reverse();
         // Where the backlog *actually* begins, which is not `start` when the
         // first surviving entry sits above it.
         let backlog_start = match backlog.first() {
@@ -975,7 +983,37 @@ impl StreamState {
 
         let (subscriber_id, receiver) = self.register_subscriber_sized(queue_capacity);
         drop(state);
-        (backlog, backlog_start, subscriber_id, receiver)
+        Clamped {
+            ring_start: start,
+            backlog,
+            backlog_start,
+            subscriber_id,
+            receiver,
+        }
+    }
+
+    /// The ring's records from `from` on, below `until` and up to about
+    /// `max_bytes`, when the ring holds `from` itself. It stops at the first
+    /// hole, so what comes back is exactly what the log holds at those
+    /// offsets. `None` when the ring does not hold `from`, and the caller
+    /// reads the log.
+    pub(crate) fn ring_page(
+        &self,
+        from: u64,
+        until: u64,
+        max_bytes: usize,
+    ) -> Option<Vec<RingRecord>> {
+        let state = self.log_state.lock();
+        let mut records = Vec::new();
+        let mut bytes = 0usize;
+        for (expected, entry) in (from..until).zip(state.log.iter_from(from)) {
+            if entry.seq != expected || (!records.is_empty() && bytes >= max_bytes) {
+                break;
+            }
+            bytes += entry.bytes();
+            records.push(ring_record(entry));
+        }
+        (!records.is_empty()).then_some(records)
     }
 
     pub(crate) fn remove_subscriber(&self, id: u64) {
@@ -1242,6 +1280,29 @@ impl Stall {
 
     pub(crate) async fn wait(&self) {
         let _ = self.0.subscribe().wait_for(|stalled| !stalled).await;
+    }
+}
+
+/// What [`StreamState::register_clamped`] registered.
+pub(crate) struct Clamped {
+    /// The oldest offset the ring held from the one asked for: everything
+    /// from here was in the ring as the subscriber registered.
+    pub(crate) ring_start: u64,
+    pub(crate) backlog: Vec<RingRecord>,
+    /// Offset of the first backlog entry, and of the live edge when the
+    /// backlog is empty.
+    pub(crate) backlog_start: u64,
+    pub(crate) subscriber_id: u64,
+    pub(crate) receiver: SubscriptionReceiver,
+}
+
+fn ring_record(entry: &LogEntry) -> RingRecord {
+    RingRecord {
+        offset: entry.seq,
+        payload: entry.payload.clone(),
+        publisher: entry.publisher.clone(),
+        headers: entry.headers.as_deref().cloned(),
+        timestamp_micros: entry.timestamp_micros,
     }
 }
 

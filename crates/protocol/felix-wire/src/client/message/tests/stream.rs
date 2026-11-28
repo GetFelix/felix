@@ -203,7 +203,7 @@ fn shard_moved_round_trips_and_omits_absent_hints() {
 fn subscription_lagged_round_trips() {
     let lagged = Message::SubscriptionLagged {
         subscription_id: 7,
-        resume_from: 1234,
+        resume_from: Some(1234),
     };
     let frame = lagged.encode().expect("encode");
     assert_eq!(frame.header.flags, 0, "a JSON frame carries no flag bits");
@@ -360,4 +360,20 @@ fn subscribe_end_is_absent_unless_asked_for() {
     );
     let frame = ended.encode().expect("encode");
     assert_eq!(Message::decode(frame).expect("decode"), ended);
+}
+
+/// With no `resume_from`, as an in-memory stream sends it, the field is left
+/// out of the frame, and a durable stream's frame is unchanged.
+#[test]
+fn subscription_lagged_without_a_resume_point_omits_it() {
+    let lagged = Message::SubscriptionLagged {
+        subscription_id: 7,
+        resume_from: None,
+    };
+    let frame = lagged.encode().expect("encode");
+    assert_eq!(
+        std::str::from_utf8(&frame.payload).expect("utf8"),
+        r#"{"type":"subscription_lagged","subscription_id":7}"#
+    );
+    assert_eq!(Message::decode(frame).expect("decode"), lagged);
 }
