@@ -96,7 +96,7 @@ async fn refuse_without_cluster_view(
         // A well-formed request the token may not make: refused, and the
         // stream stays up. Closing it here could reset the stream before the
         // refusal reaches the client, which would then see only an end.
-        Some(auth) if !auth.matcher.allows_cluster(Action::NodeView) => Some((
+        Some(auth) if !auth.matcher().allows_cluster(Action::NodeView) => Some((
             ClientError::forbidden(format!("{request} needs node.view:cluster:*")),
             Step::Next,
         )),
