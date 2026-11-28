@@ -4,6 +4,7 @@
   gate_perf.py compare RESULTS.jsonl [--mode release|engine] [--rounds N] [--aa]
                        [--expect-cells A,B] [--min-rounds N] [--md OUT] [--json OUT]
   gate_perf.py failover-max OUTPUT.txt
+  gate_perf.py merge OUT.jsonl IN.jsonl...
 
 RESULTS has one JSON object per trial:
 
@@ -68,6 +69,26 @@ def load(path):
             row = json.loads(line)
             cells.setdefault(row["cell"], {}).setdefault(row["side"], []).append(row)
     return cells
+
+
+def merge(out_path, in_paths):
+    """Concatenate per-job RESULTS files. A cell must come from one file only: its
+    ratios are paired inside the runner that measured it, never across runners."""
+    owner = {}
+    lines = []
+    for path in in_paths:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                cell = json.loads(line)["cell"]
+                if owner.setdefault(cell, path) != path:
+                    raise ValueError(f"cell {cell} has rows in {owner[cell]} and {path}")
+                lines.append(line)
+    with open(out_path, "w", encoding="utf-8") as out:
+        out.writelines(line + "\n" for line in lines)
+    return len(lines)
 
 
 def median(rows, key):
@@ -254,9 +275,19 @@ def main(argv):
                          help="engine mode: rounds both sides must complete for each cell")
     compare.add_argument("--md")
     compare.add_argument("--json")
+    merge_cmd = sub.add_parser("merge")
+    merge_cmd.add_argument("out")
+    merge_cmd.add_argument("inputs", nargs="+")
     failover = sub.add_parser("failover-max")
     failover.add_argument("output")
     args = parser.parse_args(argv)
+
+    if args.command == "merge":
+        try:
+            print(f"{merge(args.out, args.inputs)} rows")
+        except ValueError as err:
+            sys.exit(str(err))
+        return 0
 
     if args.command == "failover-max":
         with open(args.output, encoding="utf-8") as handle:

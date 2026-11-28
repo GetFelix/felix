@@ -3,7 +3,9 @@ import io
 import json
 import math
 import pathlib
+import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -250,7 +252,7 @@ class Workflow(unittest.TestCase):
         self.assertNotIn('cp "$CARGO_TARGET_DIR_HEAD/release/felix-loadgen" /tmp/felix-gate/baseline/', text)
         self.assertIn("0.8 wire baseline", text)
         self.assertNotIn('for side in baseline head; do\n            dir=/tmp/felix-gate/$side', text)
-        self.assertIn("side_engine=raft; else side_engine=$BASELINE_ENGINE; fi", text)
+        self.assertIn("side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi", text)
 
     def test_the_plan_job_validates_the_quick_run_inputs(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
@@ -264,7 +266,7 @@ class Workflow(unittest.TestCase):
 
     def test_compare_expects_the_selected_cells(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
-        self.assertEqual(re.findall(r"--expect-cells (\S+)", text), ['"$CELLS"'])
+        self.assertIn('--expect-cells "$CELLS"', text)
         self.assertIn("for target in $TARGETS; do", text)
 
     def test_both_sides_get_the_same_fsync_policy_and_logs_are_kept(self):
@@ -277,9 +279,130 @@ class Workflow(unittest.TestCase):
         self.assertIn("default:0) ;;", cell)  # a baseline with no engine must show no raft marker
         self.assertNotIn('if [ -n "$engine" ]; then\n  markers', cell)
 
+    def plan_step(self, **env):
+        """Run the plan job's script with the given inputs; returns (exit code, outputs, stderr)."""
+        text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
+        script = re.search(r"      - name: Plan\n.*?        run: \|\n(.*?)\n\n  ab:", text, re.S).group(1)
+        script = "\n".join(line[10:] for line in script.splitlines())
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp) / "out"
+            base = dict(os.environ, ENGINE="raft", BASELINE="v0.7.1", SECONDS_PER_TRIAL="30",
+                        CELLS="rf3-1k,rf1-1k-b1", ROUNDS="ladder", BASELINE_ENGINE="", HEAD_ENV="",
+                        IN_FLIGHT="", PARALLEL="false", GITHUB_OUTPUT=str(out),
+                        GITHUB_STEP_SUMMARY=str(pathlib.Path(tmp) / "summary"))
+            base.update(env)
+            done = subprocess.run(["bash", "-c", script], env=base, capture_output=True, text=True)
+            outputs = dict(l.split("=", 1) for l in out.read_text().splitlines()) if out.exists() else {}
+        return done.returncode, outputs, done.stdout + done.stderr
+
+    def test_defaults_plan_one_job_with_no_head_env(self):
+        code, out, _ = self.plan_step()
+        self.assertEqual(code, 0)
+        self.assertEqual(out["head_env"], "")
+        self.assertEqual(json.loads(out["matrix"]), [{"id": "all", "specs": out["specs"]}])
+
+    def test_parallel_plans_one_job_per_cell(self):
+        code, out, _ = self.plan_step(PARALLEL="true")
+        self.assertEqual(code, 0)
+        self.assertEqual([m["id"] for m in json.loads(out["matrix"])], ["rf3-1k", "rf1-1k-b1"])
+        self.assertEqual(" ".join(m["specs"] for m in json.loads(out["matrix"])), out["specs"])
+
+    def test_head_env_accepts_newline_and_space_pairs_as_data(self):
+        code, out, _ = self.plan_step(HEAD_ENV="FELIX_ACK_ELICITING_THRESHOLD=2\nFOO_1=a/b:c  BAR=")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["head_env"], "FELIX_ACK_ELICITING_THRESHOLD=2 FOO_1=a/b:c BAR=")
+
+    def test_head_env_refuses_bad_keys_values_and_reserved_names(self):
+        for bad in ("lower=1", "1A=1", "NOEQ", "A B=1", "A=$(id)", "A=1;rm", "A=`id`", "A=\"x",
+                    "PATH=/x", "LD_PRELOAD=x", "FELIX_SHARD_ENGINE=raft", "GITHUB_ENV=x"):
+            code, out, msg = self.plan_step(HEAD_ENV=bad)
+            self.assertEqual(code, 1, bad)
+            self.assertIn("head_env", msg, bad)
+            self.assertNotIn("head_env", out, bad)
+
+    def test_in_flight_is_a_small_number_or_empty(self):
+        self.assertEqual(self.plan_step(IN_FLIGHT="1")[0], 0)
+        for bad in ("0", "1x", "-1", "1000", "1 2"):
+            self.assertEqual(self.plan_step(IN_FLIGHT=bad)[0], 1, bad)
+
+    def test_head_env_reaches_only_the_head_brokers(self):
+        root = pathlib.Path(__file__).parents[2]
+        text = (root / ".github/workflows/gate-perf.yml").read_text()
+        self.assertIn("side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi", text)
+        self.assertIn("BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh", text)
+        cell = (root / "scripts/ci/gate-perf-cell.sh").read_text()
+        self.assertIn('env ${broker_env[@]+"${broker_env[@]}"} "$bin/felix-cluster" up', cell)
+        self.assertIsNone(re.search(r"\beval\b", cell))
+        self.assertIsNone(re.search(r"\beval\b", text))
+
+    def run_cell(self, **env):
+        root = pathlib.Path(__file__).parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            args = [str(root / "scripts/ci/gate-perf-cell.sh"), tmp, "head", "c", "1", "1024", "64", "1", "1", tmp + "/r"]
+            return subprocess.run(args, env=dict(os.environ, **env), capture_output=True, text=True)
+
+    def test_the_cell_script_refuses_a_bad_broker_env_or_in_flight_before_starting(self):
+        for env in ({"BROKER_ENV": "lower=1"}, {"BROKER_ENV": "NOEQ"}, {"IN_FLIGHT": "x"}):
+            done = self.run_cell(**env)
+            self.assertEqual(done.returncode, 2, env)
+
+    def test_in_flight_sets_one_publisher_with_that_window(self):
+        cell = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-cell.sh").read_text()
+        self.assertIn("in_flight=$IN_FLIGHT; publishers=1", cell)
+        self.assertIn('--in-flight "$in_flight" --concurrency "$publishers"', cell)
+        self.assertIn("in_flight=8; publishers=4", cell)
+
+    def test_the_result_job_merges_every_jobs_trials_and_judges_once(self):
+        text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
+        self.assertIn("pattern: gate-perf-trials-*", text)
+        self.assertIn("gate_perf.py merge verdict/results.jsonl $files", text)
+        self.assertEqual(re.findall(r"--expect-cells (\S+)", text), ['"${cells#,}"', '"$CELLS"'])
+        self.assertIn("name: gate-perf-trials-${{ matrix.id }}", text)
+
     def test_a_non_pass_verdict_fails_the_part(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
         self.assertIn('if .status == "pass" then "pass" else "fail" end', text)
+
+
+class Merge(unittest.TestCase):
+    def write(self, tmp, name, rows):
+        path = pathlib.Path(tmp) / name
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        return str(path)
+
+    def rows(self, cell, ratio):
+        return [{"side": s, "cell": cell, "round": i, "msg_s": v}
+                for i in range(6) for s, v in (("baseline", 100.0), ("head", 100.0 * ratio), ("baseline_aa", 100.0))]
+
+    def test_per_cell_files_merge_into_the_same_verdicts_as_one_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.write(tmp, "a", self.rows("rf1-1k", 1.0) + self.rows("rf1-1k-b1", 1.0))
+            b = self.write(tmp, "b", self.rows("rf3-1k", 0.9))
+            out = str(pathlib.Path(tmp) / "m")
+            self.assertEqual(gate_perf.merge(out, [a, b]), 54)
+            merged = gate_perf.judge(gate_perf.load(out), require_aa=True)
+            one_file = self.write(tmp, "one", self.rows("rf1-1k", 1.0) + self.rows("rf1-1k-b1", 1.0) + self.rows("rf3-1k", 0.9))
+            self.assertEqual(merged, gate_perf.judge(gate_perf.load(one_file), require_aa=True))
+            status = {v["cell"]: v["status"] for v in merged if v["metric"] == "msg_s"}
+            self.assertEqual(status, {"rf1-1k": "pass", "rf3-1k": "fail"})
+
+    def test_a_cell_in_two_files_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.write(tmp, "a", self.rows("rf3-1k", 1.0))
+            b = self.write(tmp, "b", self.rows("rf3-1k", 1.0))
+            with self.assertRaises(ValueError):
+                gate_perf.merge(str(pathlib.Path(tmp) / "m"), [a, b])
+            with self.assertRaises(SystemExit):
+                gate_perf.main(["merge", str(pathlib.Path(tmp) / "m"), a, b])
+
+    def test_a_job_that_lost_its_trials_leaves_its_cell_failing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.write(tmp, "a", self.rows("rf1-1k", 1.0))
+            out = str(pathlib.Path(tmp) / "m")
+            gate_perf.merge(out, [a])
+            v = gate_perf.judge(gate_perf.load(out), expected=["rf1-1k", "rf3-1k"], require_aa=True)
+            self.assertEqual({x["cell"]: x["status"] for x in v if x["metric"] == "msg_s"},
+                             {"rf1-1k": "pass", "rf3-1k": "fail"})
 
 
 class EngineRule(unittest.TestCase):
