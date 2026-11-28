@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795880478114,
+  "lastUpdate": 1795881779898,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -75348,6 +75348,58 @@ window.BENCHMARK_DATA = {
             "range": "4614.51",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 810264.69\nmean: 809071.02\nstdev: 4614.51\ncv: 0.57%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bac4c1a2c915117b9d3516d428ba39acf3625291",
+          "message": "spec(raft): record-batch entries, offsets apart from indexes, in the Raft models (#3359) (#3413)\n\n* tla: batch entries and an offset apart from the Raft index (#3359)\n\nStep 1 of docs/raft-batch-entries-design.md. FelixRaft entries carry a\nrecord count and a stamped base offset that every member derives, with\nthe follower's check and the snapshot's next offset; BatchWhole is new.\nFelixRaftReform gains blank entries, offsets beside indexes for the floor\nand raft-reserved, an epoch first offset from its own bounds, and the\nLossReported and ReservedCovers checks. FelixRaftRestoreRepeated gains\nbatch entries, the propose-time token bucket, relaxed-fsync power cuts\nand reservations in offsets.\n\nThe batch knobs are set by override, so existing configurations keep\ntheir state spaces. New configurations and their mutations are\nregistered in scripts/check_tla.sh.\n\n* tla: smaller batch restore and snapshot configs, weights from the first run (#3359)\n\nFelixRaftReformBatchTwoReforms ran past 140M states in 150 minutes and is\ndropped; the batch re-form is checked for a group of one.\n\n* docs(tla): the batch-entry configurations and what they check (#3359)\n\nWeights from the two dispatch runs (46060340605, 46077414152).\n\nSpec-Unaffected: docs and registration weights only; the models changed in the commits before\n\n* tla: leader changes, the restore check and more re-form scopes for batch entries (#3359)\n\nA new leader's bucket starts in debt by one maximum entry, and the batch\nrestore config now elects twice. An entry waits for a synced raise in a\nstep of its own, so ReservedCovers is no longer true by construction\n(IssueBeforeRaise breaks it). Apart models the per-restore check on\nfirst indexes; BatchSkew passes the design's bound and SkewShort and\nSkewStep break it. StartsEmpty pins the debt rule.\n\nBatch re-form configs for two power cuts, three brokers with kept\ncopies, and an abandon; a snapshot config with a crash. Without Batch a\nre-form record keeps no floor offset, so the existing configs keep their\nstate spaces.\n\n* design: the burst, the new leader's debt and the restore skew bound (#3359)\n\nThe gap cancels between restored epochs; the per-restore check absorbs\nthe burst while E > 2D + 2B/R, which lowers the skew tolerance by about\n512 ms plus 128 ms per relaxed re-form.\n\n* tla: a batch epoch starts above every earlier epoch's first offset (#3359)\n\nFelixRaftReformBatchAbandon found it: with blank entries taking no\noffset, a copy rotated back to its blank can start the group by itself\nwith a first offset at the floor, below a record epoch 1 served, and the\nnext write reuses it. raft_copy/vouch.rs already takes every earlier\nbase's first index; the model now does too with Batch, in both columns.\nEarlierNotBound pins it.\n\n* tla: one term per epoch in the two-cut batch re-form (#3359)\n\nTwo terms ran past 150M distinct states in two hours. The Small twin\n(two plans) is a sizing probe for the dispatch run, not registered.\n\n* docs(tla): batch-entry rows, counts and weights from the dispatch runs (#3359)\n\nRuns 46086615843, 46089680581 and 46100528417. FelixRaftReformTwoRotatedFull\nis back at 40,553,930 distinct states (47 min) and\nFelixRaftReformStaleMembershipTwoRotated at 12,409,174, as in #3351.\n\n* tla: without batches FelixRaft keeps the states it had before them (#3359)\n\nWithout Batch every offset is its index, so entries, the purged id, the\nsnapshot and deliveries now carry only the fields they had before batch\nentries, and read helpers derive offset, count, position and the next\noffset from the index. A state machine entry lost in a crash no longer\ngives a restarted base or a snapshot a next offset of 1. Non-batch\nconfigurations get main's states field for field, and FelixRaftFourTerms\nis no longer slowed by fingerprinting the batch fields on every entry.\n\n* spec(raft): configs without batches check delivery and offsets as main does\n\nDeliver, TypeOK, OffsetsDense, OffsetNeverReused, DeliveredInOrder and\nQuiescentServed take main's index-based form when no batch config is set,\nand Replicate skips the stamp check there, so those configs cost what they\ndid per state.\n\n* spec(raft): the stamp check is an IF, and FelixRaftFourTerms weighs 110\n\nAs a disjunction TLC took the stamp check's true branches as separate\nsteps: FourTerms generated 187.9M states for main's 165.6M. Main's own\nFourTerms took 110 minutes on ubuntu-latest (run 46120398214), past the\n105-minute job a weight of 45 gives.",
+          "timestamp": "2026-11-28T15:58:16Z",
+          "tree_id": "d3ff2b91cd9479a4d5414f530f1258397ba05a9a",
+          "url": "https://github.com/GetFelix/felix/commit/bac4c1a2c915117b9d3516d428ba39acf3625291"
+        },
+        "date": 1795881778928,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 689303.03,
+            "range": "72558.58",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 689303.03\nmean: 664699.65\nstdev: 72558.58\ncv: 10.92%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 689303.03,
+            "range": "72558.58",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 689303.03\nmean: 664699.65\nstdev: 72558.58\ncv: 10.92%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 164120.34,
+            "range": "2704.88",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 164120.34\nmean: 163994.97\nstdev: 2704.88\ncv: 1.65%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1641203.38,
+            "range": "27048.84",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1641203.38\nmean: 1639949.72\nstdev: 27048.84\ncv: 1.65%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
