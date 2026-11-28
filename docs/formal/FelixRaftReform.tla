@@ -1563,15 +1563,20 @@ OldKeptShape ==
 
 \* The shape of the KeptEarlier configs (#3423). Epoch 0 writes and elects;
 \* epoch 1 elects nobody, so all it serves is its base. Epoch 0 declares at
-\* most one broker dead: two dead there can be every copy that counted a
-\* record, the documented residual of a trailing floor. Faults that move a
-\* reservation (a power cut, a rotation, a return) wait for epoch 1, and
-\* nothing runs once the last epoch is written: StartAboveEarlier is
-\* decided at that write.
+\* most one broker dead, before anyone is elected: two dead there can be
+\* every copy that counted a record, the documented residual of a trailing
+\* floor. Faults that move a reservation (a power cut, a rotation, a
+\* return) wait for epoch 1, and nothing runs once the last epoch is
+\* written: StartAboveEarlier is decided at that write.
 EarlierShape ==
     /\ cpEpoch < MaxEpoch
     /\ writes' # writes => cpEpoch = 0
     /\ elected' # elected => cpEpoch = 0
-    /\ (cpEpoch = 0 /\ dead' # dead) => dead = {}
+    /\ (cpEpoch = 0 /\ dead' # dead) => dead = {} /\ elected = {}
     /\ <<cuts', rotations', returns'>> # <<cuts, rotations, returns>> => cpEpoch = 1
+
+\* The KeptEarlier configs stop at depth 22 (CONSTRAINT). Every trace that
+\* reaches the second re-form with one write, one return, one rotation and
+\* the dead declarations fits in it; the AllDeadNoEarlier violation is at 14.
+EarlierDepth == TLCGet("level") <= 22
 ================================================================================
