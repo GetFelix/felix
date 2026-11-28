@@ -1151,7 +1151,12 @@ brokers, the voters a leader last reported committed, and every target the
 control plane stored for the shard at that incarnation, including ones it
 replaced before the group reached them. A leader changes voters only to a
 stored target, one step at a time, through a joint configuration, so every
-configuration a group can commit under is one of these. Each broker's heartbeat answer lists
+configuration a group can commit under is one of these. The history starts
+at the first applied entry that needs metadata level 57, which the leader
+proposes once every member is there, so every control-plane member keeps the
+same one; a target stored before then is not in it. Once a leader reports the
+current target as its committed voters, and that set was stored only once,
+the earlier targets are dropped: the group can no longer go back to them. Each broker's heartbeat answer lists
 the fences naming it; the broker reports one stopped on its next beat once its
 marker records the deleted incarnation and no member of it is open. Both
 outlive a restart: the marker refuses a registration of the incarnation, and a
@@ -1160,7 +1165,12 @@ each of its sets has reported, since Raft commits only with a majority of its
 configuration, and of both halves of a joint one. A broker whose data
 directory an operator declared dead (`POST /v1/nodes/{node_id}/declare-dead`)
 counts as stopped, which lets a delete finish without it. Deleting a node
-record does not: it stops nothing on the broker. Only then does the delete
+record does not, since it stops nothing on the broker, so `DELETE
+/v1/nodes/{node_id}` answers `409` for a node a fence still waits on until
+it is declared dead. A node whose record went before the fence named it can
+be registered again with `POST /v1/nodes` and then declared dead. The delete
+reads the fence from the control-plane leader, so one answered by a member
+that has not applied the delete yet still waits. Only then does the delete
 answer `204`, so no write to the deleted incarnation is acknowledged after
 it, at any ack level or fsync mode. A minority member still open cannot win an
 election or commit, as both need votes or acknowledgements from the stopped

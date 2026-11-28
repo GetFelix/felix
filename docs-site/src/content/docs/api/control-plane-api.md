@@ -648,7 +648,8 @@ Deleting a durable stream or a cache, or the namespace or tenant holding one,
 answers `204` only once a majority of every voter set of its Raft groups has
 stopped its member, so the old groups can no longer acknowledge a write. A
 broker declared dead counts as stopped; one whose node record was deleted
-does not.
+does not, so deleting the record of a node a fence waits on answers `409`
+until the node is declared dead.
 Brokers report that on their heartbeats. If that takes longer than 20 seconds
 the delete answers `503` `deleting`: the stream or cache is gone, but a create of the
 same name answers `503` `deleting` until the fence completes, and retrying the
