@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795881779898,
+  "lastUpdate": 1795886180009,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -75400,6 +75400,58 @@ window.BENCHMARK_DATA = {
             "range": "27048.84",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1641203.38\nmean: 1639949.72\nstdev: 27048.84\ncv: 1.65%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "251593350e4fe5a3b9b27fe1887cb30a6d350465",
+          "message": "ci: the PR test job runs the lib and integration tests of affected crates (#3424, #3273) (#3432)\n\nCoverage's result lands about 90 minutes after the push. The test job now\nruns every lib and integration target of the affected crates (not\nfelix-cluster), so a broken test fails in minutes. Lint also checks each\nbroker-service feature alone.\n\nSpec-Unaffected: CI and task configuration only",
+          "timestamp": "2026-11-28T09:02:45-08:00",
+          "tree_id": "f36d6e509b5aedc84676858278461adece392ff0",
+          "url": "https://github.com/GetFelix/felix/commit/251593350e4fe5a3b9b27fe1887cb30a6d350465"
+        },
+        "date": 1795886179321,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 403572.81,
+            "range": "18812.32",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 403572.81\nmean: 406068.25\nstdev: 18812.32\ncv: 4.63%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 403572.81,
+            "range": "18812.32",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 403572.81\nmean: 406068.25\nstdev: 18812.32\ncv: 4.63%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 96004.92,
+            "range": "6485.91",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 96004.92\nmean: 93403.09\nstdev: 6485.91\ncv: 6.94%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 960049.24,
+            "range": "64859.04",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 960049.24\nmean: 934030.89\nstdev: 64859.04\ncv: 6.94%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
