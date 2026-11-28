@@ -517,6 +517,22 @@ pub(super) fn report_raft_copy_ids<L: ControlPlaneLink>(
     ));
 }
 
+/// Answer the stream fences heartbeats carry with the Raft members this
+/// broker has stopped. Only a broker that runs Raft shards holds any.
+#[cfg(feature = "raft")]
+pub(super) fn answer_stream_fences(
+    shards: &RaftShards,
+    slot: &crate::cluster::membership::RootSequenceSlot,
+) {
+    let Some(members) = shards.members.clone() else {
+        return;
+    };
+    slot.set_stop_check(Arc::new(move |fences| {
+        let members = Arc::clone(&members);
+        Box::pin(async move { members.stopped(fences).await })
+    }));
+}
+
 /// Answer the control plane's re-form surveys about the Raft copies held
 /// here. Only a broker that runs Raft shards and is a cluster member holds
 /// any.

@@ -51,7 +51,7 @@ fn a_group_mid_change_needs_a_majority_of_every_set() {
         members: members(&["a", "b", "c"]),
     });
     let fence = StreamDeleteFence::of(&key(), assignment.incarnation, [&assignment]).unwrap();
-    assert_eq!(fence.shards[&0].len(), 2);
+    assert_eq!(fence.shards[0].voter_sets.len(), 2);
     assert!(!stopped(fence.clone(), &["c", "d"]).complete());
     assert!(stopped(fence.clone(), &["b", "c", "d"]).complete());
     assert!(stopped(fence, &["a", "b"]).complete());

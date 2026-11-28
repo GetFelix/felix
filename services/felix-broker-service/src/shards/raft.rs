@@ -463,6 +463,44 @@ impl RaftShards {
     }
 
     /// The consumer groups of this broker's Raft stream shards.
+    /// Which of `fences` hold on this broker: it recorded the delete on disk,
+    /// so it never registers or opens the incarnation again, and no member of
+    /// it is open. The control plane counts these toward a stream delete's
+    /// fence (`docs/durable-storage.md`, "Deleting a stream").
+    pub(crate) async fn stopped(
+        &self,
+        fences: Vec<crate::cluster::membership::StreamFence>,
+    ) -> Vec<crate::cluster::membership::StreamFence> {
+        // Held across the checks: a feed pass opens members under it, and a
+        // member closes under it.
+        let open = self.open.lock().await;
+        let mut stopped = Vec::new();
+        for fence in fences {
+            let held = open.iter().any(|(key, member)| {
+                key.kind == ShardKind::Stream
+                    && key.tenant_id == fence.tenant_id
+                    && key.namespace == fence.namespace
+                    && key.stream == fence.stream
+                    && member.incarnation <= fence.incarnation
+            });
+            if held {
+                continue;
+            }
+            let recorded = self
+                .broker
+                .stream_deleted_through(&fence.tenant_id, &fence.namespace, &fence.stream)
+                .await;
+            match recorded {
+                Ok(Some(through)) if through >= fence.incarnation => stopped.push(fence),
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::debug!(stream = %fence.stream, error = %err, "could not read whether this broker recorded a stream's delete");
+                }
+            }
+        }
+        stopped
+    }
+
     pub(crate) fn groups(&self) -> &Arc<groups::Groups> {
         &self.leading.groups
     }

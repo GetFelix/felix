@@ -7,7 +7,7 @@
 //! the voter sets the group could be running, and holds the name until a
 //! majority of each set says its member stopped (`docs/durable-storage.md`,
 //! "Deleting a stream").
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -23,10 +23,17 @@ pub struct StreamDeleteFence {
     /// The incarnation deleted.
     pub incarnation: u64,
     /// Per shard, every voter set its group could be running at the delete.
-    pub shards: BTreeMap<u32, Vec<BTreeSet<String>>>,
+    pub shards: Vec<FencedShard>,
     /// Brokers that reported every member of the incarnation stopped.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub stopped: BTreeSet<String>,
+}
+
+/// One shard of a [`StreamDeleteFence`].
+#[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq)]
+pub struct FencedShard {
+    pub shard: u32,
+    pub voter_sets: Vec<BTreeSet<String>>,
 }
 
 impl StreamDeleteFence {
@@ -37,14 +44,19 @@ impl StreamDeleteFence {
         incarnation: u64,
         assignments: impl IntoIterator<Item = &'a ShardAssignment>,
     ) -> Option<Self> {
-        let shards: BTreeMap<u32, Vec<BTreeSet<String>>> = assignments
+        let mut shards: Vec<FencedShard> = assignments
             .into_iter()
             .filter(|assignment| assignment.incarnation == incarnation)
             .filter_map(|assignment| {
-                let sets = voter_sets(assignment);
-                (!sets.is_empty()).then_some((assignment.key.shard, sets))
+                let voter_sets = voter_sets(assignment);
+                (!voter_sets.is_empty()).then_some(FencedShard {
+                    shard: assignment.key.shard,
+                    voter_sets,
+                })
             })
             .collect();
+        // Every Raft member applies the same fence.
+        shards.sort_by_key(|fenced| fenced.shard);
         (!shards.is_empty()).then(|| Self {
             tenant_id: key.tenant_id.clone(),
             namespace: key.namespace.clone(),
@@ -67,18 +79,24 @@ impl StreamDeleteFence {
     /// Raft commits only with a majority of its configuration, and a joint
     /// one needs a majority of both, so no group can commit again.
     pub(crate) fn complete(&self) -> bool {
-        self.shards.values().flatten().all(|set| {
-            let stopped = set
-                .iter()
-                .filter(|node| self.stopped.contains(*node))
-                .count();
-            stopped * 2 > set.len()
-        })
+        self.shards
+            .iter()
+            .flat_map(|fenced| &fenced.voter_sets)
+            .all(|set| {
+                let stopped = set
+                    .iter()
+                    .filter(|node| self.stopped.contains(*node))
+                    .count();
+                stopped * 2 > set.len()
+            })
     }
 
     /// Whether `node` is in any voter set, so its stop counts.
     pub(crate) fn names(&self, node: &str) -> bool {
-        self.shards.values().flatten().any(|set| set.contains(node))
+        self.shards
+            .iter()
+            .flat_map(|fenced| &fenced.voter_sets)
+            .any(|set| set.contains(node))
     }
 }
 

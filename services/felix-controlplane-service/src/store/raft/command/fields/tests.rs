@@ -465,7 +465,10 @@ fn exported() -> ExportedState {
             namespace: s("n"),
             stream: s("s"),
             incarnation: 2,
-            shards: [(0, vec![[s("a"), s("b")].into()])].into(),
+            shards: vec![crate::model::FencedShard {
+                shard: 0,
+                voter_sets: vec![[s("a"), s("b")].into()],
+            }],
             stopped: [s("a")].into(),
         }],
         cluster_identity: Some(crate::store::identity::ClusterIdentity {

@@ -41,6 +41,8 @@ struct Calls {
     /// to register again, as one from above a restored record is.
     registered_at_millis: Option<u64>,
     ahead_of_record: BTreeSet<u64>,
+    /// The stream fences every answer carries.
+    stream_fences: Vec<serde_json::Value>,
 }
 
 type Shared = Arc<Mutex<Calls>>;
@@ -126,6 +128,9 @@ fn stub_control_plane(state: Shared) -> axum::Router {
                     });
                     if let Some(told) = calls.placement_incarnation {
                         answer["placement_incarnation"] = told.into();
+                    }
+                    if !calls.stream_fences.is_empty() {
+                        answer["stream_fences"] = calls.stream_fences.clone().into();
                     }
                     if calls.registered_at_millis.is_some()
                         && body_at(&calls) == calls.registered_at_millis
@@ -2311,4 +2316,75 @@ async fn a_stopped_runtime_stops_the_heartbeat() {
         after, before,
         "heartbeats went out after the runtime stopped"
     );
+}
+
+/// **A broker reports a deleted stream's members stopped only as its check
+/// confirms them**: nothing before the check is set, and only the fences the
+/// check returns after (#3433).
+#[tokio::test]
+async fn the_heartbeat_answers_stream_fences_the_check_confirms() {
+    let fence = |stream: &str| json!({ "tenant_id": "t1", "namespace": "ns", "stream": stream, "incarnation": 2 });
+    let calls: Shared = Arc::new(Mutex::new(Calls {
+        stream_fences: vec![fence("gone"), fence("still-open")],
+        ..Calls::default()
+    }));
+    let (base_url, stop, handle) = serve(Arc::clone(&calls)).await;
+    let client = build_test_client().expect("client");
+    let registration = register(
+        &link(&client, &base_url),
+        &config(),
+        &crate::cluster::credential::NodeCredential::new("a-node-token"),
+        None,
+    )
+    .await
+    .expect("register");
+    let slot = registration.root.clone();
+    let shutdown = CancellationToken::new();
+    let beating = tokio::spawn(run_heartbeat(
+        link(&client, &base_url),
+        registration,
+        shutdown.clone(),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(crate::cluster::lease::LeaseState::new(
+            std::time::Duration::from_secs(30),
+        )),
+        Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
+    ));
+    let beats = |at_least: usize| {
+        let calls = Arc::clone(&calls);
+        async move {
+            for _ in 0..400 {
+                let bodies = calls.lock().expect("lock").heartbeat_bodies.clone();
+                if bodies.len() >= at_least {
+                    return bodies;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("fewer than {at_least} beats");
+        }
+    };
+    let before = beats(3).await;
+    assert!(
+        before
+            .iter()
+            .all(|body| body.get("stopped_streams").is_none()),
+        "{before:?}"
+    );
+
+    assert!(slot.set_stop_check(Arc::new(|asked: Vec<StreamFence>| {
+        Box::pin(async move {
+            asked
+                .into_iter()
+                .filter(|fence| fence.stream == "gone")
+                .collect::<Vec<_>>()
+        })
+    })));
+    let after = beats(before.len() + 3).await;
+    let last = after.last().expect("a beat");
+    assert_eq!(last["stopped_streams"], json!([fence("gone")]), "{last}");
+
+    shutdown.cancel();
+    beating.await.expect("heartbeat task");
+    let _ = stop.send(());
+    let _ = handle.await;
 }

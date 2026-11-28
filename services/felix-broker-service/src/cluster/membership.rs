@@ -52,6 +52,9 @@ const LEASE_RETRY_FRACTION: u32 = 5;
 /// two attempts per lease.
 const LEASE_REQUEST_FRACTION: u32 = 4;
 
+/// The longest a heartbeat waits to learn which stream fences stopped here.
+const STOP_CHECK_WAIT: Duration = Duration::from_millis(500);
+
 /// Fraction of a delay that jitter may add.
 ///
 /// Restarting a cluster puts every broker on the same schedule; without jitter
@@ -172,6 +175,19 @@ struct HeartbeatRequest {
     /// Left out when the control plane gave none.
     #[serde(skip_serializing_if = "Option::is_none")]
     registered_at_millis: Option<u64>,
+    /// The `stream_fences` this broker holds no member of and opens none of
+    /// again. Left out while none, as before.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stopped_streams: Vec<StreamFence>,
+}
+
+/// A deleted stream incarnation, as the heartbeat names one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamFence {
+    pub tenant_id: String,
+    pub namespace: String,
+    pub stream: String,
+    pub incarnation: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,6 +221,10 @@ struct HeartbeatResponse {
     /// control-plane restore: register again so the record is this process.
     #[serde(default)]
     register_again: bool,
+    /// Deleted stream incarnations whose delete waits on this broker's word
+    /// that its members stopped. Absent from a control plane that predates it.
+    #[serde(default)]
+    stream_fences: Vec<StreamFence>,
 }
 
 /// A registered identity, and what the control plane told us about it.
@@ -240,7 +260,17 @@ pub struct RootSequenceSlot {
     /// This process's last registration, as (incarnation,
     /// `registered_at_millis`), which the root's copy id reports carry.
     registration: Arc<parking_lot::Mutex<Option<ProcessRegistration>>>,
+    /// Which of the fences the control plane asks about this broker has
+    /// stopped. Unset on a broker that runs no Raft members, which answers
+    /// none.
+    stops: Arc<std::sync::OnceLock<StopCheck>>,
 }
+
+/// Answers which of the fences given hold here: no member of the
+/// incarnation open, and none opened again.
+pub type StopCheck = Arc<
+    dyn Fn(Vec<StreamFence>) -> futures::future::BoxFuture<'static, Vec<StreamFence>> + Send + Sync,
+>;
 
 /// A registration's incarnation, and `registered_at_millis` if the control
 /// plane gave one.
@@ -295,6 +325,25 @@ impl RootSequenceSlot {
                 acked: AtomicU64::new(acked),
             })
             .is_ok()
+    }
+
+    /// Answer the control plane's stream fences with `check` from the next
+    /// heartbeat on. False if already set.
+    pub fn set_stop_check(&self, check: StopCheck) -> bool {
+        self.stops.set(check).is_ok()
+    }
+
+    /// Which of `asked` have stopped here, by the check set; none without it.
+    pub(crate) async fn stopped(&self, asked: Vec<StreamFence>) -> Vec<StreamFence> {
+        // Bounded: the check waits on the Raft members' lock, and a beat held
+        // behind a long feed pass would let the lease lapse. The next beat
+        // asks again.
+        match (self.stops.get(), asked.is_empty()) {
+            (Some(check), false) => tokio::time::timeout(STOP_CHECK_WAIT, check(asked))
+                .await
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
 
     /// The placement incarnation on disk, once a root is set.
@@ -698,6 +747,9 @@ async fn run_heartbeat_checked(
     // The lease is invalid until a beat is answered, so the first one goes at
     // once instead of refusing every publish for an interval.
     let mut first = true;
+    // What the last answer asked; checked again before each beat, so a stop
+    // is reported only once it holds.
+    let mut asked: Vec<StreamFence> = Vec::new();
 
     loop {
         let failures = consecutive_failures.load(Ordering::Acquire);
@@ -725,6 +777,7 @@ async fn run_heartbeat_checked(
             continue;
         }
 
+        let stopped_streams = registration.root.stopped(asked.clone()).await;
         // Before the request, not after the answer: see `LeaseState::renew_at`.
         let sent = lease.now();
         let sent_at = tokio::time::Instant::now();
@@ -746,6 +799,7 @@ async fn run_heartbeat_checked(
                     }),
                 placement_incarnation: registration.root.placement_acked(),
                 registered_at_millis: registration.registered_at_millis,
+                stopped_streams,
             },
             lease.usable() / LEASE_REQUEST_FRACTION,
         )
@@ -783,6 +837,7 @@ async fn run_heartbeat_checked(
                         "could not acknowledge the control plane's placement incarnation",
                     );
                 }
+                asked = response.stream_fences;
                 // The control plane owns the cadence, so a change to it takes
                 // effect without touching broker configuration.
                 interval = Duration::from_millis(response.heartbeat_interval_ms.max(1));
