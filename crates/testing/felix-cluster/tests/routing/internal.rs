@@ -36,7 +36,6 @@ fn config() -> ClusterConfig {
 fn refilling() -> MovePolicy {
     MovePolicy {
         restore_after_millis: Some(1_000),
-        max_concurrent: 4,
         ..MovePolicy::default()
     }
 }

@@ -35,17 +35,11 @@ async fn start_with_value(before: &[u8]) -> (Cluster, String, Arc<Client>) {
         .shard_owner_of("cache", CACHE, 0)
         .await
         .expect("cache shard owner");
-    let shipped_before = cluster
-        .metric(&leader, "felix_broker_replication_shipped_total")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0.0);
     cluster
         .cache_put_via(&leader, CACHE, KEY, before)
         .await
         .expect("cache put");
-    replication_settled(&cluster, &leader, shipped_before).await;
+    replication_settled(&cluster, &leader).await;
 
     let seed = cluster
         .node_ids()
@@ -257,12 +251,6 @@ async fn a_sharded_retained_watch_restarts_a_state_phase_cut_by_a_kill() {
         .shard_owner_of("cache", CACHE, 0)
         .await
         .expect("cache shard owner");
-    let shipped_before = cluster
-        .metric(&leader, "felix_broker_replication_shipped_total")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0.0);
     let addrs: Vec<_> = cluster
         .node_ids()
         .iter()
@@ -300,7 +288,7 @@ async fn a_sharded_retained_watch_restarts_a_state_phase_cut_by_a_kill() {
             put.expect("put task").expect("cache put");
         }
     }
-    replication_settled(&cluster, &leader, shipped_before).await;
+    replication_settled(&cluster, &leader).await;
 
     let seed = cluster
         .node_ids()

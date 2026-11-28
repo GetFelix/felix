@@ -47,70 +47,6 @@ impl Cluster {
             .collect())
     }
 
-    /// Replicated shards that could not fail over yet, because their leader has
-    /// not reported a caught-up replica at the current generation. See
-    /// [`ControlPlane::unreported_shards`](crate::ControlPlane::unreported_shards).
-    ///
-    /// Always empty on Raft: a Raft shard fails over by election and nothing
-    /// is reported for placement to promote from.
-    pub async fn unreported_shards(&self) -> Result<Vec<String>> {
-        if self.config.raft_brokers() {
-            return Ok(Vec::new());
-        }
-        self.control_plane().unreported_shards().await
-    }
-
-    /// The last replica report the control plane holds for shard `shard` of
-    /// `stream`: the leader's tail and how far each replica had got. Failover
-    /// promotes the replica furthest ahead in it.
-    pub async fn replica_report(
-        &self,
-        stream: &str,
-        shard: u32,
-    ) -> Result<Option<felix_controlplane_service::model::ReplicaReport>> {
-        self.control_plane()
-            .replica_report(&self.tenant_id, &self.namespace, stream, shard)
-            .await
-    }
-
-    /// Wait until the control plane counts every replica of shard `shard` of
-    /// a stream or cache as caught up at the shard's current generation.
-    ///
-    /// Broker-side counters can settle before the leader's report reaches the
-    /// control plane, and a leader killed in between leaves placement with no
-    /// replica it may promote. Fails naming the report that never arrived.
-    pub async fn wait_for_replica_report(
-        &self,
-        kind: felix_controlplane_service::model::ShardKind,
-        name: &str,
-        shard: u32,
-    ) -> Result<()> {
-        let last = std::sync::Mutex::new(String::new());
-        let waited = crate::wait::until(
-            std::time::Duration::from_secs(30),
-            &format!("the control plane's replica report for {kind:?} {name}/{shard}"),
-            || async {
-                match self
-                    .control_plane()
-                    .missing_replica_report(kind, &self.tenant_id, &self.namespace, name, shard)
-                    .await
-                {
-                    Ok(None) => true,
-                    Ok(Some(missing)) => {
-                        *last.lock().expect("last") = missing;
-                        false
-                    }
-                    Err(err) => {
-                        *last.lock().expect("last") = format!("{err:#}");
-                        false
-                    }
-                }
-            },
-        )
-        .await;
-        waited.map_err(|err| anyhow!("{err}: {}", last.lock().expect("last")))
-    }
-
     /// The node record the control plane holds for `node_id`: its lifecycle,
     /// incarnation and the storage identity it registered with.
     pub async fn registered_node(
@@ -130,23 +66,6 @@ impl Cluster {
     /// harness's liveness settings.
     pub fn report_ttl_millis(&self) -> u64 {
         self.control_plane().report_ttl_millis()
-    }
-
-    /// [`Self::replica_report`] for shard `shard` of cache `cache`.
-    pub async fn cache_replica_report(
-        &self,
-        cache: &str,
-        shard: u32,
-    ) -> Result<Option<felix_controlplane_service::model::ReplicaReport>> {
-        self.control_plane()
-            .replica_report_of(
-                felix_controlplane_service::model::ShardKind::Cache,
-                &self.tenant_id,
-                &self.namespace,
-                cache,
-                shard,
-            )
-            .await
     }
 
     /// Who owns each shard of `stream`, by shard index.

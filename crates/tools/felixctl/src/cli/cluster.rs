@@ -118,8 +118,7 @@ pub(crate) enum ShardCommand {
     /// List the moves in progress
     #[command(
         long_about = "List the shard moves in progress: the step each is at, why it \
-                      started, the old and new leader and how far the destination's copy \
-                      lags. Says so when placement is paused.",
+                      started, and the old and new leader. Says so when placement is paused.",
         after_long_help = "Examples:
   felixctl shard moves
   felixctl shard moves --json"
@@ -191,8 +190,7 @@ pub(crate) enum PlacementCommand {
     /// Show shards short of their replication factor
     #[command(
         long_about = "Show the shards with fewer copies than their replication factor: how \
-                      many they have, which copies are on brokers that are unavailable, \
-                      which are halted and why, and the broker a copy is being added on.",
+                      many they have, and which copies are on brokers that are unavailable.",
         after_long_help = "Examples:
   felixctl placement replication"
     )]

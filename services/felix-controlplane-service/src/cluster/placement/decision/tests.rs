@@ -12,7 +12,6 @@ fn every_blocked() -> Vec<Blocked> {
         Blocked::LeaderStopping,
         Blocked::LeaderDeparted,
         Blocked::MoveLimit,
-        Blocked::NodeMoveLimit { node: node() },
         Blocked::NoDestination,
         Blocked::DestinationHalted {
             node: node(),
@@ -58,9 +57,9 @@ fn a_blocked_reason_names_what_it_waits_on() {
     for blocked in every_blocked() {
         let text = blocked.to_string();
         match &blocked {
-            Blocked::DestinationCatchingUp { successor: node }
-            | Blocked::NodeMoveLimit { node }
-            | Blocked::MoveStranded { node } => assert!(text.contains(node.as_str()), "{text}"),
+            Blocked::DestinationCatchingUp { successor: node } | Blocked::MoveStranded { node } => {
+                assert!(text.contains(node.as_str()), "{text}")
+            }
             Blocked::DestinationHalted { node, reason } => {
                 assert!(
                     text.contains(node.as_str()) && text.contains(reason.as_str()),
