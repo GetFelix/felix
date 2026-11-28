@@ -195,19 +195,14 @@ the outage began.
 
 Set
 [`FELIX_START_WITHOUT_CONTROLPLANE=true`](/reference/environment-variables/#felix_start_without_controlplane)
-to let it rejoin. It then starts from what the control plane last told it,
-kept in its data directory, votes, and follows its shards' leaders. The unified fence is always on, so that vote does not
-count toward a promotion: the broker attests nothing until it reaches the
-control plane and its restore check has run. A failover that needs its vote
-waits for the control plane. Until the
-control plane is back and it registers, it serves no client and does not stand
-for election. It does not answer pings either, so followers of a shard it led
-treat it as down and elect one of themselves. It starts this way only if the
-control plane is down rather than refusing it, and only from the data
-directory the control plane last registered.
-
-On Raft the restarted broker opens no Raft member, and so does not vote,
-until the control plane answers.
+to let it start anyway. It then starts from what the control plane last told
+it, kept in its data directory, and opens its storage, but opens no Raft
+member, and so does not vote, until the control plane answers and its
+restore check has run. A failover that needs its vote waits for the control
+plane. Once the check passes it rejoins its shards' groups, and it serves
+clients once it registers. It starts this way only if the control plane is
+down rather than refusing it, and only from the data directory the control
+plane last registered.
 
 It also starts this way only after a restart that keeps `/dev/shm`: the broker
 process restarting on the same Linux machine without a reboot, or its
