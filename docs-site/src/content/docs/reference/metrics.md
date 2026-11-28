@@ -80,7 +80,7 @@ Per-subscriber queues, the writer lanes behind them and the replay ring. A risin
 | `felix_subscriber_disconnect_total` | counter | - | Subscribers disconnected by the writer, for example after a failed write. |
 | `felix_subscription_lagged_total` | counter | - | `SubscriptionLagged` frames sent: a subscription lost records and was told where to resume. |
 | `felix_broker_subscribe_conn_limit_rejected_total` | counter | - | Subscribes refused because the connection was at its subscription limit. Telemetry build only. |
-| `felix_replay_ring_bytes` | gauge | - | Payload bytes held by every stream shard's replay ring. |
+| `felix_replay_ring_bytes` | gauge | - | Bytes held by every stream shard's replay ring: payloads, headers and about 100 bytes per record. |
 
 ## Broker: connections and QUIC
 

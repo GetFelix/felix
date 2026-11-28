@@ -286,16 +286,17 @@ In production, set the total to what the broker can afford for queued
 payloads. Any size works, including totals above 4 GiB.
 
 Two other in-memory buffers have byte bounds of their own. A stream shard's
-replay ring keeps its most recent 1024 records for cursor replay, and at most
-`replay_ring_max_bytes` (64 MiB by default) of their payloads; the oldest go
-first, so a large-record stream keeps fewer records in memory and a resume
+replay ring keeps its most recent records for cursor replay, up to
+`replay_ring_max_bytes` (64 MiB by default) of payloads, headers and about 100
+bytes per record; the oldest go first, so a large-record stream keeps fewer
+records in memory. A resume inside the ring is served from memory, and one
 from further back reads from disk (or, on an in-memory stream, is refused as
 too old). A cache watch's queue holds up to 1024 changes and at most
 `cache_watch_max_bytes` (64 MiB by default) of their keys and values; a watch
 that would go over ends as lagged and the client re-watches from the change it
 missed, as for a full queue. Each has an optional broker-wide total
-(`replay_ring_max_bytes_total`, `cache_watch_max_bytes_total`), off by
-default.
+(`replay_ring_max_bytes_total`, 1 GiB by default, and
+`cache_watch_max_bytes_total`, off by default).
 
 `DropOld` is accepted in configuration and counted separately, but it currently
 behaves as `DropNew`: the arriving record is the one discarded. The metric

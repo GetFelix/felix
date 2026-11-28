@@ -768,7 +768,7 @@ export FELIX_SUB_QUEUE_MAX_BYTES_TOTAL="1073741824"
 
 ### `FELIX_REPLAY_RING_MAX_BYTES`
 
-**Description**: Payload bytes each stream shard's replay ring keeps in memory for cursor replay, on top of its 1024 records. The oldest records go first; the newest is kept even when it alone is larger. A resume from below the ring reads from disk on a durable stream and is refused as too old on an in-memory stream, so this trades replay depth for memory and never affects live delivery. `felix_replay_ring_bytes` shows what rings hold. `0` turns the byte bound off.
+**Description**: Bytes each stream shard's replay ring keeps in memory for cursor replay: each record's payload, its headers and about 100 bytes for its place in the ring, so small records are held to the bound as well. There is no separate record count. The oldest records go first; the newest is kept even when it alone is larger. A resume from below the ring reads from disk on a durable stream and is refused as too old on an in-memory stream, so this trades replay depth for memory and never affects live delivery. `felix_replay_ring_bytes` shows what rings hold. `0` turns the byte bound off; the ring then keeps 1024 records unless the broker-wide total applies.
 
 **Type**: Non-negative integer (bytes)
 
@@ -780,11 +780,11 @@ export FELIX_REPLAY_RING_MAX_BYTES="67108864"
 
 ### `FELIX_REPLAY_RING_MAX_BYTES_TOTAL`
 
-**Description**: Payload bytes all replay rings on the broker may keep together. A ring that finds the total full gives up its own oldest records to make room, never another ring's. A ring with nothing left to give up keeps its newest batch anyway, so one busy stream cannot leave the others empty; the total can then be exceeded by at most one batch per ring. A batch larger than the whole total is not kept, and that ring is left empty until the next batch.
+**Description**: Bytes all replay rings on the broker may keep together, counted as for `FELIX_REPLAY_RING_MAX_BYTES`. A ring that finds the total full gives up its own oldest records to make room, never another ring's. A ring with nothing left to give up keeps its newest batch anyway, so one busy stream cannot leave the others empty; the total can then be exceeded by at most one batch per ring. A batch larger than the whole total is not kept, and that ring is left empty until the next batch. `0` turns the total off, leaving memory to grow with the number of shards.
 
 **Type**: Non-negative integer (bytes)
 
-**Default**: `0` (no bound)
+**Default**: `1073741824` (1 GiB)
 
 ```bash
 export FELIX_REPLAY_RING_MAX_BYTES_TOTAL="1073741824"
@@ -1070,7 +1070,7 @@ export FELIX_CACHE_SEND_WINDOW="268435456"
 
 ### `FELIX_CACHE_WATCH_MAX_BYTES`
 
-**Description**: Key and value bytes one cache watch may have queued on the broker, on top of its 1024 changes. A watch that would go over ends as lagged, as for a full queue, and the client re-watches from the change it missed without a gap. Counts in `felix_cache_watch_lagged_total`; `felix_cache_watch_queue_bytes` shows what watch queues hold. `0` turns the byte bound off.
+**Description**: Key and value bytes one cache watch may have queued on the broker, on top of its 1024 changes. A watch that would go over ends as lagged, as for a full queue, and the client re-watches from the change it missed without a gap. Counts in `felix_cache_watch_lagged_total`; `felix_cache_watch_queue_bytes` shows what watch queues hold. `0` turns the byte bound off; the ring then keeps 1024 records unless the broker-wide total applies.
 
 **Type**: Non-negative integer (bytes)
 

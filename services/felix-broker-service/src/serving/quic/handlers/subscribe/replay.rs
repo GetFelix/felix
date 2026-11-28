@@ -76,7 +76,7 @@ pub(crate) struct EventFormat {
 
 /// Write a resumed subscription's stored history and ring backlog.
 ///
-/// Disk history is *paged*, never collected: `read_committed` returns at most
+/// History is *paged*, never collected: `read_replay` returns at most
 /// `max_bytes` per call and this advances by the last offset it saw, so a client
 /// resuming from the start of a large stream costs the broker one page of memory
 /// at a time rather than the whole history. Each page is written before the next
@@ -338,17 +338,18 @@ impl<S: EventSink> Replay<'_, S> {
         skipped
     }
 
-    /// Write `[next, until)` from disk.
+    /// Write `[next, until)` from the replay ring while it holds them, else
+    /// from disk.
     ///
-    /// A disk read is contiguous apart from the generation-start records
-    /// `read_from` leaves out, so every offset it passes over without
-    /// returning a record is one of those, and becomes a skip.
+    /// A page is contiguous apart from the generation-start records the
+    /// read leaves out, so every offset it passes over without returning a
+    /// record is one of those, and becomes a skip.
     async fn history_until(&mut self, until: u64) -> Result<()> {
         /// One page of history per read. Bounds broker memory for a resume
         /// that starts arbitrarily far back.
         const HISTORY_PAGE_BYTES: usize = 1024 * 1024;
         while self.next < until {
-            let read = self.broker.read_committed(
+            let read = self.broker.read_replay(
                 self.tenant_id,
                 self.namespace,
                 self.stream,
@@ -381,8 +382,8 @@ impl<S: EventSink> Replay<'_, S> {
                 self.next = record.offset;
                 let skipped = self.deliver(record.offset);
                 let publisher = self.publisher(record.publisher);
-                let time = self.timestamp(Some(record.timestamp_micros));
-                let headers = self.headers(record.headers.map(|block| *block));
+                let time = self.timestamp(record.timestamp_micros);
+                let headers = self.headers(record.headers);
                 if let Some(ready) = batch.push(
                     record.offset,
                     record.payload,

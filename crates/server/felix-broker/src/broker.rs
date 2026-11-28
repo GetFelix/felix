@@ -52,15 +52,18 @@ use crate::cache::CacheWatchHub;
 use crate::durable::DurableStorage;
 use crate::error::{BrokerError, Result};
 use crate::queue::{ConsumerGroups, DeadLetters, GroupReader};
-use crate::stream::{QueueBytes, RingBytes, StreamState, SubQueuePolicy};
+use crate::stream::{ENTRY_OVERHEAD, QueueBytes, RingBytes, StreamState, SubQueuePolicy};
 use keys::{CacheKey, NamespaceKey, StreamKey, TopicKey};
 
 // Capacity defaults for streams this broker creates.
 const DEFAULT_TOPIC_CAPACITY: usize = 1024;
-const DEFAULT_LOG_CAPACITY: usize = 1024;
+// The ring's entry count when it has no byte bound at all.
+const UNBOUNDED_RING_ENTRIES: usize = 1024;
 const DEFAULT_SUB_QUEUE_POLICY: SubQueuePolicy = SubQueuePolicy::DropNew;
 const DEFAULT_SUB_QUEUE_MAX_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_REPLAY_RING_MAX_BYTES: usize = 64 * 1024 * 1024;
+// 64 MiB per ring times many shards is no bound, so the rings share this.
+const DEFAULT_REPLAY_RING_MAX_BYTES_TOTAL: usize = 1024 * 1024 * 1024;
 
 /// In-process broker for pub/sub messaging.
 ///
@@ -119,8 +122,10 @@ pub struct Broker {
     cache: Box<dyn StorageApi + Send>,
     // Per-subscriber queue capacity for each stream.
     topic_capacity: usize,
-    // Per-topic in-memory log capacity.
+    // Entries each replay ring keeps: set by `with_log_capacity`, else as
+    // many as the byte bound holds (see `ring_entries`).
     log_capacity: usize,
+    log_capacity_set: bool,
     // Subscriber queue backpressure policy.
     subscriber_queue_policy: SubQueuePolicy,
     // Byte bounds on subscriber queues.
@@ -257,14 +262,21 @@ impl Broker {
             namespaces: RwLock::new(HashMap::with_hasher(felix_common::random::hash_state())),
             cache,
             topic_capacity: DEFAULT_TOPIC_CAPACITY,
-            log_capacity: DEFAULT_LOG_CAPACITY,
+            log_capacity: ring_entries(
+                DEFAULT_REPLAY_RING_MAX_BYTES,
+                DEFAULT_REPLAY_RING_MAX_BYTES_TOTAL,
+            ),
+            log_capacity_set: false,
             subscriber_queue_policy: DEFAULT_SUB_QUEUE_POLICY,
             subscriber_queue_bytes: QueueBytes::new(
                 DEFAULT_SUB_QUEUE_MAX_BYTES,
                 0,
                 "felix_sub_queue_bytes",
             ),
-            ring_bytes: RingBytes::new(DEFAULT_REPLAY_RING_MAX_BYTES, 0),
+            ring_bytes: RingBytes::new(
+                DEFAULT_REPLAY_RING_MAX_BYTES,
+                DEFAULT_REPLAY_RING_MAX_BYTES_TOTAL,
+            ),
             next_stream_handle: AtomicU64::new(1),
             durable_storage: None,
             registration_required: Default::default(),
@@ -368,12 +380,14 @@ impl Broker {
         Ok(self)
     }
 
-    /// How many records each stream's replay ring keeps. Zero is rejected.
+    /// The most records each stream's replay ring keeps, on top of its byte
+    /// bounds. Zero is rejected. Unset, the byte bounds alone decide.
     pub fn with_log_capacity(mut self, capacity: usize) -> Result<Self> {
         if capacity == 0 {
             return Err(BrokerError::CapacityTooLarge);
         }
         self.log_capacity = capacity;
+        self.log_capacity_set = true;
         Ok(self)
     }
 
@@ -409,14 +423,19 @@ impl Broker {
         self
     }
 
-    /// Payload bytes each stream shard's replay ring keeps, on top of its
-    /// entry count, and across every ring on the broker; zero leaves that
-    /// bound off. The oldest records go first. Readers further back are
-    /// served from disk, or told their cursor is too old on an in-memory
-    /// stream. Defaults to 64 MiB per ring and no broker-wide bound. Applies
-    /// to streams created after the call.
+    /// Bytes each stream shard's replay ring keeps, and every ring on the
+    /// broker together; zero leaves that bound off. A record counts its
+    /// payload, its headers and a fixed cost of about 100 bytes, so a ring
+    /// of small records is held to the bound as well. The oldest records go
+    /// first. Readers further back are served from disk, or told their
+    /// cursor is too old on an in-memory stream. Defaults to 64 MiB per ring
+    /// and 1 GiB across the broker. Applies to streams created after the
+    /// call.
     pub fn with_replay_ring_max_bytes(mut self, per_ring: usize, total: usize) -> Self {
         self.ring_bytes = RingBytes::new(per_ring, total);
+        if !self.log_capacity_set {
+            self.log_capacity = ring_entries(per_ring, total);
+        }
         self
     }
 
@@ -753,6 +772,21 @@ impl Broker {
     /// Fanout for cache watches, if this broker's cache store can serve them.
     pub fn cache_watches(&self) -> Option<&Arc<CacheWatchHub>> {
         self.cache_watches.as_ref()
+    }
+}
+
+/// A replay ring's entry count when none is set: as many entries as its
+/// tightest byte bound holds at their fixed cost alone, so the bytes are what
+/// binds. With no byte bound a fixed count stays, or the ring would grow
+/// without limit.
+fn ring_entries(per_ring: usize, total: usize) -> usize {
+    match [per_ring, total]
+        .into_iter()
+        .filter(|bound| *bound > 0)
+        .min()
+    {
+        Some(bound) => (bound / ENTRY_OVERHEAD).max(1),
+        None => UNBOUNDED_RING_ENTRIES,
     }
 }
 
