@@ -198,12 +198,18 @@ dirties pages faster than the device takes them, so each log's appends run on
 a thread of their own, with the segment lock released during the `write` (see
 `docs/durable-storage.md`, "Where the append runs").
 
-The thread polls for its next append for 20 µs before it parks, and a caller
-whose append is the only one queued polls as long for its result, so
-back-to-back appends pay no wake-up on either side. The thread polls only
+The thread polls for its next append for 20 µs before it parks, so
+back-to-back appends pay no wake-up of the thread. The thread polls only
 while the last append was sent within those 20 µs of the one before it
 finishing. On a quiet log, where the next append comes a full fsync later, it
-parks at once instead of burning the window after every append. A flush with
+parks at once instead of burning the window after every append.
+
+Polling is capped across the process: at most one thread per eight cores,
+rounded up, polls at a time, and none under four cores. Each busy log polling
+on top of the runtime's worker per core would leave more runnable threads than
+cores, and on a small machine they preempt each other and the workers. A
+thread past the cap parks. The caller never polls for its result: it is on a
+runtime worker, and polling there holds up every other task on that worker. A flush with
 no append queued takes its bound on the caller instead of handing it to the
 thread, which saves the hand-off and the thread's poll after it.
 
