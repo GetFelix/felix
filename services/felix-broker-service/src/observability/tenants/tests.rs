@@ -76,7 +76,7 @@ fn cached_publish_counters_count_like_uncached_ones() {
 }
 
 #[test]
-fn overflow_tenants_are_counted_on_every_publish_and_not_cached() {
+fn overflow_tenants_are_counted_on_every_publish_through_a_cached_handle() {
     let recorder = Counting::default();
     let labels = TenantLabels::default();
     with_local_recorder(&recorder, || {
@@ -85,13 +85,31 @@ fn overflow_tenants_are_counted_on_every_publish_and_not_cached() {
         for _ in 0..3 {
             cache.record_with(&labels, 1, "spill", 2, 20);
         }
-        assert_eq!(cache.tenants.read().len(), 1, "overflow is not cached");
+        assert_eq!(cache.tenants.read().len(), 2, "overflow is cached");
     });
     assert_eq!(recorder.get(PUBLISHED_MESSAGES_TOTAL, "kept"), 1);
     assert_eq!(recorder.get(PUBLISHED_MESSAGES_TOTAL, OVERFLOW_LABEL), 6);
     assert_eq!(recorder.get(PUBLISHED_BYTES_TOTAL, OVERFLOW_LABEL), 60);
     // One count per recording, as before caching.
     assert_eq!(recorder.get(OVERFLOW_TOTAL, ""), 3);
+}
+
+/// A cached overflow handle is checked against the labels each time, so a
+/// tenant a raised cap has room for gets its own label, as uncached.
+#[test]
+fn a_cached_overflow_tenant_is_labelled_once_the_cap_has_room() {
+    let recorder = Counting::default();
+    let labels = TenantLabels::default();
+    with_local_recorder(&recorder, || {
+        let cache = PublishedCache::default();
+        cache.record_with(&labels, 1, "kept", 1, 1);
+        cache.record_with(&labels, 1, "spill", 1, 1);
+        cache.record_with(&labels, 2, "spill", 1, 1);
+        cache.record_with(&labels, 1, "spill", 1, 1);
+    });
+    assert_eq!(recorder.get(PUBLISHED_MESSAGES_TOTAL, OVERFLOW_LABEL), 1);
+    assert_eq!(recorder.get(PUBLISHED_MESSAGES_TOTAL, "spill"), 2);
+    assert_eq!(recorder.get(OVERFLOW_TOTAL, ""), 1);
 }
 
 /// Sums counters by name and `tenant` label.
