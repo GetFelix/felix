@@ -3629,7 +3629,7 @@ async fn an_older_member_is_refused_after_a_flagged_delete() {
     assert!(
         matches!(&refused, Err(err) if err.to_string().contains(&format!(
             "the group is at {}",
-            super::DELETED_NAMES_LEVEL
+            super::STREAM_FENCE_LEVEL
         ))),
         "{refused:?}"
     );

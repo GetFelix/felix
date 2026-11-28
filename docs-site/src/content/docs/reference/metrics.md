@@ -352,6 +352,7 @@ Broker membership and the stream, cache and tenant catalog.
 | `felix_node_changes_total` | counter | `op` | Membership changes published to the changefeed, by `op`. |
 | `felix_streams_total` | gauge | - | Streams in the catalog. |
 | `felix_stream_changes_total` | counter | `op` | Stream catalog changes, by `op`. |
+| `felix_stream_delete_fences_completed_total` | counter | | Stream deletes whose deleted Raft groups a majority of every voter set reported stopped. |
 | `felix_caches_total` | gauge | - | Caches in the catalog. |
 | `felix_cache_changes_total` | counter | `op` | Cache catalog changes, by `op`. |
 

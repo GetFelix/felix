@@ -450,6 +450,7 @@ pub(crate) async fn an_assignment_racing_a_recreate_names_the_stream_it_landed_o
             let key = key.clone();
             tokio::spawn(async move {
                 store.delete_stream(&key).await.expect("delete");
+                stop_deleted_groups(store.as_ref()).await;
                 store
                     .create_stream(stream(round + 2))
                     .await
@@ -2175,6 +2176,7 @@ pub(crate) async fn an_assignment_names_the_incarnation_it_was_written_for(
     );
 
     store.delete_stream(&key).await.expect("delete");
+    stop_deleted_groups(store).await;
     let second = store
         .create_stream(stream(2))
         .await
@@ -2296,6 +2298,7 @@ pub(crate) async fn a_recreated_stream_never_repeats_a_generation(store: &dyn Co
     let deleted_reached = generation().await;
 
     store.delete_stream(&key).await.expect("delete");
+    stop_deleted_groups(store).await;
     store.create_stream(stream(2)).await.expect("create again");
     store
         .put_shard_assignment(assignment.clone())
@@ -2312,4 +2315,22 @@ pub(crate) async fn a_recreated_stream_never_repeats_a_generation(store: &dyn Co
         .expect("reassign");
     assert_eq!(generation().await, first + 1);
     store.delete_stream(&key).await.expect("clean up");
+}
+
+/// Every broker a stream delete's fence names reports its members stopped,
+/// so the deleted names can be created again (#3433).
+pub(crate) async fn stop_deleted_groups(store: &dyn ControlPlaneStore) {
+    for fence in store.stream_delete_fences().await.expect("fences") {
+        let nodes: std::collections::BTreeSet<String> = fence
+            .shards
+            .iter()
+            .flat_map(|shard| shard.voter_sets.iter().flatten().cloned())
+            .collect();
+        for node in nodes {
+            store
+                .record_stream_stopped(&node, &fence.key(), fence.incarnation)
+                .await
+                .expect("stopped");
+        }
+    }
 }

@@ -1141,6 +1141,32 @@ operator. A control plane that no broker registers with (brokers without
 no records, no idempotent producer state, no consumer-group positions and no
 dead letters, on every broker, including one that was down for the delete.
 
+**A delete answers once the old groups cannot commit.** Each broker closes
+its Raft member of a deleted stream only when it applies the delete, and until
+a majority of a group has, the group keeps leading and acknowledging writes,
+which then go with the deleted data. So `DELETE` on a durable stream (or the
+namespace or tenant holding it) records a fence: for each shard, every voter
+set its group could be running (the placed brokers, the stored target and the
+voters a leader last reported committed). Each broker's heartbeat answer lists
+the fences naming it; the broker reports one stopped on its next beat once its
+marker records the deleted incarnation and no member of it is open. Both
+outlive a restart: the marker refuses a registration of the incarnation, and a
+member opens only for a registered one. A shard is fenced once a majority of
+each of its sets has reported, since Raft commits only with a majority of its
+configuration, and of both halves of a joint one. Only then does the delete
+answer `204`, so no write to the deleted incarnation is acknowledged after
+it, at any ack level or fsync mode. A minority member still open cannot win an
+election or commit, as both need votes or acknowledgements from the stopped
+majority.
+
+If the fence is not complete within 20 seconds the delete answers `503`
+`deleting`. The stream is deleted, but its name is held: a create of it
+answers `503` `deleting` too, and a retried delete waits on the same fence
+instead of answering `404`. The fence is replicated control-plane state, so a
+control-plane leader change mid-delete keeps it. A stream in memory runs no
+group and has no fence. Below metadata level 57 a delete records none, as
+before.
+
 **Each creation has its own directories.** After the finalize the control
 plane gives every stream it creates an incarnation, higher than any earlier
 one of the same name (see `docs/control-plane.md`). The catalog carries it,
