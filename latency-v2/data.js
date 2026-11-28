@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795879793638,
+  "lastUpdate": 1795880474725,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -95634,6 +95634,72 @@ window.BENCHMARK_DATA = {
             "range": "937.65",
             "unit": "us",
             "extra": "trials: 5\nmedian: 851.00\nmean: 1353.00\nstdev: 937.65\ncv: 69.30%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "318e3e4cd54e7537a37f8528f37be741ce825073",
+          "message": "ci(gate): the failover gate measures the one variant Raft runs (#3421)\n\n* ci(gate): the failover gate measures the one variant Raft runs\n\nThe with_election failover-heal test skips itself on Raft (the hybrid's\nelection switch; a Raft group always elects), so the head side printed no\noutage line and the with_election cell failed with no rounds. The gate now\nruns only without_election, which is Raft's failover on the head and the\nbaseline's default and faster configuration. failover-max names a skipped\ntest instead of reporting a missing line.\n\nThe control-plane-down step skips the unified-fence restart test: it starts\na broker from its control-plane view, which needs replica_election\nfinalized, and a release broker never reports it and ignores\nFELIX_TEST_FLEET_FEATURES (debug builds only). Debug CI still runs it.\n\nSpec-Unaffected: CI workflow, gate script and docs only\n\n* ci(gate): the unified-fence skip cites #3420 and ends with it\n\nSpec-Unaffected: CI workflow comment and summary text only",
+          "timestamp": "2026-11-28T15:34:06Z",
+          "tree_id": "af9634eb3263b7f7a73125a96a3f63722e5bfdf4",
+          "url": "https://github.com/GetFelix/felix/commit/318e3e4cd54e7537a37f8528f37be741ce825073"
+        },
+        "date": 1795880457418,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 152,
+            "range": "5.76",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 152.00\nmean: 153.80\nstdev: 5.76\ncv: 3.75%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 210,
+            "range": "366.40",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 210.00\nmean: 371.60\nstdev: 366.40\ncv: 98.60%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 274,
+            "range": "478.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 274.00\nmean: 531.20\nstdev: 478.30\ncv: 90.04%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 198,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 198.00\nmean: 198.00\nstdev: 0.71\ncv: 0.36%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 387,
+            "range": "8.62",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 387.00\nmean: 389.60\nstdev: 8.62\ncv: 2.21%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 576,
+            "range": "510.48",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 576.00\nmean: 800.20\nstdev: 510.48\ncv: 63.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
