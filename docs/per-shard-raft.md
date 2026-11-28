@@ -5245,7 +5245,7 @@ it, or by openraft on a lapsed lease. Any other error, while proposing or
 while waiting for the apply, is outcome unknown (`quorum_timeout` when the
 wait ran out, otherwise `leadership_lost`), as a stream write is: the entry
 may commit under the next leader, and a retry there would redrive, delete
-or claim a second time. Claims are group entries
+or claim a second time. An ack is the exception: acking again is harmless, so it is answered retryable. Claims are group entries
 too: a poll that hands records out, and an extension, writes a claim and
 answers once it applied. A poll waits for the read index first and then
 hands out only what this member has applied, so a poll sent after a

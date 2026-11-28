@@ -69,8 +69,17 @@ and the ack fails. If they commit, every later leader holds them ahead of
 anything it decides, and hydrates from a table that includes them. The
 tracker is current only if its term is the one served and the applied table
 still names it, so a forgotten tracker or a new term falls back to the read
-index and a hydrate. A poll, an extension and every other operation keep the
-round: they answer from the table or hand records out.
+index and a hydrate. The settle path's `inherit_below` before the ack skips
+it on the same terms; its answer only steers the ack. An ack that writes
+nothing, because the applied cursor already passed the record, has no entry
+to prove the term, so it takes the read index before it answers. A poll, an
+extension and every other operation keep the round: they answer from the
+table or hand records out.
+
+Since an ack may now find a deposed leader at the write instead of at the
+read, an ack whose entries may still commit is answered retryable, with the
+codes the failed read index gave (`shard_unavailable`), not outcome unknown:
+acking a record again writes nothing new or an ack the table already holds.
 
 A settle's entries (the finish of a redriven record, an ack above a gap, the
 advance it closes) go out as one proposal, appended at consecutive indexes

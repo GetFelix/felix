@@ -20,6 +20,7 @@
 //!   current tracker does not: its own entries follow that one in the log.
 //!   While its term is still served it skips the read index as well, since
 //!   its entries are bound to that term and answered only once applied.
+//!   One that writes nothing takes the read index before it answers.
 //! - A record that is not data is settled in the tracker alone. No entry is
 //!   proposed for it; the next advance over a data record covers it.
 //! - A poll answers only once a claim entry for what it hands out has
@@ -395,15 +396,21 @@ impl<C: GroupConsensus> RaftGroups<C> {
     /// with every earlier one, so this ack's last entry applied means all the
     /// leader proposed before it did too. A cut entry fails the wait.
     pub async fn ack(&self, key: &GroupKey, offset: u64, deadline: Instant) -> Result<()> {
-        let (_fresh, mut guard) = self.current_with(key, Await::Own, deadline).await?;
+        let (_fresh, mut guard, read) = self.current_with(key, Await::Own, deadline).await?;
         check_handed_out(&guard.as_ref().expect("current hydrates").tracker, offset)?;
         let pending = self
             .propose_settled(key, &mut guard, offset, Settled::Acked)
             .await?;
-        drop(guard);
         let Some(pending) = pending else {
+            // Answered from the applied cursor alone, with no entry of this
+            // term to prove the term still stands: a deposed leader would
+            // answer from a table a successor may have moved back.
+            if read == Read::Skipped {
+                self.confirm_held(key, &guard, deadline).await?;
+            }
             return Ok(());
         };
+        drop(guard);
         if self.applied_kept(key, &pending, deadline).await? {
             Ok(())
         } else {
@@ -422,10 +429,31 @@ impl<C: GroupConsensus> RaftGroups<C> {
         offset: u64,
         deadline: Instant,
     ) -> Result<bool> {
-        let (_fresh, mut guard) = self.current(key, deadline).await?;
+        // No read index on a current tracker: the answer only steers the
+        // settle that follows, and that confirms the term itself.
+        let (_fresh, mut guard, _) = self.current_with(key, Await::Own, deadline).await?;
         let tracker = &mut guard.as_mut().expect("current hydrates").tracker;
         tracker.inherit_below(tail);
         Ok(tracker.holds_claim(offset))
+    }
+
+    /// A read index confirming that the held tracker is still current. A
+    /// new term or a forgotten tracker is refused as a moved shard, so the
+    /// client asks again and the next operation hydrates.
+    async fn confirm_held(
+        &self,
+        key: &GroupKey,
+        guard: &OwnedMutexGuard<Option<Tracked>>,
+        deadline: Instant,
+    ) -> Result<()> {
+        let fresh = self.consensus.fresh(key, deadline).await?;
+        let held = guard.as_ref().expect("hydrated");
+        if held.term == fresh.term && fresh.groups.read().tracker(&key.group) == Some(held.cre) {
+            return Ok(());
+        }
+        Err(BrokerError::StateNotReadable(
+            crate::error::NotReadable::Refused,
+        ))
     }
 
     /// Give one record back, owed again at once. Leader memory only.
@@ -906,7 +934,8 @@ impl<C: GroupConsensus> RaftGroups<C> {
         key: &GroupKey,
         deadline: Instant,
     ) -> Result<(FreshGroups, OwnedMutexGuard<Option<Tracked>>)> {
-        self.locked_with(key, Await::All, deadline).await
+        let (fresh, guard, _) = self.locked_with(key, Await::All, deadline).await?;
+        Ok((fresh, guard))
     }
 
     /// [`Self::locked`]. With [`Await::Own`], a tracker that is current skips
@@ -919,7 +948,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
         key: &GroupKey,
         wait: Await,
         deadline: Instant,
-    ) -> Result<(FreshGroups, OwnedMutexGuard<Option<Tracked>>)> {
+    ) -> Result<(FreshGroups, OwnedMutexGuard<Option<Tracked>>, Read)> {
         let now = Instant::now();
         let (slot, sweep) = {
             let mut slots = self.slots.lock();
@@ -952,7 +981,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
             && let Some(leading) = self.consensus.leading(key)
             && current_in(&leading, &guard)
         {
-            return Ok((leading, guard));
+            return Ok((leading, guard, Read::Skipped));
         }
         let fresh = self.consensus.fresh(key, deadline).await?;
         let current = |guard: &Option<Tracked>| current_in(&fresh, guard);
@@ -965,7 +994,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
         if !current(&guard) {
             *guard = None;
         }
-        Ok((fresh, guard))
+        Ok((fresh, guard, Read::Index))
     }
 
     /// [`Self::locked`], hydrating the tracker from the table if there is none.
@@ -974,7 +1003,8 @@ impl<C: GroupConsensus> RaftGroups<C> {
         key: &GroupKey,
         deadline: Instant,
     ) -> Result<(FreshGroups, OwnedMutexGuard<Option<Tracked>>)> {
-        self.current_with(key, Await::All, deadline).await
+        let (fresh, guard, _) = self.current_with(key, Await::All, deadline).await?;
+        Ok((fresh, guard))
     }
 
     async fn current_with(
@@ -982,8 +1012,8 @@ impl<C: GroupConsensus> RaftGroups<C> {
         key: &GroupKey,
         wait: Await,
         deadline: Instant,
-    ) -> Result<(FreshGroups, OwnedMutexGuard<Option<Tracked>>)> {
-        let (fresh, mut guard) = self.locked_with(key, wait, deadline).await?;
+    ) -> Result<(FreshGroups, OwnedMutexGuard<Option<Tracked>>, Read)> {
+        let (fresh, mut guard, read) = self.locked_with(key, wait, deadline).await?;
         if guard.is_none() {
             let mut groups = fresh.groups.write();
             let table = groups.table();
@@ -1049,7 +1079,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
                 groups: Arc::clone(&fresh.groups),
             });
         }
-        Ok((fresh, guard))
+        Ok((fresh, guard, read))
     }
 
     /// Drop the trackers of `shard`'s groups (its `group` is not read): this
@@ -1152,9 +1182,18 @@ enum Await {
     /// None if the tracker is current, which already holds them, and no
     /// read index while its term is still served; all of them, after a
     /// read index, before a hydrate. Only for an operation whose answer
-    /// rests on entries it writes in the tracker's term, or on the applied
-    /// cursor, never on the table being current.
+    /// rests on entries it writes in the tracker's term; one that ends up
+    /// writing nothing confirms the term before it answers.
     Own,
+}
+
+/// Whether [`RaftGroups::locked_with`] took a read index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Read {
+    Index,
+    /// The tracker was current in the term still served; nothing confirmed
+    /// that no other leader has been elected since.
+    Skipped,
 }
 
 /// A proposed entry and the tracker that decided it.
