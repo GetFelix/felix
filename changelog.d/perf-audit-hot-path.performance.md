@@ -8,3 +8,5 @@
 - The PR perf gate and the environment A/B build `latency-demo` with the features a
   release ships plus `demo`, instead of `--all-features`, which also measured
   perf_debug, telemetry and fault-injection hooks.
+  Published perf history steps at this change: earlier points were built with
+  `--all-features`, so compare across it with care.

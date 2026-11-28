@@ -17,6 +17,10 @@ Performance](/features/v060-performance/).
 
 ## Running the benchmark
 
+The matrix and the PR perf gate build `latency-demo` with release features plus
+`demo`. Results recorded before that change were built with `--all-features`
+(perf_debug, telemetry and fault injection on), so the history steps there.
+
 ```bash
 # Full matrix: latency-focused (batch=1) then throughput-focused (batch=64)
 cargo run --release -p felix-broker-service --bin latency-demo --features demo
