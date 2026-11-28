@@ -64,7 +64,6 @@ jobs:
       stress: ${{ steps.code.outputs.code == 'true' && github.event.pull_request.draft != true && (steps.affected.outputs.full == 'false' && steps.affected.outputs.stress || 'true') || 'false' }}
       # Empty means the whole workspace.
       test_packages: ${{ steps.affected.outputs.full == 'false' && steps.affected.outputs.test_packages || '' }}
-      test_lib_packages: ${{ steps.affected.outputs.full == 'false' && steps.affected.outputs.test_lib_packages || '' }}
     steps:
       # Whole tree: the job selection reads every crate's manifest.
       - uses: actions/checkout@v7
@@ -396,9 +395,10 @@ jobs:
           # install fails with "API rate limit exceeded" before any code runs.
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # A pull request's workspace tests run in coverage.yml, whose
-      # `Coverage ok` gates the merge; this job runs only what that run
-      # skips (Taskfile.yml, test:residual). Main runs both.
+      # A pull request runs the doctests and every lib and integration test
+      # target here, so a failure shows in minutes instead of after coverage.yml
+      # (about 90 minutes); that run stays the coverage measurement
+      # (Taskfile.yml, test:residual). Main runs the whole workspace.
       - name: Test
         if: github.event_name != 'pull_request'
         env:
@@ -407,18 +407,18 @@ jobs:
         run: task test:workspace
 
       # Narrowed to the affected crates when that is not the whole workspace.
-      - name: Test (what coverage does not run)
+      # felix-cluster has its own jobs.
+      - name: Test (doctests, lib and integration targets)
         if: github.event_name == 'pull_request'
         env:
           FELIX_TEST_TIMEOUT_SCALE: "3"
           PACKAGES: ${{ needs.changes.outputs.test_packages }}
-          LIB_PACKAGES: ${{ needs.changes.outputs.test_lib_packages }}
         run: |
           set -euo pipefail
           if [ -z "$PACKAGES" ]; then task test:residual; exit 0; fi
           # Same two commands as test:residual, on the affected crates.
           cargo test $PACKAGES --doc
-          if [ -n "$LIB_PACKAGES" ]; then cargo test $LIB_PACKAGES --lib; fi
+          cargo test $PACKAGES --lib --tests
 
       # The io_uring tests skip where there is no ring; here there is one, and
       # a skip would hide the flusher going untested.

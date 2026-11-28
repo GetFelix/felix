@@ -618,10 +618,14 @@ the log's copy of a heartbeat can trail one the previous leader answered.
 By default a cluster member with durable storage asks the control plane for
 its node's last registration before it opens any data, and waits until it
 answers (see "Storage identity" in `docs/durable-storage.md`). A broker that
-restarts during a control-plane outage therefore takes no part in its shards'
-elections until the control plane is back.
+restarts during a control-plane outage therefore does not even open its
+storage until the control plane is back.
 
-Set `FELIX_START_WITHOUT_CONTROLPLANE=true` to let it rejoin them instead:
+Set `FELIX_START_WITHOUT_CONTROLPLANE=true` to let it start from what the
+control plane last told it instead. It opens its storage and seeds its routes
+and catalog during the outage, then opens its Raft members, and rejoins its
+shards' groups, as soon as the control plane answers its restore check and
+its routes:
 
 | Env | Default | Meaning |
 | --- | --- | --- |
@@ -639,9 +643,9 @@ hold:
    it back if the deregistration never reached the control plane, including
    a view an earlier start wrote. It also removes it when it stops because
    the control plane refused it or found its directory replaced. A node an operator deregistered, or one expired while it was
-   down, keeps its view: elections stay safe on any past view, because
-   every decision is checked against the ballots and sets a majority holds
-   (`docs/replication-design.md`, "Rejoining without the control plane").
+   down, keeps its view: a past view is safe to start from, because no Raft
+   member opens before the control plane has answered, and from then on each
+   group's own votes and log decide (`docs/per-shard-raft.md`).
 2. The storage id on disk is the one the view was registered under. A new or
    rotated id has never been registered, and must register before it acts.
 3. The view was registered after any `replaced-storage` marker on the
@@ -660,11 +664,10 @@ hold:
    the directory as its last start left it qualifies. Nothing in the
    directory itself can rule out a restore. See `docs/durable-storage.md`,
    "The run witness".
-5. The view's fleet had finalized `replica_election`.
-6. This build reports every feature the view's fleet finalized. That is the
+5. This build reports every feature the view's fleet finalized. That is the
    check the control plane makes when a broker registers: a build rolled back,
    would be refused.
-7. A start that asked the control plane checked the directory against it:
+6. A start that asked the control plane checked the directory against it:
    the directory records the control plane's metadata group
    (`controlplane_group`), or, for a backend with no group such as the
    in-memory one, that it had none (`controlplane_group_none`). A directory
@@ -694,32 +697,28 @@ run witness proves and what it does not.
 flowchart TD
     A["Startup lookup, at most FELIX_CONTROLPLANE_STARTUP_WAIT_MS"] -- "answered" --> N["Start as usual"]
     A -- "up but refusing or unreadable" --> W["Wait for the control plane"]
-    A -- "down on every attempt" --> Q{"View for this node, registered storage id,<br/>registered since any replacement, run witness,<br/>replica_election, every feature reported, group checked?"}
+    A -- "down on every attempt" --> Q{"View for this node, registered storage id,<br/>registered since any replacement, run witness,<br/>every feature reported, group checked?"}
     Q -- "no" --> W
     Q -- "yes" --> O["Open storage"]
     O -- "the run rotated the storage id" --> W
-    O --> V["Seed gate, routes, node addresses, catalog from the view;<br/>vote and follow; no standing, no clients"]
+    O --> V["Seed gate, routes, node addresses, catalog from the view;<br/>no Raft member, no clients"]
     V --> C["Control plane answers: restore check"]
     C -- "directory behind the last registration" --> X["New storage id, forget the view, stop"]
     C -- "node registered under another storage id" --> Y["Mark replaced, forget the view, stop"]
     C -- "lookup refused (4xx)" --> Z["Forget the view, stop"]
-    C -- "current" --> R["Catalog sync, then register; stand for election, serve clients"]
+    C -- "current" --> R["Raft members open and rejoin their groups;<br/>catalog sync, then register and serve clients"]
 ```
 
 **What it does before it registers.** It opens its storage, takes the view's
 fleet features as enabled but not yet answered by a registration, and seeds
 its routes, the node addresses those routes name and the streams and caches
-its shards open at. It then votes in its shards' elections and takes records
-from their leaders as a follower. It does not stand for election or restore a
-standing from before the restart until it has registered: until then it does
-not answer pings, so its peers would suspect it and take a shard it won
-straight back, burning a generation. A shard the view names it leader of is
-the exception: it may reopen that shard at the view's generation, as a broker
-that stayed up would, and its followers refuse it if they have since elected
-another leader. It serves no client: the QUIC, Kafka and MQTT listeners accept
-nothing, `/ready` reports not ready, and a client request another broker
-forwards to it is refused as `Unavailable`, which the forwarder retries. It
-holds no lease, so nothing that rests on one runs.
+its shards open at. It opens no Raft member, so it neither votes nor stands
+nor takes records, until the control plane has answered the restore check
+below. Each Raft group decides its own leader, so nothing else about the
+fleet is asked of the view. It serves no client: the QUIC, Kafka and MQTT
+listeners accept nothing, `/ready` reports not ready, and a client request
+another broker forwards to it is refused as `Unavailable`, which the
+forwarder retries. It holds no lease, so nothing that rests on one runs.
 
 **When the control plane answers.** The check a start without the switch makes
 before it opens anything runs first: if the control plane registered the node
@@ -737,8 +736,13 @@ durably, so a restart during a later outage waits for the control plane
 rather than voting from it. Until the check passes the broker also sends no
 replica report, since a report announces this directory's storage id and
 offsets as current. Only after the check passes does the catalog sync start and
-the broker register. The routes and catalog snapshots then replace what the
-view seeded. A stream or cache from the view that the catalog snapshot does
+the broker register. Its Raft members open once the check has passed and the
+broker has applied its first routes answer from the control plane, never on
+the routes the view seeded: those may still name a stream deleted while the
+broker was down, and a member opened on them would rejoin a group whose
+delete the control plane already counted as done. The routes and catalog
+snapshots replace what the view seeded. Registration waits for the catalog
+sync, and clients wait for registration. A stream or cache from the view that the catalog snapshot does
 not list is unregistered and its logs closed, but its data is kept: a control
 plane restored from an older backup lacks streams created after the backup,
 and brokers that stayed up still hold them. Data is deleted only by a delete

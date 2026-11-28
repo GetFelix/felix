@@ -84,8 +84,6 @@ FUZZED = {
 }
 # What the Python and Node jobs build and run besides their own binding.
 SDK_HARNESS = {"felix-broker-service", "felix-conformance", "felix-cluster"}
-# Crates whose lib tests `task test:residual` runs without the telemetry feature.
-RESIDUAL_LIB = {"felix-broker", "felix-client", "felix-broker-service"}
 
 
 class Workspace:
@@ -186,7 +184,7 @@ def select(files: list[str], metadata, event: str, labels: list[str]) -> dict:
 
     if reason:
         out = {job: True for job in JOBS}
-        out.update(full=True, reason=reason, test_packages="", test_lib_packages="",
+        out.update(full=True, reason=reason, test_packages="",
                    stress=True, crates="all")
         return out
 
@@ -219,8 +217,6 @@ def select(files: list[str], metadata, event: str, labels: list[str]) -> dict:
         reason="",
         crates=" ".join(sorted(affected)),
         test_packages="" if whole else " ".join(f"-p {p}" for p in pkgs),
-        test_lib_packages=" ".join(f"-p {p}" for p in sorted(
-            RESIDUAL_LIB if whole else affected & RESIDUAL_LIB)),
         stress="felix-storage" in affected or "test" in jobs,
     )
     return out
