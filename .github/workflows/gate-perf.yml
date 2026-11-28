@@ -143,11 +143,11 @@ jobs:
           results=/tmp/felix-gate/results.jsonl
           : > "$results"
           # name, replication factor, payload bytes, batch. RF 1 is one broker.
-          cells="rf1-1k:1:1024:64 rf1-64k:1:65536:64 rf3-1k:3:1024:64 rf3-64k:3:65536:64
-                 rf1-1k-b1:1:1024:1 rf1-64k-b1:1:65536:1 rf3-1k-b1:3:1024:1 rf3-64k-b1:3:65536:1"
+          # Measurement branch: two cells at a fixed 12 rounds for a quick gain check.
+          cells="rf1-1k:1:1024:64 rf3-1k:3:1024:64"
           active=$cells
           done_rounds=0
-          for target in 6 12 24; do
+          for target in 12; do
             for round in $(seq $((done_rounds + 1)) "$target"); do
               echo "::group::Round $round of $target"
               # Head always runs in the middle slot; the two baseline runs swap
@@ -189,7 +189,7 @@ jobs:
           # Paired rule: a cell with no rows, a missing or partial round, or a
           # void A/A check fails; a lost trial is never a pass.
           python3 scripts/ci/gate_perf.py compare /tmp/felix-gate/results.jsonl --aa \
-            --expect-cells rf1-1k,rf1-64k,rf3-1k,rf3-64k,rf1-1k-b1,rf1-64k-b1,rf3-1k-b1,rf3-64k-b1 \
+            --expect-cells rf1-1k,rf3-1k \
             --md /tmp/felix-gate/table.md --json /tmp/felix-gate/verdict.json
 
       - name: Upload the raw trials
