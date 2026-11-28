@@ -4073,16 +4073,17 @@ sequenceDiagram
 stream's hand-over order and calls `propose` while it holds that place, so
 the order of hand-overs is the order openraft gives out indexes. The
 batch then waits for `await_commit`, which checks the term of the entry at
-its offset, and for the batch handed over before it. If nothing is held
-ahead of it and the read bound covers it, the publisher's own task appends
-it to the replay ring and fans it out as one shared envelope, encoded once
-per frame shape, then answers the publisher. A stream whose subscribers
-`Block` skips this, so a full subscriber never holds up an answer.
-Otherwise the batch joins the stream's commit hold,
-whose release task does the same once the bound passes it, the way a held
-`Quorum` batch is released on the hybrid. Either way the batch keeps its
-place in the hand-over order until it is fanned out, so the next batch
-cannot overtake it.
+its offset, and for the batch handed over before it. Then it joins the
+stream's commit hold, gives up its turn and is answered, so neither the
+answer nor the next batch waits on the fanout. The hold's one release
+appends each batch to the replay ring and fans it out as one shared
+envelope, in hand-over order. If nothing else was held, the publisher's own
+task runs the release after its answer, and hands it to a task after a few
+passes, when the bound stops it, or under `Block`. A reader starting at the
+answered offset joins at the log's tail, which covers it, so it gets the
+batch live or from the ring. A commit's answer still waits for its state updates to reach the
+view. A pass over the log waits for the hold, which a batch joins before it
+leaves the order and which stays busy until its fanout is done.
 
 A publish answered at its commit waits for openraft's answer at the
 apply, not for the write or the leader's own flush first: the commit

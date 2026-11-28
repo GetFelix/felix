@@ -212,6 +212,12 @@ impl CommitHold {
         self.wake.notified().await;
     }
 
+    /// Whether a batch is queued. A release reads the bound only then: on a
+    /// shard bounded at every level the read is a lookup of its group.
+    pub(crate) fn holds_any(&self) -> bool {
+        !self.queue.lock().held.is_empty()
+    }
+
     /// Called by the release before it reads the bound, so a kick after the
     /// read is not lost.
     pub(crate) fn begin_pass(&self) {

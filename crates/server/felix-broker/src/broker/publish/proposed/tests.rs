@@ -171,10 +171,11 @@ async fn batches_go_out_in_hand_over_order_whoever_hears_first() {
     );
 }
 
-/// **A committed batch with nothing held ahead of it is fanned out on its
-/// publisher's task, before its answer, once each and in order.** Left to a
-/// release task, every publish would wake one more task; the single-thread
-/// runtime has not run any other task when `complete` returns.
+/// **A committed batch with nothing held ahead of it is answered first and
+/// then fanned out on its publisher's task, once each and in order.** Left
+/// to a release task, every publish would wake one more task; the
+/// single-thread runtime has not run any other task when `complete_then`
+/// returns.
 #[tokio::test]
 async fn a_batch_with_nothing_held_goes_out_on_its_publishers_task() {
     let (broker, handle, _) = broker(ReadBound::Unbounded).await;
@@ -191,10 +192,14 @@ async fn a_batch_with_nothing_held_goes_out_on_its_publishers_task() {
             )
             .expect("handed over");
         engine.commit(at, Ok(()));
-        let outcome = proposed.complete().await.expect("committed");
+        let mut answered = None;
+        proposed
+            .complete_then(|outcome| answered = Some(outcome))
+            .await;
         let offset = at as u64;
+        let outcome = answered.expect("answered").expect("committed");
         assert_eq!(outcome.offsets, Some((offset, offset)));
-        let envelope = receiver.try_recv().expect("delivered before the answer");
+        let envelope = receiver.try_recv().expect("delivered on the same task");
         assert_eq!(envelope.base_offset(), Some(offset));
         assert_eq!(envelope.payloads(), [Bytes::from_static(payload)]);
         assert!(receiver.try_recv().is_err(), "delivered twice");
@@ -202,6 +207,143 @@ async fn a_batch_with_nothing_held_goes_out_on_its_publishers_task() {
     assert!(!handle.state.held.is_busy());
     assert!(handle.state.proposals.is_idle());
     nothing(&mut receiver).await;
+}
+
+/// **A publisher is answered before its batch is fanned out, however many
+/// subscribers there are.** Answered after, its ack would wait on one queue
+/// per subscriber. The batch has already left the order, so the next one
+/// need not wait on the fanout either, and the hold stays busy until the
+/// fanout is done, so a pass over the log cannot read in under it.
+#[tokio::test]
+async fn the_answer_does_not_wait_for_the_fanout() {
+    const SUBSCRIBERS: usize = 1000;
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let mut receivers = Vec::new();
+    let mut guards = Vec::new();
+    for _ in 0..SUBSCRIBERS {
+        let (receiver, guard) = subscriber(&broker).await;
+        receivers.push(receiver);
+        guards.push(guard);
+    }
+    let engine = Arc::new(Engine::default());
+    let proposer = Arc::clone(&engine);
+    let proposed = broker
+        .propose_publish(
+            &handle,
+            vec![Bytes::from_static(b"p")],
+            Duration::MAX,
+            move |_| proposer.propose(1),
+        )
+        .expect("handed over");
+    engine.commit(0, Ok(()));
+    let mut at_answer = None;
+    proposed
+        .complete_then(|outcome| {
+            outcome.expect("committed");
+            let queued: usize = receivers.iter().map(|r| r.receiver.len()).sum();
+            at_answer = Some((
+                queued,
+                handle.state.proposals.is_idle(),
+                handle.state.held.is_busy(),
+            ));
+        })
+        .await;
+    assert_eq!(
+        at_answer,
+        Some((0, true, true)),
+        "(subscribers holding the batch, order empty, hold busy) at the answer"
+    );
+    for receiver in &mut receivers {
+        assert_eq!(
+            receiver.try_recv().expect("delivered").base_offset(),
+            Some(0)
+        );
+    }
+    assert!(!handle.state.held.is_busy());
+}
+
+/// **Batches published at once reach every subscriber in offset order,
+/// each once, and a subscriber that joins while they go out sees a run with
+/// no gap and no repeat.** Commits arrive in bursts in reverse, so releases
+/// run on publishers' tasks, hand over to a task after their passes, and
+/// overlap fanouts of more subscribers than one offer run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_batches_go_out_in_order_to_every_subscriber() {
+    const BATCHES: usize = 200;
+    const SUBSCRIBERS: usize = 100;
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let broker = Arc::new(broker);
+    let mut receivers = Vec::new();
+    let mut guards = Vec::new();
+    for _ in 0..SUBSCRIBERS {
+        let (receiver, guard) = subscriber(&broker).await;
+        receivers.push(receiver);
+        guards.push(guard);
+    }
+    let engine = Arc::new(Engine::default());
+    let mut publishes = Vec::new();
+    for at in 0..BATCHES {
+        let proposer = Arc::clone(&engine);
+        let proposed = broker
+            .propose_publish(
+                &handle,
+                vec![Bytes::from(at.to_string())],
+                Duration::MAX,
+                move |_| proposer.propose(1),
+            )
+            .expect("handed over");
+        publishes.push(tokio::spawn(proposed.complete_then(|outcome| {
+            outcome.expect("committed");
+        })));
+    }
+    let joining = {
+        let broker = Arc::clone(&broker);
+        tokio::spawn(async move {
+            let mut joined = Vec::new();
+            for _ in 0..20 {
+                joined.push(subscriber(&broker).await);
+                tokio::task::yield_now().await;
+            }
+            joined
+        })
+    };
+    for burst in (0..BATCHES).collect::<Vec<_>>().chunks(25).rev() {
+        for &at in burst.iter().rev() {
+            engine.commit(at, Ok(()));
+        }
+        tokio::task::yield_now().await;
+    }
+    for publish in publishes {
+        publish.await.expect("joined");
+    }
+    // A release handed to a task may still be going.
+    for _ in 0..500 {
+        if !handle.state.held.is_busy() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!handle.state.held.is_busy(), "the release never ended");
+    for receiver in &mut receivers {
+        for at in 0..BATCHES {
+            let envelope = next(receiver).await;
+            assert_eq!(envelope.base_offset(), Some(at as u64));
+            assert_eq!(envelope.payloads(), [Bytes::from(at.to_string())]);
+        }
+    }
+    for (mut receiver, _guard) in joining.await.expect("joined") {
+        let mut seen = Vec::new();
+        while let Ok(envelope) = receiver.try_recv() {
+            seen.push(envelope.base_offset().expect("offset"));
+        }
+        if let Some(&first) = seen.first() {
+            let run: Vec<u64> = (first..BATCHES as u64).collect();
+            assert_eq!(seen, run, "a gap or a repeat for a reader that joined");
+        }
+    }
+    for receiver in &mut receivers {
+        assert!(receiver.try_recv().is_err(), "delivered twice");
+    }
 }
 
 /// **Nothing is delivered before the engine says it is committed, and a

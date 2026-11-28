@@ -950,6 +950,63 @@ mod engine_log {
         quiet(&mut receiver).await;
     }
 
+    /// **A publisher answered on a Raft leader can read its record from its
+    /// offset at once.** The answer comes before the batch reaches the ring,
+    /// so a reader starting there joins live and is handed the batch by its
+    /// release; one starting after the release finds it in the ring.
+    #[tokio::test]
+    async fn a_publisher_reads_its_record_right_after_the_answer() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = engine_log(dir.path(), 0).await;
+        let (broker, bound) = broker(ReadBound::Committed(0)).await;
+        let handle = open(&broker, &log).await;
+        assert!(
+            broker
+                .lead_from_tail("t1", "ns", "orders", 0)
+                .await
+                .expect("lead")
+        );
+        append(&log, &["a"], 7).await;
+        *bound.0.lock() = ReadBound::Committed(1);
+        // Holds the release before the ring, so the read lands in between.
+        handle.state.stall_release.set(true);
+        let proposed = broker
+            .propose_publish(&handle, payloads(&["a"]), Duration::MAX, |_| async {
+                Ok::<_, ProposalFailed<()>>(ProposalCommitted {
+                    end: 1,
+                    skipped_before: 0,
+                })
+            })
+            .expect("handed over");
+        let outcome = proposed.complete().await.expect("committed");
+        assert_eq!(outcome.offsets, Some((0, 0)));
+        assert_eq!(handle.tail_seq(), 0, "answered before the ring");
+
+        let early = broker
+            .subscribe_from("t1", "ns", "orders", 0, StartPosition::Offset(0))
+            .await
+            .expect("subscribe at the answered offset");
+        assert!(early.history.is_none() && early.backlog.is_empty());
+        assert_eq!(early.backlog_start, 0);
+        let (mut receiver, _guard) = early.subscription.into_parts();
+        handle.state.stall_release.set(false);
+        assert_eq!(batch(&mut receiver).await, (0, 0, payloads(&["a"])));
+        settled(&handle).await;
+        quiet(&mut receiver).await;
+
+        let late = broker
+            .subscribe_from("t1", "ns", "orders", 0, StartPosition::Offset(0))
+            .await
+            .expect("subscribe after the release");
+        assert!(late.history.is_none());
+        let backlog: Vec<_> = late
+            .backlog
+            .iter()
+            .map(|record| (record.offset, record.payload.clone()))
+            .collect();
+        assert_eq!(backlog, vec![(0, Bytes::from_static(b"a"))]);
+    }
+
     /// **A committed batch released as its term is deposed is not appended
     /// above offsets a reader who joined after the deposal still needs.**
     /// Whether the broker still leads is decided with the append, under the
