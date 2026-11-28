@@ -141,7 +141,7 @@ pub(crate) async fn handle_binary_publish_batch_control(
             return Ok(());
         }
     };
-    let span = tracing::info_span!(
+    let span = tracing::trace_span!(
         "publish_batch_binary",
         tenant_id = %batch.tenant_id,
         namespace = %batch.namespace,
