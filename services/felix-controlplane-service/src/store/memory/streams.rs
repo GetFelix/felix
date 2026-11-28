@@ -162,11 +162,14 @@ pub(super) fn check_mount<'a>(
     }
 }
 
+/// `fence`: hold the name until the deleted incarnation's groups can no
+/// longer commit ([`crate::model::StreamDeleteFence`]).
 pub(super) async fn delete_stream(
     store: &InMemoryStore,
     key: &StreamKey,
     cleanup: ShardCleanup,
     decide: Decide,
+    fence: bool,
 ) -> StoreResult<()> {
     let mut streams = store.streams.write().await;
     let Some(removed) = streams.remove(key) else {
@@ -174,6 +177,9 @@ pub(super) async fn delete_stream(
     };
     let nodes = store.nodes.read().await;
     let deleted_through = record_tombstone(store, &nodes, key, removed.incarnation, decide).await;
+    if fence && removed.durable {
+        super::delete_fences::record(store, ShardKind::Stream, key, removed.incarnation).await;
+    }
     store
         .drop_shard_assignments_for(
             ShardKind::Stream,
@@ -319,6 +325,11 @@ pub(super) async fn refuse_reused_name(
             &key.stream,
             felix_common::fleet::STREAM_INCARNATIONS,
         ));
+    }
+    // A new incarnation would serve beside a deleted one that still
+    // acknowledges writes.
+    if super::delete_fences::holds(store, ShardKind::Stream, key).await {
+        return Err(crate::store::still_deleting("stream", &key.stream));
     }
     Ok(())
 }

@@ -131,6 +131,23 @@ impl Broker {
         Ok(())
     }
 
+    /// [`Broker::stream_deleted_through`] for a cache: how far its marker or
+    /// floor records the control plane's delete, which refuses a
+    /// registration of an incarnation at or below it.
+    pub async fn cache_deleted_through(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        cache: &str,
+    ) -> Result<Option<u64>> {
+        let key = CacheKey::new(tenant_id, namespace, cache);
+        let marked = match self.cache_marker(&key).await? {
+            MarkerRead::Valid(marker) => marker.deleted,
+            MarkerRead::Absent | MarkerRead::Unreadable => None,
+        };
+        Ok(marked.max(self.cache_floor(&key).await?))
+    }
+
     /// Finish every cache delete that stopped part-way. Call once at start,
     /// before the catalog registers anything. A delete that fails again is
     /// logged and left for later.
