@@ -65,7 +65,9 @@ A publish crosses four components in a fixed order, and the order matters:
 4. **Fanout** happens after durability, via `stream/delivery.rs`. One `DeliveryEnvelope` is shared by
    every subscriber and caches its encoded frame, so a publish is encoded once regardless of
    fanout. There is a second cached encoding when some subscribers negotiated event offsets and
-   others did not.
+   others did not. On Raft the batch joins the stream's commit hold, gives up its turn and is
+   answered *before* the fanout. The hold's single release keeps delivery in offset order
+   (`publish/proposed.rs`, `release_passes` in `publish/completion.rs`).
 
 Reordering these is almost always a bug. Several past defects came from doing things in "the natural order",
 e.g. reading history before registering a subscriber loses any publish landing in between.

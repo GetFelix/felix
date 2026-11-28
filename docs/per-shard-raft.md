@@ -4071,18 +4071,19 @@ sequenceDiagram
 **As built.** `RaftEngine::publish` hands a batch to
 `Broker::propose_publish`. The broker takes the batch's place in the
 stream's hand-over order and calls `propose` while it holds that place, so
-the order of hand-overs is the order openraft gives out indexes. The
-batch then waits for `await_commit`, which checks the term of the entry at
-its offset, and for the batch handed over before it. If nothing is held
-ahead of it and the read bound covers it, the publisher's own task appends
-it to the replay ring and fans it out as one shared envelope, encoded once
-per frame shape, then answers the publisher. A stream whose subscribers
-`Block` skips this, so a full subscriber never holds up an answer.
-Otherwise the batch joins the stream's commit hold,
-whose release task does the same once the bound passes it, the way a held
-`Quorum` batch is released on the hybrid. Either way the batch keeps its
-place in the hand-over order until it is fanned out, so the next batch
-cannot overtake it.
+the order of hand-overs is the order openraft gives out indexes. The batch
+then waits for `await_commit`, which checks the term of the entry at its
+offset, and for the batch handed over before it. Then it joins the stream's
+commit hold, gives up its turn and is answered, so neither the answer nor
+the next batch waits on the fanout. The hold's one release appends each
+batch to the ring and fans it out, in hand-over order. If nothing else was
+held, the publisher's task runs the release after its answer, and hands it
+to a task after a few passes, when the bound stops it, or under `Block`. A
+reader at the answered offset joins at the log's tail, so it gets the batch
+live or from the ring. A commit is answered once its state updates reach the
+view. A pass over the log waits for the hold, which stays busy until the
+fanout is done. Past 1024 batches or 64 MiB in the hold, the next batch
+waits for room with its turn, and the stall refusal bounds those behind it.
 
 A publish answered at its commit waits for openraft's answer at the
 apply, not for the write or the leader's own flush first: the commit

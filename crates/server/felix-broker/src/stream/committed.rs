@@ -98,7 +98,23 @@ pub(crate) struct CommitHold {
     /// Readers at every consistency level stop at the bound, not only
     /// `Quorum` ones.
     every_level: AtomicBool,
+    /// Wakes [`Self::room`]: a batch went out or was dropped.
+    room: tokio::sync::Notify,
+    /// [`HELD_BATCHES`] and [`HELD_BYTES`] unless a test set its own.
+    #[cfg(test)]
+    limits: Mutex<Option<(usize, usize)>>,
 }
+
+/// Batches a hold may have queued or going out before the next one waits
+/// for room. A batch answered before its fanout gives up its turn at once,
+/// so without a bound a release slower than the commits (one stream, many
+/// subscribers, one runtime thread) would let the hold grow without limit.
+/// Waiting keeps the batch's turn, so the batches behind it wait too, and
+/// the engine stops being handed more once they have waited too long.
+pub(crate) const HELD_BATCHES: usize = 1024;
+
+/// Payload bytes the same batches may hold.
+pub(crate) const HELD_BYTES: usize = 64 * 1024 * 1024;
 
 impl CommitHold {
     /// Tie the hold to its shard and to where the broker's bounds come from.
@@ -181,6 +197,8 @@ impl CommitHold {
     /// start a release; otherwise the one running picks this up.
     pub(crate) fn push(&self, batch: HeldBatch) -> bool {
         let mut queue = self.queue.lock();
+        queue.batches += 1;
+        queue.bytes += batch.bytes();
         queue.held.push_back(batch);
         self.busy.store(true, Ordering::SeqCst);
         let start = self.start(&mut queue);
@@ -210,6 +228,62 @@ impl CommitHold {
     /// Resolves on the next kick or push while a release is running.
     pub(crate) async fn woken(&self) {
         self.wake.notified().await;
+    }
+
+    /// Whether a batch is queued. A release reads the bound only then: on a
+    /// shard bounded at every level the read is a lookup of its group.
+    pub(crate) fn holds_any(&self) -> bool {
+        !self.queue.lock().held.is_empty()
+    }
+
+    /// Resolves once fewer than [`HELD_BATCHES`] batches holding fewer than
+    /// [`HELD_BYTES`] are queued or going out. Counted from [`Self::push`]
+    /// until [`Self::released`] or [`Self::discard`].
+    pub(crate) async fn room(&self) {
+        let (batches, bytes) = self.limits();
+        loop {
+            let notified = self.room.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let queue = self.queue.lock();
+                if queue.batches < batches && queue.bytes < bytes {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// A batch [`Self::take_ready`] handed out has been appended and fanned
+    /// out, or dropped. `bytes` is its [`HeldBatch::bytes`].
+    pub(crate) fn released(&self, bytes: usize) {
+        let mut queue = self.queue.lock();
+        queue.batches = queue.batches.saturating_sub(1);
+        queue.bytes = queue.bytes.saturating_sub(bytes);
+        drop(queue);
+        self.room.notify_waiters();
+    }
+
+    /// Batches queued or going out, and their payload bytes.
+    #[cfg(test)]
+    pub(crate) fn occupancy(&self) -> (usize, usize) {
+        let queue = self.queue.lock();
+        (queue.batches, queue.bytes)
+    }
+
+    /// Bound the hold at `batches` and `bytes` instead of the defaults.
+    #[cfg(test)]
+    pub(crate) fn set_limits(&self, batches: usize, bytes: usize) {
+        *self.limits.lock() = Some((batches, bytes));
+    }
+
+    fn limits(&self) -> (usize, usize) {
+        #[cfg(test)]
+        if let Some(limits) = *self.limits.lock() {
+            return limits;
+        }
+        (HELD_BATCHES, HELD_BYTES)
     }
 
     /// Called by the release before it reads the bound, so a kick after the
@@ -274,11 +348,15 @@ impl CommitHold {
     pub(crate) fn discard(&self) -> usize {
         let mut queue = self.queue.lock();
         let dropped = queue.held.len();
-        queue.held.clear();
+        let bytes: usize = queue.held.drain(..).map(|batch| batch.bytes()).sum();
+        queue.batches = queue.batches.saturating_sub(dropped);
+        queue.bytes = queue.bytes.saturating_sub(bytes);
         self.busy.store(queue.releasing, Ordering::SeqCst);
         if queue.releasing {
             self.wake.notify_one();
         }
+        drop(queue);
+        self.room.notify_waiters();
         dropped
     }
 }
@@ -371,6 +449,11 @@ impl HeldBatch {
             blanks: count,
             ..Self::gap(None)
         }
+    }
+
+    /// What the batch's payloads hold, as the hold counts it.
+    pub(crate) fn bytes(&self) -> usize {
+        self.payloads.iter().map(Bytes::len).sum()
     }
 
     /// One past the batch's last offset.
@@ -487,6 +570,10 @@ struct Queue {
     releasing: bool,
     /// The bound may have moved since the running release last read it.
     again: bool,
+    /// Batches pushed and not yet released or dropped, `held` and those a
+    /// release took, and their payload bytes.
+    batches: usize,
+    bytes: usize,
 }
 
 impl Queue {
