@@ -6,7 +6,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 
 use super::AppState;
-use super::error::{ApiError, api_error, api_internal};
+use super::error::{ApiError, api_error};
 use crate::model::StreamDeleteFence;
 
 /// How long a delete waits for its fence. Brokers report at their next
@@ -48,7 +48,15 @@ pub(crate) async fn pending(
         .store
         .confirmed_delete_fences()
         .await
-        .map_err(|ref err| api_internal("read the stream deletes in progress", err))?;
+        // Most often a leader change mid-read: the delete stands, retry it.
+        .map_err(|err| {
+            tracing::warn!(error = %err, "could not read the deletes in progress on the leader");
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "could not confirm with the metadata leader whether the deleted groups stopped; retry the delete",
+            )
+        })?;
     Ok(fences.iter().any(covers))
 }
 

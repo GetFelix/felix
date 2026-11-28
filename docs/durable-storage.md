@@ -1154,7 +1154,11 @@ stored target, one step at a time, through a joint configuration, so every
 configuration a group can commit under is one of these. The history starts
 at the first applied entry that needs metadata level 57, which the leader
 proposes once every member is there, so every control-plane member keeps the
-same one; a target stored before then is not in it. Nothing is dropped from it
+same one. That entry seeds each shard's history with its current target and
+the voters a leader last reported committed. A target stored and replaced
+before the control plane reached level 57 is not in it. A new control plane
+of this release reaches the level within seconds of forming, so in practice
+the gap is only on a group upgraded from an earlier preview build. Nothing is dropped from it
 within an incarnation, since a stale leader or a lagging member may still run
 an older target, so it grows by one entry per distinct target the shard had. Each broker's heartbeat answer lists
 the fences naming it; the broker reports one stopped on its next beat once its
@@ -1164,7 +1168,10 @@ member opens only for a registered one. A shard is fenced once a majority of
 each of its sets has reported, since Raft commits only with a majority of its
 configuration, and of both halves of a joint one. A broker whose data
 directory an operator declared dead (`POST /v1/nodes/{node_id}/declare-dead`)
-counts as stopped, which lets a delete finish without it. Deleting a node
+counts as stopped, which lets a delete finish without it. Declaring dead a
+node that is only marked down, because it lost the control plane, while it
+may still be running, is the operator's word that it will not vote again:
+the same assertion as abandoning a lost group. Deleting a node
 record does not, since it stops nothing on the broker, so `DELETE
 /v1/nodes/{node_id}` answers `409` for a node a fence still waits on until
 it is declared dead. A node whose record went before the fence named it can

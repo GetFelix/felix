@@ -927,7 +927,7 @@ impl AppStateMachine for MetadataStateMachine {
                         .fetch_max(level, std::sync::atomic::Ordering::SeqCst);
                     self.raise_floor(level);
                     if before < super::STREAM_FENCE_LEVEL && level >= super::STREAM_FENCE_LEVEL {
-                        self.store.record_targets(true).await;
+                        self.store.start_target_history().await;
                     }
                 }
                 self.dispatch(command).await

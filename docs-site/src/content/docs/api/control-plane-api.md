@@ -647,6 +647,8 @@ it may still land, so a retried create can answer `409` and a retried delete
 Deleting a durable stream or a cache, or the namespace or tenant holding one,
 answers `204` only once a majority of every voter set of its Raft groups has
 stopped its member, so the old groups can no longer acknowledge a write. A
+target replaced before the control plane reached metadata level 57 is not
+counted; a new control plane reaches that level within seconds of forming. A
 broker declared dead counts as stopped; one whose node record was deleted
 does not, so deleting the record of a node a fence waits on answers `409`
 until the node is declared dead.

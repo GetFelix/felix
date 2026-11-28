@@ -111,7 +111,7 @@ pub(crate) async fn create_tenant(
         ("tenant_id" = String, Path, description = "Tenant identifier")
     ),
     responses(
-        (status = 204, description = "Tenant deleted, and the Raft groups of its durable streams can no longer acknowledge a write"),
+        (status = 204, description = "Tenant deleted, and the Raft groups of its durable streams can no longer acknowledge a write (a target replaced before the control plane reached metadata level 57 is not counted)"),
         (status = 401, description = "Missing or invalid bearer token", body = crate::api::types::ErrorResponse),
         (status = 403, description = "Missing tenant.manage:cluster:*", body = crate::api::types::ErrorResponse),
         (status = 404, description = "Tenant not found", body = crate::api::types::ErrorResponse),

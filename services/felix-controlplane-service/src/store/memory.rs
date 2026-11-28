@@ -275,6 +275,57 @@ impl InMemoryStore {
 
     /// Record each shard's stored targets for delete fences from now on,
     /// or stop. The Raft state machine sets it from its applied level.
+    /// Turn the target history on, as the first applied level-57 entry does,
+    /// seeded with each shard's last reported committed voters and its
+    /// current target. Every member applies that entry at the same index
+    /// from the same records, so all of them seed the same history.
+    pub(crate) async fn start_target_history(&self) {
+        let mut shards = self.shards.write().await;
+        if shards.records_targets {
+            return;
+        }
+        shards.records_targets = true;
+        let mut keys: Vec<ShardKey> = shards.records.keys().cloned().collect();
+        keys.sort_by(|a, b| {
+            (
+                a.kind == ShardKind::Cache,
+                &a.tenant_id,
+                &a.namespace,
+                &a.stream,
+                a.shard,
+            )
+                .cmp(&(
+                    b.kind == ShardKind::Cache,
+                    &b.tenant_id,
+                    &b.namespace,
+                    &b.stream,
+                    b.shard,
+                ))
+        });
+        for key in keys {
+            let assignment = shards.records[&key].clone();
+            if let Some(voters) = assignment
+                .raft_voters
+                .as_ref()
+                .filter(|voters| voters.incarnation == assignment.incarnation)
+            {
+                let set: std::collections::BTreeSet<String> =
+                    voters.members.keys().cloned().collect();
+                let issued = shards.issued.entry(key.clone()).or_insert_with(|| {
+                    crate::model::IssuedTargets {
+                        key: key.clone(),
+                        incarnation: assignment.incarnation,
+                        sets: Vec::new(),
+                    }
+                });
+                if !set.is_empty() && !issued.sets.contains(&set) {
+                    issued.sets.push(set);
+                }
+            }
+            shards.note_target(&key, &assignment);
+        }
+    }
+
     pub(crate) async fn record_targets(&self, on: bool) {
         let mut shards = self.shards.write().await;
         if shards.records_targets && !on {

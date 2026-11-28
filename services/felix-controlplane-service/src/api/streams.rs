@@ -460,7 +460,7 @@ pub(crate) async fn patch_stream(
         ("stream" = String, Path, description = "Stream identifier")
     ),
     responses(
-        (status = 204, description = "Stream deleted, and its Raft groups can no longer acknowledge a write: a majority of every group's voters stopped their members"),
+        (status = 204, description = "Stream deleted, and its Raft groups can no longer acknowledge a write: a majority of every voter set its groups could run stopped their members (a target replaced before the control plane reached metadata level 57 is not counted)"),
         (status = 404, description = "Stream or namespace not found", body = crate::api::types::ErrorResponse),
         (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry; or `deleting`: the stream is deleted but its Raft groups have not all stopped yet, so retry the delete, which waits on the same fence", body = crate::api::types::ErrorResponse)
     )

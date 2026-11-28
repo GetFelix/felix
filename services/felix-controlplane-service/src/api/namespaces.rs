@@ -126,7 +126,7 @@ pub(crate) async fn create_namespace(
         ("namespace" = String, Path, description = "Namespace identifier")
     ),
     responses(
-        (status = 204, description = "Namespace deleted, and the Raft groups of its durable streams can no longer acknowledge a write"),
+        (status = 204, description = "Namespace deleted, and the Raft groups of its durable streams can no longer acknowledge a write (a target replaced before the control plane reached metadata level 57 is not counted)"),
         (status = 404, description = "Tenant or namespace not found", body = crate::api::types::ErrorResponse),
         (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry; or `deleting`: deleted, but some of its streams' Raft groups have not all stopped yet, so retry the delete", body = crate::api::types::ErrorResponse)
     )

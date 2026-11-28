@@ -537,6 +537,24 @@ impl RaftStore {
     }
 }
 
+/// The fences a leader answered with. A leader that predates the request
+/// leads a group below level 57, whose deletes were proposed without a fence,
+/// so there is none. At 57 or above no answer is refused: read locally, a
+/// lagging member would answer a delete it has not applied as done.
+fn fences_from(
+    answer: Option<MetaResponse>,
+    level: u16,
+) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
+    match answer {
+        Some(MetaResponse::DeleteFences { fences }) => Ok(fences),
+        Some(_) => Err(unexpected_shape("delete fences")),
+        None if level < STREAM_FENCE_LEVEL => Ok(Vec::new()),
+        None => Err(StoreError::Unexpected(anyhow::anyhow!(
+            "the metadata leader did not read the delete fences"
+        ))),
+    }
+}
+
 #[async_trait]
 impl ControlPlaneStore for RaftStore {
     async fn list_tenants(&self) -> StoreResult<Vec<Tenant>> {
@@ -722,15 +740,12 @@ impl ControlPlaneStore for RaftStore {
     }
 
     async fn confirmed_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
-        match self.ask_leader(LeaderRequest::DeleteFences).await? {
-            Some(MetaResponse::DeleteFences { fences }) => Ok(fences),
-            Some(_) => Err(unexpected_shape("delete fences")),
-            // Read locally, a lagging member would answer a delete it has
-            // not applied as done.
-            None => Err(StoreError::Unexpected(anyhow::anyhow!(
-                "the metadata leader cannot read delete fences; finish upgrading every member first"
-            ))),
-        }
+        let answer = self.ask_leader(LeaderRequest::DeleteFences).await?;
+        let level = match answer {
+            None => self.group_level().await?,
+            Some(_) => STREAM_FENCE_LEVEL,
+        };
+        fences_from(answer, level)
     }
 
     async fn record_stream_stopped(
