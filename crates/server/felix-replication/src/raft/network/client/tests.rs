@@ -444,3 +444,37 @@ async fn a_reordered_append_is_refused_and_sent_again() {
     assert_eq!(answers[0].as_ref().unwrap(), &Ok(Some(log_id(7))));
     assert_eq!(*follower.last.lock().unwrap(), 7);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_commit_only_append_waits_for_the_appends_in_flight() {
+    let follower = Arc::new(Gated::default());
+    let (tx, got, task) = start(&follower, vec![append(2, 5, 6, 5), append(2, 6, 6, 6)]);
+    settle().await;
+    // It would go on another stream than the append before it and could
+    // get there first.
+    assert_eq!(follower.arrived(), vec![(2, 5, 6, 5)]);
+    follower.answer(0, whole);
+    settle().await;
+    assert_eq!(follower.arrived(), vec![(2, 5, 6, 5), (2, 6, 6, 6)]);
+    follower.answer(1, whole);
+    settle().await;
+    assert_eq!(acked(&got), ["ok 6", "ok 6"]);
+    drop(tx);
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_commit_only_append_is_replaced_by_the_next_append() {
+    let follower = Arc::new(Gated::default());
+    let (tx, got, task) = start(&follower, vec![append(2, 5, 6, 5), append(2, 6, 6, 6)]);
+    settle().await;
+    tx.unbounded_send(append(2, 6, 8, 6)).unwrap();
+    settle().await;
+    assert_eq!(follower.arrived(), vec![(2, 5, 6, 5), (2, 6, 8, 6)]);
+    follower.answer(0, whole);
+    follower.answer(1, whole);
+    settle().await;
+    assert_eq!(acked(&got), ["ok 6", "ok 8"]);
+    drop(tx);
+    task.await.unwrap();
+}

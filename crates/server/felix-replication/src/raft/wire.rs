@@ -305,6 +305,27 @@ pub(crate) fn encode_request(request: &RaftRequest) -> io::Result<Bytes> {
     Ok(buf.freeze())
 }
 
+/// The key a listener orders an append that carries entries by: its group,
+/// re-form epoch and member, the one lane its leader sends on. `None` for
+/// any other message, or one that does not read.
+pub(crate) fn order_key(body: &Bytes) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut buf = body.clone();
+    expect_layout(&mut buf).ok()?;
+    if take_u8(&mut buf).ok()? != APPEND_ENTRIES {
+        return None;
+    }
+    take_u32(&mut buf).ok()?;
+    let start = body.len() - buf.remaining();
+    take_group(&mut buf).ok()?;
+    take_u64(&mut buf).ok()?;
+    take_member(&mut buf).ok()?;
+    let end = body.len() - buf.remaining();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    body[start..end].hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 pub(crate) fn decode_request(mut buf: Bytes) -> io::Result<RaftRequest> {
     expect_layout(&mut buf)?;
     let tag = take_u8(&mut buf)?;

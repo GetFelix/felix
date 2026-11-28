@@ -43,7 +43,11 @@ type LogId = LogIdOf<ShardTypes>;
 /// each costs the peer link a request slot, and a follower's broker hands
 /// each to a task of its own, so more in flight also means more that reach
 /// it out of order and end the stream (see [`Lane::answer`]).
-const WINDOW: usize = 3;
+const WINDOW: usize = crate::peer::RAFT_APPEND_WINDOW;
+
+/// Streams ended on an answer that came behind an acknowledgement in the same
+/// stream, by whether it was a refusal or an error. Each costs a resend.
+const ENDED_BEHIND_ACK_TOTAL: &str = "felix_broker_raft_append_ended_behind_ack_total";
 
 pub(crate) struct Client {
     pub(super) adapter: GroupNetworkAdapter<ShardTypes, GroupId, Router>,
@@ -215,6 +219,10 @@ struct Lane<A, S> {
     /// The appends sent and not yet answered, each with its range, in the
     /// order they went out.
     sent: FuturesOrdered<Sending>,
+    /// An append with no entries, kept back while others are in flight. It
+    /// would go on another stream than theirs and could arrive first, to be
+    /// refused; held, the next append usually replaces it.
+    held: Option<Append>,
     /// An answer of this stream acknowledged its append whole.
     acked: bool,
 }
@@ -228,6 +236,11 @@ where
     /// it. `None` ends the stream.
     async fn next(&mut self) -> Option<(Answer, bool)> {
         loop {
+            if self.sent.is_empty()
+                && let Some(held) = self.held.take()
+            {
+                self.send(held);
+            }
             if self.pulling.is_none()
                 && self.sent.len() < self.window
                 && let Some(appends) = self.appends.take()
@@ -253,10 +266,25 @@ where
                     self.pulling = None;
                     if let Some(append) = append {
                         self.appends = Some(appends);
-                        self.send(append);
+                        self.take(append);
                     }
                 }
             }
+        }
+    }
+
+    /// Sends `append`, or holds it back if it has no entries and others are
+    /// in flight.
+    fn take(&mut self, append: Append) {
+        match self.held.take() {
+            Some(held) if replaces(&append, &held) => {}
+            Some(held) => self.send(held),
+            None => {}
+        }
+        if append.entries.is_empty() && !self.sent.is_empty() {
+            self.held = Some(append);
+        } else {
+            self.send(append);
         }
     }
 
@@ -299,6 +327,10 @@ where
         }
         let behind =
             self.acked && !matches!(&answer, Ok(Ok(_)) | Ok(Err(AppendError::HigherVote(_))));
+        if behind {
+            let kind = if answer.is_ok() { "refused" } else { "error" };
+            metrics::counter!(ENDED_BEHIND_ACK_TOTAL, "answer" => kind).increment(1);
+        }
         (!behind).then_some((answer, false))
     }
 }
@@ -332,6 +364,7 @@ where
         }),
         pulling: None,
         sent: FuturesOrdered::new(),
+        held: None,
         acked: false,
     };
     let answers = futures::stream::unfold(Some(lane), |state| async move {

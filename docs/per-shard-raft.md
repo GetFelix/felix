@@ -3377,8 +3377,8 @@ safety never rests on how soon followers hear of a commit: in
 ## Appends in flight to a follower
 
 The client to each follower keeps up to three appends in flight, answered to
-openraft in send order. One that reaches the follower out of order is refused,
-never taken out of place, and openraft resends from what was acknowledged.
+openraft in send order, and the follower takes them in that order. One that
+still arrives early is refused, never taken out of place, and resent.
 [Raft appends in flight](raft-appends-in-flight.md) has the rules.
 
 ## Write fence, leases and read bound under Raft

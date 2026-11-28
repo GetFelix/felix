@@ -36,6 +36,7 @@ mod idempotent;
 mod identity;
 mod lease;
 mod membership;
+mod pipeline;
 mod propose;
 mod purge;
 mod quiet_log;
@@ -211,6 +212,19 @@ struct Net {
     /// Every vote and pre-vote request that reached the network's far end,
     /// with how it was answered.
     votes: parking_lot::Mutex<Vec<VoteSeen>>,
+    /// While set, appends that carry entries take a turn as the listener
+    /// gives them (`peer/order.rs`), in the order they are handed over.
+    in_turn: std::sync::atomic::AtomicBool,
+    order: Arc<crate::peer::Order>,
+    /// While set, every other append that carries entries to a broker is held
+    /// until the one after it has been handled, or 50 ms, so the later one
+    /// gets there first unless it waits for its turn.
+    swap_pairs: std::sync::atomic::AtomicBool,
+    /// Appends that carry entries handed over, by broker, while swapping,
+    /// and what the held one waits on.
+    swapped: parking_lot::Mutex<HashMap<String, (u64, Arc<tokio::sync::Notify>)>>,
+    /// Appends refused for a missing previous entry, while `swap_pairs` is set.
+    refusals: std::sync::atomic::AtomicU64,
 }
 
 /// A vote or pre-vote request and its answer.
@@ -275,6 +289,27 @@ fn sender(request: &Request) -> Option<&str> {
 impl RaftTransport for Net {
     async fn send(&self, mut request: RaftRequest) -> Result<RaftReply, Refused> {
         use std::sync::atomic::Ordering::Relaxed;
+        // Before anything waits: the order sends start in is the order sent.
+        let entries = matches!(&request.body, Request::Append(rpc) if !rpc.entries.is_empty());
+        let turn = (entries && self.in_turn.load(Relaxed)).then(|| {
+            use std::hash::{Hash, Hasher};
+            let mut key = std::collections::hash_map::DefaultHasher::new();
+            (&request.group, request.to()).hash(&mut key);
+            self.order.take(key.finish())
+        });
+        let swapping = entries && self.swap_pairs.load(Relaxed);
+        let swap = swapping.then(|| {
+            let mut swapped = self.swapped.lock();
+            let (nth, handled) = swapped.entry(request.to().broker.to_string()).or_default();
+            *nth += 1;
+            (*nth % 2 == 1, Arc::clone(handled))
+        });
+        if let Some((true, handled)) = &swap {
+            let next = handled.notified();
+            tokio::pin!(next);
+            next.as_mut().enable();
+            let _ = tokio::time::timeout(Duration::from_millis(50), next).await;
+        }
         self.sent.fetch_add(1, Relaxed);
         if request.beat.alone {
             self.alone_beats.fetch_add(1, Relaxed);
@@ -404,9 +439,22 @@ impl RaftTransport for Net {
             matches!(request.body, Request::PreVote(_)) && self.late_pre_vote_grants.load(Relaxed);
         let vote_to = asker.map(|asker| (asker.clone(), request.to().clone()));
         let answer = match runtime {
-            Some(runtime) => runtime.handle_unchecked(request).await,
+            Some(runtime) => runtime.handle_unchecked_in_turn(request, turn).await,
             None => Err(Refused::Unreachable(format!("{broker} is down"))),
         };
+        if let Some((false, handled)) = &swap {
+            handled.notify_waiters();
+        }
+        if swapping
+            && matches!(
+                &answer,
+                Ok(RaftReply(super::network::Reply::Append(Err(
+                    openraft::raft::AppendError::Conflict { .. }
+                ))))
+            )
+        {
+            self.refusals.fetch_add(1, Relaxed);
+        }
         if let Some((from, to)) = vote_to {
             let answer = match &answer {
                 Ok(RaftReply(super::network::Reply::Vote(vote))) if vote.vote_granted => {

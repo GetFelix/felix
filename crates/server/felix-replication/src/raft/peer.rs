@@ -207,6 +207,29 @@ impl RaftHandler for GroupRuntime {
         wire::encode_reply(&reply)
     }
 
+    fn order_key(&self, body: &Bytes) -> Option<u64> {
+        wire::order_key(body)
+    }
+
+    /// An append that carries entries goes to openraft in its turn.
+    async fn answer_in_turn(
+        &self,
+        from: Option<Arc<str>>,
+        body: Bytes,
+        turn: crate::peer::Turn,
+    ) -> Bytes {
+        let reply = match (wire::decode_request(body), from) {
+            (Err(err), _) => Err(Refused::Unreachable(format!(
+                "the message does not read: {err}"
+            ))),
+            (Ok(_), None) => Err(Refused::Unreachable(
+                "the connection has not said which broker it is".to_owned(),
+            )),
+            (Ok(request), Some(from)) => self.handle_in_turn(&from, request, Some(turn)).await,
+        };
+        wire::encode_reply(&reply)
+    }
+
     fn layouts(&self) -> RaftLayouts {
         wire::LAYOUTS
     }

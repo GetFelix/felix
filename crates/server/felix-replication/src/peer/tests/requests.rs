@@ -374,3 +374,74 @@ async fn stalled_appends_do_not_take_the_budget_heartbeats_need() {
         task.abort();
     }
 }
+
+/// Appends that carry entries reach the part of their handler that must be
+/// in order in the order the stream carried them, though the first one's
+/// task gets there last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn appends_of_one_key_take_their_turns_in_the_order_read() {
+    #[derive(Default)]
+    struct InTurn(parking_lot::Mutex<Vec<u8>>);
+    #[async_trait::async_trait]
+    impl crate::peer::RaftHandler for InTurn {
+        async fn answer(&self, _from: Option<Arc<str>>, body: bytes::Bytes) -> bytes::Bytes {
+            body
+        }
+
+        fn order_key(&self, body: &bytes::Bytes) -> Option<u64> {
+            (body[1] == crate::peer::RAFT_APPEND_ENTRIES).then_some(u64::from(body[6]))
+        }
+
+        async fn answer_in_turn(
+            &self,
+            _from: Option<Arc<str>>,
+            body: bytes::Bytes,
+            turn: crate::peer::Turn,
+        ) -> bytes::Bytes {
+            // The first is slow to get to its turn.
+            if body[7] == 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            turn.wait().await;
+            self.0.lock().push(body[7]);
+            body
+        }
+
+        fn layouts(&self) -> felix_wire::internal::RaftLayouts {
+            felix_wire::internal::RaftLayouts::new(6, 6).expect("layouts")
+        }
+    }
+    let config = PeerTransportConfig {
+        streams_per_conn: 1,
+        request_timeout: Duration::from_secs(10),
+        ..config()
+    };
+    let handler = Arc::new(InTurn::default());
+    let server = Listener::bind_with_retry(PEER, Arc::new(CountingHandler::default()), &config)
+        .await
+        .with_raft(Arc::clone(&handler) as Arc<dyn crate::peer::RaftHandler>);
+    let addr = server.local_addr().expect("addr");
+    let stop = CancellationToken::new();
+    tokio::spawn(server.serve(stop.clone()));
+    let pool = pool(config);
+
+    let mut sent = Vec::new();
+    for nth in 0..2u8 {
+        let mut body = raft_body(crate::peer::RAFT_APPEND_ENTRIES, 10_000, 7).to_vec();
+        body.push(nth);
+        let pool = Arc::clone(&pool);
+        sent.push(tokio::spawn(async move {
+            pool.request(PEER, addr, raft_call(bytes::Bytes::from(body)))
+                .await
+        }));
+        // In this order on the stream.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for call in sent {
+        call.await.expect("joined").expect("answered");
+    }
+    assert_eq!(*handler.0.lock(), [0, 1]);
+
+    pool.shutdown().await;
+    stop.cancel();
+}

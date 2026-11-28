@@ -30,11 +30,30 @@ sequenceDiagram
 ```
 
 Each append starts where the one before it ended, and the follower takes
-one only when it holds the entry just before it. The follower's broker hands
-each message to a task of its own, so two appends sent in order can reach
-openraft in the other order. Then the later one is refused, never taken
-out of place, and nothing is cut: openraft cuts a follower's log only where
-an entry's term differs, and a missing entry has none.
+one only when it holds the entry just before it. So the appends have to
+reach the follower's openraft in the order they were sent, while their
+fsyncs still overlap:
+
+- The leader's broker sends every append of one group to one member on the
+  same stream of the peer connection, picked from the group and member.
+- The follower's broker handles each message in a task of its own, and a
+  later task can start first. So the listener numbers the appends of each
+  group and member as it reads them off the stream (`peer/order.rs`), and
+  the member hands each to openraft only once the ones numbered before it
+  have gone (`raft/group/feed.rs`). An append that is refused or times out
+  before its turn gives the turn up, so the next is not held.
+- The member hands them to one openraft `stream_append` per leader, which
+  takes each in turn and answers once its entries are flushed. Flushes
+  overlap: the second append does not wait for the first's fsync.
+- An append that carries no entries goes on the control stream, and could
+  pass the appends before it. The client keeps it back while appends are
+  out; the next append usually replaces it, since it carries the same
+  commit or a later one.
+
+If an append still arrives early, after a lost message or a reconnect, it is
+refused, never taken out of place, and nothing is cut: openraft cuts a
+follower's log only where an entry's term differs, and a missing entry has
+none.
 
 How an answer ends the stream:
 
@@ -51,18 +70,26 @@ How an answer ends the stream:
   backoff, since the stream made progress.
 - An answer naming a newer vote always goes to openraft.
 
-Late answers to a stream that has ended are dropped with it. A follower that
+`felix_broker_raft_append_ended_behind_ack_total` counts the streams that
+ended this way. Late answers to a stream that has ended are dropped with it. A follower that
 takes an append a second time, or an old one after a newer one, finds its
 entries already there under the same term and keeps them.
 
-[`FelixRaftPipeline.tla`](formal/FelixRaftPipeline.tla) checks this with a network that loses,
-duplicates and reorders every message: logs agree, a leader holds every
-acknowledged entry, a leader never counts a follower as holding more than it
-does, and openraft is never given a refusal at an entry it counts as held. A
-follower that takes an append it cannot place (`FelixRaftPipelineAcceptGap`),
-or a client that passes every refusal on (`FelixRaftPipelineEveryConflict`),
-each breaks one of those.
+[`FelixRaftPipeline.tla`](formal/FelixRaftPipeline.tla) checks this with a
+network that loses, duplicates and reorders every message, and a crash that
+keeps only what a broker had synced: logs agree, every acknowledged entry is
+on a majority and in every later leader, a leader never counts a follower as
+holding more than it does, and openraft is never given a refusal at an entry
+it counts as held. A follower answers an append only once its entries are
+synced, so a crash loses nothing it acknowledged, even with later appends of
+the window still on their way to it. Each of these breaks one of those
+checks: a follower that takes an append it cannot place
+(`FelixRaftPipelineAcceptGap`), a client that passes every refusal on
+(`FelixRaftPipelineEveryConflict`), and a follower that answers before its
+sync (`FelixRaftPipelineCrashAckUnsynced`).
 
-What it costs: each append in flight takes one of the peer link's request
-slots, so a busy group uses up to three times as many; and an append that
-arrives out of order costs a resend, one round trip, rather than nothing.
+What it costs: each append in flight takes a request slot on the peer link.
+The leader's budget for appends that carry entries, and the follower's for
+Raft messages on one stream, are three times the usual one, so a busy group's
+window is not shed for its size. A follower learns a commit carried by a
+held-back append up to one round trip later.
