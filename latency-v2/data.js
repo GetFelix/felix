@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795890075187,
+  "lastUpdate": 1795894602255,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -95898,6 +95898,72 @@ window.BENCHMARK_DATA = {
             "range": "83.21",
             "unit": "us",
             "extra": "trials: 5\nmedian: 284.00\nmean: 318.00\nstdev: 83.21\ncv: 26.17%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2b81b7c97000329add053bec684c355922d9c57d",
+          "message": "refactor(controlplane)!: placement and replica reports lose the hybrid path (#2262, part 2) (#3438)\n\n* refactor(controlplane)!: placement and replica reports lose the hybrid (#2262)\n\nEvery durable shard with an assignment is planned by its Raft group's\nrules; the hybrid branch of plan_once goes with promotion on reports,\nreadmission, reclaim, stage, fence and cut-over, restores, trims, pending\nsets, seat fences and stuck renames. Voters and learners are read from the\nvoters a group's leader reports (#1615).\n\nThe record_replica_report command and the report table go. The op stays\nreserved and is answered as retired. Four placement timer config keys are\nretired, and the move-timing and halted-copy metrics are removed.\n\nSpec-Unaffected: removes control-plane code a Raft cluster never reaches; no TLA-modelled behaviour changes\n\n* fix(controlplane): restore main's files the squash reverted; retire the move limits (#2262)\n\nThe previous commit was squashed onto a newer main with an older tree, and\nundid #3413 and #3421. This tree is main plus the intended change only.\n\nThe move limits and timeouts paced the hybrid's copies and no Raft\nplacement path read them: FELIX_SHARD_MOVES_MAX_CONCURRENT,\nFELIX_SHARD_MOVES_MAX_PER_NODE, FELIX_SHARD_MOVE_TIMEOUT_MS and\nFELIX_SHARD_RESTORE_STALL_MS, with their config file keys, are retired.\n\nSpec-Unaffected: removes control-plane pacing a Raft cluster never reads; FelixPlacementPacing models the hybrid and goes with the specs PR\n\n* test(controlplane): the balance ignores cite the Raft thrash issue (#3434)\n\nSpec-Unaffected: test annotation only\n\n* fix(controlplane): old snapshots with replica reports load; felixctl and docs drop removed fields (#2262)\n\nA snapshot holding `replica_reports` is accepted and the field ignored,\nwhere it would have stopped the member as unknown. An unknown shard's\nabandon answers 404 again. felixctl loses the LAG, HALTED and RESTORING\ncolumns, the docs lose the removed fields, and the Raft abandon unit\ntest is back.\n\nSpec-Unaffected: snapshot load tolerance and display changes only\n\n* docs(formal): hybrid placement configs cite no deleted tests (#2262)\n\nTheir evidence named the hybrid placement tests this PR removes. Each now\nsays Evidence: none, models the retired hybrid path. Comments only.\n\nSpec-Unaffected: comment-only edits to configs of hybrid specs",
+          "timestamp": "2026-11-28T19:29:54Z",
+          "tree_id": "fed5657a968d15a3e0773492f115b74f61f16fb9",
+          "url": "https://github.com/GetFelix/felix/commit/2b81b7c97000329add053bec684c355922d9c57d"
+        },
+        "date": 1795894568033,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 156,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 156.00\nmean: 155.40\nstdev: 0.89\ncv: 0.58%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 213,
+            "range": "4.51",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 213.00\nmean: 213.60\nstdev: 4.51\ncv: 2.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 268,
+            "range": "199.31",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 268.00\nmean: 355.60\nstdev: 199.31\ncv: 56.05%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 202,
+            "range": "3.21",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 202.00\nmean: 203.40\nstdev: 3.21\ncv: 1.58%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 398,
+            "range": "89.85",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 398.00\nmean: 435.80\nstdev: 89.85\ncv: 20.62%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 570,
+            "range": "823.66",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 570.00\nmean: 914.40\nstdev: 823.66\ncv: 90.08%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
