@@ -16,7 +16,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use felix_cluster::{Cluster, ClusterConfig, Endpoint, Fault, StreamSpec};
-use felix_common::fleet;
 use felix_controlplane_service::store::ControlPlaneAuthStore;
 use serial_test::serial;
 
@@ -209,40 +208,6 @@ fn start_from_view_env() -> Vec<(String, String)> {
             "1000".to_string(),
         ),
     ]
-}
-
-/// Every feature [`start_with`] has brokers report.
-fn reported_features() -> String {
-    fleet::IMPLEMENTED
-        .iter()
-        .chain(&[
-            fleet::JOINT_FENCE,
-            fleet::START_HOLDERS,
-            fleet::PEER_ELECTION,
-            fleet::REPLICA_ELECTION,
-        ])
-        .map(|feature| feature.name())
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// Finalize what [`start_with`] finalizes. A view whose fleet lacks
-/// `replica_election` is refused, so without it no start from the view is
-/// even tried.
-async fn finalize_election_features(cluster: &Cluster) {
-    cluster
-        .finalize_fleet_features(
-            &[
-                fleet::GENERATION_START.name(),
-                fleet::MAJORITY_ACK.name(),
-                fleet::LEASE_FREE_READS.name(),
-                fleet::JOINT_FENCE.name(),
-                fleet::REPLICA_ELECTION.name(),
-            ],
-            Duration::from_secs(20),
-        )
-        .await
-        .expect("every broker enables replica_election");
 }
 
 /// On Raft: the broker serving the shard within the election bound.
