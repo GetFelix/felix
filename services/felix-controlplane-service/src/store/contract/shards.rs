@@ -2328,7 +2328,7 @@ pub(crate) async fn stop_deleted_groups(store: &dyn ControlPlaneStore) {
             .collect();
         for node in nodes {
             store
-                .record_stream_stopped(&node, &fence.key(), fence.incarnation)
+                .record_stream_stopped(&node, fence.kind, &fence.key(), fence.incarnation)
                 .await
                 .expect("stopped");
         }

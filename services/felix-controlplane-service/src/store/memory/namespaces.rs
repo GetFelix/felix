@@ -101,7 +101,15 @@ pub(super) async fn delete_namespace(
             )
             .await;
             if fence {
-                super::streams::record_fence(store, stream_key, &stream).await;
+                if stream.durable {
+                    super::delete_fences::record(
+                        store,
+                        ShardKind::Stream,
+                        stream_key,
+                        stream.incarnation,
+                    )
+                    .await;
+                }
             }
             store
                 .stream_changes
@@ -150,6 +158,11 @@ pub(super) async fn delete_namespace(
                 decide,
             )
             .await;
+            if fence {
+                let fenced = super::delete_fences::cache_key(cache_key);
+                super::delete_fences::record(store, ShardKind::Cache, &fenced, cache.incarnation)
+                    .await;
+            }
             store.cache_changes.write().await.record(|seq| CacheChange {
                 seq,
                 op: CacheChangeOp::Deleted,

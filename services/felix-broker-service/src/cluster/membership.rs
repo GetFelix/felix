@@ -179,6 +179,9 @@ struct HeartbeatRequest {
     /// again. Left out while none, as before.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     stopped_streams: Vec<StreamFence>,
+    /// As `stopped_streams`, for `cache_fences`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stopped_caches: Vec<CacheFence>,
 }
 
 /// A deleted stream incarnation, as the heartbeat names one.
@@ -188,6 +191,22 @@ pub struct StreamFence {
     pub namespace: String,
     pub stream: String,
     pub incarnation: u64,
+}
+
+/// A deleted cache incarnation, as the heartbeat names one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheFence {
+    pub tenant_id: String,
+    pub namespace: String,
+    pub cache: String,
+    pub incarnation: u64,
+}
+
+/// A deleted stream or cache incarnation whose delete waits on this broker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fence {
+    Stream(StreamFence),
+    Cache(CacheFence),
 }
 
 #[derive(Debug, Deserialize)]
@@ -225,6 +244,9 @@ struct HeartbeatResponse {
     /// that its members stopped. Absent from a control plane that predates it.
     #[serde(default)]
     stream_fences: Vec<StreamFence>,
+    /// As `stream_fences`, for deleted caches.
+    #[serde(default)]
+    cache_fences: Vec<CacheFence>,
 }
 
 /// A registered identity, and what the control plane told us about it.
@@ -268,9 +290,8 @@ pub struct RootSequenceSlot {
 
 /// Answers which of the fences given hold here: no member of the
 /// incarnation open, and none opened again.
-pub type StopCheck = Arc<
-    dyn Fn(Vec<StreamFence>) -> futures::future::BoxFuture<'static, Vec<StreamFence>> + Send + Sync,
->;
+pub type StopCheck =
+    Arc<dyn Fn(Vec<Fence>) -> futures::future::BoxFuture<'static, Vec<Fence>> + Send + Sync>;
 
 /// A registration's incarnation, and `registered_at_millis` if the control
 /// plane gave one.
@@ -334,7 +355,7 @@ impl RootSequenceSlot {
     }
 
     /// Which of `asked` have stopped here, by the check set; none without it.
-    pub(crate) async fn stopped(&self, asked: Vec<StreamFence>) -> Vec<StreamFence> {
+    pub(crate) async fn stopped(&self, asked: Vec<Fence>) -> Vec<Fence> {
         // Bounded: the check waits on the Raft members' lock, and a beat held
         // behind a long feed pass would let the lease lapse. The next beat
         // asks again.
@@ -749,7 +770,7 @@ async fn run_heartbeat_checked(
     let mut first = true;
     // What the last answer asked; checked again before each beat, so a stop
     // is reported only once it holds.
-    let mut asked: Vec<StreamFence> = Vec::new();
+    let mut asked: Vec<Fence> = Vec::new();
 
     loop {
         let failures = consecutive_failures.load(Ordering::Acquire);
@@ -777,7 +798,13 @@ async fn run_heartbeat_checked(
             continue;
         }
 
-        let stopped_streams = registration.root.stopped(asked.clone()).await;
+        let (mut stopped_streams, mut stopped_caches) = (Vec::new(), Vec::new());
+        for fence in registration.root.stopped(asked.clone()).await {
+            match fence {
+                Fence::Stream(fence) => stopped_streams.push(fence),
+                Fence::Cache(fence) => stopped_caches.push(fence),
+            }
+        }
         // Before the request, not after the answer: see `LeaseState::renew_at`.
         let sent = lease.now();
         let sent_at = tokio::time::Instant::now();
@@ -800,6 +827,7 @@ async fn run_heartbeat_checked(
                 placement_incarnation: registration.root.placement_acked(),
                 registered_at_millis: registration.registered_at_millis,
                 stopped_streams,
+                stopped_caches,
             },
             lease.usable() / LEASE_REQUEST_FRACTION,
         )
@@ -837,7 +865,12 @@ async fn run_heartbeat_checked(
                         "could not acknowledge the control plane's placement incarnation",
                     );
                 }
-                asked = response.stream_fences;
+                asked = response
+                    .stream_fences
+                    .into_iter()
+                    .map(Fence::Stream)
+                    .chain(response.cache_fences.into_iter().map(Fence::Cache))
+                    .collect();
                 // The control plane owns the cadence, so a change to it takes
                 // effect without touching broker configuration.
                 interval = Duration::from_millis(response.heartbeat_interval_ms.max(1));

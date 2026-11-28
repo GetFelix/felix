@@ -579,6 +579,7 @@ async fn cache_entries_from_level_13_store_what_level_13_stores() {
         },
         MetaCommand::DeleteCache {
             names: false,
+            fence: false,
             unassign: false,
             key: key("ns", "single"),
             take_reports: true,
@@ -667,6 +668,7 @@ async fn cache_entries_from_level_13_store_what_level_13_stores() {
     );
     apply(MetaCommand::DeleteCache {
         names: false,
+        fence: false,
         unassign: false,
         key: key("ns", "single"),
         take_reports: true,

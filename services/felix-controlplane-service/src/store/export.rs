@@ -112,6 +112,10 @@ pub struct ExportedState {
     /// Absent from older snapshots and left out while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) stream_fences: Vec<crate::model::StreamDeleteFence>,
+    /// Every target stored per shard at its incarnation, which a delete's
+    /// fence reads. Absent from older snapshots and left out while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) issued_targets: Vec<crate::model::IssuedTargets>,
     /// The group's identity, recorded once at formation. Absent from older
     /// snapshots and while none is recorded, as for `moves_paused`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,6 +420,8 @@ pub async fn export_state_from(
         deleted_stream_names: store.deleted_stream_names().await?,
         deleted_cache_names: store.deleted_cache_names().await?,
         stream_fences: store.stream_delete_fences().await?,
+        // A migration keeps no history; the live targets are in `shards`.
+        issued_targets: Vec::new(),
         cluster_identity: match store.group_identity().await? {
             crate::store::identity::GroupIdentity::Recorded(identity) => Some(identity),
             _ => None,

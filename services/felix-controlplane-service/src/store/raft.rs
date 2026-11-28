@@ -723,11 +723,13 @@ impl ControlPlaneStore for RaftStore {
     async fn record_stream_stopped(
         &self,
         node_id: &str,
+        kind: crate::model::ShardKind,
         key: &StreamKey,
         incarnation: u64,
     ) -> StoreResult<bool> {
         let command = MetaCommand::RecordStreamStopped {
             node_id: node_id.to_string(),
+            kind,
             key: key.clone(),
             incarnation,
         };
@@ -811,6 +813,7 @@ impl ControlPlaneStore for RaftStore {
                 incarnations: Self::decides_at(level),
                 unassign: level >= SHARD_RENEWAL_LEVEL,
                 names: level >= DELETED_NAMES_LEVEL,
+                fence: level >= STREAM_FENCE_LEVEL,
             },
         )
         .await

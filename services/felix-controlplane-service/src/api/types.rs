@@ -358,6 +358,9 @@ pub struct NodeHeartbeatRequest {
     /// a broker with none, or that predates it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stopped_streams: Vec<crate::model::StreamTombstone>,
+    /// As `stopped_streams`, for the `cache_fences` it was given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_caches: Vec<crate::model::CacheTombstone>,
 }
 
 /// A data root's storage id and last synced root sequence, as a heartbeat
@@ -409,6 +412,9 @@ pub struct NodeHeartbeatResponse {
     /// once it has applied the delete and closed them. Left out while none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stream_fences: Vec<crate::model::StreamTombstone>,
+    /// As `stream_fences`, for deleted caches. Left out while none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache_fences: Vec<crate::model::CacheTombstone>,
 }
 
 /// A broker claiming its identity on boot.

@@ -1052,6 +1052,7 @@ impl ControlPlaneStore for FailingStore {
     async fn record_stream_stopped(
         &self,
         _node_id: &str,
+        _kind: felix_controlplane_service::model::ShardKind,
         _key: &StreamKey,
         _incarnation: u64,
     ) -> StoreResult<bool> {

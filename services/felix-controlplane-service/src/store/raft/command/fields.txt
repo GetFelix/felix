@@ -180,6 +180,7 @@
 18 delete_cache.names
 10 delete_cache.take_reports
 17 delete_cache.unassign
+57 delete_cache.fence
 0 delete_idp_issuer
 0 delete_idp_issuer.issuer
 0 delete_idp_issuer.tenant_id
@@ -552,6 +553,7 @@
 10 import_state.state.stream_tombstones[].tenant_id
 57 import_state.state.stream_fences
 57 import_state.state.stream_fences[].incarnation
+57 import_state.state.stream_fences[].kind
 57 import_state.state.stream_fences[].namespace
 57 import_state.state.stream_fences[].shards
 57 import_state.state.stream_fences[].shards[].shard
@@ -559,6 +561,15 @@
 57 import_state.state.stream_fences[].stopped
 57 import_state.state.stream_fences[].stream
 57 import_state.state.stream_fences[].tenant_id
+57 import_state.state.issued_targets
+57 import_state.state.issued_targets[].incarnation
+57 import_state.state.issued_targets[].key
+57 import_state.state.issued_targets[].key.kind
+57 import_state.state.issued_targets[].key.namespace
+57 import_state.state.issued_targets[].key.shard
+57 import_state.state.issued_targets[].key.stream
+57 import_state.state.issued_targets[].key.tenant_id
+57 import_state.state.issued_targets[].sets
 0 import_state.state.streams
 0 import_state.state.streams[][].consistency
 0 import_state.state.streams[][].delivery
@@ -1251,6 +1262,7 @@
 10 snapshot.state.stream_tombstones[].tenant_id
 57 snapshot.state.stream_fences
 57 snapshot.state.stream_fences[].incarnation
+57 snapshot.state.stream_fences[].kind
 57 snapshot.state.stream_fences[].namespace
 57 snapshot.state.stream_fences[].shards
 57 snapshot.state.stream_fences[].shards[].shard
@@ -1258,6 +1270,15 @@
 57 snapshot.state.stream_fences[].stopped
 57 snapshot.state.stream_fences[].stream
 57 snapshot.state.stream_fences[].tenant_id
+57 snapshot.state.issued_targets
+57 snapshot.state.issued_targets[].incarnation
+57 snapshot.state.issued_targets[].key
+57 snapshot.state.issued_targets[].key.kind
+57 snapshot.state.issued_targets[].key.namespace
+57 snapshot.state.issued_targets[].key.shard
+57 snapshot.state.issued_targets[].key.stream
+57 snapshot.state.issued_targets[].key.tenant_id
+57 snapshot.state.issued_targets[].sets
 0 snapshot.state.streams
 0 snapshot.state.streams[][].consistency
 0 snapshot.state.streams[][].delivery
@@ -1367,6 +1388,7 @@
 57 record_stream_stopped.key.namespace
 57 record_stream_stopped.key.stream
 57 record_stream_stopped.key.tenant_id
+57 record_stream_stopped.kind
 57 record_stream_stopped.node_id
 33 import_state.state.root_sequences
 33 import_state.state.root_sequences[][].incarnation

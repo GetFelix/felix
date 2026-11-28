@@ -205,6 +205,9 @@ pub(super) async fn declare_node_dead(
         storage_id,
     };
     state.dead.insert(declared.clone());
+    // Its stops count from now on, so a fence it completes ends here.
+    let dead = state.dead.iter().map(|dead| dead.node_id.clone()).collect();
+    super::delete_fences::end_completed(store, &dead).await;
     Ok(declared)
 }
 

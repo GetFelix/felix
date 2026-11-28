@@ -1,7 +1,7 @@
-//! The fence a stream delete waits on: proof that the deleted incarnation's
-//! Raft groups can no longer commit.
+//! The fence a stream or cache delete waits on: proof that the deleted
+//! incarnation's Raft groups can no longer commit.
 //!
-//! A broker closes its member of a deleted stream only once it applies the
+//! A broker closes its member of a deleted stream or cache only once it applies the
 //! delete, and until a majority of a group has, the group keeps leading and
 //! acknowledging writes that go with it. So the delete records, per shard,
 //! the voter sets the group could be running, and holds the name until a
@@ -12,13 +12,16 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use super::{ShardAssignment, StreamKey};
+use super::{ShardAssignment, ShardKind, StreamKey};
 
-/// A deleted stream incarnation whose groups may still commit.
+/// A deleted stream or cache incarnation whose groups may still commit.
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq)]
 pub struct StreamDeleteFence {
+    /// `Stream` or `Cache`.
+    pub kind: ShardKind,
     pub tenant_id: String,
     pub namespace: String,
+    /// The stream's or the cache's name.
     pub stream: String,
     /// The incarnation deleted.
     pub incarnation: u64,
@@ -29,6 +32,16 @@ pub struct StreamDeleteFence {
     pub stopped: BTreeSet<String>,
 }
 
+/// Every distinct target the control plane stored for a shard's group at
+/// one incarnation, kept so a delete's fence covers a target the group may
+/// have committed after the control plane replaced it.
+#[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq)]
+pub struct IssuedTargets {
+    pub key: super::ShardKey,
+    pub incarnation: u64,
+    pub sets: Vec<BTreeSet<String>>,
+}
+
 /// One shard of a [`StreamDeleteFence`].
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq)]
 pub struct FencedShard {
@@ -37,18 +50,22 @@ pub struct FencedShard {
 }
 
 impl StreamDeleteFence {
-    /// The fence for deleting `incarnation` of `key` from its shards'
-    /// assignments. `None` when no shard has a group to stop.
+    /// The fence for deleting `incarnation` of `key`, a stream or cache of
+    /// `kind`, from its shards' assignments and `issued`, every target the
+    /// control plane stored for a shard at that incarnation. `None` when no
+    /// shard has a group to stop.
     pub(crate) fn of<'a>(
+        kind: ShardKind,
         key: &StreamKey,
         incarnation: u64,
         assignments: impl IntoIterator<Item = &'a ShardAssignment>,
+        issued: impl Fn(&ShardAssignment) -> Vec<BTreeSet<String>>,
     ) -> Option<Self> {
         let mut shards: Vec<FencedShard> = assignments
             .into_iter()
             .filter(|assignment| assignment.incarnation == incarnation)
             .filter_map(|assignment| {
-                let voter_sets = voter_sets(assignment);
+                let voter_sets = voter_sets(assignment, issued(assignment));
                 (!voter_sets.is_empty()).then_some(FencedShard {
                     shard: assignment.key.shard,
                     voter_sets,
@@ -58,6 +75,7 @@ impl StreamDeleteFence {
         // Every Raft member applies the same fence.
         shards.sort_by_key(|fenced| fenced.shard);
         (!shards.is_empty()).then(|| Self {
+            kind,
             tenant_id: key.tenant_id.clone(),
             namespace: key.namespace.clone(),
             stream: key.stream.clone(),
@@ -67,6 +85,7 @@ impl StreamDeleteFence {
         })
     }
 
+    /// The stream's or cache's key, with the cache's name as `stream`.
     pub(crate) fn key(&self) -> StreamKey {
         StreamKey {
             tenant_id: self.tenant_id.clone(),
@@ -78,14 +97,20 @@ impl StreamDeleteFence {
     /// Whether every group is fenced: a majority of each voter set stopped.
     /// Raft commits only with a majority of its configuration, and a joint
     /// one needs a majority of both, so no group can commit again.
-    pub(crate) fn complete(&self) -> bool {
+    ///
+    /// A broker in `dead` counts as stopped: an operator declared its data
+    /// directory dead, the same word an abandon of a lost group rests on,
+    /// and a registration under that directory is refused. Deleting a node
+    /// record does not count: it stops nothing on the broker, whose process
+    /// may still run its member with its peers.
+    pub(crate) fn complete(&self, dead: &BTreeSet<String>) -> bool {
         self.shards
             .iter()
             .flat_map(|fenced| &fenced.voter_sets)
             .all(|set| {
                 let stopped = set
                     .iter()
-                    .filter(|node| self.stopped.contains(*node))
+                    .filter(|node| self.stopped.contains(*node) || dead.contains(*node))
                     .count();
                 stopped * 2 > set.len()
             })
@@ -101,10 +126,27 @@ impl StreamDeleteFence {
 }
 
 /// Every set of voters a shard's group could be running: the placed set, the
-/// target the control plane stored, and the voters a leader last reported
-/// committed. A group mid-change runs between these, so a majority of each
-/// covers it.
-fn voter_sets(assignment: &ShardAssignment) -> Vec<BTreeSet<String>> {
+/// voters a leader last reported committed, and every target the control
+/// plane stored at the incarnation (`issued`, which includes the current
+/// one).
+///
+/// Why that covers every configuration the group can commit under. A group
+/// forms on exactly its stored target, and a leader changes voters only to a
+/// target it read from the feed (`change_voters`), only once the membership
+/// in its log is committed (`settled`), and never to a version older than
+/// the log's (`not_older`). openraft goes through a joint configuration of
+/// the committed set and the new one. So every configuration in any log is a
+/// stored target, or joint over two of them, and a joint one needs a
+/// majority of both. A change committed after the leader's last report, or
+/// to a target the control plane replaced before the group reached it, is
+/// still a target stored at the incarnation, so it is in `issued`. After the
+/// delete the assignment is gone, so no new target is stored for the
+/// incarnation. With a majority of every one of these stopped, no further
+/// entry, membership changes included, can commit.
+fn voter_sets(
+    assignment: &ShardAssignment,
+    issued: Vec<BTreeSet<String>>,
+) -> Vec<BTreeSet<String>> {
     let placed: BTreeSet<String> = assignment
         .raft_set()
         .into_iter()
@@ -119,7 +161,11 @@ fn voter_sets(assignment: &ShardAssignment) -> Vec<BTreeSet<String>> {
         .as_ref()
         .map(|voters| voters.members.keys().cloned().collect());
     let mut sets: Vec<BTreeSet<String>> = Vec::new();
-    for set in std::iter::once(placed).chain(target).chain(committed) {
+    for set in std::iter::once(placed)
+        .chain(target)
+        .chain(committed)
+        .chain(issued)
+    {
         if !set.is_empty() && !sets.contains(&set) {
             sets.push(set);
         }

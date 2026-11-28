@@ -201,6 +201,10 @@ pub enum MetaCommand {
         /// again before the finalize (`store::memory::Decide::Named`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         names: bool,
+        /// Level 57: hold the deleted cache's name until its Raft groups
+        /// stopped ([`crate::model::StreamDeleteFence`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fence: bool,
     },
     /// Registers without fleet features: the entry predates them, and an
     /// older member applies it that way, so this build does too.
@@ -646,11 +650,14 @@ pub enum MetaCommand {
         node_id: String,
         start: crate::model::ReformEpochStart,
     },
-    /// A broker's word that it holds no member of `incarnation` of `key` and
+    /// A broker's word that it holds no member of `incarnation` of `key`, a
+    /// stream or cache, and
     /// opens none again
     /// ([`crate::store::ControlPlaneStore::record_stream_stopped`]). Level 57.
     RecordStreamStopped {
         node_id: String,
+        /// `Stream` or `Cache`; a cache's name is `key.stream`.
+        kind: crate::model::ShardKind,
         key: StreamKey,
         incarnation: u64,
     },

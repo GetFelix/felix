@@ -33,6 +33,7 @@
 mod auth;
 mod caches;
 mod change_log;
+mod delete_fences;
 mod export;
 mod namespaces;
 mod nodes;
@@ -113,7 +114,7 @@ pub struct InMemoryStore {
     deleted_cache_names: Arc<RwLock<felix_common::random::HashSet<CacheKey>>>,
     /// Deleted stream incarnations whose Raft groups may still commit, by
     /// name. A name here is not created again until its fence completes.
-    stream_fences: Arc<RwLock<HashMap<StreamKey, crate::model::StreamDeleteFence>>>,
+    stream_fences: Arc<RwLock<HashMap<(ShardKind, StreamKey), crate::model::StreamDeleteFence>>>,
     /// Broker membership keyed by `node_id`, with its change log.
     ///
     /// One lock over both, unlike the entities above: a snapshot has to read
@@ -341,10 +342,11 @@ impl InMemoryStore {
     pub(crate) async fn apply_record_stream_stopped(
         &self,
         node_id: &str,
+        kind: ShardKind,
         key: &StreamKey,
         incarnation: u64,
     ) -> bool {
-        streams::record_stream_stopped(self, node_id, key, incarnation).await
+        delete_fences::stopped(self, node_id, kind, key, incarnation).await
     }
 
     /// [`ControlPlaneStore::delete_cache`], taking `cleanup` of its shards.
@@ -353,8 +355,9 @@ impl InMemoryStore {
         key: &CacheKey,
         cleanup: ShardCleanup,
         decide: Decide,
+        fence: bool,
     ) -> StoreResult<()> {
-        caches::delete_cache(self, key, cleanup, decide).await
+        caches::delete_cache(self, key, cleanup, decide, fence).await
     }
 
     /// [`ControlPlaneStore::record_replica_report`], with the leadership
@@ -469,6 +472,7 @@ impl InMemoryStore {
                 unplaced: Default::default(),
                 placement: PlacementState::default(),
                 written: Arc::new(tokio::sync::watch::Sender::new(0)),
+                issued: HashMap::default(),
             })),
             replica_reports: Arc::new(RwLock::new(HashMap::default())),
             tenant_changes: Arc::new(RwLock::new(ChangeLog::new(capacity))),
@@ -527,6 +531,7 @@ impl InMemoryStore {
             .cloned()
             .collect();
         state.records.retain(|key, _| !of_it(key));
+        state.issued.retain(|key, _| !of_it(key));
         if cleanup == ShardCleanup::Unassign {
             // Sorted so every Raft member records them at the same seqs.
             dropped.sort_by_key(|key| key.shard);
@@ -637,16 +642,17 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn stream_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
-        Ok(streams::stream_fences(self).await)
+        Ok(delete_fences::all(self).await)
     }
 
     async fn record_stream_stopped(
         &self,
         node_id: &str,
+        kind: ShardKind,
         key: &StreamKey,
         incarnation: u64,
     ) -> StoreResult<bool> {
-        Ok(streams::record_stream_stopped(self, node_id, key, incarnation).await)
+        Ok(delete_fences::stopped(self, node_id, kind, key, incarnation).await)
     }
 
     async fn stream_snapshot(&self) -> StoreResult<Snapshot<Stream>> {
@@ -687,7 +693,7 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn delete_cache(&self, key: &CacheKey) -> StoreResult<()> {
-        caches::delete_cache(self, key, ShardCleanup::Unassign, Decide::Here).await
+        caches::delete_cache(self, key, ShardCleanup::Unassign, Decide::Here, true).await
     }
 
     async fn cache_snapshot(&self) -> StoreResult<Snapshot<Cache>> {
@@ -1577,6 +1583,10 @@ struct ShardState {
     /// writes only by applying, so this is what wakes a long-poll on a
     /// member other than the one that took the write.
     written: Arc<tokio::sync::watch::Sender<u64>>,
+    /// Per shard, every distinct target stored at its current incarnation
+    /// ([`crate::model::IssuedTargets`]). Kept until the shard's assignment
+    /// goes; a delete's fence reads it first.
+    issued: HashMap<ShardKey, crate::model::IssuedTargets>,
 }
 
 /// The placement lease and token (`ControlPlaneStore::acquire_placement_lease`).
@@ -1596,6 +1606,28 @@ impl ShardState {
         key: &ShardKey,
         assignment: Option<ShardAssignment>,
     ) {
+        if let Some(target) = assignment
+            .as_ref()
+            .and_then(|a| Some((a.incarnation, a.raft_target.as_ref()?)))
+        {
+            let (incarnation, target) = target;
+            let set: std::collections::BTreeSet<String> = target.members.keys().cloned().collect();
+            let issued =
+                self.issued
+                    .entry(key.clone())
+                    .or_insert_with(|| crate::model::IssuedTargets {
+                        key: key.clone(),
+                        incarnation,
+                        sets: Vec::new(),
+                    });
+            if issued.incarnation != incarnation {
+                issued.incarnation = incarnation;
+                issued.sets.clear();
+            }
+            if !set.is_empty() && !issued.sets.contains(&set) {
+                issued.sets.push(set);
+            }
+        }
         self.changes.record(|seq| ShardAssignmentChange {
             seq,
             op,
@@ -1603,6 +1635,18 @@ impl ShardState {
             assignment,
         });
         self.wake();
+    }
+
+    /// Every target stored for `assignment`'s shard at its incarnation.
+    fn issued_targets(
+        &self,
+        assignment: &ShardAssignment,
+    ) -> Vec<std::collections::BTreeSet<String>> {
+        self.issued
+            .get(&assignment.key)
+            .filter(|issued| issued.incarnation == assignment.incarnation)
+            .map(|issued| issued.sets.clone())
+            .unwrap_or_default()
     }
 
     fn wake(&self) {

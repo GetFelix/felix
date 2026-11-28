@@ -19,7 +19,7 @@ pub(crate) use cache::{
     default_cache_consistency, default_cache_replication_factor, default_cache_shards,
     deleted_cache_payload,
 };
-pub use delete_fence::{FencedShard, StreamDeleteFence};
+pub use delete_fence::{FencedShard, IssuedTargets, StreamDeleteFence};
 pub(crate) use felix_authz::validate_identifier;
 pub(crate) use incarnation::{next_incarnation, proposed_incarnation};
 pub use namespace::{Namespace, NamespaceChange, NamespaceChangeOp, NamespaceKey};

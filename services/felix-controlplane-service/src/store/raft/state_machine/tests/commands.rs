@@ -761,6 +761,7 @@ async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
                 },
                 MetaCommand::DeleteCache {
                     names: false,
+                    fence: false,
                     unassign: false,
                     key: crate::model::CacheKey {
                         tenant_id: "t1".to_string(),

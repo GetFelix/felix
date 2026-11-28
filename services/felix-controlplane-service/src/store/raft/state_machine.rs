@@ -343,11 +343,13 @@ impl MetadataStateMachine {
                 incarnations,
                 unassign,
                 names,
+                fence,
             } => store
                 .apply_delete_cache(
                     &key,
                     cleanup(take_reports, unassign),
                     decide(incarnations, names),
+                    fence,
                 )
                 .await
                 .map(|()| MetaResponse::Unit)
@@ -569,11 +571,12 @@ impl MetadataStateMachine {
                 .map_err(Into::into),
             MetaCommand::RecordStreamStopped {
                 node_id,
+                kind,
                 key,
                 incarnation,
             } => Ok(MetaResponse::StreamStopped {
                 fenced: store
-                    .apply_record_stream_stopped(&node_id, &key, incarnation)
+                    .apply_record_stream_stopped(&node_id, kind, &key, incarnation)
                     .await,
             }),
             MetaCommand::AbandonRaftEpoch { key, start } => store

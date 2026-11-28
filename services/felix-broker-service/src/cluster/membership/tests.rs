@@ -41,8 +41,9 @@ struct Calls {
     /// to register again, as one from above a restored record is.
     registered_at_millis: Option<u64>,
     ahead_of_record: BTreeSet<u64>,
-    /// The stream fences every answer carries.
+    /// The stream and cache fences every answer carries.
     stream_fences: Vec<serde_json::Value>,
+    cache_fences: Vec<serde_json::Value>,
 }
 
 type Shared = Arc<Mutex<Calls>>;
@@ -131,6 +132,9 @@ fn stub_control_plane(state: Shared) -> axum::Router {
                     }
                     if !calls.stream_fences.is_empty() {
                         answer["stream_fences"] = calls.stream_fences.clone().into();
+                    }
+                    if !calls.cache_fences.is_empty() {
+                        answer["cache_fences"] = calls.cache_fences.clone().into();
                     }
                     if calls.registered_at_millis.is_some()
                         && body_at(&calls) == calls.registered_at_millis
@@ -2324,8 +2328,11 @@ async fn a_stopped_runtime_stops_the_heartbeat() {
 #[tokio::test]
 async fn the_heartbeat_answers_stream_fences_the_check_confirms() {
     let fence = |stream: &str| json!({ "tenant_id": "t1", "namespace": "ns", "stream": stream, "incarnation": 2 });
+    let cache =
+        json!({ "tenant_id": "t1", "namespace": "ns", "cache": "sessions", "incarnation": 4 });
     let calls: Shared = Arc::new(Mutex::new(Calls {
         stream_fences: vec![fence("gone"), fence("still-open")],
+        cache_fences: vec![cache.clone()],
         ..Calls::default()
     }));
     let (base_url, stop, handle) = serve(Arc::clone(&calls)).await;
@@ -2371,17 +2378,21 @@ async fn the_heartbeat_answers_stream_fences_the_check_confirms() {
         "{before:?}"
     );
 
-    assert!(slot.set_stop_check(Arc::new(|asked: Vec<StreamFence>| {
+    assert!(slot.set_stop_check(Arc::new(|asked: Vec<Fence>| {
         Box::pin(async move {
             asked
                 .into_iter()
-                .filter(|fence| fence.stream == "gone")
+                .filter(|fence| match fence {
+                    Fence::Stream(fence) => fence.stream == "gone",
+                    Fence::Cache(_) => true,
+                })
                 .collect::<Vec<_>>()
         })
     })));
     let after = beats(before.len() + 3).await;
     let last = after.last().expect("a beat");
     assert_eq!(last["stopped_streams"], json!([fence("gone")]), "{last}");
+    assert_eq!(last["stopped_caches"], json!([cache]), "{last}");
 
     shutdown.cancel();
     beating.await.expect("heartbeat task");

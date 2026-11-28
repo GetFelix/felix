@@ -1,7 +1,20 @@
 //! When a delete's fence is complete.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
+
+fn of<'a>(
+    incarnation: u64,
+    assignments: impl IntoIterator<Item = &'a ShardAssignment>,
+) -> Option<StreamDeleteFence> {
+    StreamDeleteFence::of(ShardKind::Stream, &key(), incarnation, assignments, |_| {
+        Vec::new()
+    })
+}
+
+fn none() -> BTreeSet<String> {
+    BTreeSet::new()
+}
 use crate::model::{RaftTarget, RaftVoters};
 use crate::store::reform::tests::shard;
 
@@ -25,13 +38,13 @@ fn stopped(mut fence: StreamDeleteFence, nodes: &[&str]) -> StreamDeleteFence {
 #[test]
 fn a_group_is_fenced_once_a_majority_of_its_voters_stopped() {
     let assignment = shard();
-    let fence = StreamDeleteFence::of(&key(), assignment.incarnation, [&assignment])
-        .expect("a placed shard has a group to stop");
-    assert!(!fence.complete());
-    assert!(!stopped(fence.clone(), &["a"]).complete());
+    let fence =
+        of(assignment.incarnation, [&assignment]).expect("a placed shard has a group to stop");
+    assert!(!fence.complete(&none()));
+    assert!(!stopped(fence.clone(), &["a"]).complete(&none()));
     // A broker no set names does not count.
-    assert!(!stopped(fence.clone(), &["a", "z"]).complete());
-    assert!(stopped(fence.clone(), &["a", "c"]).complete());
+    assert!(!stopped(fence.clone(), &["a", "z"]).complete(&none()));
+    assert!(stopped(fence.clone(), &["a", "c"]).complete(&none()));
 }
 
 #[test]
@@ -50,11 +63,11 @@ fn a_group_mid_change_needs_a_majority_of_every_set() {
         index: 9,
         members: members(&["a", "b", "c"]),
     });
-    let fence = StreamDeleteFence::of(&key(), assignment.incarnation, [&assignment]).unwrap();
+    let fence = of(assignment.incarnation, [&assignment]).unwrap();
     assert_eq!(fence.shards[0].voter_sets.len(), 2);
-    assert!(!stopped(fence.clone(), &["c", "d"]).complete());
-    assert!(stopped(fence.clone(), &["b", "c", "d"]).complete());
-    assert!(stopped(fence, &["a", "b"]).complete());
+    assert!(!stopped(fence.clone(), &["c", "d"]).complete(&none()));
+    assert!(stopped(fence.clone(), &["b", "c", "d"]).complete(&none()));
+    assert!(stopped(fence, &["a", "b"]).complete(&none()));
 }
 
 #[test]
@@ -64,17 +77,66 @@ fn every_shard_must_be_fenced() {
     second.key.shard = 1;
     second.leader = "x".to_string();
     second.replicas = vec!["y".to_string(), "z".to_string()];
-    let fence = StreamDeleteFence::of(&key(), first.incarnation, [&first, &second]).unwrap();
-    assert!(!stopped(fence.clone(), &["a", "b"]).complete());
-    assert!(stopped(fence, &["a", "b", "x", "y"]).complete());
+    let fence = of(first.incarnation, [&first, &second]).unwrap();
+    assert!(!stopped(fence.clone(), &["a", "b"]).complete(&none()));
+    assert!(stopped(fence, &["a", "b", "x", "y"]).complete(&none()));
 }
 
 #[test]
 fn another_incarnations_shards_are_not_fenced() {
     let assignment = shard();
-    assert!(StreamDeleteFence::of(&key(), assignment.incarnation + 1, [&assignment]).is_none());
+    assert!(of(assignment.incarnation + 1, [&assignment]).is_none());
     assert!(
-        StreamDeleteFence::of(&key(), 0, std::iter::empty::<&ShardAssignment>()).is_none(),
+        of(0, std::iter::empty::<&ShardAssignment>()).is_none(),
         "a stream never placed has no group to stop",
     );
+}
+
+#[test]
+fn a_target_replaced_before_the_group_reached_it_is_still_fenced() {
+    // Committed {a, b, c}, then target {a, b, d}, replaced by {a, b, e}
+    // before the group reported reaching it. The group may still have
+    // committed {a, b, d}, where a and d alone commit.
+    let mut assignment = shard();
+    assignment.replicas = vec!["b".to_string(), "e".to_string()];
+    assignment.raft_target = Some(RaftTarget {
+        counter: 3,
+        members: members(&["a", "b", "e"]),
+    });
+    assignment.raft_voters = Some(RaftVoters {
+        incarnation: assignment.incarnation,
+        epoch: 0,
+        index: 9,
+        members: members(&["a", "b", "c"]),
+    });
+    let set = |nodes: &[&str]| nodes.iter().map(|node| node.to_string()).collect();
+    let issued = vec![
+        set(&["a", "b", "c"]),
+        set(&["a", "b", "d"]),
+        set(&["a", "b", "e"]),
+    ];
+    let without = of(assignment.incarnation, [&assignment]).unwrap();
+    assert!(
+        stopped(without, &["b", "c", "e"]).complete(&none()),
+        "without the history the gap is real"
+    );
+    let fence = StreamDeleteFence::of(
+        ShardKind::Stream,
+        &key(),
+        assignment.incarnation,
+        [&assignment],
+        |_| issued.clone(),
+    )
+    .unwrap();
+    assert!(!stopped(fence.clone(), &["b", "c", "e"]).complete(&none()));
+    assert!(stopped(fence, &["b", "c", "d", "e"]).complete(&none()));
+}
+
+#[test]
+fn a_broker_declared_dead_counts_as_stopped() {
+    let assignment = shard();
+    let fence = of(assignment.incarnation, [&assignment]).unwrap();
+    let dead: BTreeSet<String> = ["c".to_string()].into();
+    assert!(!stopped(fence.clone(), &[]).complete(&dead));
+    assert!(stopped(fence, &["a"]).complete(&dead));
 }

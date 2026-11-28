@@ -460,7 +460,13 @@ fn exported() -> ExportedState {
         audit,
         deleted_stream_names: vec![stream_key()],
         deleted_cache_names: vec![cache_key()],
+        issued_targets: vec![crate::model::IssuedTargets {
+            key: shard_key(),
+            incarnation: 2,
+            sets: vec![[s("a"), s("b")].into()],
+        }],
         stream_fences: vec![crate::model::StreamDeleteFence {
+            kind: ShardKind::Stream,
             tenant_id: s("t"),
             namespace: s("n"),
             stream: s("s"),
@@ -630,6 +636,7 @@ fn commands() -> Vec<MetaCommand> {
         },
         MetaCommand::DeleteCache {
             names: true,
+            fence: true,
             unassign: true,
             key: cache_key(),
             take_reports: true,
@@ -756,6 +763,7 @@ fn commands() -> Vec<MetaCommand> {
         },
         MetaCommand::RecordStreamStopped {
             node_id: s("b"),
+            kind: ShardKind::Cache,
             key: stream_key(),
             incarnation: 2,
         },

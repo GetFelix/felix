@@ -477,7 +477,9 @@ pub(crate) async fn delete_stream(
         namespace,
         stream,
     };
-    let of_key = |fence: &crate::model::StreamDeleteFence| fence.key() == key;
+    let of_key = |fence: &crate::model::StreamDeleteFence| {
+        fence.kind == crate::model::ShardKind::Stream && fence.key() == key
+    };
     match state.store.delete_stream(&key).await {
         Ok(_) => {}
         // A retry of a delete that answered `deleting` waits on its fence.
