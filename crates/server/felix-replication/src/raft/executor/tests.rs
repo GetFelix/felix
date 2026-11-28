@@ -19,6 +19,29 @@ fn groups_go_to_the_thread_with_the_fewest_and_free_their_place() {
     drop((second, fourth));
 }
 
+/// A thread a group keeps busy takes no new group while another is idle,
+/// though both hold as many groups.
+#[test]
+fn a_new_group_goes_to_the_less_busy_thread() {
+    let threads = GroupThreads::start_sampling(2, Duration::from_millis(50)).expect("threads");
+    let (hot, cold) = (threads.place(), threads.place());
+    assert_eq!(threads.placed(), vec![1, 1]);
+    // Blocks its thread outright, as a long apply would.
+    let busy = hot
+        .handle()
+        .spawn(async { std::thread::sleep(Duration::from_millis(300)) });
+    futures::executor::block_on(busy).expect("the busy task");
+    // Lets the thread park, which is when its busy time is counted.
+    std::thread::sleep(Duration::from_millis(20));
+    let placed = threads.place();
+    assert_eq!(
+        threads.placed(),
+        vec![1, 2],
+        "the new group went to the busy thread"
+    );
+    drop((hot, cold, placed));
+}
+
 #[test]
 fn a_panic_in_one_group_leaves_the_others_on_its_thread_running() {
     let threads = GroupThreads::start(1).expect("threads");

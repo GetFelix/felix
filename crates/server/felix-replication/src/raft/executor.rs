@@ -8,7 +8,8 @@
 //! "Group threads".
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
@@ -16,15 +17,44 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 mod tests;
 
+/// How long a thread's busy share is measured over before placement uses
+/// it. Shorter would let one wake-up in a burst of opens skew placement.
+const SAMPLE_EVERY: Duration = Duration::from_secs(1);
+
+/// Busy shares within one step of each other count as equally busy, and
+/// placement falls back to the group count.
+const SHARE_STEPS: u64 = 8;
+
 /// A fixed set of group threads. Stops them when dropped.
 pub(crate) struct GroupThreads {
     threads: Vec<GroupThread>,
     stop: CancellationToken,
+    sample_every: Duration,
+    sample: parking_lot::Mutex<Sample>,
 }
 
 struct GroupThread {
     handle: Handle,
     placed: Arc<AtomicUsize>,
+    busy: Arc<Busy>,
+}
+
+/// How long a thread has spent running tasks, kept by its runtime's park
+/// and unpark hooks.
+#[derive(Default)]
+struct Busy {
+    /// Nanoseconds spent unparked, up to the last park.
+    nanos: AtomicU64,
+    /// When the thread last unparked, in nanoseconds from `base`.
+    since: AtomicU64,
+}
+
+/// Each thread's busy share over the last sample, in steps of
+/// `1 / SHARE_STEPS`.
+struct Sample {
+    at: Instant,
+    nanos: Vec<u64>,
+    steps: Vec<u64>,
 }
 
 /// A group's place on a thread. Dropping it frees the place.
@@ -36,15 +66,35 @@ pub(crate) struct Placed {
 impl GroupThreads {
     /// Start `count` threads. `count` must be at least one.
     pub(crate) fn start(count: usize) -> std::io::Result<Self> {
+        Self::start_sampling(count, SAMPLE_EVERY)
+    }
+
+    fn start_sampling(count: usize, sample_every: Duration) -> std::io::Result<Self> {
+        let base = Instant::now();
         // Built up in place, so a thread that fails to start drops the
         // pool and stops the ones already started.
         let mut pool = Self {
             threads: Vec::with_capacity(count),
             stop: CancellationToken::new(),
+            sample_every,
+            sample: parking_lot::Mutex::new(Sample {
+                at: base,
+                nanos: vec![0; count],
+                steps: vec![0; count],
+            }),
         };
         for at in 0..count {
+            let busy = Arc::new(Busy::default());
+            let (parks, unparks) = (Arc::clone(&busy), Arc::clone(&busy));
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
+                .on_thread_unpark(move || {
+                    unparks.since.store(nanos_since(base), Ordering::Relaxed);
+                })
+                .on_thread_park(move || {
+                    let ran = nanos_since(base).saturating_sub(parks.since.load(Ordering::Relaxed));
+                    parks.nanos.fetch_add(ran, Ordering::Relaxed);
+                })
                 .build()?;
             let handle = runtime.handle().clone();
             let stopped = pool.stop.clone();
@@ -56,18 +106,35 @@ impl GroupThreads {
             pool.threads.push(GroupThread {
                 handle,
                 placed: Arc::default(),
+                busy,
             });
         }
         Ok(pool)
     }
 
-    /// A place on the thread with the fewest groups. Groups never move,
-    /// since tasks cannot, so placing new ones is the only balancing.
+    /// A place on the least busy thread, and of those the one with the
+    /// fewest groups. Groups never move, since tasks cannot, so placing new
+    /// ones is the only balancing: a thread a hot group keeps busy takes no
+    /// more groups while a quieter one has room.
     pub(crate) fn place(&self) -> Placed {
-        let thread = self
+        let mut sample = self.sample.lock();
+        let now = Instant::now();
+        let window = now.duration_since(sample.at);
+        if window >= self.sample_every {
+            let window = window.as_nanos().max(1) as u64;
+            for (at, thread) in self.threads.iter().enumerate() {
+                let nanos = thread.busy.nanos.load(Ordering::Relaxed);
+                let ran = nanos.saturating_sub(sample.nanos[at]);
+                sample.steps[at] = ran.saturating_mul(SHARE_STEPS) / window;
+                sample.nanos[at] = nanos;
+            }
+            sample.at = now;
+        }
+        let (_, thread) = self
             .threads
             .iter()
-            .min_by_key(|thread| thread.placed.load(Ordering::Acquire))
+            .enumerate()
+            .min_by_key(|(at, thread)| (sample.steps[*at], thread.placed.load(Ordering::Acquire)))
             .expect("at least one group thread");
         thread.placed.fetch_add(1, Ordering::AcqRel);
         Placed {
@@ -89,6 +156,10 @@ impl GroupThreads {
             .map(|thread| thread.placed.load(Ordering::Acquire))
             .collect()
     }
+}
+
+fn nanos_since(base: Instant) -> u64 {
+    base.elapsed().as_nanos() as u64
 }
 
 impl Drop for GroupThreads {
