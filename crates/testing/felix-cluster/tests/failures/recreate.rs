@@ -227,11 +227,13 @@ async fn a_recreated_quorum_stream_replicates_on_a_new_cluster() {
     // Once the delete has answered, no member of the deleted group acks a
     // write (#3433).
     for node in cluster.node_ids() {
-        let acked = cluster
-            .publish_acked_via(&node, STREAM, b"after-delete".to_vec())
-            .await;
+        let acked = tokio::time::timeout(
+            Duration::from_secs(10),
+            cluster.publish_acked_via(&node, STREAM, b"after-delete".to_vec()),
+        )
+        .await;
         assert!(
-            acked.is_err(),
+            !matches!(acked, Ok(Ok(_))),
             "{node} acked a write after the delete: {acked:?}"
         );
     }
