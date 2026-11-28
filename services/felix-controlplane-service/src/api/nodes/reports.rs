@@ -108,6 +108,32 @@ pub(crate) async fn report_health(
         }
     }
 
+    // As the placement acknowledgement: only from the node's current
+    // process, and a failure costs this beat's copy only, as the next beat
+    // says it again.
+    if request.incarnation == node.status.incarnation {
+        for stopped in &request.stopped_streams {
+            let key = crate::model::StreamKey {
+                tenant_id: stopped.tenant_id.clone(),
+                namespace: stopped.namespace.clone(),
+                stream: stopped.stream.clone(),
+            };
+            if let Err(err) = state
+                .store
+                .record_stream_stopped(&node.node_id, &key, stopped.incarnation)
+                .await
+            {
+                tracing::warn!(
+                    node_id = %node.node_id,
+                    stream = %key.stream,
+                    incarnation = stopped.incarnation,
+                    error = %err,
+                    "could not record that this broker stopped a deleted stream's members",
+                );
+            }
+        }
+    }
+
     // Lost, it costs a failover the lease's wait, not the heartbeat.
     if !request.suspects.is_empty() {
         let suspicion = crate::model::NodeSuspicion {
@@ -166,6 +192,24 @@ pub(crate) async fn report_health(
         && request.incarnation > node.status.incarnation
         && node.status.lifecycle == crate::model::NodeLifecycle::Live;
 
+    // Missing them costs the delete one beat.
+    let stream_fences = match state.store.stream_delete_fences().await {
+        Ok(fences) => fences
+            .into_iter()
+            .filter(|fence| fence.names(&node.node_id) && !fence.stopped.contains(&node.node_id))
+            .map(|fence| crate::model::StreamTombstone {
+                tenant_id: fence.tenant_id,
+                namespace: fence.namespace,
+                stream: fence.stream,
+                incarnation: fence.incarnation,
+            })
+            .collect(),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read the stream deletes waiting on brokers");
+            Vec::new()
+        }
+    };
+
     Ok(Json(NodeHeartbeatResponse {
         node_id: node.node_id,
         lifecycle: node.status.lifecycle,
@@ -175,6 +219,7 @@ pub(crate) async fn report_health(
         assignment_seq,
         placement_incarnation,
         register_again,
+        stream_fences,
     }))
 }
 

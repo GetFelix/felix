@@ -75,6 +75,10 @@ const SHARD_RENEWAL_LEVEL: u16 = 17;
 /// (#1447).
 const DELETED_NAMES_LEVEL: u16 = 18;
 
+/// The metadata level whose members hold a deleted durable stream's name
+/// until its Raft groups stopped (#3433).
+const STREAM_FENCE_LEVEL: u16 = 57;
+
 /// The metadata level whose members keep an explicit revocation's assertion
 /// cutoff (`RevokePrincipals::assertions`).
 const ASSERTION_CUTOFF_LEVEL: u16 = 53;
@@ -434,6 +438,7 @@ impl RaftStore {
             incarnations: false,
             unassign: false,
             names: false,
+            fence: false,
         }
         .version();
         level >= needs
@@ -568,6 +573,7 @@ impl ControlPlaneStore for RaftStore {
                 incarnations: Self::decides_at(level),
                 unassign: level >= SHARD_RENEWAL_LEVEL,
                 names: level >= DELETED_NAMES_LEVEL,
+                fence: level >= STREAM_FENCE_LEVEL,
             },
         )
         .await
@@ -614,6 +620,7 @@ impl ControlPlaneStore for RaftStore {
                 incarnations: Self::decides_at(level),
                 unassign: level >= SHARD_RENEWAL_LEVEL,
                 names: level >= DELETED_NAMES_LEVEL,
+                fence: level >= STREAM_FENCE_LEVEL,
             },
         )
         .await
@@ -708,6 +715,7 @@ impl ControlPlaneStore for RaftStore {
                 incarnations: Self::decides_at(level),
                 unassign: level >= SHARD_RENEWAL_LEVEL,
                 names: level >= DELETED_NAMES_LEVEL,
+                fence: level >= STREAM_FENCE_LEVEL,
             },
         )
         .await
@@ -716,6 +724,27 @@ impl ControlPlaneStore for RaftStore {
 
     async fn stream_snapshot(&self) -> StoreResult<Snapshot<Stream>> {
         self.local()?.stream_snapshot().await
+    }
+
+    async fn stream_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
+        self.local()?.stream_delete_fences().await
+    }
+
+    async fn record_stream_stopped(
+        &self,
+        node_id: &str,
+        key: &StreamKey,
+        incarnation: u64,
+    ) -> StoreResult<bool> {
+        let command = MetaCommand::RecordStreamStopped {
+            node_id: node_id.to_string(),
+            key: key.clone(),
+            incarnation,
+        };
+        match self.propose(command).await? {
+            MetaResponse::StreamStopped { fenced } => Ok(fenced),
+            _ => Err(unexpected_shape("stream stopped")),
+        }
     }
 
     async fn stream_tombstones(&self) -> StoreResult<Vec<crate::model::StreamTombstone>> {

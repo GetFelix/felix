@@ -251,11 +251,13 @@ impl MetadataStateMachine {
                 incarnations,
                 unassign,
                 names,
+                fence,
             } => store
                 .apply_delete_tenant(
                     &tenant_id,
                     cleanup(take_shards, unassign),
                     decide(incarnations, names),
+                    fence,
                 )
                 .await
                 .map(|()| MetaResponse::Unit)
@@ -271,11 +273,13 @@ impl MetadataStateMachine {
                 incarnations,
                 unassign,
                 names,
+                fence,
             } => store
                 .apply_delete_namespace(
                     &key,
                     cleanup(take_shards, unassign),
                     decide(incarnations, names),
+                    fence,
                 )
                 .await
                 .map(|()| MetaResponse::Unit)
@@ -304,11 +308,13 @@ impl MetadataStateMachine {
                 incarnations,
                 unassign,
                 names,
+                fence,
             } => store
                 .apply_delete_stream(
                     &key,
                     cleanup(take_reports, unassign),
                     decide(incarnations, names),
+                    fence,
                 )
                 .await
                 .map(|()| MetaResponse::Unit)
@@ -581,6 +587,15 @@ impl MetadataStateMachine {
                 .await
                 .map(|assignment| MetaResponse::Assignment { assignment })
                 .map_err(Into::into),
+            MetaCommand::RecordStreamStopped {
+                node_id,
+                key,
+                incarnation,
+            } => Ok(MetaResponse::StreamStopped {
+                fenced: store
+                    .apply_record_stream_stopped(&node_id, &key, incarnation)
+                    .await,
+            }),
             MetaCommand::AbandonRaftEpoch { key, start } => store
                 .apply_abandon_raft_epoch(&key, &start)
                 .await

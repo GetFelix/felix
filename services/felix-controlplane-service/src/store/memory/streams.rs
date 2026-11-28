@@ -162,11 +162,14 @@ pub(super) fn check_mount<'a>(
     }
 }
 
+/// `fence`: hold the name until the deleted incarnation's groups can no
+/// longer commit ([`crate::model::StreamDeleteFence`]).
 pub(super) async fn delete_stream(
     store: &InMemoryStore,
     key: &StreamKey,
     cleanup: ShardCleanup,
     decide: Decide,
+    fence: bool,
 ) -> StoreResult<()> {
     let mut streams = store.streams.write().await;
     let Some(removed) = streams.remove(key) else {
@@ -174,6 +177,9 @@ pub(super) async fn delete_stream(
     };
     let nodes = store.nodes.read().await;
     let deleted_through = record_tombstone(store, &nodes, key, removed.incarnation, decide).await;
+    if fence {
+        record_fence(store, key, &removed).await;
+    }
     store
         .drop_shard_assignments_for(
             ShardKind::Stream,
@@ -320,7 +326,72 @@ pub(super) async fn refuse_reused_name(
             felix_common::fleet::STREAM_INCARNATIONS,
         ));
     }
+    // A new incarnation would serve beside a deleted one that still
+    // acknowledges writes.
+    if store.stream_fences.read().await.contains_key(key) {
+        return Err(crate::store::still_deleting("stream", &key.stream));
+    }
     Ok(())
+}
+
+/// Hold `key` until the groups of `removed`, its deleted incarnation, can no
+/// longer commit. Called before the shard assignments go, which are the last
+/// record of the voters. A stream in memory runs no group.
+pub(super) async fn record_fence(store: &InMemoryStore, key: &StreamKey, removed: &Stream) {
+    if !removed.durable {
+        return;
+    }
+    let shards = store.shards.read().await;
+    let assignments = shards.records.iter().filter_map(|(shard, assignment)| {
+        (shard.kind == ShardKind::Stream
+            && shard.tenant_id == key.tenant_id
+            && shard.namespace == key.namespace
+            && shard.stream == key.stream)
+            .then_some(assignment)
+    });
+    if let Some(pending) =
+        crate::model::StreamDeleteFence::of(key, removed.incarnation, assignments)
+    {
+        store
+            .stream_fences
+            .write()
+            .await
+            .insert(key.clone(), pending);
+    }
+}
+
+/// Every stream delete still waiting on its fence, ordered by name.
+pub(super) async fn stream_fences(store: &InMemoryStore) -> Vec<crate::model::StreamDeleteFence> {
+    let mut fences: Vec<_> = store.stream_fences.read().await.values().cloned().collect();
+    fences.sort_by(|a, b| {
+        (&a.tenant_id, &a.namespace, &a.stream).cmp(&(&b.tenant_id, &b.namespace, &b.stream))
+    });
+    fences
+}
+
+/// Count `node`'s word that every member it held of `incarnation` of `key`
+/// stopped, and end the fence once it is complete. Returns whether no fence
+/// is left for that incarnation. A report for any other incarnation, or from
+/// a broker no voter set names, changes nothing.
+pub(super) async fn record_stream_stopped(
+    store: &InMemoryStore,
+    node_id: &str,
+    key: &StreamKey,
+    incarnation: u64,
+) -> bool {
+    let mut fences = store.stream_fences.write().await;
+    let Some(fence) = fences.get_mut(key).filter(|f| f.incarnation == incarnation) else {
+        return true;
+    };
+    if fence.names(node_id) {
+        fence.stopped.insert(node_id.to_string());
+    }
+    if !fence.complete() {
+        return false;
+    }
+    fences.remove(key);
+    metrics::counter!("felix_stream_delete_fences_completed_total").increment(1);
+    true
 }
 
 /// Every deleted stream name, ordered.

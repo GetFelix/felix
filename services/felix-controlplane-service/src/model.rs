@@ -3,6 +3,7 @@
 //! Re-exports the core tenant/namespace/stream/cache/node models and change
 //! payloads used by the API and store layers.
 mod cache;
+mod delete_fence;
 mod incarnation;
 pub(crate) mod mount;
 mod namespace;
@@ -18,6 +19,7 @@ pub(crate) use cache::{
     default_cache_consistency, default_cache_replication_factor, default_cache_shards,
     deleted_cache_payload,
 };
+pub use delete_fence::StreamDeleteFence;
 pub(crate) use felix_authz::validate_identifier;
 pub(crate) use incarnation::{next_incarnation, proposed_incarnation};
 pub use namespace::{Namespace, NamespaceChange, NamespaceChangeOp, NamespaceKey};

@@ -343,6 +343,7 @@ async fn a_level_10_field_raises_the_mark_and_survives_a_snapshot() {
         tenant_id: "missing".to_string(),
         take_shards: true,
         incarnations: false,
+        fence: false,
     };
     assert_eq!(flagged.version(), 10);
     original.apply(&encode_command(&flagged)).await;
@@ -591,6 +592,7 @@ async fn cache_entries_from_level_13_store_what_level_13_stores() {
         },
         MetaCommand::DeleteNamespace {
             names: false,
+            fence: false,
             unassign: false,
             key: NamespaceKey {
                 tenant_id: "acme".to_string(),
@@ -811,6 +813,7 @@ async fn stream_entries_from_a_level_8_proposer_store_what_level_8_stores() {
             key: key("ns", "single"),
             take_reports: false,
             incarnations: false,
+            fence: false,
         },
         MetaCommand::CreateStream {
             needs_identity: false,
@@ -820,6 +823,7 @@ async fn stream_entries_from_a_level_8_proposer_store_what_level_8_stores() {
         },
         MetaCommand::DeleteNamespace {
             names: false,
+            fence: false,
             unassign: false,
             key: NamespaceKey {
                 tenant_id: "acme".to_string(),
@@ -975,6 +979,7 @@ async fn floor_of_is_the_floor_apply_raises() {
         tenant_id: "missing".to_string(),
         take_shards: true,
         incarnations: false,
+        fence: false,
     };
 
     let importing = machine();

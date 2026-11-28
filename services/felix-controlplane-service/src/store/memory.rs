@@ -111,6 +111,9 @@ pub struct InMemoryStore {
     deleted_stream_names: Arc<RwLock<felix_common::random::HashSet<StreamKey>>>,
     /// As `deleted_stream_names`, for caches and `cache_incarnations`.
     deleted_cache_names: Arc<RwLock<felix_common::random::HashSet<CacheKey>>>,
+    /// Deleted stream incarnations whose Raft groups may still commit, by
+    /// name. A name here is not created again until its fence completes.
+    stream_fences: Arc<RwLock<HashMap<StreamKey, crate::model::StreamDeleteFence>>>,
     /// Broker membership keyed by `node_id`, with its change log.
     ///
     /// One lock over both, unlike the entities above: a snapshot has to read
@@ -267,8 +270,9 @@ impl InMemoryStore {
         tenant_id: &str,
         cleanup: ShardCleanup,
         decide: Decide,
+        fence: bool,
     ) -> StoreResult<()> {
-        tenants::delete_tenant(self, tenant_id, cleanup, decide).await
+        tenants::delete_tenant(self, tenant_id, cleanup, decide, fence).await
     }
 
     /// [`ControlPlaneStore::delete_namespace`], taking `cleanup` of its shards.
@@ -277,8 +281,9 @@ impl InMemoryStore {
         key: &NamespaceKey,
         cleanup: ShardCleanup,
         decide: Decide,
+        fence: bool,
     ) -> StoreResult<()> {
-        namespaces::delete_namespace(self, key, cleanup, decide).await
+        namespaces::delete_namespace(self, key, cleanup, decide, fence).await
     }
 
     /// [`ControlPlaneStore::adopt_elected_leader`] in the form a Raft entry
@@ -354,8 +359,19 @@ impl InMemoryStore {
         key: &StreamKey,
         cleanup: ShardCleanup,
         decide: Decide,
+        fence: bool,
     ) -> StoreResult<()> {
-        streams::delete_stream(self, key, cleanup, decide).await
+        streams::delete_stream(self, key, cleanup, decide, fence).await
+    }
+
+    /// [`ControlPlaneStore::record_stream_stopped`], as a Raft entry applies it.
+    pub(crate) async fn apply_record_stream_stopped(
+        &self,
+        node_id: &str,
+        key: &StreamKey,
+        incarnation: u64,
+    ) -> bool {
+        streams::record_stream_stopped(self, node_id, key, incarnation).await
     }
 
     /// [`ControlPlaneStore::delete_cache`], taking `cleanup` of its shards.
@@ -466,6 +482,7 @@ impl InMemoryStore {
             cache_tombstones: Arc::new(RwLock::new(HashMap::default())),
             deleted_stream_names: Default::default(),
             deleted_cache_names: Default::default(),
+            stream_fences: Arc::new(RwLock::new(HashMap::default())),
             audit: Default::default(),
             nodes: Arc::new(RwLock::new(NodeState {
                 records: HashMap::default(),
@@ -575,7 +592,7 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn delete_tenant(&self, tenant_id: &str) -> StoreResult<()> {
-        tenants::delete_tenant(self, tenant_id, ShardCleanup::Unassign, Decide::Here).await
+        tenants::delete_tenant(self, tenant_id, ShardCleanup::Unassign, Decide::Here, true).await
     }
 
     async fn tenant_snapshot(&self) -> StoreResult<Snapshot<Tenant>> {
@@ -603,7 +620,7 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn delete_namespace(&self, key: &NamespaceKey) -> StoreResult<()> {
-        namespaces::delete_namespace(self, key, ShardCleanup::Unassign, Decide::Here).await
+        namespaces::delete_namespace(self, key, ShardCleanup::Unassign, Decide::Here, true).await
     }
 
     async fn namespace_snapshot(&self) -> StoreResult<Snapshot<Namespace>> {
@@ -644,7 +661,20 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn delete_stream(&self, key: &StreamKey) -> StoreResult<()> {
-        streams::delete_stream(self, key, ShardCleanup::Unassign, Decide::Here).await
+        streams::delete_stream(self, key, ShardCleanup::Unassign, Decide::Here, true).await
+    }
+
+    async fn stream_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
+        Ok(streams::stream_fences(self).await)
+    }
+
+    async fn record_stream_stopped(
+        &self,
+        node_id: &str,
+        key: &StreamKey,
+        incarnation: u64,
+    ) -> StoreResult<bool> {
+        Ok(streams::record_stream_stopped(self, node_id, key, incarnation).await)
     }
 
     async fn stream_snapshot(&self) -> StoreResult<Snapshot<Stream>> {

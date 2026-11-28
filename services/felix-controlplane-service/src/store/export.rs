@@ -107,6 +107,11 @@ pub struct ExportedState {
     /// As `deleted_stream_names`, for caches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) deleted_cache_names: Vec<crate::model::CacheKey>,
+    /// Stream deletes still waiting on their fence, ordered by name. Kept, or
+    /// a name could be created again while the deleted groups still commit.
+    /// Absent from older snapshots and left out while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) stream_fences: Vec<crate::model::StreamDeleteFence>,
     /// The group's identity, recorded once at formation. Absent from older
     /// snapshots and while none is recorded, as for `moves_paused`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -410,6 +415,7 @@ pub async fn export_state_from(
         cache_tombstones: store.cache_tombstones().await?,
         deleted_stream_names: store.deleted_stream_names().await?,
         deleted_cache_names: store.deleted_cache_names().await?,
+        stream_fences: store.stream_delete_fences().await?,
         cluster_identity: match store.group_identity().await? {
             crate::store::identity::GroupIdentity::Recorded(identity) => Some(identity),
             _ => None,

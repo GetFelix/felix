@@ -736,6 +736,7 @@ async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
                 tenant_id: "t1".to_string(),
                 take_shards: take,
                 incarnations: false,
+                fence: false,
             }],
             vec![MetaCommand::DeleteNamespace {
                 names: false,
@@ -743,10 +744,12 @@ async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
                 key: ns_key(),
                 take_shards: take,
                 incarnations: false,
+                fence: false,
             }],
             vec![
                 MetaCommand::DeleteStream {
                     names: false,
+                    fence: false,
                     unassign: false,
                     key: StreamKey {
                         tenant_id: "t1".to_string(),
@@ -802,6 +805,7 @@ async fn an_unknown_flag_on_a_delete_is_refused() {
             tenant_id: "t1".to_string(),
             take_shards: false,
             incarnations: false,
+            fence: false,
         }))
         .expect("json");
     envelope["take_everything"] = serde_json::json!(true);

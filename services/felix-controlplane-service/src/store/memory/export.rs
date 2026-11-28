@@ -132,6 +132,7 @@ impl InMemoryStore {
             cache_tombstones: super::caches::cache_tombstones(self).await,
             deleted_stream_names: super::streams::deleted_stream_names(self).await,
             deleted_cache_names: super::caches::deleted_cache_names(self).await,
+            stream_fences: super::streams::stream_fences(self).await,
             cluster_identity: self.identity.read().await.clone(),
             unplaced,
             root_sequences: self
@@ -190,6 +191,11 @@ impl InMemoryStore {
         *self.caches.write().await = state.caches.into_iter().collect();
         *self.deleted_stream_names.write().await = state.deleted_stream_names.into_iter().collect();
         *self.deleted_cache_names.write().await = state.deleted_cache_names.into_iter().collect();
+        *self.stream_fences.write().await = state
+            .stream_fences
+            .into_iter()
+            .map(|fence| (fence.key(), fence))
+            .collect();
         *self.cache_tombstones.write().await = state
             .cache_tombstones
             .into_iter()

@@ -36,6 +36,7 @@ pub(super) async fn delete_tenant(
     tenant_id: &str,
     cleanup: ShardCleanup,
     decide: super::Decide,
+    fence: bool,
 ) -> StoreResult<()> {
     let mut tenants = store.tenants.write().await;
     if tenants.remove(tenant_id).is_none() {
@@ -92,6 +93,9 @@ pub(super) async fn delete_tenant(
             let deleted_through =
                 super::streams::record_tombstone(store, &nodes, key, stream.incarnation, decide)
                     .await;
+            if fence {
+                super::streams::record_fence(store, key, &stream).await;
+            }
             store
                 .stream_changes
                 .write()

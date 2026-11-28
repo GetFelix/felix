@@ -56,6 +56,7 @@ pub(super) async fn delete_namespace(
     key: &NamespaceKey,
     cleanup: ShardCleanup,
     decide: super::Decide,
+    fence: bool,
 ) -> StoreResult<()> {
     if !store.tenant_exists(&key.tenant_id).await? {
         return Err(StoreError::NotFound("tenant".into()));
@@ -99,6 +100,9 @@ pub(super) async fn delete_namespace(
                 decide,
             )
             .await;
+            if fence {
+                super::streams::record_fence(store, stream_key, &stream).await;
+            }
             store
                 .stream_changes
                 .write()
