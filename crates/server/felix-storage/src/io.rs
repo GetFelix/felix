@@ -560,6 +560,8 @@ pub(crate) enum SyncKind {
 /// An injected failure returns before the flush and before the power-loss
 /// layer sees it: a flush that reported `EIO` made nothing durable.
 fn before_sync(file: &File, kind: SyncKind) -> io::Result<()> {
+    #[cfg(test)]
+    SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
     injected_fault()?;
     #[cfg(all(
         target_os = "linux",
@@ -574,6 +576,13 @@ fn before_sync(file: &File, kind: SyncKind) -> io::Result<()> {
 
 #[cfg(test)]
 thread_local! {
+    /// How many file and directory syncs this thread issued, for tests that
+    /// check a runtime thread issues none.
+    pub(crate) static SYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Every directory this thread flushed, with the names in it at the
     /// time, for tests that check what a flush covered.
     pub(crate) static DIR_SYNCS: std::cell::RefCell<Vec<(std::path::PathBuf, Vec<String>)>> =
@@ -582,6 +591,8 @@ thread_local! {
 
 /// [`before_sync`] for a directory flush.
 fn before_sync_dir(path: &std::path::Path) -> io::Result<()> {
+    #[cfg(test)]
+    SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
     #[cfg(test)]
     DIR_SYNCS.with(|syncs| {
         let mut names: Vec<String> = crate::fs::read_dir(path)

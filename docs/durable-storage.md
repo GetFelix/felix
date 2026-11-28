@@ -279,6 +279,15 @@ thread cannot be started, the flush falls back to the blocking pool.
 [storage-performance.md](storage-performance.md#9-each-log-flushes-on-its-own-thread)
 has the measurements.
 
+The small files a Raft log keeps beside its segments (the ballot, the replica
+state, the mark log, the purged id, the snapshot) are synced on the blocking
+pool. The caller awaits that sync, so a vote is still answered only after its
+ballot and vote mark are on disk. A vote, an append and its flush, a commit
+save, a truncation and a purge issue no sync on the thread that polls them
+(`the_raft_write_path_syncs_nothing_on_the_runtime_thread`). In a profile, the
+broker renames runtime workers to `felix-rt-worker` when they first park, so
+syncs on threads still named `tokio-rt-worker` are on the blocking pool.
+
 ### Where the append runs
 
 A `write` into the page cache normally takes microseconds, but once a process
