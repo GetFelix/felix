@@ -100,7 +100,6 @@ pub(crate) fn render_moves(response: &Value) -> String {
                 cell(&item["reason"]),
                 cell(&item["leader"]),
                 cell(&item["destination"]),
-                dash(cell(&item["lag_records"])),
                 cell(&item["started_at_millis"]),
             ]
         })
@@ -112,7 +111,6 @@ pub(crate) fn render_moves(response: &Value) -> String {
             "REASON",
             "LEADER",
             "DESTINATION",
-            "LAG",
             "STARTED_MS",
         ],
         rows,
@@ -156,18 +154,6 @@ pub(crate) fn render_replication(response: &Value) -> String {
     let rows = items
         .iter()
         .map(|item| {
-            let halted = item["halted"]
-                .as_array()
-                .map(|halts| {
-                    halts
-                        .iter()
-                        .map(|halt| {
-                            format!("{} ({})", cell(&halt["node_id"]), cell(&halt["reason"]))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .unwrap_or_default();
             vec![
                 shard_name(item),
                 cell(&item["leader"]),
@@ -177,22 +163,10 @@ pub(crate) fn render_replication(response: &Value) -> String {
                     cell(&item["desired_replicas"])
                 ),
                 dash(cell(&item["unavailable"])),
-                dash(halted),
-                dash(cell(&item["restoring"])),
             ]
         })
         .collect();
-    table(
-        &[
-            "SHARD",
-            "LEADER",
-            "COPIES",
-            "UNAVAILABLE",
-            "HALTED",
-            "RESTORING",
-        ],
-        rows,
-    )
+    table(&["SHARD", "LEADER", "COPIES", "UNAVAILABLE"], rows)
 }
 
 #[cfg(test)]

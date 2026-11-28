@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use felix_controlplane_service::model::{
     ConsistencyLevel, DeliveryGuarantee, Namespace, Node, NodeCapacity, NodeLifecycle, NodeSpec,
-    NodeStatus, ReplicaReport, RetentionPolicy, ShardKey, Stream, StreamKind, Tenant,
+    NodeStatus, RetentionPolicy, ShardKey, Stream, StreamKind, Tenant,
 };
 use felix_controlplane_service::raft::{
     AppStateMachine, NodeId, PeerSecurity, RaftHandle, RaftSettings,
@@ -504,33 +504,8 @@ fn bench_stream(shards: u32) -> Stream {
     }
 }
 
-fn report_for(key: &ShardKey, generation: u64) -> ReplicaReport {
-    ReplicaReport {
-        inherited_storage: Default::default(),
-        given_up: false,
-        counter_offsets: Default::default(),
-        stream_incarnation: None,
-        by_round: false,
-        leader_incarnation: None,
-        key: key.clone(),
-        generation,
-        caught_up: Default::default(),
-        offsets: Default::default(),
-        reported_at_millis: 1,
-        drained: false,
-        leader_offset: None,
-        halted: Default::default(),
-        leader: None,
-        node_incarnations: Default::default(),
-        follower_storage: Default::default(),
-        joint_start_acked: None,
-        refused: None,
-        holds_start: Default::default(),
-    }
-}
-
-/// Stream creation, placement updates and the replica-report stream: the
-/// writes the control plane's log carries in steady state.
+/// Stream creation and placement updates: the writes the control plane's log
+/// carries in steady state.
 async fn placement_cells(scale: &Scale, cells: &mut BTreeMap<String, Value>) {
     let group = Group::start(3, 1_000_000).await;
     let store = group.writer();
@@ -595,35 +570,6 @@ async fn placement_cells(scale: &Scale, cells: &mut BTreeMap<String, Value>) {
     .await;
     cells.insert("placement_update".to_string(), updates);
 
-    // The report stream. Generations moved on above, so read them back.
-    let current = store.list_shard_assignments().await.expect("assignments");
-    let generations: BTreeMap<(String, u32), u64> = current
-        .into_iter()
-        .map(|a| ((a.key.stream.clone(), a.key.shard), a.generation))
-        .collect();
-    let generations = Arc::new(generations);
-    let reports = run_load(16, scale.warmup, scale.window, {
-        let store = Arc::clone(&store);
-        let keys = Arc::clone(&keys);
-        move |p, i| {
-            let store = Arc::clone(&store);
-            let keys = Arc::clone(&keys);
-            let generations = Arc::clone(&generations);
-            async move {
-                let (key, _) = &keys[(p * 104_729 + i as usize) % keys.len()];
-                let generation = generations
-                    .get(&(key.stream.clone(), key.shard))
-                    .copied()
-                    .unwrap_or(1);
-                store
-                    .record_replica_report(report_for(key, generation), "n1")
-                    .await
-                    .is_ok()
-            }
-        }
-    })
-    .await;
-    cells.insert("replica_report".to_string(), reports);
     group.stop().await;
 }
 

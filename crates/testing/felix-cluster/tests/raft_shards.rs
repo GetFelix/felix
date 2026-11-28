@@ -3827,8 +3827,7 @@ async fn membership_changes(cluster: &Cluster, nodes: &[String]) -> f64 {
 /// the one holding the log can win. Either way any leader holds every
 /// acknowledged record. The two brokers then come back, the move finishes
 /// with three voters, the destination holds the log, and no group on any
-/// broker stopped. The Raft half of `routing/operator_moves.rs`'s two
-/// `a_move_cut_short_by_kills_*` tests.
+/// broker stopped.
 #[tokio::test]
 #[serial]
 async fn a_raft_move_cut_short_by_kills_keeps_what_was_acknowledged() {

@@ -10,10 +10,7 @@ use crate::store::ControlPlaneStore;
 pub(super) const ABC: [&str; 3] = ["broker-a", "broker-b", "broker-c"];
 
 pub(super) fn raft() -> MovePolicy {
-    MovePolicy {
-        raft_streams: true,
-        ..MovePolicy::default()
-    }
+    MovePolicy::default()
 }
 
 /// Shard `shard` of `orders`, led by `leader` with every other broker of
@@ -171,45 +168,26 @@ fn a_dead_raft_leader_is_renamed_to_a_live_member() {
     let plan = plan_with(&streams, &[], &nodes, &existing, &NothingCaughtUp, raft());
     assert_eq!(plan.shards[0].decision, Decision::Kept);
     assert_eq!(plan.unplaceable().count(), 0);
-
-    // The same shard on the hybrid waits for a caught-up follower.
-    nodes[1].status.lifecycle = NodeLifecycle::Live;
-    let hybrid = plan_with(
-        &streams,
-        &[],
-        &nodes,
-        &existing,
-        &NothingCaughtUp,
-        MovePolicy::default(),
-    );
-    assert_eq!(
-        hybrid.shards[0].decision,
-        Decision::Unplaceable(Unplaceable::NoCaughtUpReplica)
-    );
 }
 
+/// A stream in memory has no group: it takes the in-memory step.
 #[test]
-fn a_draining_hybrid_leader_still_stages_a_successor() {
-    let streams = vec![replicated_stream("orders", 1, 3)];
+fn a_draining_in_memory_owner_takes_no_raft_step() {
     let existing = vec![member_of(0, "broker-a")];
     let mut nodes = live(&["broker-a", "broker-b", "broker-c", "broker-d"]);
     nodes[0].status.lifecycle = NodeLifecycle::Draining;
-
-    // A stream in memory has no group: it takes the in-memory step.
     let in_memory = vec![Stream {
         durable: false,
-        ..streams[0].clone()
+        ..replicated_stream("orders", 1, 3)
     }];
-    for (streams, policy) in [(&streams, MovePolicy::default()), (&in_memory, raft())] {
-        let plan = plan_with(streams, &[], &nodes, &existing, &NothingCaughtUp, policy);
-        assert!(
-            !matches!(
-                plan.shards[0].decision,
-                Decision::Move(MoveStep::RaftLeader { .. }, _)
-            ),
-            "{plan:?}"
-        );
-    }
+    let plan = plan_with(&in_memory, &[], &nodes, &existing, &NothingCaughtUp, raft());
+    assert!(
+        !matches!(
+            plan.shards[0].decision,
+            Decision::Move(MoveStep::RaftLeader { .. }, _)
+        ),
+        "{plan:?}"
+    );
 }
 
 #[test]
@@ -287,10 +265,7 @@ fn an_operator_moves_a_raft_leader_to_a_member_in_one_write() {
         nodes: &nodes,
         existing: &existing,
         caught_up: &NothingCaughtUp,
-        policy: MovePolicy {
-            max_concurrent: 0,
-            ..raft()
-        },
+        policy: raft(),
     };
 
     // No move slot is needed: nothing is copied.
@@ -830,23 +805,13 @@ fn only_waits(plan: &Plan) -> Vec<Blocked> {
 /// as every balance move does.
 #[test]
 fn a_raft_leader_balances_outside_its_set_only_while_nothing_recovers() {
-    const NOW: u64 = 10_000_000_000;
-    struct Clocked;
-    impl CaughtUp for Clocked {
-        fn is_caught_up(&self, _key: &ShardKey, _node_id: &str) -> bool {
-            false
-        }
-        fn as_of_millis(&self) -> Option<u64> {
-            Some(NOW)
-        }
-    }
     let streams = vec![replicated_stream("orders", 3, 2)];
     let mut nodes = live(&ABC);
     let mut e = node("broker-e", NodeLifecycle::Down, None);
     e.status.last_heartbeat_at_millis = NOW - 10_000;
     nodes.push(e);
 
-    let plan = plan_with(&streams, &[], &nodes, &drained_a(), &Clocked, raft());
+    let plan = plan_with(&streams, &[], &nodes, &drained_a(), &AsOf(NOW), raft());
 
     assert!(only_waits(&plan).contains(&Blocked::Recovering), "{plan:?}");
 }
@@ -1267,7 +1232,6 @@ fn a_drained_raft_follower_with_nowhere_to_go_waits_visibly() {
 /// stays: a restart is cheaper than a copy.
 #[test]
 fn a_raft_follower_lost_past_the_delay_is_replaced() {
-    use super::restore::{MINUTE, Reports, gone};
     let streams = vec![replicated_stream("orders", 1, 3)];
     let existing = vec![member_of(0, "broker-a")];
     let nodes = |silent_for| {
@@ -1278,7 +1242,7 @@ fn a_raft_follower_lost_past_the_delay_is_replaced() {
             node("broker-d", NodeLifecycle::Live, None),
         ]
     };
-    let reports = Reports::default();
+    let reports = AsOf(NOW);
 
     let early = plan_with(&streams, &[], &nodes(MINUTE), &existing, &reports, raft());
     assert_eq!(early.moves().count(), 0, "{early:?}");
@@ -1334,7 +1298,7 @@ fn drained_beside(core: Node) -> (Vec<Stream>, Vec<ShardAssignment>, Vec<Node>) 
 
 fn internal_down(silent_for: u64) -> Node {
     use felix_common::membership::{NODE_ROLE_INTERNAL, NODE_ROLE_LABEL};
-    let mut node = super::restore::gone("core", silent_for);
+    let mut node = gone("core", silent_for);
     node.spec
         .labels
         .insert(NODE_ROLE_LABEL.to_string(), NODE_ROLE_INTERNAL.to_string());
@@ -1346,16 +1310,8 @@ fn internal_down(silent_for: u64) -> Node {
 /// hold the shard on the down one, and the down one would never be picked.
 #[test]
 fn a_down_internal_member_is_replaced_before_a_draining_one() {
-    use super::restore::{MINUTE, Reports};
     let (streams, existing, nodes) = drained_beside(internal_down(10 * MINUTE));
-    let plan = plan_with(
-        &streams,
-        &[],
-        &nodes,
-        &existing,
-        &Reports::default(),
-        raft(),
-    );
+    let plan = plan_with(&streams, &[], &nodes, &existing, &AsOf(NOW), raft());
 
     let (_, step, _) = plan.moves().next().expect("a set change");
     assert!(
@@ -1368,16 +1324,8 @@ fn a_down_internal_member_is_replaced_before_a_draining_one() {
 /// first even before it counts as lost.
 #[test]
 fn a_down_internal_member_inside_the_delay_does_not_hold_a_draining_one() {
-    use super::restore::{MINUTE, Reports};
     let (streams, existing, nodes) = drained_beside(internal_down(MINUTE));
-    let plan = plan_with(
-        &streams,
-        &[],
-        &nodes,
-        &existing,
-        &Reports::default(),
-        raft(),
-    );
+    let plan = plan_with(&streams, &[], &nodes, &existing, &AsOf(NOW), raft());
 
     let (_, step, _) = plan.moves().next().expect("a set change");
     assert!(
@@ -1389,18 +1337,10 @@ fn a_down_internal_member_inside_the_delay_does_not_hold_a_draining_one() {
 /// A lost member goes before a draining one that is still serving.
 #[test]
 fn a_lost_raft_member_is_replaced_before_a_draining_one() {
-    use super::restore::{MINUTE, Reports, gone};
     let (streams, existing, mut nodes) = drained_beside(gone("core", 10 * MINUTE));
     nodes.retain(|node| node.node_id != "core");
     nodes.push(gone("core", 10 * MINUTE));
-    let plan = plan_with(
-        &streams,
-        &[],
-        &nodes,
-        &existing,
-        &Reports::default(),
-        raft(),
-    );
+    let plan = plan_with(&streams, &[], &nodes, &existing, &AsOf(NOW), raft());
 
     let (_, step, _) = plan.moves().next().expect("a set change");
     assert!(
@@ -1553,10 +1493,7 @@ fn an_operator_moves_a_raft_cache_leader_to_a_member_or_its_seat_outside() {
         nodes: &nodes,
         existing: &existing,
         caught_up: &NothingCaughtUp,
-        policy: MovePolicy {
-            max_concurrent: 0,
-            ..raft()
-        },
+        policy: raft(),
     };
 
     let outside = start_move(&catalog, &existing[0].key, "broker-d").expect("seat move");

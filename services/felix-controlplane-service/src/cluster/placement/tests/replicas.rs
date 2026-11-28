@@ -108,3 +108,42 @@ fn replicas_count_against_node_capacity() {
         "capacity was exceeded: {total_copies} copies across two single-slot nodes",
     );
 }
+
+/// A copy counts by what the group's leader reports, not by where it sits in
+/// the set: in a set above its factor every reported voter counts, and a
+/// copy the report leaves out counts for nothing however full the set is
+/// (#1615).
+#[test]
+fn voters_and_learners_are_read_from_the_group_in_a_set_above_its_factor() {
+    let streams = vec![replicated_stream("orders", 1, 2)];
+    let nodes = live(&["broker-a", "broker-b", "broker-c"]);
+    let voting = formed(assigned("orders", "broker-a", &["broker-b", "broker-c"]));
+    let shards = replication(&streams, &[], &nodes, std::slice::from_ref(&voting));
+    assert_eq!((shards[0].current, shards[0].desired), (3, 2));
+
+    let mut learning = voting.clone();
+    learning
+        .raft_voters
+        .as_mut()
+        .unwrap()
+        .members
+        .remove("broker-c");
+    let shards = replication(&streams, &[], &nodes, std::slice::from_ref(&learning));
+    assert_eq!(shards[0].current, 2);
+
+    // No pass drops a copy its group reports voting to bring the set back to
+    // its factor.
+    let plan = plan(
+        &streams,
+        &[],
+        &nodes,
+        std::slice::from_ref(&voting),
+        &NothingCaughtUp,
+    );
+    for (_, step, next) in plan.moves() {
+        let kept: Vec<&String> = next.nodes().collect();
+        for voter in voting.nodes() {
+            assert!(kept.contains(&voter), "{step:?} dropped {voter}: {next:?}");
+        }
+    }
+}
