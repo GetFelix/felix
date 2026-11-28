@@ -868,7 +868,7 @@ async fn shed_after_a_writer_drop(ends_on_lag: bool) -> Result<()> {
         last: Some(if ends_on_lag {
             felix_wire::Message::SubscriptionLagged {
                 subscription_id: 1,
-                resume_from: 3,
+                resume_from: Some(3),
             }
             .encode()?
             .encode()
@@ -885,7 +885,7 @@ async fn shed_after_a_writer_drop(ends_on_lag: bool) -> Result<()> {
             last,
             Some(felix_wire::Message::SubscriptionLagged {
                 subscription_id: 1,
-                resume_from: 2,
+                resume_from: Some(2),
             })
         );
     } else {
@@ -934,7 +934,7 @@ async fn a_writer_drop_after_the_feeder_chose_lagged_lowers_resume_from() -> Res
     // The queue dropped from 5, so the feeder chose lagged(5).
     let lagged = felix_wire::Message::SubscriptionLagged {
         subscription_id: 1,
-        resume_from: 5,
+        resume_from: Some(5),
     };
     writer_drop_replaces_last(Some(5), lagged, lagged_from_2(), 0).await
 }
@@ -980,7 +980,7 @@ async fn a_writer_drop_after_the_feeder_chose_a_move_sends_lagged() -> Result<()
 fn lagged_from_2() -> felix_wire::Message {
     felix_wire::Message::SubscriptionLagged {
         subscription_id: 1,
-        resume_from: 2,
+        resume_from: Some(2),
     }
 }
 

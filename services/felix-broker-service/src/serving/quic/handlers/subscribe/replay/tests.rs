@@ -231,6 +231,7 @@ async fn replay_as(
         format,
         None,
         None,
+        false,
     )
     .await
     .map(|_| ())
@@ -1115,6 +1116,7 @@ async fn a_replay_stops_before_its_end() {
             SKIPS,
             Some(end),
             None,
+            false,
         )
         .await
         .expect("replay");
@@ -1154,6 +1156,7 @@ async fn a_replay_short_of_its_end_is_not_over() {
         SKIPS,
         Some(10),
         None,
+        false,
     )
     .await
     .expect("replay");
@@ -1226,6 +1229,7 @@ async fn a_replay_fills_a_hole_below_its_end_before_stopping() {
         SKIPS,
         Some(6),
         None,
+        false,
     )
     .await
     .expect("replay");
@@ -1310,7 +1314,7 @@ async fn an_in_memory_replay_the_ring_outruns_ends_as_lagged() {
         evicted: false,
         payloads: Vec::new(),
     };
-    let in_memory = EventFormat {
+    let format = EventFormat {
         offsets: false,
         skips: false,
         publisher: false,
@@ -1331,16 +1335,19 @@ async fn an_in_memory_replay_the_ring_outruns_ends_as_lagged() {
         &mut resumed.subscription,
         16,
         1024 * 1024,
-        in_memory,
+        format,
         None,
         None,
+        true,
     )
     .await
     .expect_err("the ring outran the replay");
-    let lagged = err.downcast_ref::<ReplayLagged>().expect("lagged");
+    assert!(
+        err.downcast_ref::<ReplayLagged>().is_some(),
+        "lagged: {err:#}"
+    );
     let written = sink.payloads.len() as u64;
     assert!(written > 0 && written < history.until_offset);
-    assert_eq!(lagged.resume_from, written);
     let expected: Vec<Bytes> = (0..written as usize).map(big).collect();
     assert_eq!(sink.payloads, expected, "a prefix, in order");
 }

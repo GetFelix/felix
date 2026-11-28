@@ -474,15 +474,19 @@ the broker had read up to `end`.
 
 ### SubscriptionLagged (server -> client)
 ```
-{ "type": "subscription_lagged", "subscription_id": <u64>, "resume_from": <u64> }
+{ "type": "subscription_lagged", "subscription_id": <u64>, "resume_from": <u64, absent on an in-memory stream> }
 ```
 
 The last frame on the event stream of a durable-stream subscription that had
 records dropped, either by its queue on the broker or by the connection
 writer's queue for it. It also ends an in-memory stream's resume whose replay
-ring let go of records before they were replayed; `resume_from` is then the
-ring sequence of the first one not sent, and a resume from it is refused as too
-old. `resume_from` is the lowest offset either dropped, or
+ring let go of records before they were replayed. That frame has no
+`resume_from`: the stream's records carry no offsets, so there is nothing for
+the client to resume from, and felix-client reports the subscription as lost.
+The field is optional only for that case; a durable stream's frame always
+carries it and is unchanged. A client from before this omission fails to
+decode the frame and ends the subscription with an error, which is loud but
+not a wrong resume point. `resume_from` is the lowest offset either dropped, or
 where a resumed subscription's catch-up ended when the drops before that were
 filled from disk. Nothing at or above it was sent: once the writer drops a
 frame, it drops every later one for that subscription too, and sends this frame

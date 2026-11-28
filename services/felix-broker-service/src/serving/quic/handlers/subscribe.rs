@@ -450,6 +450,7 @@ pub(crate) async fn handle_subscribe_message(
                     format,
                     end,
                     revocable,
+                    in_memory,
                 )
                 .await
             }
@@ -495,20 +496,21 @@ pub(crate) async fn handle_subscribe_message(
                 return Ok(true);
             }
             Err(err) if err.downcast_ref::<ReplayLagged>().is_some() => {
-                let resume_from = err
-                    .downcast_ref::<ReplayLagged>()
-                    .map_or(0, |lagged| lagged.resume_from);
                 // A gap the client is told about, as a queue drop is: the
                 // stream ends with where to resume, never a silent skip.
                 drop(subscription);
                 subscriptions.release();
                 tracing::info!(
                     subscription_id,
-                    resume_from,
                     "ending a subscription: the replay ring dropped records before they were replayed"
                 );
-                if let Some(frame) = feeder::lagged_frame(subscription_id, resume_from)
-                    && event_send.write_all(&frame).await.is_ok()
+                metrics::counter!("felix_subscription_lagged_total").increment(1);
+                let lagged = Message::SubscriptionLagged {
+                    subscription_id,
+                    resume_from: None,
+                };
+                if let Ok(frame) = lagged.encode()
+                    && event_send.write_all(&frame.encode()).await.is_ok()
                 {
                     let _ = event_send.finish();
                 }

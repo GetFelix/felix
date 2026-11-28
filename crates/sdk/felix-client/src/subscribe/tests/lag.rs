@@ -110,7 +110,7 @@ async fn the_brokers_lag_notice_ends_the_subscription() -> Result<()> {
             Write::Event(7),
             Write::Message(Message::SubscriptionLagged {
                 subscription_id: 1,
-                resume_from: 8,
+                resume_from: Some(8),
             }),
         ],
         |_| {},
@@ -126,6 +126,39 @@ async fn the_brokers_lag_notice_ends_the_subscription() -> Result<()> {
         panic!("a lag ends the subscription with an error");
     };
     assert_eq!(lagged(&end), Some(8), "{end:#}");
+    server.abort();
+    Ok(())
+}
+
+/// A lag notice with no `resume_from`, as an in-memory stream sends one,
+/// ends the subscription as lost: there is no offset to resume from.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_lag_notice_without_a_resume_point_ends_the_subscription_as_lost() -> Result<()> {
+    let _env = set_client_env();
+    let (client, server) = stub_broker(
+        vec![
+            Write::Event(7),
+            Write::Message(Message::SubscriptionLagged {
+                subscription_id: 1,
+                resume_from: None,
+            }),
+        ],
+        |_| {},
+    )
+    .await?;
+    let mut subscription = client.subscribe("t1", "default", "updates").await?;
+    timeout(Duration::from_secs(5), subscription.next_event())
+        .await??
+        .expect("the event before the drop");
+    let Err(end) = timeout(Duration::from_secs(5), subscription.next_event()).await? else {
+        panic!("a lag ends the subscription with an error");
+    };
+    assert_eq!(lagged(&end), None, "{end:#}");
+    assert!(
+        end.downcast_ref::<crate::SubscriptionLost>().is_some(),
+        "{end:#}"
+    );
     server.abort();
     Ok(())
 }

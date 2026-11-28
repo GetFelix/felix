@@ -23,13 +23,12 @@ pub(super) struct ReplayRevoked;
 
 /// Why a replay stopped short: an in-memory stream's ring let go of records
 /// the replay had not written yet, and there is no disk to read them from.
-/// The caller ends the subscription as lagged, from `resume_from`, the first
-/// record not written, the way a queue drop ends one.
+/// The caller ends the subscription as lagged, the way a queue drop ends
+/// one, but with no `resume_from`: an in-memory stream's records carry no
+/// offset the client could use.
 #[derive(Debug, thiserror::Error)]
-#[error("the replay ring dropped records before they were replayed, from {resume_from}")]
-pub(super) struct ReplayLagged {
-    pub(super) resume_from: u64,
-}
+#[error("the replay ring dropped records before they were replayed")]
+pub(super) struct ReplayLagged;
 
 /// Where replayed events are written.
 ///
@@ -121,9 +120,11 @@ pub(super) async fn write_replay<S: EventSink>(
     format: EventFormat,
     end: Option<u64>,
     revocable: Option<&Revocable>,
+    in_memory: bool,
 ) -> Result<bool> {
     let cap = end.unwrap_or(u64::MAX);
     let mut replay = Replay {
+        in_memory,
         sink: event_send,
         broker,
         revocable,
@@ -295,6 +296,9 @@ pub(super) async fn write_history<S: EventSink>(
         max_events,
         max_bytes,
         format,
+        // Only a durable stream has a bounded history to read (see
+        // `Broker::history_to`).
+        in_memory: false,
         next: from,
         skipped: 0,
     };
@@ -316,6 +320,8 @@ struct Replay<'a, S> {
     max_events: usize,
     max_bytes: usize,
     format: EventFormat,
+    /// The stream has no log: its ring is all the history there is.
+    in_memory: bool,
     /// Every offset below this was delivered or is known to hold no event.
     next: u64,
     /// How many offsets just below `next` hold no event, since the last one
@@ -377,13 +383,8 @@ impl<S: EventSink> Replay<'_, S> {
                 None => read.await,
             };
             let records = match records {
-                // Only an in-memory stream's events go without offsets, and
-                // only there is the ring all the history there is.
-                Err(felix_broker::BrokerError::CursorTooOld { .. }) if !self.format.offsets => {
-                    return Err(ReplayLagged {
-                        resume_from: self.next,
-                    }
-                    .into());
+                Err(felix_broker::BrokerError::CursorTooOld { .. }) if self.in_memory => {
+                    return Err(ReplayLagged.into());
                 }
                 records => records?,
             };

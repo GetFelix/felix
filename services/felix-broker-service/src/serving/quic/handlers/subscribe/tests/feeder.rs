@@ -933,7 +933,7 @@ async fn lane_feeder_ends_a_lagged_subscription_with_where_to_resume() -> Result
         last,
         Message::SubscriptionLagged {
             subscription_id: 1,
-            resume_from: 1,
+            resume_from: Some(1),
         }
     );
     Ok(())
@@ -968,7 +968,7 @@ async fn lane_feeder_reports_a_lag_over_a_shard_move() -> Result<()> {
         last,
         Message::SubscriptionLagged {
             subscription_id: 1,
-            resume_from: 1,
+            resume_from: Some(1),
         }
     );
     Ok(())
@@ -1188,7 +1188,7 @@ async fn writer_drops_resume_from_the_feeders_offsets() -> Result<()> {
         Message::decode(felix_wire::Frame::decode(last)?)?,
         Message::SubscriptionLagged {
             subscription_id: 1,
-            resume_from: 2,
+            resume_from: Some(2),
         }
     );
     tokio::time::timeout(Duration::from_secs(2), feeder).await??;

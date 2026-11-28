@@ -98,8 +98,9 @@ as `Broker::read_committed` reads it. Either way it holds the same records,
 cut at the same committed mark and refused below the same trim floor, checked
 after the copy, so the two can alternate within one resume. An in-memory
 stream has no disk behind its ring: if the ring lets go of records the replay
-has not written yet, the subscription ends with `subscription_lagged` from the
-first of them, as a queue drop ends one.
+has not written yet, the subscription ends with `subscription_lagged`, as a
+queue drop ends one, but with no `resume_from`, since its records have no
+offsets.
 Each page is written before the next is read, so a slow client slows the reading rather than growing a buffer. On a `Quorum` stream a
 page stops at the committed mark and the next one waits for it. The ring
 backlog follows.

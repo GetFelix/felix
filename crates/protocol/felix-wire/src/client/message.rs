@@ -681,7 +681,12 @@ pub enum Message {
         /// connection's write queue for this subscription, so a client
         /// resumes after the last event it received and uses this only when
         /// it received none.
-        resume_from: u64,
+        ///
+        /// Absent on an in-memory stream, whose records carry no offset the
+        /// client could resume from: the subscription lost records, and
+        /// where is not something the client can act on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_from: Option<u64>,
     },
     /// Last message on the event stream of a subscription that reached the
     /// `end` it asked for. The broker finishes the stream after it. Every

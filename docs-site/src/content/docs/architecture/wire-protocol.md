@@ -514,6 +514,9 @@ queue on the broker dropped records; the broker ends the stream after it.
 - Every subscription ends with it at its first dropped batch. The feature and
   event offsets are in the baseline, so every client reads it. The queue still
   drops under `DropNew`, but a client cannot keep going past the gap
+- An in-memory stream's resume also ends with it when its replay ring drops
+  records before they are replayed. That frame leaves `resume_from` out, since
+  those records have no offsets; felix-client reports the subscription as lost.
 - `resume_from` is the first offset the subscriber's queue dropped (or where a
   resumed subscription's catch-up ended, if the drops before it were filled
   from disk). Nothing at or above it was sent. A frame below it can still have
