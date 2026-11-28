@@ -299,7 +299,7 @@ pub(super) async fn publish_width(
 ) -> Result<Step> {
     let refusal = match session.auth_ctx.as_ref() {
         None => Some(ClientError::unauthenticated("not authenticated")),
-        Some(ctx) if ctx.tenant_id != declared.tenant_id => {
+        Some(ctx) if ctx.tenant_id() != declared.tenant_id => {
             Some(ClientError::forbidden("tenant mismatch"))
         }
         Some(_) => None,

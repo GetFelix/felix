@@ -5,7 +5,19 @@ use std::time::Instant;
 
 use felix_broker::StreamHandle;
 
-pub(crate) type StreamHandleCache = HashMap<String, (Option<StreamHandle>, Instant)>;
+use crate::shards::ShardKey;
+
+pub(crate) type StreamHandleCache = HashMap<String, CachedStream>;
+
+/// One cached resolution, and the shard key it was for.
+#[derive(Debug)]
+pub(crate) struct CachedStream {
+    pub(super) handle: Option<StreamHandle>,
+    pub(super) expires: Instant,
+    /// The same for every entry under one cache key, so it is reused past
+    /// `expires` and the routing check builds no key on a hit.
+    pub(super) key: ShardKey,
+}
 
 /// Build the stream-handle cache key for one `(tenant, namespace, stream, shard)`.
 ///
