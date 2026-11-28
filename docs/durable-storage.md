@@ -1154,9 +1154,9 @@ stored target, one step at a time, through a joint configuration, so every
 configuration a group can commit under is one of these. The history starts
 at the first applied entry that needs metadata level 57, which the leader
 proposes once every member is there, so every control-plane member keeps the
-same one; a target stored before then is not in it. Once a leader reports the
-current target as its committed voters, and that set was stored only once,
-the earlier targets are dropped: the group can no longer go back to them. Each broker's heartbeat answer lists
+same one; a target stored before then is not in it. Nothing is dropped from it
+within an incarnation, since a stale leader or a lagging member may still run
+an older target, so it grows by one entry per distinct target the shard had. Each broker's heartbeat answer lists
 the fences naming it; the broker reports one stopped on its next beat once its
 marker records the deleted incarnation and no member of it is open. Both
 outlive a restart: the marker refuses a registration of the incarnation, and a

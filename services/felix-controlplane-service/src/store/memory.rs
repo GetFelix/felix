@@ -1645,15 +1645,9 @@ impl ShardState {
         self.wake();
     }
 
-    /// Keep `assignment`'s stored target in its shard's history, and drop
-    /// what the group has provably left behind.
-    ///
-    /// Repeats are kept: a set stored twice says an older version of it
-    /// may be what a voters report shows. Once the voters a leader reported
-    /// committed are exactly the current target, and that set was stored
-    /// only once, the group runs that target's own version. A leader never
-    /// writes a membership older than its log's, so no earlier target can
-    /// come back, and the history is the current target alone.
+    /// Keep `assignment`'s stored target in its shard's history. Nothing is
+    /// dropped within an incarnation: a stale leader or a lagging member may
+    /// still run any earlier target, so a fence counts them all.
     fn note_target(&mut self, key: &ShardKey, assignment: &ShardAssignment) {
         let Some(target) = assignment.raft_target.as_ref() else {
             return;
@@ -1674,18 +1668,8 @@ impl ShardState {
             issued.incarnation = assignment.incarnation;
             issued.sets.clear();
         }
-        // A set is kept again only when the target changed to it.
-        if issued.sets.last() != Some(&set) {
-            issued.sets.push(set.clone());
-        }
-        let committed = assignment.raft_voters.as_ref().filter(|voters| {
-            voters.incarnation == assignment.incarnation
-                && voters.epoch == assignment.group_epoch()
-                && voters.members.keys().eq(set.iter())
-        });
-        let once = issued.sets.iter().filter(|kept| **kept == set).count() == 1;
-        if committed.is_some() && once {
-            issued.sets = vec![set];
+        if !issued.sets.contains(&set) {
+            issued.sets.push(set);
         }
     }
 
