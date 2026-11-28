@@ -1439,3 +1439,63 @@ fn a_base_pull_reads_back_under_its_tags_and_its_cap() {
     let err = decode_reply(body.freeze()).err().expect("refused");
     assert!(err.to_string().contains("base entries"), "{err}");
 }
+
+/// Sizing the buffers up front must not move a byte: every request, reply
+/// and heartbeats body hashes to what the encoder wrote before it sized them.
+#[test]
+fn encodings_match_their_golden_digest() {
+    fn fnv(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    for written in every_request() {
+        fnv(&mut hash, &encode_request(&written).expect("encode"));
+    }
+    for written in every_reply() {
+        fnv(&mut hash, &encode_reply(&written));
+    }
+    let beats: Vec<RaftRequest> = every_request()
+        .into_iter()
+        .chain(every_request())
+        .filter(|beat| matches!(&beat.body, Request::Append(rpc) if rpc.entries.is_empty()))
+        .collect();
+    fnv(
+        &mut hash,
+        &encode_beats(&beats, Duration::from_micros(250)).expect("encode"),
+    );
+    fnv(&mut hash, &encode_beats_reply(&every_reply()));
+    assert_eq!(hash, 0x74eb_3702_3a4b_8b3b, "digest {hash:#018x}");
+}
+
+/// **Appends that carry entries to one member of one group share an order
+/// key, whatever else differs; nothing else has one.**
+#[test]
+fn an_append_with_entries_is_ordered_by_its_group_and_member() {
+    let append = |to: &str, seq: u64, prev: u64| {
+        let mut request = request(Request::Append(AppendEntriesRequest {
+            vote: vote(2, true),
+            prev_log_id: Some(log_id(2, prev)),
+            leader_commit: None,
+            entries: some_entries(),
+        }));
+        request.to = member(to);
+        request.beat.seq = seq;
+        super::order_key(&super::encode_request(&request).expect("encodes"))
+    };
+    let key = append("b", 5, 3).expect("an append with entries has a key");
+    assert_eq!(append("b", 9, 7), Some(key));
+    assert_ne!(append("c", 5, 3), Some(key));
+    let heartbeat = request(Request::Append(AppendEntriesRequest {
+        vote: vote(2, true),
+        prev_log_id: Some(log_id(2, 3)),
+        leader_commit: None,
+        entries: Vec::new(),
+    }));
+    assert_eq!(
+        super::order_key(&super::encode_request(&heartbeat).expect("encodes")),
+        None
+    );
+}

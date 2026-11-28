@@ -532,7 +532,7 @@ pub(super) fn lagged_frame(subscription_id: u64, resume_from: u64) -> Option<Byt
 pub(super) fn encode_lagged(subscription_id: u64, resume_from: u64) -> Option<Bytes> {
     let message = felix_wire::Message::SubscriptionLagged {
         subscription_id,
-        resume_from,
+        resume_from: Some(resume_from),
     };
     match message.encode() {
         Ok(frame) => Some(frame.encode()),

@@ -43,7 +43,7 @@ async fn a_lagged_shard_resumes_after_its_last_event() -> Result<()> {
             let mut sent: Vec<Message> = (0..5).map(event).collect();
             sent.push(Message::SubscriptionLagged {
                 subscription_id: 0,
-                resume_from: 9,
+                resume_from: Some(9),
             });
             sent
         } else {

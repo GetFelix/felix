@@ -141,8 +141,8 @@ witness. `felix_sub_egress_bytes` near `FELIX_SUB_EGRESS_MAX_BYTES` times the
 number of connections means frames are piling up behind QUIC flow control.
 
 Two more gauges show the other byte-bounded buffers:
-`felix_replay_ring_bytes` is the payload bytes held by every stream shard's
-replay ring, and `felix_cache_watch_queue_bytes` the key and value bytes
+`felix_replay_ring_bytes` is the bytes held by every stream shard's replay
+ring (payloads, headers and about 100 bytes per record), and `felix_cache_watch_queue_bytes` the key and value bytes
 waiting in cache watch queues. A watch that runs out of either entries or
 bytes counts in `felix_cache_watch_lagged_total`.
 

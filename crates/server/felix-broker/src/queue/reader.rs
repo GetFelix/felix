@@ -52,7 +52,7 @@ pub struct GroupReader {
     capped: AtomicU64,
     /// Shards whose cursors were checked against their dead-letter log since
     /// this broker started, began a term, or had either log rewritten.
-    normalized: SyncMutex<HashSet<(String, String, String, u32)>>,
+    normalized: SyncMutex<HashSet<NormalizedShard>>,
     /// Told which shard a cursor or dead-letter write was for, so
     /// replication ships it without waiting for its tick.
     appended: Arc<crate::AppendedShards>,
@@ -104,13 +104,8 @@ impl GroupReader {
     /// would pass a record that is neither finished nor dead. Run before any
     /// dead letter is written, so a new one cannot land where a lost one was.
     async fn ensure_normalized(&self, key: &GroupKey) -> Result<()> {
-        let shard = (
-            key.tenant_id.clone(),
-            key.namespace.clone(),
-            key.stream.clone(),
-            key.shard,
-        );
-        if self.normalized.lock().contains(&shard) {
+        // Looked up by borrowing the key: every poll and ack asks this.
+        if self.normalized.lock().contains(key as &dyn ShardName) {
             return Ok(());
         }
         let dead_letters = self
@@ -127,7 +122,12 @@ impl GroupReader {
             )
             .await?;
         self.resolve_clears(key).await?;
-        self.normalized.lock().insert(shard);
+        self.normalized.lock().insert(NormalizedShard {
+            tenant_id: key.tenant_id.clone(),
+            namespace: key.namespace.clone(),
+            stream: key.stream.clone(),
+            shard: key.shard,
+        });
         Ok(())
     }
 
@@ -174,9 +174,9 @@ impl GroupReader {
     /// Check the shard's cursors again before it is next served: replication
     /// rewrote one of its group logs.
     pub fn invalidate(&self, tenant_id: &str, namespace: &str, stream: &str, shard: u32) {
-        self.normalized.lock().retain(|(t, n, s, sh)| {
-            !(*sh == shard && s == stream && n == namespace && t == tenant_id)
-        });
+        self.normalized
+            .lock()
+            .retain(|normalized| normalized.parts() != (tenant_id, namespace, stream, shard));
     }
 
     /// What a commit made now needs of the dead-letter log, synced, so the
@@ -1154,6 +1154,69 @@ pub struct GroupKey {
     pub stream: String,
     pub shard: u32,
     pub group: String,
+}
+
+/// A shard in [`GroupReader`]'s normalized set.
+#[derive(Debug)]
+struct NormalizedShard {
+    tenant_id: String,
+    namespace: String,
+    stream: String,
+    shard: u32,
+}
+
+/// A shard's name however it is held, so the normalized set can be asked
+/// about a [`GroupKey`] without building an owned key.
+trait ShardName {
+    fn parts(&self) -> (&str, &str, &str, u32);
+}
+
+impl ShardName for NormalizedShard {
+    fn parts(&self) -> (&str, &str, &str, u32) {
+        (&self.tenant_id, &self.namespace, &self.stream, self.shard)
+    }
+}
+
+impl ShardName for GroupKey {
+    fn parts(&self) -> (&str, &str, &str, u32) {
+        (&self.tenant_id, &self.namespace, &self.stream, self.shard)
+    }
+}
+
+// Hash and equality both go through `parts`, so an owned entry and a
+// borrowed key that name one shard agree, as `Borrow` requires.
+impl std::hash::Hash for dyn ShardName + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn ShardName + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn ShardName + '_ {}
+
+impl std::hash::Hash for NormalizedShard {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self as &dyn ShardName).hash(state);
+    }
+}
+
+impl PartialEq for NormalizedShard {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for NormalizedShard {}
+
+impl<'a> std::borrow::Borrow<dyn ShardName + 'a> for NormalizedShard {
+    fn borrow(&self) -> &(dyn ShardName + 'a) {
+        self
+    }
 }
 
 /// What [`GroupReader::seek`] did.

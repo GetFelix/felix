@@ -54,7 +54,7 @@ use crate::serving::quic::codec::write_message;
 use crate::serving::quic::telemetry::t_counter;
 use config::EventWriterConfig;
 use feeder::{SubscriberRevocation, run_lane_feeder};
-use replay::{CountingSink, EventFormat, ReplayRevoked, write_history, write_replay};
+use replay::{CountingSink, EventFormat, ReplayLagged, ReplayRevoked, write_history, write_replay};
 
 /// Application code on an event stream reset because this broker stopped
 /// serving the shard before the subscription went live.
@@ -450,6 +450,7 @@ pub(crate) async fn handle_subscribe_message(
                     format,
                     end,
                     revocable,
+                    in_memory,
                 )
                 .await
             }
@@ -489,6 +490,27 @@ pub(crate) async fn handle_subscribe_message(
                 );
                 if let Some(revocation) = revocation
                     && event_send.write_all(&revocation.last_frame).await.is_ok()
+                {
+                    let _ = event_send.finish();
+                }
+                return Ok(true);
+            }
+            Err(err) if err.downcast_ref::<ReplayLagged>().is_some() => {
+                // A gap the client is told about, as a queue drop is: the
+                // stream ends with where to resume, never a silent skip.
+                drop(subscription);
+                subscriptions.release();
+                tracing::info!(
+                    subscription_id,
+                    "ending a subscription: the replay ring dropped records before they were replayed"
+                );
+                metrics::counter!("felix_subscription_lagged_total").increment(1);
+                let lagged = Message::SubscriptionLagged {
+                    subscription_id,
+                    resume_from: None,
+                };
+                if let Ok(frame) = lagged.encode()
+                    && event_send.write_all(&frame.encode()).await.is_ok()
                 {
                     let _ = event_send.finish();
                 }

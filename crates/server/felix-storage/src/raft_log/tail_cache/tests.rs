@@ -23,7 +23,7 @@ fn offsets(records: Option<Vec<LogRecord>>) -> Option<Vec<Offset>> {
 #[test]
 fn a_range_is_served_only_from_its_start() {
     let mut cache = TailCache::default();
-    cache.extend(7, (10..15).map(|offset| record(offset, 8)));
+    cache.extend(7, (10..15).map(|offset| record(offset, 8)), Offset::MAX);
 
     assert_eq!(
         offsets(cache.range(7, 10, 15)),
@@ -38,11 +38,11 @@ fn a_range_is_served_only_from_its_start() {
 #[test]
 fn a_cut_log_is_served_nothing() {
     let mut cache = TailCache::default();
-    cache.extend(7, (10..15).map(|offset| record(offset, 8)));
+    cache.extend(7, (10..15).map(|offset| record(offset, 8)), Offset::MAX);
     assert_eq!(offsets(cache.range(8, 10, 15)), None);
 
     // The next append is after the cut, and what was held goes.
-    cache.extend(8, [record(12, 8)]);
+    cache.extend(8, [record(12, 8)], Offset::MAX);
     assert_eq!(offsets(cache.range(8, 10, 15)), None);
     assert_eq!(offsets(cache.range(8, 12, 15)), Some(vec![12]));
 }
@@ -50,8 +50,8 @@ fn a_cut_log_is_served_nothing() {
 #[test]
 fn records_that_do_not_follow_replace_what_is_held() {
     let mut cache = TailCache::default();
-    cache.extend(7, (10..15).map(|offset| record(offset, 8)));
-    cache.extend(7, [record(20, 8), record(21, 8)]);
+    cache.extend(7, (10..15).map(|offset| record(offset, 8)), Offset::MAX);
+    cache.extend(7, [record(20, 8), record(21, 8)], Offset::MAX);
     assert_eq!(offsets(cache.range(7, 10, 30)), None);
     assert_eq!(offsets(cache.range(7, 20, 30)), Some(vec![20, 21]));
 }
@@ -61,16 +61,83 @@ fn the_oldest_records_go_first_at_capacity() {
     let mut cache = TailCache::default();
     let each = size_of_record(&record(0, 100));
     let fit = CAPACITY_BYTES / each;
-    cache.extend(7, (0..fit + 3).map(|offset| record(offset, 100)));
+    cache.extend(
+        7,
+        (0..fit + 3).map(|offset| record(offset, 100)),
+        Offset::MAX,
+    );
 
     assert_eq!(offsets(cache.range(7, 2, 4)), None);
     assert_eq!(offsets(cache.range(7, 3, 5)), Some(vec![3, 4]));
     assert!(cache.bytes <= CAPACITY_BYTES);
 
     // One record over the capacity is not kept.
-    cache.extend(7, [record(fit + 3, CAPACITY_BYTES as usize)]);
+    cache.extend(7, [record(fit + 3, CAPACITY_BYTES as usize)], Offset::MAX);
     assert_eq!(offsets(cache.range(7, fit + 3, fit + 4)), None);
     assert_eq!(cache.bytes, 0);
+}
+
+/// Records still to be applied stay past the capacity, up to the hard
+/// bound, and go once applied.
+#[test]
+fn unapplied_records_stay_past_the_capacity() {
+    let each = size_of_record(&record(0, 100));
+    let fit = CAPACITY_BYTES / each;
+    let bound = UNAPPLIED_BYTES / each;
+    let mut cache = TailCache::default();
+    cache.extend(7, (0..fit * 3).map(|offset| record(offset, 100)), 0);
+    assert_eq!(offsets(cache.range(7, 0, 1)), Some(vec![0]));
+    assert!(cache.bytes > CAPACITY_BYTES);
+
+    // Applied below `fit`: the next append lets those go down to the
+    // capacity, and keeps everything above.
+    cache.extend(7, [record(fit * 3, 100)], fit);
+    assert_eq!(offsets(cache.range(7, fit - 1, fit)), None);
+    assert_eq!(offsets(cache.range(7, fit, fit + 1)), Some(vec![fit]));
+
+    // Never past the hard bound, applied or not.
+    cache.extend(
+        7,
+        (fit * 3 + 1..bound * 2).map(|offset| record(offset, 100)),
+        fit,
+    );
+    assert!(cache.bytes <= UNAPPLIED_BYTES);
+    assert_eq!(offsets(cache.range(7, fit, fit + 1)), None);
+    assert_eq!(
+        offsets(cache.range(7, bound * 2 - 1, bound * 2)),
+        Some(vec![bound * 2 - 1])
+    );
+}
+
+/// A tail no state machine reports to keeps only the capacity, and a
+/// report only moves what it keeps up.
+#[test]
+fn apply_reports_move_what_a_tail_keeps() {
+    let budget = TailBudget::new(u64::MAX);
+    let tail = tail(&budget);
+    let fit = CAPACITY_BYTES / each();
+    append(&tail, 0, fit * 2, 100);
+    assert!(
+        tail.range(1, 0, 1).is_none(),
+        "nothing reported, nothing kept"
+    );
+
+    tail.applied_below(fit * 2);
+    append(&tail, fit * 2, fit * 2, 100);
+    assert_eq!(
+        offsets(tail.range(1, fit * 2, fit * 2 + 1)),
+        Some(vec![fit * 2])
+    );
+
+    tail.applied_below(1);
+    append(&tail, fit * 4, fit, 100);
+    assert_eq!(
+        offsets(tail.range(1, fit * 2, fit * 2 + 1)),
+        Some(vec![fit * 2])
+    );
+    tail.applied_below(fit * 5);
+    append(&tail, fit * 5, 1, 100);
+    assert!(tail.range(1, fit * 2, fit * 2 + 1).is_none());
 }
 
 fn tail(budget: &Arc<TailBudget>) -> Arc<Tail> {

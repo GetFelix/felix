@@ -715,7 +715,12 @@ impl RaftNetworkFactory<ShardTypes> for Network {
     async fn new_client(&mut self, target: MemberId, _node: &EmptyNode) -> Self::Network {
         let router = self.router.toward(&target, &self.group);
         Client {
-            adapter: GroupNetworkAdapter::new(router, target, self.group.clone()),
+            adapter: GroupNetworkAdapter::new(router.clone(), target.clone(), self.group.clone()),
+            target: Arc::new(client::Target {
+                router,
+                to: target,
+                group: self.group.clone(),
+            }),
             hold: self.commit_hold,
         }
     }

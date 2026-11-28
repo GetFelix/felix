@@ -231,6 +231,7 @@ async fn replay_as(
         format,
         None,
         None,
+        false,
     )
     .await
     .map(|_| ())
@@ -1115,6 +1116,7 @@ async fn a_replay_stops_before_its_end() {
             SKIPS,
             Some(end),
             None,
+            false,
         )
         .await
         .expect("replay");
@@ -1154,6 +1156,7 @@ async fn a_replay_short_of_its_end_is_not_over() {
         SKIPS,
         Some(10),
         None,
+        false,
     )
     .await
     .expect("replay");
@@ -1226,9 +1229,125 @@ async fn a_replay_fills_a_hole_below_its_end_before_stopping() {
         SKIPS,
         Some(6),
         None,
+        false,
     )
     .await
     .expect("replay");
     assert!(reached);
     assert_eq!(sink.offsets(), vec![0, 1, 2, 3, 4, 5]);
+}
+
+/// Publishes enough to push the ring past what a replay has not written
+/// yet, on its first write.
+struct EvictingSink {
+    broker: Arc<Broker>,
+    evicted: bool,
+    payloads: Vec<Bytes>,
+}
+
+impl EventSink for EvictingSink {
+    async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        let frame = felix_wire::Frame::decode(Bytes::copy_from_slice(bytes)).expect("frame");
+        let batch = felix_wire::binary::decode_event_batch(&frame).expect("batch");
+        self.payloads.extend(batch.payloads);
+        if !self.evicted {
+            self.evicted = true;
+            for n in 0..400 {
+                self.broker
+                    .publish(TENANT, NAMESPACE, STREAM, big(10_000 + n))
+                    .await
+                    .expect("publish");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn big(n: usize) -> Bytes {
+    let mut bytes = format!("r{n}:").into_bytes();
+    bytes.resize(16 * 1024, 0);
+    Bytes::from(bytes)
+}
+
+/// **An in-memory resume whose ring moves past what it has not written yet
+/// ends as lagged, never skipping.** The resume copies only the newest part
+/// of the ring and pages the rest from it; there is no disk behind an
+/// in-memory ring, so records it let go of before they were written are
+/// reported with where they start, and everything before that went out in
+/// order.
+#[tokio::test]
+async fn an_in_memory_replay_the_ring_outruns_ends_as_lagged() {
+    let broker = Broker::new(EphemeralCache::new().into())
+        .with_replay_ring_max_bytes(4 * 1024 * 1024, 0)
+        .with_topic_capacity(4096)
+        .expect("capacity");
+    broker.register_tenant(TENANT).await.expect("tenant");
+    broker
+        .register_namespace(TENANT, NAMESPACE)
+        .await
+        .expect("namespace");
+    broker
+        .register_stream(TENANT, NAMESPACE, STREAM, StreamMetadata::default())
+        .await
+        .expect("stream");
+    let broker = Arc::new(broker);
+    for n in 0..200 {
+        broker
+            .publish(TENANT, NAMESPACE, STREAM, big(n))
+            .await
+            .expect("publish");
+    }
+    let mut resumed = broker
+        .subscribe_from(
+            TENANT,
+            NAMESPACE,
+            STREAM,
+            0,
+            felix_wire::StartPosition::Offset(0),
+        )
+        .await
+        .expect("subscribe");
+    let history = resumed.history.expect("paged from the ring");
+    assert_eq!(history.from_offset, 0);
+    let mut sink = EvictingSink {
+        broker: Arc::clone(&broker),
+        evicted: false,
+        payloads: Vec::new(),
+    };
+    let format = EventFormat {
+        offsets: false,
+        skips: false,
+        publisher: false,
+        headers: false,
+        timestamps: false,
+    };
+    let err = write_replay(
+        &mut sink,
+        &broker,
+        TENANT,
+        NAMESPACE,
+        STREAM,
+        0,
+        SUBSCRIPTION,
+        Some(history),
+        resumed.backlog,
+        resumed.backlog_start,
+        &mut resumed.subscription,
+        16,
+        1024 * 1024,
+        format,
+        None,
+        None,
+        true,
+    )
+    .await
+    .expect_err("the ring outran the replay");
+    assert!(
+        err.downcast_ref::<ReplayLagged>().is_some(),
+        "lagged: {err:#}"
+    );
+    let written = sink.payloads.len() as u64;
+    assert!(written > 0 && written < history.until_offset);
+    let expected: Vec<Bytes> = (0..written as usize).map(big).collect();
+    assert_eq!(sink.payloads, expected, "a prefix, in order");
 }

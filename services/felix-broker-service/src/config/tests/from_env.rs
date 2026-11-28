@@ -47,7 +47,10 @@ fn from_env_uses_defaults() {
         DEFAULT_SUBSCRIBER_EGRESS_MAX_BYTES
     );
     assert_eq!(config.replay_ring_max_bytes, DEFAULT_REPLAY_RING_MAX_BYTES);
-    assert_eq!(config.replay_ring_max_bytes_total, 0);
+    assert_eq!(
+        config.replay_ring_max_bytes_total,
+        DEFAULT_REPLAY_RING_MAX_BYTES_TOTAL
+    );
     assert_eq!(config.cache_watch_max_bytes, DEFAULT_CACHE_WATCH_MAX_BYTES);
     assert_eq!(config.cache_watch_max_bytes_total, 0);
     assert_eq!(

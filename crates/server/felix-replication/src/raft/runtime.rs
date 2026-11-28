@@ -1619,6 +1619,13 @@ impl GroupRuntime {
         self.group(shard).map(|group| group.hears_leader())
     }
 
+    /// [`GroupStatus::leader_hint`] and [`GroupStatus::term`] of this
+    /// broker's member of `shard`, without building the status. `None` when
+    /// it holds none. For per-message paths such as routing a forward.
+    pub fn leader_hint(&self, shard: &ShardKey) -> Option<(Option<MemberId>, u64)> {
+        self.group(shard).map(|group| group.leader_hint())
+    }
+
     /// Whether this broker holds a member of `shard` that does not lead it
     /// now.
     pub fn follows(&self, shard: &ShardKey) -> bool {
@@ -1748,6 +1755,12 @@ impl GroupRuntime {
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn lookups(&self) -> u64 {
         self.inner.registry.lookups.load(Ordering::Relaxed)
+    }
+
+    /// Record bytes the tail caches of this broker's logs hold.
+    #[cfg(test)]
+    pub(crate) fn tail_cache_bytes(&self) -> u64 {
+        self.inner.registry.tail_budget.held()
     }
 
     /// The shards the ticker visits, in its order.

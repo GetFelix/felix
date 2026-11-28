@@ -420,6 +420,18 @@ appended, as the `Bytes` the appender handed in, and a read that starts
 among them is served from there with no read of a segment
 (`raft_log/tail_cache.rs`). An older start is read from the segments.
 
+Apply reads every committed entry back the same way, and commit can run
+well ahead of apply: on a lone member a single append can commit more than
+4 MiB at once. So the state machine reports what it has applied
+(`LogReader::applied_below`), and records it has not applied yet stay past
+the 4 MiB, up to 64 MiB per log. Without that, a busy single-member group
+read every record back from its segments on the group thread before apply
+could answer the write (#3428).
+
+> `raft_log/tests/tail.rs`, `entries_still_to_apply_are_read_from_memory`.
+
+> `raft/tests/apply_read.rs`, `entries_still_to_apply_stay_in_memory`.
+
 The cache must never return an entry the log no longer holds. `DiskLog`
 counts its cuts: a truncation, a removed head segment and a reset each
 add one. The cache remembers the count from before its oldest record was

@@ -293,11 +293,11 @@ pub struct BrokerConfig {
     /// ceiling: a subscription with nothing in the lanes admits one batch
     /// whatever its size. Zero for no byte bound there.
     pub subscriber_egress_max_bytes: usize,
-    /// Payload bytes one stream shard's replay ring keeps. Zero for no byte
-    /// bound.
+    /// Bytes one stream shard's replay ring keeps: payloads, headers and a
+    /// fixed cost per record. Zero for no byte bound.
     pub replay_ring_max_bytes: usize,
-    /// Payload bytes all replay rings together keep. Zero, the default, for
-    /// no bound.
+    /// Bytes all replay rings together keep, counted the same way. Zero for
+    /// no bound; 1 GiB by default.
     pub replay_ring_max_bytes_total: usize,
     /// Key and value bytes one cache watch may have queued before it is
     /// ended as lagged. Zero for no byte bound.
@@ -559,7 +559,7 @@ impl Default for BrokerConfig {
             subscriber_queue_max_bytes_total: 0,
             subscriber_egress_max_bytes: DEFAULT_SUBSCRIBER_EGRESS_MAX_BYTES,
             replay_ring_max_bytes: DEFAULT_REPLAY_RING_MAX_BYTES,
-            replay_ring_max_bytes_total: 0,
+            replay_ring_max_bytes_total: DEFAULT_REPLAY_RING_MAX_BYTES_TOTAL,
             cache_watch_max_bytes: DEFAULT_CACHE_WATCH_MAX_BYTES,
             cache_watch_max_bytes_total: 0,
             subscriber_queue_policy: DEFAULT_SUBSCRIBER_QUEUE_POLICY,

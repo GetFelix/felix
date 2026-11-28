@@ -21,6 +21,15 @@ const MAX_CATCH_UP_PASSES: usize = 8;
 #[error("the subscription's credential was revoked during replay")]
 pub(super) struct ReplayRevoked;
 
+/// Why a replay stopped short: an in-memory stream's ring let go of records
+/// the replay had not written yet, and there is no disk to read them from.
+/// The caller ends the subscription as lagged, the way a queue drop ends
+/// one, but with no `resume_from`: an in-memory stream's records carry no
+/// offset the client could use.
+#[derive(Debug, thiserror::Error)]
+#[error("the replay ring dropped records before they were replayed")]
+pub(super) struct ReplayLagged;
+
 /// Where replayed events are written.
 ///
 /// A trait rather than the QUIC stream itself, so the rules below — paging
@@ -76,7 +85,7 @@ pub(crate) struct EventFormat {
 
 /// Write a resumed subscription's stored history and ring backlog.
 ///
-/// Disk history is *paged*, never collected: `read_committed` returns at most
+/// History is *paged*, never collected: `read_replay` returns at most
 /// `max_bytes` per call and this advances by the last offset it saw, so a client
 /// resuming from the start of a large stream costs the broker one page of memory
 /// at a time rather than the whole history. Each page is written before the next
@@ -111,9 +120,11 @@ pub(super) async fn write_replay<S: EventSink>(
     format: EventFormat,
     end: Option<u64>,
     revocable: Option<&Revocable>,
+    in_memory: bool,
 ) -> Result<bool> {
     let cap = end.unwrap_or(u64::MAX);
     let mut replay = Replay {
+        in_memory,
         sink: event_send,
         broker,
         revocable,
@@ -285,6 +296,9 @@ pub(super) async fn write_history<S: EventSink>(
         max_events,
         max_bytes,
         format,
+        // Only a durable stream has a bounded history to read (see
+        // `Broker::history_to`).
+        in_memory: false,
         next: from,
         skipped: 0,
     };
@@ -306,6 +320,8 @@ struct Replay<'a, S> {
     max_events: usize,
     max_bytes: usize,
     format: EventFormat,
+    /// The stream has no log: its ring is all the history there is.
+    in_memory: bool,
     /// Every offset below this was delivered or is known to hold no event.
     next: u64,
     /// How many offsets just below `next` hold no event, since the last one
@@ -338,17 +354,18 @@ impl<S: EventSink> Replay<'_, S> {
         skipped
     }
 
-    /// Write `[next, until)` from disk.
+    /// Write `[next, until)` from the replay ring while it holds them, else
+    /// from disk.
     ///
-    /// A disk read is contiguous apart from the generation-start records
-    /// `read_from` leaves out, so every offset it passes over without
-    /// returning a record is one of those, and becomes a skip.
+    /// A page is contiguous apart from the generation-start records the
+    /// read leaves out, so every offset it passes over without returning a
+    /// record is one of those, and becomes a skip.
     async fn history_until(&mut self, until: u64) -> Result<()> {
         /// One page of history per read. Bounds broker memory for a resume
         /// that starts arbitrarily far back.
         const HISTORY_PAGE_BYTES: usize = 1024 * 1024;
         while self.next < until {
-            let read = self.broker.read_committed(
+            let read = self.broker.read_replay(
                 self.tenant_id,
                 self.namespace,
                 self.stream,
@@ -360,10 +377,16 @@ impl<S: EventSink> Replay<'_, S> {
             // than only checked. Dropping it mid-read writes nothing.
             let records = match self.revocable {
                 Some(revocable) => tokio::select! {
-                    records = read => records?,
+                    records = read => records,
                     () = revocable.revoked() => return Err(ReplayRevoked.into()),
                 },
-                None => read.await?,
+                None => read.await,
+            };
+            let records = match records {
+                Err(felix_broker::BrokerError::CursorTooOld { .. }) if self.in_memory => {
+                    return Err(ReplayLagged.into());
+                }
+                records => records?,
             };
             if records.is_empty() {
                 break;
@@ -381,8 +404,8 @@ impl<S: EventSink> Replay<'_, S> {
                 self.next = record.offset;
                 let skipped = self.deliver(record.offset);
                 let publisher = self.publisher(record.publisher);
-                let time = self.timestamp(Some(record.timestamp_micros));
-                let headers = self.headers(record.headers.map(|block| *block));
+                let time = self.timestamp(record.timestamp_micros);
+                let headers = self.headers(record.headers);
                 if let Some(ready) = batch.push(
                     record.offset,
                     record.payload,

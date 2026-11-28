@@ -2,8 +2,10 @@ use std::sync::{Arc, Mutex};
 
 use futures::channel::mpsc;
 use openraft::entry::RaftEntry;
+use openraft::error::Unreachable;
 use openraft::type_config::alias::{CommittedLeaderIdOf, EntryOf, LogIdOf};
 use openraft::vote::{RaftLeaderId, RaftVote};
+use tokio::sync::oneshot;
 
 use super::*;
 use crate::raft::types::MemberId;
@@ -30,19 +32,22 @@ impl Follower {
     }
 }
 
-impl NetAppend<ShardTypes> for Follower {
-    async fn append_entries(&mut self, rpc: Append, _: RPCOption) -> Answer {
-        let matched = rpc
-            .entries
-            .last()
-            .map(|entry| entry.log_id())
-            .or(rpc.prev_log_id);
+impl Appender for Follower {
+    async fn append(&self, rpc: Append, _: RPCOption) -> Answer {
+        let matched = last_of(&rpc);
         self.0
             .lock()
             .unwrap()
             .push((tokio::time::Instant::now(), rpc));
         Ok(Ok(matched))
     }
+}
+
+fn last_of(rpc: &Append) -> Option<LogIdOf<ShardTypes>> {
+    rpc.entries
+        .last()
+        .map(|entry| entry.log_id())
+        .or(rpc.prev_log_id)
 }
 
 fn log_id(index: u64) -> LogIdOf<ShardTypes> {
@@ -90,7 +95,10 @@ async fn run(follower: &mut Follower, appends: Vec<Append>, then: Duration) -> V
     for rpc in appends {
         tx.unbounded_send(rpc).unwrap();
     }
-    let answers = stream_append(follower, rx, option(), HOLD).await.unwrap();
+    let follower = Arc::new(follower.clone());
+    let answers = stream_append(follower, rx, option(), HOLD, WINDOW)
+        .await
+        .unwrap();
     let ending = async move {
         tokio::time::sleep(then).await;
         drop(tx);
@@ -187,4 +195,286 @@ async fn an_append_with_entries_is_never_held() {
     )
     .await;
     assert_eq!(follower.sent_at(), vec![start]);
+}
+
+/// An append as `(term, prev, last, commit)`.
+type Shape = (u64, u64, u64, u64);
+
+/// A follower that answers each append only when the test says so, with
+/// the answer the test gives.
+#[derive(Default)]
+struct Gated {
+    waiting: Mutex<Vec<(Shape, oneshot::Sender<Answer>)>>,
+}
+
+impl Gated {
+    fn arrived(&self) -> Vec<Shape> {
+        self.waiting
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(shape, _)| *shape)
+            .collect()
+    }
+
+    /// Answers the append that arrived `nth`, with what `answer` makes of it.
+    fn answer(&self, nth: usize, answer: impl FnOnce(Shape) -> Answer) {
+        let mut waiting = self.waiting.lock().unwrap();
+        let (shape, _) = waiting[nth];
+        let (_, tx) = std::mem::replace(&mut waiting[nth], (shape, oneshot::channel().0));
+        tx.send(answer(shape)).ok();
+    }
+}
+
+impl Appender for Gated {
+    async fn append(&self, rpc: Append, _: RPCOption) -> Answer {
+        let (tx, rx) = oneshot::channel();
+        self.waiting.lock().unwrap().push((shape(&rpc), tx));
+        rx.await
+            .unwrap_or_else(|_| Err(Unreachable::new(&std::io::Error::other("dropped")).into()))
+    }
+}
+
+fn whole((_, _, last, _): Shape) -> Answer {
+    Ok(Ok(Some(log_id(last))))
+}
+
+fn refused((_, prev, _, _): Shape) -> Answer {
+    Ok(Err(AppendError::Conflict {
+        log_id: log_id(prev),
+        hint: None,
+    }))
+}
+
+fn unreachable(_: Shape) -> Answer {
+    Err(Unreachable::new(&std::io::Error::other("lost")).into())
+}
+
+fn higher(_: Shape) -> Answer {
+    let leader = openraft::impls::leader_id_std::LeaderId::new(3, MemberId::new("b", 1));
+    Ok(Err(AppendError::HigherVote(
+        VoteOf::<ShardTypes>::from_leader_id(leader, true),
+    )))
+}
+
+/// Starts a stream of `appends` to `follower` that stays open, and
+/// collects its answers as they come.
+fn start(
+    follower: &Arc<Gated>,
+    appends: Vec<Append>,
+) -> (
+    mpsc::UnboundedSender<Append>,
+    Arc<Mutex<Vec<Answer>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (tx, rx) = mpsc::unbounded();
+    for rpc in appends {
+        tx.unbounded_send(rpc).unwrap();
+    }
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let follower = Arc::clone(follower);
+    let into = Arc::clone(&got);
+    let task = tokio::spawn(async move {
+        let mut answers = stream_append(follower, rx, option(), HOLD, WINDOW)
+            .await
+            .unwrap();
+        while let Some(answer) = answers.next().await {
+            into.lock().unwrap().push(answer);
+        }
+    });
+    (tx, got, task)
+}
+
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(10)).await;
+}
+
+fn acked(answers: &Mutex<Vec<Answer>>) -> Vec<String> {
+    answers
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|answer| match answer {
+            Ok(Ok(Some(log_id))) => format!("ok {}", log_id.index),
+            Ok(Ok(None)) => "ok none".to_string(),
+            Ok(Err(AppendError::Conflict { log_id, .. })) => format!("refused {}", log_id.index),
+            Ok(Err(AppendError::HigherVote(_))) => "higher vote".to_string(),
+            Err(_) => "error".to_string(),
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn appends_to_a_follower_go_out_before_their_answers_come_back() {
+    let follower = Arc::new(Gated::default());
+    let appends = (0..4).map(|n| append(2, 5 + n, 6 + n, 5)).collect();
+    let (tx, got, task) = start(&follower, appends);
+    settle().await;
+    // A window's worth is out with no answer back, and no more.
+    assert_eq!(
+        follower.arrived(),
+        vec![(2, 5, 6, 5), (2, 6, 7, 5), (2, 7, 8, 5)]
+    );
+    // Answered out of order, they reach openraft in the order they went.
+    follower.answer(2, whole);
+    follower.answer(1, whole);
+    settle().await;
+    assert!(acked(&got).is_empty(), "{:?}", acked(&got));
+    follower.answer(0, whole);
+    settle().await;
+    assert_eq!(acked(&got), ["ok 6", "ok 7", "ok 8"]);
+    // Each answer freed a place, and the next append went.
+    assert_eq!(follower.arrived().len(), 4);
+    follower.answer(3, whole);
+    settle().await;
+    assert_eq!(acked(&got), ["ok 6", "ok 7", "ok 8", "ok 9"]);
+    drop(tx);
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_after_an_acknowledgement_ends_the_stream_unreported() {
+    for (behind, reported) in [
+        (refused as fn(_) -> Answer, None),
+        (unreachable, None),
+        (higher, Some("higher vote")),
+    ] {
+        let follower = Arc::new(Gated::default());
+        let appends = (0..3).map(|n| append(2, 5 + n, 6 + n, 5)).collect();
+        let (_tx, got, task) = start(&follower, appends);
+        settle().await;
+        follower.answer(1, behind);
+        follower.answer(0, whole);
+        // The stream ends without the third append's answer.
+        task.await.unwrap();
+        let mut want = vec!["ok 6"];
+        want.extend(reported);
+        assert_eq!(acked(&got), want);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_answer_of_a_stream_reaches_openraft_whatever_it_is() {
+    for (first, reported) in [
+        (refused as fn(_) -> Answer, "refused 5"),
+        (unreachable, "error"),
+        (higher, "higher vote"),
+    ] {
+        let follower = Arc::new(Gated::default());
+        let appends = (0..2).map(|n| append(2, 5 + n, 6 + n, 5)).collect();
+        let (_tx, got, task) = start(&follower, appends);
+        settle().await;
+        follower.answer(1, whole);
+        follower.answer(0, first);
+        task.await.unwrap();
+        assert_eq!(acked(&got), [reported]);
+    }
+}
+
+/// A follower with openraft's check: it takes an append only when it holds
+/// the entry before it. The first append it is sent arrives after the
+/// second, as when the follower's broker starts the second's task first.
+#[derive(Default)]
+struct Reordering {
+    last: Mutex<u64>,
+    first: tokio::sync::Notify,
+    seen: Mutex<u32>,
+}
+
+impl Appender for Reordering {
+    async fn append(&self, rpc: Append, _: RPCOption) -> Answer {
+        let nth = {
+            let mut seen = self.seen.lock().unwrap();
+            *seen += 1;
+            *seen
+        };
+        if nth == 1 {
+            self.first.notified().await;
+        }
+        let (_, prev, last, _) = shape(&rpc);
+        let answer = {
+            let mut held = self.last.lock().unwrap();
+            if prev <= *held {
+                *held = (*held).max(last);
+                Ok(Ok(Some(log_id(last))))
+            } else {
+                Ok(Err(AppendError::Conflict {
+                    log_id: log_id(prev),
+                    hint: None,
+                }))
+            }
+        };
+        if nth == 2 {
+            self.first.notify_one();
+        }
+        answer
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reordered_append_is_refused_and_sent_again() {
+    let follower = Arc::new(Reordering::default());
+    *follower.last.lock().unwrap() = 5;
+    let (tx, rx) = mpsc::unbounded();
+    tx.unbounded_send(append(2, 5, 6, 5)).unwrap();
+    tx.unbounded_send(append(2, 6, 7, 5)).unwrap();
+    let answers = stream_append(Arc::clone(&follower), rx, option(), HOLD, WINDOW)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>();
+    // Sent one at a time, the first would wait for the second for good.
+    let answers = tokio::time::timeout(Duration::from_secs(1), answers)
+        .await
+        .expect("both appends went out");
+    // The second got there first and was refused; openraft hears only that
+    // the first was taken, and the stream ends.
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].as_ref().unwrap(), &Ok(Some(log_id(6))));
+    assert_eq!(*follower.last.lock().unwrap(), 6);
+    // openraft's next stream starts from what was acknowledged.
+    let (tx, rx) = mpsc::unbounded();
+    tx.unbounded_send(append(2, 6, 7, 5)).unwrap();
+    drop(tx);
+    let answers: Vec<_> = stream_append(Arc::clone(&follower), rx, option(), HOLD, WINDOW)
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].as_ref().unwrap(), &Ok(Some(log_id(7))));
+    assert_eq!(*follower.last.lock().unwrap(), 7);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_commit_only_append_waits_for_the_appends_in_flight() {
+    let follower = Arc::new(Gated::default());
+    let (tx, got, task) = start(&follower, vec![append(2, 5, 6, 5), append(2, 6, 6, 6)]);
+    settle().await;
+    // It would go on another stream than the append before it and could
+    // get there first.
+    assert_eq!(follower.arrived(), vec![(2, 5, 6, 5)]);
+    follower.answer(0, whole);
+    settle().await;
+    assert_eq!(follower.arrived(), vec![(2, 5, 6, 5), (2, 6, 6, 6)]);
+    follower.answer(1, whole);
+    settle().await;
+    assert_eq!(acked(&got), ["ok 6", "ok 6"]);
+    drop(tx);
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_commit_only_append_is_replaced_by_the_next_append() {
+    let follower = Arc::new(Gated::default());
+    let (tx, got, task) = start(&follower, vec![append(2, 5, 6, 5), append(2, 6, 6, 6)]);
+    settle().await;
+    tx.unbounded_send(append(2, 6, 8, 6)).unwrap();
+    settle().await;
+    assert_eq!(follower.arrived(), vec![(2, 5, 6, 5), (2, 6, 8, 6)]);
+    follower.answer(0, whole);
+    follower.answer(1, whole);
+    settle().await;
+    assert_eq!(acked(&got), ["ok 6", "ok 8"]);
+    drop(tx);
+    task.await.unwrap();
 }

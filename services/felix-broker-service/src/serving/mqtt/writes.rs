@@ -618,7 +618,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
             &key,
             ack,
             ForwardCredential {
-                token: credential.expose().to_string(),
+                token: std::sync::Arc::from(credential.expose()),
                 client_chain: credential.client_chain().cloned(),
             },
             payloads.to_vec(),

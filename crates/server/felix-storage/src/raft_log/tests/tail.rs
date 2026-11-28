@@ -53,6 +53,34 @@ async fn fresh_entries_are_read_from_memory() {
     );
 }
 
+/// Committed entries far ahead of apply are read from memory, as apply
+/// reads them, however far past the cache's capacity they run. Once
+/// applied they go back to the capacity (#3428).
+#[tokio::test]
+async fn entries_still_to_apply_are_read_from_memory() {
+    let dir = tempdir().expect("dir");
+    let mut raft = open(&dir);
+    let mut reader = raft.reader();
+    reader.applied_below(0);
+    let entries = commands(1, 0..60, "command");
+    append_flushed(&mut raft, &entries).await;
+
+    assert_eq!(
+        reader.try_get_log_entries(0..60).await.expect("read"),
+        entries
+    );
+    assert_eq!(segment_reads(&raft), 0, "apply read the segments");
+
+    reader.applied_below(60);
+    let more = commands(1, 60..61, "command");
+    append_flushed(&mut raft, &more).await;
+    assert_eq!(
+        reader.try_get_log_entries(0..61).await.expect("read").len(),
+        61
+    );
+    assert!(segment_reads(&raft) > 0, "applied entries were kept");
+}
+
 /// A range that starts below what memory holds comes from the segments,
 /// whole, and one that starts inside it from memory.
 #[tokio::test]

@@ -98,8 +98,11 @@ pub(super) const DEFAULT_SUBSCRIBER_QUEUE_MAX_BYTES: usize = 128 * 1024 * 1024;
 // 4 MiB batches with ten subscriptions on a connection, so a feeder is not
 // left waiting for one batch to finish writing before it starts the next.
 pub(super) const DEFAULT_SUBSCRIBER_EGRESS_MAX_BYTES: usize = 256 * 1024 * 1024;
-// Replay rings keep 1024 records each, which at 16 MiB records is 16 GiB.
+// Replay rings are bounded by bytes alone, so these are their only bound:
+// 64 MiB per shard, and 1 GiB for the broker since shards times 64 MiB is
+// no bound at all.
 pub(super) const DEFAULT_REPLAY_RING_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const DEFAULT_REPLAY_RING_MAX_BYTES_TOTAL: usize = 1024 * 1024 * 1024;
 pub(super) const DEFAULT_CACHE_WATCH_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN: usize = 4096;
 // How many identities' worth of publish budget and subscriptions one

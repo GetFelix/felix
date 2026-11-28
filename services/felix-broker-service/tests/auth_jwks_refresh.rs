@@ -104,7 +104,7 @@ async fn jwks_refresh_and_authenticate() -> Result<()> {
 
     let auth = BrokerAuth::new(format!("http://{addr}"));
     let ctx = auth.authenticate("t1", &token).await?;
-    assert!(ctx.matcher.allows(
+    assert!(ctx.matcher().allows(
         felix_authz::Action::StreamPublish,
         "stream:t1/default/orders"
     ));

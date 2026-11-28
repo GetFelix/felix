@@ -357,7 +357,10 @@ claim_publish                      │   complete_publish                       
    forwarded, conditional and Kafka produce).
 
 The commit turn is held until fanout finishes, so delivery order matches log
-order. Cancelling `complete_publish` does not cancel the batch: once its
+order. A publish on Raft gives up its turn earlier, as it joins the stream's
+commit hold, and is answered before the fanout. The hold's single release
+keeps the order (see "Delivering committed records" in
+`docs/per-shard-raft.md`). Cancelling `complete_publish` does not cancel the batch: once its
 offsets are claimed its records exist, so the ring append and fanout finish on
 a detached task.
 

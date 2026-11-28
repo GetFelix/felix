@@ -3336,9 +3336,7 @@ checks the leader's lease is never younger than the wait.
 Right after a leader commits, openraft sends each follower an AppendEntries
 with no entries whose only news is the new commit index. When writes come
 one at a time, that is one extra message and one extra answer per follower
-per write. And openraft
-sends one append at a time to a follower, so the next write's append waited
-for the answer to it.
+per write.
 
 Felix's client to each follower (`raft/network/client.rs`) holds such an
 append for up to `RuntimeConfig::commit_hold`, 1 ms by default and always
@@ -3371,16 +3369,17 @@ What waits on it. A follower learns a commit up to the hold later when no
 write follows it; tokio's timer fires on whole milliseconds, so the default
 hold lasts 1 to 2 ms. Applying on a follower, delivering to a follower's subscribers
 and serving a read on a follower wait for that. Under load the next append
-follows at once, and it no longer waits behind a commit-only append's round
-trip. A write that comes just after the hold ends does wait: the held append
-has gone out, and openraft sends one append at a time, so that write can
-take up to one follower round trip longer than without the hold. The leader's acknowledgement to a publisher, written reports, lease
-reads, elections and heartbeats do not wait on it, and heartbeats do not go
-through this path. No member applies or decides anything differently:
-followers apply what the leader committed, only later, and Raft's safety
-never rests on how soon they hear of it. The models agree: in
-`docs/formal/FelixRaft.tla` a follower learns the commit in a step of its
-own that may come at any time.
+follows at once. The leader's acknowledgement to a publisher, written
+reports, lease reads, elections and heartbeats do not wait on it. Raft's
+safety never rests on how soon followers hear of a commit: in
+`docs/formal/FelixRaft.tla` a follower learns it in a step of its own.
+
+## Appends in flight to a follower
+
+The client to each follower keeps up to three appends in flight, answered to
+openraft in send order, and the follower takes them in that order. One that
+still arrives early is refused, never taken out of place, and resent.
+[Raft appends in flight](raft-appends-in-flight.md) has the rules.
 
 ## Write fence, leases and read bound under Raft
 
@@ -4071,18 +4070,19 @@ sequenceDiagram
 **As built.** `RaftEngine::publish` hands a batch to
 `Broker::propose_publish`. The broker takes the batch's place in the
 stream's hand-over order and calls `propose` while it holds that place, so
-the order of hand-overs is the order openraft gives out indexes. The
-batch then waits for `await_commit`, which checks the term of the entry at
-its offset, and for the batch handed over before it. If nothing is held
-ahead of it and the read bound covers it, the publisher's own task appends
-it to the replay ring and fans it out as one shared envelope, encoded once
-per frame shape, then answers the publisher. A stream whose subscribers
-`Block` skips this, so a full subscriber never holds up an answer.
-Otherwise the batch joins the stream's commit hold,
-whose release task does the same once the bound passes it, the way a held
-`Quorum` batch is released on the hybrid. Either way the batch keeps its
-place in the hand-over order until it is fanned out, so the next batch
-cannot overtake it.
+the order of hand-overs is the order openraft gives out indexes. The batch
+then waits for `await_commit`, which checks the term of the entry at its
+offset, and for the batch handed over before it. Then it joins the stream's
+commit hold, gives up its turn and is answered, so neither the answer nor
+the next batch waits on the fanout. The hold's one release appends each
+batch to the ring and fans it out, in hand-over order. If nothing else was
+held, the publisher's task runs the release after its answer, and hands it
+to a task after a few passes, when the bound stops it, or under `Block`. A
+reader at the answered offset joins at the log's tail, so it gets the batch
+live or from the ring. A commit is answered once its state updates reach the
+view. A pass over the log waits for the hold, which stays busy until the
+fanout is done. Past 1024 batches or 64 MiB in the hold, the next batch
+waits for room with its turn, and the stall refusal bounds those behind it.
 
 A publish answered at its commit waits for openraft's answer at the
 apply, not for the write or the leader's own flush first: the commit
@@ -7882,7 +7882,8 @@ resident memory, and the test counts allocated bytes. Resident memory on
 real brokers, against the hybrid, is still to be measured (#2314).
 
 Each member's log also keeps its newest records in memory, so replication
-reads fresh entries without the segments. A log keeps at most 4 MiB, and the
+and apply read fresh entries without the segments. A log keeps at most 4 MiB
+of applied records, and up to 64 MiB while apply is behind, and the
 shard groups' logs of a broker share one budget, 256 MiB by default
 (`RuntimeConfig::tail_cache_bytes`). While the total is under the budget,
 every log keeps its full 4 MiB, however many groups there are and however
