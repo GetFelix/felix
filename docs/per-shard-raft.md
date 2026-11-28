@@ -2283,7 +2283,8 @@ heartbeats about that far apart, so its first write after a pause could be
 refused. Before a call, the task checks how old the majority's last answer
 is. If it is older than half the lease, the task asks for a heartbeat,
 again every heartbeat interval, and waits up to one lease for a majority
-to answer. The batches behind
+to answer. Those heartbeats go on their own, as a waiting read's do,
+without the batch window ("Heartbeats sent together"). The batches behind
 wait in the queue, so nothing is proposed twice and nothing changes
 place. A leader that is the only voter needs no answer and is not held. If
 no majority answers, the write is sent and openraft refuses it, with
@@ -3298,6 +3299,9 @@ carries entries never waits.
   `raft/read_rounds.rs`, `Beat::alone`), answered whenever the member
   answers. In a batch, members answering 200 to 800 ms late under bulk shard
   creation counted as not answered, and lease reads took 2 to 3 s (#3032).
+  The same goes for a write that renews openraft's write lease before it is
+  proposed: it waits on that heartbeat's answer
+  (`a_lease_renewal_heartbeat_skips_the_batch_window`).
 - **Off.** `beat_window` zero sends each heartbeat on its own. It must be
   shorter than `heartbeat`; the runtime refuses a config where it is not.
 
@@ -8113,8 +8117,13 @@ rule below. It rises when the log's durable bound covers the entry, raised
 by the sync itself, so the append does not hand the wait to a task.
 
 Each follower answers an append by its own mode. Every leader asks for
-the written report (`await_quorum_ack`, `Request::Written`) once a
-`Quorum` write waits on it:
+the written report (`await_quorum_ack`, `Request::Written`) while a
+`Quorum` write waits on it, and for 5 s after the last such wait ends
+(`Reports::ask`). A write's wait starts once the write is on the leader's
+log, which can be after its append has gone, so steady traffic leans on
+the waits before it. Once nothing has waited for that long, appends stop
+asking, and followers stop sending reports and syncing their marker for
+them:
 
 - **A relaxed follower** answers at the write and sends no separate
   report: its answer is the report. The answer commits, but the commit
@@ -8422,7 +8431,7 @@ before `save_vote` returns in every mode.
 | Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:111`, `felix-storage/src/raft_copy/marks.rs:314-323` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | new `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:12`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |
 | Open the shard's Raft log with the broker's own fsync mode instead of `OnCommit` | `felix-broker-service/src/shards/raft.rs:227` | a relaxed broker's shard commits before any fsync |
-| The written report: every leader asks; a strict follower reports at the write, after its marker sync; a relaxed follower's answer at the write is its report, counted by the leader | Built: `Ask` and `Router::call` in `felix-replication/src/raft/network.rs`, `Reports::ask` and `Reports::answered` in `raft/written.rs`, `Group::answer` in `raft/group.rs` | `raft/tests/written.rs`: `a_relaxed_leader_acknowledges_on_relaxed_followers_reports`, `relaxed_followers_answer_with_their_written_position`, `a_relaxed_leader_counts_only_reports_of_its_term`, `a_relaxed_leader_acknowledges_on_strict_followers_reports` |
+| The written report: every leader asks; a strict follower reports at the write, after its marker sync; a relaxed follower's answer at the write is its report, counted by the leader | Built: `Ask` and `Router::call` in `felix-replication/src/raft/network.rs`, `Reports::ask` and `Reports::answered` in `raft/written.rs`, `Group::answer` in `raft/group.rs` | `raft/tests/written.rs`: `a_relaxed_leader_acknowledges_on_relaxed_followers_reports`, `relaxed_followers_answer_with_their_written_position`, `a_relaxed_leader_counts_only_reports_of_its_term`, `a_relaxed_leader_acknowledges_on_strict_followers_reports`, `reports_are_asked_for_only_while_a_write_waits_and_shortly_after` |
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:193` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |
 | A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:91-99`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`); the re-form that calls it is not built | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |

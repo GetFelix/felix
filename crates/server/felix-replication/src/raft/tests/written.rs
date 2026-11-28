@@ -10,7 +10,7 @@ use openraft::type_config::alias::{CommittedLeaderIdOf, LogIdOf};
 
 use super::super::group::Group;
 use super::super::network::Reply;
-use super::super::written::{Look, Reports, look, majority_wrote};
+use super::super::written::{LINGER, Look, Reports, look, majority_wrote};
 use super::*;
 use crate::engine::{CommitError, Written};
 
@@ -32,6 +32,34 @@ fn set(brokers: &[&str]) -> BTreeSet<MemberId> {
 fn heard(reports: &[(&str, LogPoint)]) -> Vec<(MemberId, LogPoint)> {
     let named = reports.iter().map(|(broker, at)| (member(broker), *at));
     named.collect()
+}
+
+/// **Appends stop asking for written reports once nothing waits on them.**
+/// They ask while a wait is counted and for [`LINGER`] after the last one
+/// ends, then not again until the next wait.
+#[tokio::test(start_paused = true)]
+async fn reports_are_asked_for_only_while_a_write_waits_and_shortly_after() {
+    use super::super::network::Ask;
+    let reports = Arc::new(Reports::new());
+    assert_eq!(reports.ask(), Ask::Nothing, "nothing waited");
+    let first = reports.want();
+    let second = reports.want();
+    assert_eq!(reports.ask(), Ask::Written);
+    drop(first);
+    tokio::time::advance(LINGER * 2).await;
+    assert_eq!(reports.ask(), Ask::Written, "a wait is still counted");
+    drop(second);
+    tokio::time::advance(LINGER - Duration::from_millis(1)).await;
+    assert_eq!(reports.ask(), Ask::Written, "within the linger");
+    tokio::time::advance(Duration::from_millis(2)).await;
+    assert_eq!(
+        reports.ask(),
+        Ask::Nothing,
+        "still asked with nothing waiting"
+    );
+    let again = reports.want();
+    assert_eq!(reports.ask(), Ask::Written);
+    drop(again);
 }
 
 /// The count on three voters: the leader and one more that says it holds

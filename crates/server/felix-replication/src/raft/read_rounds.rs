@@ -28,8 +28,10 @@ struct State<A> {
     pending: Option<watch::Sender<Option<A>>>,
 }
 
-/// How many reads of a group are waiting on a read-index round. While one
-/// is, the group's heartbeats go on their own: in a batch, a member that
+/// How many reads of a group are waiting on a read-index round, with the
+/// writes waiting on a heartbeat to renew openraft's lease
+/// (`propose::Lease`). While one is, the group's heartbeats go on their
+/// own, with no batch window before them. In a batch, a member that
 /// answers its heartbeat later than the batch's straggler wait is counted as
 /// not answered, and the round then waits out the whole lease for a majority
 /// (`docs/per-shard-raft.md`, "Reads").
