@@ -190,6 +190,7 @@ pub(crate) async fn clear(store: &dyn ControlPlaneStore) {
             .await
             .expect("delete the stream");
     }
+    stop_deleted_groups(store).await;
     for assignment in store.list_shard_assignments().await.expect("list") {
         store
             .delete_shard_assignment(&assignment.key)

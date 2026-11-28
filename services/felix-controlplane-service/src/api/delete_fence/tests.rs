@@ -384,7 +384,7 @@ async fn a_voter_declared_dead_counts_as_stopped_and_a_deleted_node_does_not() {
 }
 
 #[tokio::test]
-async fn deleting_a_voters_node_record_does_not_stop_its_member() {
+async fn a_voters_node_record_goes_only_once_it_is_declared_dead() {
     let (store, _) = placed().await;
     store.delete_stream(&key()).await.expect("delete");
     store
@@ -395,13 +395,28 @@ async fn deleting_a_voters_node_record_does_not_stop_its_member() {
         .set_node_lifecycle("broker-y", crate::model::NodeLifecycle::Left)
         .await
         .expect("left");
+    // Its record gone, broker-y could neither report nor be declared dead,
+    // and its process may still run its member.
+    assert!(matches!(
+        store.delete_node("broker-y").await,
+        Err(crate::store::StoreError::Conflict(_))
+    ));
+    assert_eq!(store.stream_delete_fences().await.unwrap().len(), 1);
+
+    let mut node = store.get_node("broker-y").await.expect("node");
+    node.status.storage_id = Some("b".repeat(32));
+    store.register_node(node).await.expect("storage id");
+    store
+        .set_node_lifecycle("broker-y", crate::model::NodeLifecycle::Left)
+        .await
+        .expect("left");
+    store
+        .declare_node_dead("broker-y")
+        .await
+        .expect("declare dead");
+    assert!(store.stream_delete_fences().await.unwrap().is_empty());
     store
         .delete_node("broker-y")
         .await
         .expect("delete the node");
-    assert_eq!(
-        store.stream_delete_fences().await.unwrap().len(),
-        1,
-        "the broker's process may still run its member"
-    );
 }

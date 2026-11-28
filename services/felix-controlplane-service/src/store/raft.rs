@@ -22,6 +22,7 @@ pub mod command;
 mod identity;
 mod soft_state;
 pub mod state_machine;
+mod target_history;
 
 use std::sync::Arc;
 
@@ -77,7 +78,7 @@ const DELETED_NAMES_LEVEL: u16 = 18;
 
 /// The metadata level whose members hold a deleted durable stream's name
 /// until its Raft groups stopped (#3433).
-const STREAM_FENCE_LEVEL: u16 = 57;
+pub(crate) const STREAM_FENCE_LEVEL: u16 = 57;
 
 /// The metadata level whose members keep an explicit revocation's assertion
 /// cutoff (`RevokePrincipals::assertions`).
@@ -718,6 +719,18 @@ impl ControlPlaneStore for RaftStore {
 
     async fn stream_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
         self.local()?.stream_delete_fences().await
+    }
+
+    async fn confirmed_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
+        match self.ask_leader(LeaderRequest::DeleteFences).await? {
+            Some(MetaResponse::DeleteFences { fences }) => Ok(fences),
+            Some(_) => Err(unexpected_shape("delete fences")),
+            // Read locally, a lagging member would answer a delete it has
+            // not applied as done.
+            None => Err(StoreError::Unexpected(anyhow::anyhow!(
+                "the metadata leader cannot read delete fences; finish upgrading every member first"
+            ))),
+        }
     }
 
     async fn record_stream_stopped(

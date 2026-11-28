@@ -264,6 +264,25 @@ pub(crate) fn placement_ack_heard(
 }
 
 impl InMemoryStore {
+    /// Keep no target history until [`Self::record_targets`] turns it on,
+    /// as a Raft state machine starts. Called before the store is shared.
+    pub(crate) fn without_target_history(&self) {
+        if let Ok(mut shards) = self.shards.try_write() {
+            shards.records_targets = false;
+            shards.issued.clear();
+        }
+    }
+
+    /// Record each shard's stored targets for delete fences from now on,
+    /// or stop. The Raft state machine sets it from its applied level.
+    pub(crate) async fn record_targets(&self, on: bool) {
+        let mut shards = self.shards.write().await;
+        if shards.records_targets && !on {
+            shards.issued.clear();
+        }
+        shards.records_targets = on;
+    }
+
     /// [`ControlPlaneStore::delete_tenant`], taking `cleanup` of its shards.
     pub(crate) async fn apply_delete_tenant(
         &self,
@@ -473,6 +492,7 @@ impl InMemoryStore {
                 placement: PlacementState::default(),
                 written: Arc::new(tokio::sync::watch::Sender::new(0)),
                 issued: HashMap::default(),
+                records_targets: true,
             })),
             replica_reports: Arc::new(RwLock::new(HashMap::default())),
             tenant_changes: Arc::new(RwLock::new(ChangeLog::new(capacity))),
@@ -1587,6 +1607,11 @@ struct ShardState {
     /// ([`crate::model::IssuedTargets`]). Kept until the shard's assignment
     /// goes; a delete's fence reads it first.
     issued: HashMap<ShardKey, crate::model::IssuedTargets>,
+    /// Whether `issued` records targets. Always on outside Raft. Under Raft
+    /// the state machine turns it on once an applied entry needed metadata
+    /// level 57, a fact every member reaches at the same log index, so every
+    /// member records from the same write.
+    records_targets: bool,
 }
 
 /// The placement lease and token (`ControlPlaneStore::acquire_placement_lease`).
@@ -1606,27 +1631,10 @@ impl ShardState {
         key: &ShardKey,
         assignment: Option<ShardAssignment>,
     ) {
-        if let Some(target) = assignment
-            .as_ref()
-            .and_then(|a| Some((a.incarnation, a.raft_target.as_ref()?)))
+        if self.records_targets
+            && let Some(assignment) = assignment.as_ref()
         {
-            let (incarnation, target) = target;
-            let set: std::collections::BTreeSet<String> = target.members.keys().cloned().collect();
-            let issued =
-                self.issued
-                    .entry(key.clone())
-                    .or_insert_with(|| crate::model::IssuedTargets {
-                        key: key.clone(),
-                        incarnation,
-                        sets: Vec::new(),
-                    });
-            if issued.incarnation != incarnation {
-                issued.incarnation = incarnation;
-                issued.sets.clear();
-            }
-            if !set.is_empty() && !issued.sets.contains(&set) {
-                issued.sets.push(set);
-            }
+            self.note_target(key, assignment);
         }
         self.changes.record(|seq| ShardAssignmentChange {
             seq,
@@ -1635,6 +1643,50 @@ impl ShardState {
             assignment,
         });
         self.wake();
+    }
+
+    /// Keep `assignment`'s stored target in its shard's history, and drop
+    /// what the group has provably left behind.
+    ///
+    /// Repeats are kept: a set stored twice says an older version of it
+    /// may be what a voters report shows. Once the voters a leader reported
+    /// committed are exactly the current target, and that set was stored
+    /// only once, the group runs that target's own version. A leader never
+    /// writes a membership older than its log's, so no earlier target can
+    /// come back, and the history is the current target alone.
+    fn note_target(&mut self, key: &ShardKey, assignment: &ShardAssignment) {
+        let Some(target) = assignment.raft_target.as_ref() else {
+            return;
+        };
+        let set: std::collections::BTreeSet<String> = target.members.keys().cloned().collect();
+        if set.is_empty() {
+            return;
+        }
+        let issued =
+            self.issued
+                .entry(key.clone())
+                .or_insert_with(|| crate::model::IssuedTargets {
+                    key: key.clone(),
+                    incarnation: assignment.incarnation,
+                    sets: Vec::new(),
+                });
+        if issued.incarnation != assignment.incarnation {
+            issued.incarnation = assignment.incarnation;
+            issued.sets.clear();
+        }
+        // A set is kept again only when the target changed to it.
+        if issued.sets.last() != Some(&set) {
+            issued.sets.push(set.clone());
+        }
+        let committed = assignment.raft_voters.as_ref().filter(|voters| {
+            voters.incarnation == assignment.incarnation
+                && voters.epoch == assignment.group_epoch()
+                && voters.members.keys().eq(set.iter())
+        });
+        let once = issued.sets.iter().filter(|kept| **kept == set).count() == 1;
+        if committed.is_some() && once {
+            issued.sets = vec![set];
+        }
     }
 
     /// Every target stored for `assignment`'s shard at its incarnation.

@@ -114,6 +114,16 @@ pub(super) async fn end_completed(store: &InMemoryStore, dead: &BTreeSet<String>
     }
 }
 
+/// Whether a fence still waiting names `node_id` and has not had its stop.
+pub(super) async fn names(store: &InMemoryStore, node_id: &str) -> bool {
+    store
+        .stream_fences
+        .read()
+        .await
+        .values()
+        .any(|fence| fence.names(node_id) && !fence.stopped.contains(node_id))
+}
+
 async fn dead_nodes(store: &InMemoryStore) -> BTreeSet<String> {
     store
         .nodes

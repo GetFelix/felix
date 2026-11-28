@@ -248,6 +248,7 @@ impl InMemoryStore {
                 expires_at_millis: 0,
             },
             written: Arc::clone(&shards.written),
+            records_targets: shards.records_targets,
             issued: state
                 .issued_targets
                 .into_iter()

@@ -990,6 +990,11 @@ pub enum MetaResponse {
     RefreshTokenTake {
         take: RefreshTokenTake,
     },
+    /// The leader's delete fences, for `LeaderRequest::DeleteFences`. Never
+    /// the answer to a command.
+    DeleteFences {
+        fences: Vec<crate::model::StreamDeleteFence>,
+    },
     /// `RecordStreamStopped`'s answer: whether no fence is left.
     StreamStopped {
         fenced: bool,

@@ -42,9 +42,11 @@ pub(crate) async fn pending(
     state: &AppState,
     covers: impl Fn(&StreamDeleteFence) -> bool,
 ) -> Result<bool, ApiError> {
+    // The leader's, not this instance's: a delete forwarded from here is
+    // applied on the leader first, and its fence may not be here yet.
     let fences = state
         .store
-        .stream_delete_fences()
+        .confirmed_delete_fences()
         .await
         .map_err(|ref err| api_internal("read the stream deletes in progress", err))?;
     Ok(fences.iter().any(covers))

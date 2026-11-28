@@ -93,6 +93,12 @@ pub trait ControlPlaneStore: Send + Sync {
     /// Every stream delete whose deleted incarnation's Raft groups may still
     /// commit, ordered by name. Its name is refused to a create meanwhile.
     async fn stream_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>>;
+    /// [`Self::stream_delete_fences`] as of every write committed before the
+    /// call, including one this instance forwarded and has not applied. A
+    /// delete reads this before it answers.
+    async fn confirmed_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
+        self.stream_delete_fences().await
+    }
     /// Record that `node_id` holds no member of `incarnation` of `key`, a
     /// stream or cache of `kind` (a cache's name as `stream`), and opens none
     /// again. Returns whether that incarnation's delete has no

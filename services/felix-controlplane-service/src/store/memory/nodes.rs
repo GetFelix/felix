@@ -244,6 +244,17 @@ pub(super) async fn delete_node(
             "node {node_id} still holds {held} shard(s); reassign them first"
         )));
     }
+    // A delete fence still counts on this node's word. Without its record
+    // it could neither report nor be declared dead, and the fence would
+    // never end. Declared dead, its record may go: the declaration stays
+    // and counts for it.
+    let declared = state.dead.iter().any(|dead| dead.node_id == node_id);
+    if !declared && super::delete_fences::names(store, node_id).await {
+        return Err(StoreError::Conflict(format!(
+            "node {node_id} is a voter a stream or cache delete is waiting on; \
+             declare it dead first (POST /v1/nodes/{node_id}/declare-dead)"
+        )));
+    }
 
     if state.records.remove(node_id).is_none() {
         return Err(StoreError::NotFound("node".into()));
