@@ -885,7 +885,7 @@ async fn a_handoff_that_times_out_loses_no_acknowledged_record() {
     // one at a time, a pass every 300 ms, leaves shards led when 1.5 s is up.
     let mut moved = 0usize;
     while !timed_out() {
-        moved += cluster.place_shards_moving(1).await.moved;
+        moved += cluster.place_shards_moving().await.moved;
         assert!(
             signalled.elapsed() < EXIT_WITHIN,
             "the handoff did not time out ({moved} move steps)"
@@ -921,7 +921,7 @@ async fn a_handoff_that_times_out_loses_no_acknowledged_record() {
     let mut placed = 0usize;
     let exited_at = Instant::now();
     loop {
-        let outcome = cluster.place_shards_moving(1).await;
+        let outcome = cluster.place_shards_moving().await;
         placed += outcome.placed + outcome.failed;
         let owners = cluster.shard_owners_for(STREAM).await.unwrap_or_default();
         let moving = cluster.moving_shards().await.unwrap_or_default();

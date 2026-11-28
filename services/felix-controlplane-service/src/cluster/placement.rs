@@ -40,32 +40,24 @@
 //! foundation for a decision that has to be identical everywhere.
 mod caught_up;
 mod decision;
+mod held_log;
 mod in_memory;
 mod leadership;
-mod metrics;
 mod moves;
 mod operator;
 mod plan;
-mod progress;
 mod raft_leaders;
 mod reconciler;
 mod rendezvous;
-mod replica_positions;
 mod restore;
 mod wakes;
 mod zones;
 
-pub use caught_up::{CaughtUp, NothingCaughtUp, StuckLeader, StuckReason};
+pub use caught_up::{AsOf, CaughtUp, NothingCaughtUp};
 pub use decision::{Blocked, Decision, Leaving, MoveStep, Unplaceable};
-pub(crate) use metrics::{MOVE_DURATION_BUCKETS, MOVE_FENCE_BUCKETS};
-pub use metrics::{SHARD_MOVE_DURATION_SECONDS, SHARD_MOVE_FENCE_SECONDS};
-pub use moves::{
-    DEFAULT_FENCE_MAX_LAG_RECORDS, DEFAULT_FENCE_TIMEOUT_MILLIS, DEFAULT_MAX_CONCURRENT_MOVES,
-    DEFAULT_MOVE_TIMEOUT_MILLIS, DEFAULT_PLACEMENT_SETTLE_MILLIS, DEFAULT_RESTORE_AFTER_MILLIS,
-    DEFAULT_RESTORE_STALL_MILLIS, MovePolicy,
-};
+pub use moves::{DEFAULT_PLACEMENT_SETTLE_MILLIS, DEFAULT_RESTORE_AFTER_MILLIS, MovePolicy};
 pub use operator::{
-    Catalog, OperatorError, OperatorStep, Refused, ZoneImpact, abandon_log, abandon_raft_log,
+    Catalog, OperatorError, OperatorStep, Refused, ZoneImpact, abandon_raft_log, abandon_refused,
     abandons_on_raft, cancel_move, preview_operator, run_operator, start_move,
 };
 pub use plan::{Plan, ShardPlan, assignment_for, plan, plan_with};
@@ -74,11 +66,10 @@ pub use reconciler::{
     PLACEMENT_LEASE_TAKEOVERS_TOTAL, PLACEMENT_WRITES_FENCED_TOTAL, PlacementMemory, PlacementRead,
     RECONCILE_FAILURES_TOTAL, ReconcileOutcome, SHARD_ASSIGNMENT_WRITE_CONFLICTS_TOTAL,
     SHARD_MOVE_STEPS_TOTAL, SHARD_MOVES_TIMED_OUT_TOTAL, SHARD_MOVES_WAITING,
-    SHARD_REPLICAS_HALTED, SHARD_REPLICAS_MISSING, SHARDS_ON_INTERNAL_NODES, SHARDS_PLACED_TOTAL,
-    SHARDS_UNDER_REPLICATED, SHARDS_UNPLACEABLE, SHARDS_ZONE_UNSPREAD, reconcile_once,
-    reconcile_remembering, spawn_reconciler,
+    SHARD_REPLICAS_MISSING, SHARDS_ON_INTERNAL_NODES, SHARDS_PLACED_TOTAL, SHARDS_UNDER_REPLICATED,
+    SHARDS_UNPLACEABLE, SHARDS_ZONE_UNSPREAD, reconcile_once, reconcile_remembering,
+    spawn_reconciler,
 };
-pub use replica_positions::ReplicaPositions;
 pub use restore::{Replication, replication};
 pub use wakes::PlacementWakes;
 

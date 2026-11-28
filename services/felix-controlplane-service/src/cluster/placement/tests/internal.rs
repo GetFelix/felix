@@ -1,10 +1,8 @@
 //! A node marked internal holds no tenant shard: not placed there, not
-//! promoted there after other nodes fail, not moved there by an operator,
-//! and moved off when one is already there.
+//! moved there by an operator, and moved off when one is already there.
 use felix_common::membership::{NODE_ROLE_INTERNAL, NODE_ROLE_LABEL};
 
-use super::caches::{cache, replicated_cache};
-use super::restore::{MINUTE, Reports, decide, gone};
+use super::caches::cache;
 use super::*;
 
 fn internal(id: &str) -> Node {
@@ -46,64 +44,6 @@ fn a_cluster_of_only_internal_nodes_places_nothing() {
     assert_eq!(plan.to_place().count(), 0);
 }
 
-/// With every ordinary node down, the internal one holds a copy of the log and
-/// is the only broker left, and failover still does not promote it.
-#[test]
-fn failover_after_other_nodes_fail_never_picks_an_internal_node() {
-    let nodes = vec![
-        node("a", NodeLifecycle::Down, None),
-        node("b", NodeLifecycle::Down, None),
-        internal("core"),
-    ];
-    let streams = vec![replicated_stream("orders", 1, 2)];
-    let existing = vec![assigned("orders", "a", &["b", "core"])];
-    let caught_up = super::regions::level(&["core"]);
-
-    let plan = plan(&streams, &[], &nodes, &existing, &caught_up);
-
-    assert!(!placed(&plan).contains("core"), "{:?}", placed(&plan));
-}
-
-/// The only spare broker is internal, so the lost follower is not replaced.
-#[test]
-fn a_lost_copy_is_not_restored_onto_an_internal_node() {
-    let nodes = vec![
-        node("broker-a", NodeLifecycle::Live, None),
-        node("broker-b", NodeLifecycle::Live, None),
-        gone("broker-c", 10 * MINUTE),
-        internal("core"),
-    ];
-    let existing = assigned("orders", "broker-a", &["broker-b", "broker-c"]);
-
-    let (decision, _) = decide(
-        replicated_stream("orders", 1, 3),
-        &nodes,
-        existing,
-        &Reports::default(),
-    );
-
-    assert!(
-        !matches!(decision, Decision::Move(MoveStep::Restore { .. }, _)),
-        "{decision:?}"
-    );
-}
-
-#[test]
-fn a_shard_already_on_an_internal_node_is_moved_off() {
-    let nodes = vec![internal("core"), node("a", NodeLifecycle::Live, None)];
-    let streams = vec![stream("orders", 1)];
-    let existing = vec![assigned("orders", "core", &[])];
-    let caught_up = super::regions::level(&["a"]);
-
-    let plan = plan(&streams, &[], &nodes, &existing, &caught_up);
-
-    let decision = &plan.shards[0].decision;
-    assert!(
-        matches!(decision, Decision::Move(MoveStep::Stage { successor }, _) if successor == "a"),
-        "{decision:?}"
-    );
-}
-
 #[test]
 fn an_operator_cannot_move_a_shard_onto_an_internal_node() {
     let nodes = vec![
@@ -112,7 +52,7 @@ fn an_operator_cannot_move_a_shard_onto_an_internal_node() {
         internal("core"),
     ];
     let streams = vec![stream("orders", 1)];
-    let existing = vec![assigned("orders", "a", &[])];
+    let existing = vec![formed(assigned("orders", "a", &[]))];
     let catalog = Catalog {
         streams: &streams,
         caches: &[],
@@ -156,10 +96,7 @@ fn raft_member_of_internal() -> Vec<ShardAssignment> {
 }
 
 fn raft() -> MovePolicy {
-    MovePolicy {
-        raft_streams: true,
-        ..MovePolicy::default()
-    }
+    MovePolicy::default()
 }
 
 #[test]
@@ -227,43 +164,6 @@ fn a_raft_set_change_waits_for_the_target_of_the_current_set() {
 
     assert_eq!(plan.moves().count(), 0, "{plan:?}");
     assert_eq!(plan.waiting().count(), 1, "{plan:?}");
-}
-
-#[test]
-fn a_hybrid_stream_follower_on_an_internal_node_is_replaced() {
-    let mut nodes = live(&["a", "b", "c"]);
-    nodes.push(internal("core"));
-    let streams = vec![replicated_stream("orders", 1, 3)];
-    let existing = vec![assigned("orders", "a", &["b", "core"])];
-    let caught_up = super::regions::level(&["a", "b", "c"]);
-
-    let plan = plan(&streams, &[], &nodes, &existing, &caught_up);
-
-    assert_eq!(plan.moves().count(), 1, "{plan:?}");
-    let (_, _, written) = plan.moves().next().expect("a move");
-    assert!(
-        written.successor.as_deref() == Some("c") || written.joining.as_deref() == Some("c"),
-        "{written:?}"
-    );
-}
-
-#[test]
-fn a_cache_follower_on_an_internal_node_is_replaced() {
-    let mut nodes = live(&["a", "b", "c"]);
-    nodes.push(internal("core"));
-    let caches = vec![replicated_cache("sessions", 1, 3)];
-    let mut existing = assigned("sessions", "a", &["b", "core"]);
-    existing.key.kind = ShardKind::Cache;
-    let caught_up = super::regions::level(&["a", "b", "c"]);
-
-    let plan = plan(&[], &caches, &nodes, &[existing], &caught_up);
-
-    assert_eq!(plan.moves().count(), 1, "{plan:?}");
-    let (_, _, written) = plan.moves().next().expect("a move");
-    assert!(
-        written.successor.as_deref() == Some("c") || written.joining.as_deref() == Some("c"),
-        "{written:?}"
-    );
 }
 
 fn zoned_live(id: &str, zone: &str) -> Node {

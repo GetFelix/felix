@@ -17,9 +17,9 @@ use crate::model::{
     Cache, CacheChange, CacheChangeOp, CacheKey, CachePatchRequest, ConsistencyLevel,
     DeliveryGuarantee, MoveReason, Namespace, NamespaceChange, NamespaceChangeOp, NamespaceKey,
     Node, NodeCapacity, NodeChange, NodeChangeOp, NodeLifecycle, NodePatchRequest, NodeSpec,
-    NodeStatus, ReplicaReport, RetentionPolicy, ShardAssignment, ShardAssignmentChange,
-    ShardAssignmentChangeOp, ShardKey, ShardKind, ShardState, Stream, StreamChange, StreamChangeOp,
-    StreamKey, StreamKind, StreamPatchRequest, StreamRouting, Tenant, TenantChange, TenantChangeOp,
+    NodeStatus, RetentionPolicy, ShardAssignment, ShardAssignmentChange, ShardAssignmentChangeOp,
+    ShardKey, ShardKind, ShardState, Stream, StreamChange, StreamChangeOp, StreamKey, StreamKind,
+    StreamPatchRequest, StreamRouting, Tenant, TenantChange, TenantChangeOp,
 };
 use crate::store::export::{ExportedLog, ExportedState};
 use crate::store::raft::command::{HeartbeatSeen, METADATA_VERSION, MetaCommand, NodeIncarnation};
@@ -296,39 +296,6 @@ fn seal_report() -> crate::model::SealReport {
     }
 }
 
-fn report() -> ReplicaReport {
-    ReplicaReport {
-        given_up: true,
-        key: shard_key(),
-        generation: 1,
-        caught_up: BTreeSet::from([s("c")]),
-        offsets: any_map(1),
-        reported_at_millis: 1,
-        drained: true,
-        leader_offset: Some(1),
-        halted: any_map(crate::model::HaltedCopy {
-            reason: s("diverged"),
-            generation: 1,
-            since_millis: 1,
-        }),
-        counter_offsets: any_map(1),
-        stream_incarnation: Some(1),
-        by_round: true,
-        leader_incarnation: Some(1),
-        leader: Some(s("n")),
-        node_incarnations: any_map(1),
-        follower_storage: any_map(s("0123456789abcdef0123456789abcdef")),
-        inherited_storage: any_map(s("0123456789abcdef0123456789abcdef")),
-        joint_start_acked: Some(1),
-        refused: Some(felix_common::membership::RefusedGeneration {
-            generation: 1,
-            promised_to: s("b"),
-            ballot: 2,
-        }),
-        holds_start: BTreeSet::from([s("c")]),
-    }
-}
-
 fn jwks() -> jsonwebtoken::jwk::JwkSet {
     serde_json::from_value(serde_json::json!({"keys": [
         {"kty": "EC", "kid": "e", "alg": "ES256", "use": "sig", "crv": "P-256", "x": "AA", "y": "AA"},
@@ -545,7 +512,6 @@ fn exported() -> ExportedState {
             node_id: s("b"),
             storage_id: s("s"),
         }],
-        replica_reports: vec![report()],
         principal_revocations: vec![crate::auth::revocation::PrincipalRevocation {
             seq: 1,
             tenant_id: s("t"),
@@ -688,11 +654,6 @@ fn commands() -> Vec<MetaCommand> {
         },
         MetaCommand::TakePlacementLease { holder: s("h") },
         MetaCommand::DeleteShardAssignment { key: shard_key() },
-        MetaCommand::RecordReplicaReport {
-            report: report(),
-            leader: Some(s("b")),
-            readmit: true,
-        },
         MetaCommand::SetMovesPaused { paused: true },
         MetaCommand::RecordClusterIdentity {
             group_id: s("g"),
@@ -990,7 +951,6 @@ fn op_of(command: &MetaCommand) -> &'static str {
         MetaCommand::PutShardAssignmentFenced { .. } => "put_shard_assignment_fenced",
         MetaCommand::TakePlacementLease { .. } => "take_placement_lease",
         MetaCommand::DeleteShardAssignment { .. } => "delete_shard_assignment",
-        MetaCommand::RecordReplicaReport { .. } => "record_replica_report",
         MetaCommand::SetMovesPaused { .. } => "set_moves_paused",
         MetaCommand::RecordClusterIdentity { .. } => "record_cluster_identity",
         MetaCommand::RecordRootSequence { .. } => "record_root_sequence",

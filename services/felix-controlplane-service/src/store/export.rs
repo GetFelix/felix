@@ -77,13 +77,6 @@ pub struct ExportedState {
     /// own log instead of this one.
     #[serde(default, skip_serializing_if = "crate::audit::AuditLog::is_empty")]
     pub(super) audit: crate::audit::AuditLog,
-    /// Each shard's last replica report. In a Raft snapshot because failover
-    /// promotes on them: a member restored without them could not replace a
-    /// dead leader whose last report predates the snapshot, since that leader
-    /// will never report again. Absent from older snapshots and left out
-    /// while empty, as for `moves_paused`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) replica_reports: Vec<crate::model::ReplicaReport>,
     /// Principal revocations, ordered by tenant and principal. Kept across a
     /// restore or migration, or a revoked token that has not expired would
     /// work again. Absent from older snapshots and left out while empty, as
@@ -413,7 +406,6 @@ pub async fn export_state_from(
         fleet_enabled: store.enabled_fleet_features().await?,
         declared_dead: store.declared_dead().await?,
         audit: crate::audit::AuditLog::default(),
-        replica_reports: store.list_replica_reports().await?,
         principal_revocations: all_principal_revocations(store).await?,
         stream_tombstones: store.stream_tombstones().await?,
         cache_tombstones: store.cache_tombstones().await?,

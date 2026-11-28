@@ -481,9 +481,7 @@ the old set (`pending_set_cancelled`).
 
 `GET /v1/shard-moves` lists each move's `step` (`staged`, `fenced`,
 `replacing`, `restoring`), `reason` (`drain`, `balance`, `operator`,
-`replace`, `restore`), start
-time, and from the leader's latest report `lag_records`, `caught_up` and
-`drained`. `GET /v1/placement/plan` lists each shard the next pass would act
+`replace`, `restore`), and start time. `GET /v1/placement/plan` lists each shard the next pass would act
 on with its `action` (`place`, a move step, `waiting`, `settling` or
 `unplaceable`) and the assignment it would write or the reason it cannot.
 `settling` is a new shard held back while a young cluster has fewer live

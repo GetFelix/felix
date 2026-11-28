@@ -94,6 +94,10 @@ pub(crate) struct RaftShards {
     /// Set by [`Self::stand_after`]: these members open before the control
     /// plane answers, so they do not wait for the fleet.
     votes_unchecked: std::sync::atomic::AtomicBool,
+    /// Set by [`Self::hold_for_routes`] and cleared by the first answer the
+    /// routing feed applies from the control plane. Until then no member
+    /// opens.
+    routes_unanswered: std::sync::atomic::AtomicBool,
     leading: Arc<Leading>,
     /// Set when a member's log failed to close: its last sync may not have
     /// run, so the broker must not record a clean stop.
@@ -336,6 +340,7 @@ impl RaftShards {
             fleet,
             fleet_wait: parking_lot::Mutex::default(),
             votes_unchecked: std::sync::atomic::AtomicBool::new(false),
+            routes_unanswered: std::sync::atomic::AtomicBool::new(false),
             leading,
             close_failed: std::sync::atomic::AtomicBool::new(false),
             placed: parking_lot::Mutex::default(),
@@ -401,6 +406,14 @@ impl RaftShards {
     pub(crate) fn stand_after(&self, registered: tokio_util::sync::CancellationToken) {
         self.votes_unchecked.store(true, Ordering::Release);
         self.runtime.stand_after(registered);
+    }
+
+    /// Open no member until the routing feed has applied an answer from the
+    /// control plane. For a start from the control-plane view, whose seeded
+    /// routes may still name a stream deleted since: a member opened on them
+    /// would rejoin a group whose delete the control plane counted as done.
+    pub(crate) fn hold_for_routes(&self) {
+        self.routes_unanswered.store(true, Ordering::Release);
     }
 
     /// The Raft engine, when this broker holds a member of `shard`.
@@ -1897,6 +1910,12 @@ impl EngineShards for RaftShards {
                         }
                         continue;
                     };
+                    if self.routes_unanswered.load(Ordering::Acquire) {
+                        if keep {
+                            short.push(held());
+                        }
+                        continue;
+                    }
                     // Held for the fleet like the restore gate holds
                     // them: the pass after it is known opens the members.
                     if !*fleet_known.get_or_insert_with(|| self.fleet_known()) {
@@ -2271,6 +2290,12 @@ impl EngineShards for RaftShards {
     /// [`Lead::met_by`]). Told on every pass: the member keeps only a newer
     /// version, or the same one for a newer term.
     fn answered(&self, as_of: Option<tokio::time::Instant>, checkpoint: Option<u64>) {
+        if as_of.is_some()
+            && self.routes_unanswered.swap(false, Ordering::AcqRel)
+            && let Some(wake) = self.leading.wake.get()
+        {
+            wake.notify_one();
+        }
         self.runtime
             .admit_until(as_of.map(|as_of| as_of + ADMITTED_FOR));
         let Some(lease) = self.leading.lease.get() else {

@@ -10,19 +10,16 @@ use crate::cluster::controlplane_view::{Catalog, Node};
 
 const ME: &str = "broker-a";
 
-/// What a fleet that runs elections finalized, and this build reports.
-fn election_fleet() -> Vec<String> {
-    let mut fleet: Vec<String> =
-        felix_common::fleet::prerequisites(felix_common::fleet::REPLICA_ELECTION.name())
-            .iter()
-            .map(|feature| feature.name().to_owned())
-            .collect();
-    fleet.push(felix_common::fleet::REPLICA_ELECTION.name().to_owned());
-    fleet
+/// What a release fleet finalizes, and this build reports: every broker
+/// fences, none offers the hybrid's election.
+fn release_fleet() -> Vec<String> {
+    crate::config::cluster_features(true, false, false)
+        .into_iter()
+        .collect()
 }
 
 fn reported() -> BTreeSet<String> {
-    election_fleet().into_iter().collect()
+    release_fleet().into_iter().collect()
 }
 
 fn view(storage_id: StorageId, fleet: Vec<String>) -> View {
@@ -75,7 +72,7 @@ fn qualifying() -> (tempfile::TempDir, StorageId) {
     let dir = tempfile::tempdir().expect("dir");
     let (id, _) =
         felix_storage::storage_identity::load_or_create(dir.path(), || [7; 16]).expect("id");
-    record(dir.path(), &view(id, election_fleet()));
+    record(dir.path(), &view(id, release_fleet()));
     run(dir.path(), 1);
     (dir, id)
 }
@@ -84,7 +81,7 @@ fn qualifying() -> (tempfile::TempDir, StorageId) {
 fn a_directory_that_meets_every_rule_starts_from_its_view() {
     let (dir, id) = qualifying();
     let started = ask(dir.path(), ME, &reported()).expect("qualifies");
-    assert_eq!(started, view(id, election_fleet()));
+    assert_eq!(started, view(id, release_fleet()));
     assert!(opened_under(&started, id));
 }
 
@@ -153,7 +150,7 @@ fn a_start_whose_run_rotated_the_id_does_not_go_on_from_the_view() {
     assert!(begun.rotated);
     // That start began the run before it could tell, so it must not go on
     // from the view.
-    let started = view(id, election_fleet());
+    let started = view(id, release_fleet());
     assert!(!opened_under(&started, begun.id));
 }
 
@@ -193,15 +190,16 @@ fn an_id_rotated_on_an_earlier_start_that_never_registered_waits() {
     );
 }
 
+/// **A release fleet's view qualifies.** No release broker reports the
+/// hybrid's `replica_election`, so no view ever names it, and the start from
+/// the view must not wait for it (#3420).
 #[test]
-fn a_fleet_without_replica_election_waits() {
-    let (dir, id) = qualifying();
-    let fleet: Vec<String> = election_fleet()
-        .into_iter()
-        .filter(|feature| feature != felix_common::fleet::REPLICA_ELECTION.name())
-        .collect();
-    record(dir.path(), &view(id, fleet));
-    assert_eq!(ask(dir.path(), ME, &reported()), Err(Refusal::NoElection));
+fn a_view_without_the_hybrid_election_features_qualifies() {
+    let (dir, _) = qualifying();
+    let view = ask(dir.path(), ME, &reported()).expect("a release fleet's view qualifies");
+    for hybrid in felix_common::fleet::ELECTION_REPORTED {
+        assert!(!view.fleet.iter().any(|f| f == hybrid.name()), "{hybrid}");
+    }
 }
 
 /// A rolled-back build, or one started with elections off, lacks a feature
@@ -210,11 +208,11 @@ fn a_fleet_without_replica_election_waits() {
 fn a_finalized_feature_this_build_does_not_report_waits() {
     let (dir, _) = qualifying();
     let mut reported = reported();
-    reported.remove(felix_common::fleet::REPLICA_ELECTION.name());
+    reported.remove(felix_common::fleet::RAFT_WRITTEN_COMMIT.name());
     assert_eq!(
         ask(dir.path(), ME, &reported),
         Err(Refusal::Unreported(vec![
-            felix_common::fleet::REPLICA_ELECTION.name().to_owned()
+            felix_common::fleet::RAFT_WRITTEN_COMMIT.name().to_owned()
         ]))
     );
 }
@@ -222,7 +220,7 @@ fn a_finalized_feature_this_build_does_not_report_waits() {
 #[test]
 fn the_views_nodes_are_routable_at_once() {
     let (_, id) = qualifying();
-    let nodes = nodes(&view(id, election_fleet()));
+    let nodes = nodes(&view(id, release_fleet()));
     let b = nodes.get("broker-b").expect("broker-b");
     assert_eq!(b.advertise_addr, SocketAddr::from(([10, 0, 0, 5], 7002)));
     assert!(b.live);
@@ -238,7 +236,7 @@ fn a_directory_marked_replaced_waits() {
     // Marking removes the view; one written since at that incarnation is
     // still not from a registration after the replacement.
     felix_storage::run_state::record_replaced(dir.path(), id, 4).expect("mark");
-    record(dir.path(), &view(id, election_fleet()));
+    record(dir.path(), &view(id, release_fleet()));
     assert_eq!(ask(dir.path(), ME, &reported()), Err(Refusal::Replaced));
 }
 
@@ -261,10 +259,10 @@ fn a_view_registered_after_the_replacement_starts() {
     let (dir, id) = qualifying();
     felix_storage::run_state::record_replaced(dir.path(), id, 3).expect("mark");
     // Written by the registration that followed.
-    record(dir.path(), &view(id, election_fleet()));
+    record(dir.path(), &view(id, release_fleet()));
     assert_eq!(
         ask(dir.path(), ME, &reported()),
-        Ok(view(id, election_fleet()))
+        Ok(view(id, release_fleet()))
     );
 }
 
@@ -275,7 +273,7 @@ fn a_marker_that_does_not_date_the_view_waits() {
     let (dir, id) = qualifying();
     felix_storage::run_state::record_replaced(dir.path(), StorageId::from_bytes([9; 16]), 1)
         .expect("mark");
-    record(dir.path(), &view(id, election_fleet()));
+    record(dir.path(), &view(id, release_fleet()));
     assert_eq!(ask(dir.path(), ME, &reported()), Err(Refusal::Replaced));
     std::fs::write(
         dir.path()
@@ -298,7 +296,7 @@ fn a_directory_restored_from_before_the_last_run_waits() {
     run(dir.path(), 2);
     assert_eq!(
         ask(dir.path(), ME, &reported()),
-        Ok(view(id, election_fleet()))
+        Ok(view(id, release_fleet()))
     );
     copy_files(copy.path(), dir.path());
     assert_eq!(ask(dir.path(), ME, &reported()), Err(Refusal::Unwitnessed));
@@ -404,7 +402,6 @@ fn every_refusal_reads_differently_and_names_its_subject() {
         },
         Refusal::Replaced,
         Refusal::Unwitnessed,
-        Refusal::NoElection,
         Refusal::Unreported(vec!["jump_hash_routing".to_string(), "leases".to_string()]),
     ];
     let texts: std::collections::HashSet<String> = all.iter().map(ToString::to_string).collect();
@@ -416,7 +413,7 @@ fn every_refusal_reads_differently_and_names_its_subject() {
         "{other}"
     );
     assert!(all[3].to_string().contains("(none)"), "{}", all[3]);
-    let unreported = all[7].to_string();
+    let unreported = all[6].to_string();
     assert!(
         unreported.contains("jump_hash_routing, leases"),
         "{unreported}"

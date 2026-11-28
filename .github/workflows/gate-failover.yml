@@ -203,13 +203,9 @@ jobs:
           # One test at a time: eleven clusters at once on a runner make the
           # timing windows of these tests miss for reasons that are not the engine.
           # two_followers_stand_at_once_and_one_opens fails in a release build
-          # (#2272); it is skipped until that is understood. The unified-fence
-          # test starts a broker from its control-plane view, which needs
-          # replica_election finalized; a release broker never reports it and
-          # ignores FELIX_TEST_FLEET_FEATURES (#3420). The skip ends when #3420 lands.
+          # (#2272); it is skipped until that is understood.
           "$exe" --nocapture --test-threads 1 "replica_election::" \
             --skip two_followers_stand_at_once_and_one_opens \
-            --skip a_broker_restarted_while_the_control_plane_is_down_waits_for_it_under_the_unified_fence \
             2>&1 | tee /tmp/felix-gate/cpdown.txt
           grep -E '^test result:' /tmp/felix-gate/cpdown.txt
 
@@ -278,7 +274,7 @@ jobs:
             echo
             if [ -f outputs/failover.md ]; then cat outputs/failover.md; else echo "No failover table."; fi
             echo
-            echo "Control plane down: \`replica_election::\` tests on this commit, except \`two_followers_stand_at_once_and_one_opens\`, which fails in a release build (#2272), and \`a_broker_restarted_while_the_control_plane_is_down_waits_for_it_under_the_unified_fence\`, which a release broker cannot start yet (#3420); the skip ends when #3420 lands."
+            echo "Control plane down: \`replica_election::\` tests on this commit, except \`two_followers_stand_at_once_and_one_opens\`, which fails in a release build (#2272)."
             if [ -f outputs/cpdown.txt ]; then echo; echo '```'; grep -E '^test .* \.\.\. |^test result' outputs/cpdown.txt | head -40; echo '```'; fi
           } > "$out/section.md"
           cat "$out/section.md" >> "$GITHUB_STEP_SUMMARY"

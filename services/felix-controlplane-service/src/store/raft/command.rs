@@ -37,8 +37,7 @@ use crate::auth::rbac::policy_store::{GroupingRule, PolicyRule};
 use crate::auth::refresh_token::{RefreshToken, RefreshTokenTake};
 use crate::model::{
     Cache, CacheKey, CachePatchRequest, Namespace, NamespaceKey, Node, NodeLifecycle,
-    NodePatchRequest, ReplicaReport, ShardAssignment, ShardKey, Stream, StreamKey,
-    StreamPatchRequest, Tenant,
+    NodePatchRequest, ShardAssignment, ShardKey, Stream, StreamKey, StreamPatchRequest, Tenant,
 };
 use crate::store::{StoreError, TenantAuthSeed};
 
@@ -320,23 +319,6 @@ pub enum MetaCommand {
     },
     DeleteShardAssignment {
         key: ShardKey,
-    },
-    /// `report.reported_at_millis` is the leader's clock, for the same
-    /// reason as a heartbeat's `at_millis`: placement judges its freshness on
-    /// the leader, and the instance the broker's report happened to reach is
-    /// not necessarily that one.
-    RecordReplicaReport {
-        report: ReplicaReport,
-        /// The node the report must come from. Checked against the
-        /// replicated assignment when the entry applies, not against the
-        /// proposer's possibly lagging copy. Absent in entries from members
-        /// that predate the check, which apply unchecked as they did then.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        leader: Option<String>,
-        /// Level 30: also record the replaced copies the report shows caught
-        /// up (`ShardAssignment::readmitted`).
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        readmit: bool,
     },
     SetMovesPaused {
         paused: bool,
@@ -868,7 +850,6 @@ impl MetaCommand {
             | Self::PutShardAssignmentFenced { .. }
             | Self::TakePlacementLease { .. }
             | Self::DeleteShardAssignment { .. }
-            | Self::RecordReplicaReport { .. }
             | Self::SetMovesPaused { .. }
             | Self::UpsertIdpIssuer { .. }
             | Self::DeleteIdpIssuer { .. }
@@ -1003,11 +984,6 @@ pub enum MetaResponse {
     Count {
         count: u64,
     },
-    /// `RecordReplicaReport` kept the report already held. A stored report
-    /// answers `Unit`, so an older leader's answer still reads as stored.
-    StaleReport,
-    /// `RecordReplicaReport` came from a node that does not lead the shard.
-    NotLeaderReport,
     /// The placement lease is held by someone else and has not expired.
     NoPlacementLease,
     /// A principal's revocation cutoff, as the leader holds it. Only ever an
@@ -1185,8 +1161,6 @@ pub fn request_id_of(command: &[u8]) -> Option<String> {
 /// [`MetaCommand`]; `a_heartbeat_is_restamped` is what keeps it honest if the
 /// variant is ever renamed.
 const HEARTBEAT_OP: &str = "record_node_heartbeat";
-/// The other command carrying a clock reading the leader replaces.
-const REPLICA_REPORT_OP: &str = "record_replica_report";
 
 /// The import command, whose restore mark depends on the group's level.
 const IMPORT_STATE_OP: &str = "import_state";
@@ -1414,7 +1388,7 @@ const ABANDON_EPOCH_OP: &str = "abandon_raft_epoch";
 /// Ops of commands retired with the hybrid. A new command never takes one: an
 /// older build's log may hold it, and members built from different commits
 /// would apply that entry differently.
-pub(crate) const RESERVED_OPS: &[&str] = &["adopt_elected_leader"];
+pub(crate) const RESERVED_OPS: &[&str] = &["adopt_elected_leader", "record_replica_report"];
 
 /// Whether `op` is refused below its level and otherwise appended as sent.
 fn is_gated(op: &str) -> bool {
@@ -1452,13 +1426,6 @@ pub fn restamp(command: &[u8], now_millis: u64) -> Option<Vec<u8>> {
         match object.get("op").and_then(serde_json::Value::as_str) {
             Some(HEARTBEAT_OP) => {
                 object.insert("at_millis".to_string(), now_millis.into());
-                true
-            }
-            Some(REPLICA_REPORT_OP) => {
-                let Some(report) = object.get_mut("report").and_then(|v| v.as_object_mut()) else {
-                    return false;
-                };
-                report.insert("reported_at_millis".to_string(), now_millis.into());
                 true
             }
             _ => false,

@@ -618,10 +618,14 @@ the log's copy of a heartbeat can trail one the previous leader answered.
 By default a cluster member with durable storage asks the control plane for
 its node's last registration before it opens any data, and waits until it
 answers (see "Storage identity" in `docs/durable-storage.md`). A broker that
-restarts during a control-plane outage therefore takes no part in its shards'
-elections until the control plane is back.
+restarts during a control-plane outage therefore does not even open its
+storage until the control plane is back.
 
-Set `FELIX_START_WITHOUT_CONTROLPLANE=true` to let it rejoin them instead:
+Set `FELIX_START_WITHOUT_CONTROLPLANE=true` to let it start from what the
+control plane last told it instead. It opens its storage and seeds its routes
+and catalog during the outage, then opens its Raft members, and rejoins its
+shards' groups, as soon as the control plane answers its restore check and
+its routes:
 
 | Env | Default | Meaning |
 | --- | --- | --- |
@@ -639,9 +643,9 @@ hold:
    it back if the deregistration never reached the control plane, including
    a view an earlier start wrote. It also removes it when it stops because
    the control plane refused it or found its directory replaced. A node an operator deregistered, or one expired while it was
-   down, keeps its view: elections stay safe on any past view, because
-   every decision is checked against the ballots and sets a majority holds
-   (`docs/replication-design.md`, "Rejoining without the control plane").
+   down, keeps its view: a past view is safe to start from, because no Raft
+   member opens before the control plane has answered, and from then on each
+   group's own votes and log decide (`docs/per-shard-raft.md`).
 2. The storage id on disk is the one the view was registered under. A new or
    rotated id has never been registered, and must register before it acts.
 3. The view was registered after any `replaced-storage` marker on the
@@ -660,11 +664,10 @@ hold:
    the directory as its last start left it qualifies. Nothing in the
    directory itself can rule out a restore. See `docs/durable-storage.md`,
    "The run witness".
-5. The view's fleet had finalized `replica_election`.
-6. This build reports every feature the view's fleet finalized. That is the
+5. This build reports every feature the view's fleet finalized. That is the
    check the control plane makes when a broker registers: a build rolled back,
    would be refused.
-7. A start that asked the control plane checked the directory against it:
+6. A start that asked the control plane checked the directory against it:
    the directory records the control plane's metadata group
    (`controlplane_group`), or, for a backend with no group such as the
    in-memory one, that it had none (`controlplane_group_none`). A directory
@@ -694,32 +697,28 @@ run witness proves and what it does not.
 flowchart TD
     A["Startup lookup, at most FELIX_CONTROLPLANE_STARTUP_WAIT_MS"] -- "answered" --> N["Start as usual"]
     A -- "up but refusing or unreadable" --> W["Wait for the control plane"]
-    A -- "down on every attempt" --> Q{"View for this node, registered storage id,<br/>registered since any replacement, run witness,<br/>replica_election, every feature reported, group checked?"}
+    A -- "down on every attempt" --> Q{"View for this node, registered storage id,<br/>registered since any replacement, run witness,<br/>every feature reported, group checked?"}
     Q -- "no" --> W
     Q -- "yes" --> O["Open storage"]
     O -- "the run rotated the storage id" --> W
-    O --> V["Seed gate, routes, node addresses, catalog from the view;<br/>vote and follow; no standing, no clients"]
+    O --> V["Seed gate, routes, node addresses, catalog from the view;<br/>no Raft member, no clients"]
     V --> C["Control plane answers: restore check"]
     C -- "directory behind the last registration" --> X["New storage id, forget the view, stop"]
     C -- "node registered under another storage id" --> Y["Mark replaced, forget the view, stop"]
     C -- "lookup refused (4xx)" --> Z["Forget the view, stop"]
-    C -- "current" --> R["Catalog sync, then register; stand for election, serve clients"]
+    C -- "current" --> R["Raft members open and rejoin their groups;<br/>catalog sync, then register and serve clients"]
 ```
 
 **What it does before it registers.** It opens its storage, takes the view's
 fleet features as enabled but not yet answered by a registration, and seeds
 its routes, the node addresses those routes name and the streams and caches
-its shards open at. It then votes in its shards' elections and takes records
-from their leaders as a follower. It does not stand for election or restore a
-standing from before the restart until it has registered: until then it does
-not answer pings, so its peers would suspect it and take a shard it won
-straight back, burning a generation. A shard the view names it leader of is
-the exception: it may reopen that shard at the view's generation, as a broker
-that stayed up would, and its followers refuse it if they have since elected
-another leader. It serves no client: the QUIC, Kafka and MQTT listeners accept
-nothing, `/ready` reports not ready, and a client request another broker
-forwards to it is refused as `Unavailable`, which the forwarder retries. It
-holds no lease, so nothing that rests on one runs.
+its shards open at. It opens no Raft member, so it neither votes nor stands
+nor takes records, until the control plane has answered the restore check
+below. Each Raft group decides its own leader, so nothing else about the
+fleet is asked of the view. It serves no client: the QUIC, Kafka and MQTT
+listeners accept nothing, `/ready` reports not ready, and a client request
+another broker forwards to it is refused as `Unavailable`, which the
+forwarder retries. It holds no lease, so nothing that rests on one runs.
 
 **When the control plane answers.** The check a start without the switch makes
 before it opens anything runs first: if the control plane registered the node
@@ -737,8 +736,13 @@ durably, so a restart during a later outage waits for the control plane
 rather than voting from it. Until the check passes the broker also sends no
 replica report, since a report announces this directory's storage id and
 offsets as current. Only after the check passes does the catalog sync start and
-the broker register. The routes and catalog snapshots then replace what the
-view seeded. A stream or cache from the view that the catalog snapshot does
+the broker register. Its Raft members open once the check has passed and the
+broker has applied its first routes answer from the control plane, never on
+the routes the view seeded: those may still name a stream deleted while the
+broker was down, and a member opened on them would rejoin a group whose
+delete the control plane already counted as done. The routes and catalog
+snapshots replace what the view seeded. Registration waits for the catalog
+sync, and clients wait for registration. A stream or cache from the view that the catalog snapshot does
 not list is unregistered and its logs closed, but its data is kept: a control
 plane restored from an older backup lacks streams created after the backup,
 and brokers that stayed up still hold them. Data is deleted only by a delete
@@ -1734,14 +1738,10 @@ does not run placement (a Raft follower) waits for the leader's next tick.
 | Setting | Env | Default |
 | --- | --- | --- |
 | `node_liveness.shard_reconcile_interval_ms` | `FELIX_SHARD_RECONCILE_INTERVAL_MS` | 5000 |
-| `max_concurrent_shard_moves` | `FELIX_SHARD_MOVES_MAX_CONCURRENT` | 1 |
-| `max_shard_moves_per_node` | `FELIX_SHARD_MOVES_MAX_PER_NODE` | unset (no per-node limit) |
-| `shard_move_timeout_ms` | `FELIX_SHARD_MOVE_TIMEOUT_MS` | 1800000 (30 min); `0` never gives up |
 | `shard_restore_after_ms` | `FELIX_SHARD_RESTORE_AFTER_MS` | 300000 (5 min); `0` never replaces a lost follower |
-| `shard_restore_stall_ms` | `FELIX_SHARD_RESTORE_STALL_MS` | 120000 (2 min); `0` waits for the move timeout |
 | `placement_settle_ms` | `FELIX_PLACEMENT_SETTLE_MS` | 10000 (10 s); `0` places new shards on whatever is live |
 
-`shard_move_fence_max_lag_records`, `shard_fence_timeout_ms`, `shard_pending_set_timeout_ms`, `shard_election_hold_ms` and `shard_stuck_leader_ms` (the `FELIX_SHARD_*` variables of the same names) are retired and ignored; the passages below that name them describe the hybrid. See [Retired variables](../docs-site/src/content/docs/reference/environment-variables.md#retired-variables).
+`max_concurrent_shard_moves`, `max_shard_moves_per_node`, `shard_move_timeout_ms`, `shard_restore_stall_ms`, `shard_move_fence_max_lag_records`, `shard_fence_timeout_ms`, `shard_pending_set_timeout_ms`, `shard_election_hold_ms` and `shard_stuck_leader_ms` (and the `FELIX_SHARD_*` variables of the same names) are retired. A config file that sets one still loads, and each key it sets is logged once at start as retired. Placement no longer has the code they tuned: every durable shard is placed by its Raft group's rules (`cluster/placement/raft_leaders.rs`). The passages below that describe staging, fences, cut-overs, pending sets, promotion on replica reports and restores describe the hybrid, which is gone. See [Retired variables](../docs-site/src/content/docs/reference/environment-variables.md#retired-variables).
 
 #### Moving a shard
 
@@ -2230,36 +2230,16 @@ after the fence.
 
 | Metric | Meaning |
 | --- | --- |
-| `felix_shard_move_steps_total{step}` | move steps written: `stage`, `fence`, `cut_over`, `abandon`, `halted` (the destination halted), `timed_out`, `stalled` (a restore's copy stopped moving), `reseat`, `restore`, `seat`, `take_pending_set` (a pending replica set taken on the leader's report), `pending_set_timed_out`, `pending_set_dropped`, `pending_set_cancelled`, `pending_set_member_replaced` (one dropped), `readmit` (a replaced copy named by its new storage id and held as a learner), `election_refused` (a leader named again above a generation promised to an elected broker), `set_unknown` (a leader named again above a generation whose set before it could not learn, or that a newer ballot holds), `raft_leader` (a Raft shard's leader named another member), `raft_leader_landed` and `raft_leader_timed_out` (an operator's move of a Raft shard's leader within its set landed, or was given up after two minutes), `raft_top_up` (a member added to a Raft shard's set short of its factor), `raft_fill` (a Raft shard placed short, whose group never formed, written in full), `raft_move_dropped` (a hybrid move left on a Raft shard dropped), and an operator's `cancel`, `retake`, `discard` and `owner_replaced` (an in-memory shard given a new owner) |
+| `felix_shard_move_steps_total{step}` | move steps written: `raft_leader` (a Raft shard's leader named another member), `raft_leader_landed` and `raft_leader_timed_out` (an operator's move of a Raft shard's leader within its set landed, or was given up after two minutes), `raft_top_up` (a member added to a Raft shard's set short of its factor), `raft_fill` (a Raft shard placed short, whose group never formed, written in full), `raft_move_dropped` (a hybrid move left on a Raft shard dropped), an operator's `discard` (a Raft shard's log abandoned), and `owner_replaced` (an in-memory shard given a new owner) |
 | `felix_shards_under_replicated` | shards with fewer copies on serving brokers than their replication factor (for a Raft shard, copies its group reports voting); non-zero for longer than the restore delay plus a copy means no broker can take the copy, or placement is paused |
 | `felix_shard_replicas_missing` | the copies those shards are missing between them |
-| `felix_shard_replicas_halted` | not reported on Raft, so it stays 0: no Raft path fills `ReplicaReport.halted`. Watch `felix_broker_raft_shards_stopped_on_storage_error` on the broker |
-| `felix_shard_moves_timed_out_total` | moves and follower replacements abandoned at the move timeout, operator leader moves on Raft shards given up (`raft_leader_timed_out`), and restores dropped as `stalled`; a steady count means a copy that cannot finish |
+| `felix_shard_moves_timed_out_total` | operator leader moves on Raft shards given up (`raft_leader_timed_out`) |
 | `felix_shard_moves_waiting` | moves that could not advance in the last pass: a destination not catching up, a leader not reporting drained, a move limit holding a drain back, or a move for balance held while the cluster recovers |
 | `felix_shards_on_internal_nodes` | shards with a copy on an internal node and no live node outside the set to take its place |
 | `felix_shard_assignment_write_conflicts_total` | placements and move steps not written because another instance changed the shard after this pass read it; the next pass re-plans |
 | `felix_placement_writes_fenced_total` | passes and operator requests that stopped because another placement write landed after they read the store; the pass re-plans, the request is decided again |
 | `felix_placement_lease_held` | 1 on the instance holding the placement lease; summed across instances it is 1, or 0 while a lease that was not released runs out |
 | `felix_placement_lease_takeovers_total` | times this instance took the placement lease |
-| `felix_shard_move_duration_seconds` | histogram: from a move's first step (the stage, or the fence when the destination was already caught up) to its cut-over |
-| `felix_shard_move_fence_seconds` | histogram: from the fence to the cut-over, the window in which the shard is not served |
-
-The two histograms are **per-instance observations**, timed from the steps
-the instance itself wrote; the start an assignment carries is for the move
-timeout, not for these. A move is observed
-only by the instance that wrote both its fence and its cut-over, and its full
-duration only if that instance staged it too. With one instance, or under
-Raft, that is every move; with several instances, most steps
-are written by the lease holder, but a step written by a pass that a report
-woke elsewhere, or across a change of holder, leaves that move missing from
-some or all of them.
-
-The destination broker times the same move from its side, and that is the
-number to watch for client impact: `felix_broker_shard_switchover_seconds`
-runs from the fence to the destination serving the shard, whereas
-`felix_shard_move_fence_seconds` stops at the cut-over write, before any
-broker has acted on it.
-
 The fence and the broker's side of it are described in
 [replication-design.md](replication-design.md#planned-handoff).
 
@@ -2298,26 +2278,23 @@ A listed move has a `step` (`staged`, `fenced`, `replacing`, `restoring`, or
 where `leader` is the member the group last reported leading),
 the `reason` it started (`drain`, `balance`, `operator`, `replace` or
 `restore`, stored on the
-assignment as `move_reason`), `started_at_millis`, and from the leader's
-latest report at the assignment's generation `lag_records`, `caught_up` and,
-for a fenced move, `drained`:
+assignment as `move_reason`) and `started_at_millis`:
 
 ```json
 { "paused": false,
   "items": [ { "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0, "kind": "stream",
                "leader": "broker-1", "destination": "broker-3", "step": "staged", "reason": "operator",
-               "started_at_millis": 1790000000000, "generation": 12, "lag_records": 4210,
-               "caught_up": false, "drained": false } ] }
+               "started_at_millis": 1790000000000, "generation": 12 } ] }
 ```
 
-The replication listing counts a copy once it is seated, so a copy being
-added shows under `restoring` and not in `current_replicas`:
+The replication listing counts a copy once its group reports it voting, so
+a learner still catching up is not in `current_replicas`:
 
 ```json
 { "under_replicated": 1,
   "items": [ { "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0, "kind": "stream",
                "leader": "broker-1", "desired_replicas": 3, "current_replicas": 2,
-               "under_replicated": true, "unavailable": ["broker-2"], "restoring": "broker-4" } ] }
+               "under_replicated": true, "unavailable": ["broker-2"] } ] }
 ```
 
 **Starting a move** takes the shard's key and a `destination`. It is refused
@@ -2809,16 +2786,13 @@ Control plane:
 | `felix_shards_zone_unspread` | shards whose copies share a zone although brokers in other zones could hold them; non-zero means a zone is out of room or a spreading move is waiting for a slot |
 | `felix_shards_under_replicated` | shards with fewer copies on serving brokers than their replication factor |
 | `felix_shard_replicas_missing` | the copies under-replicated shards are missing between them |
-| `felix_shard_replicas_halted` | not reported on Raft; stays 0 |
 | `felix_shard_move_steps_total{step}` | planned-move steps written |
-| `felix_shard_moves_timed_out_total` | moves and follower replacements abandoned at the move timeout, and restores dropped as `stalled` |
+| `felix_shard_moves_timed_out_total` | operator leader moves on Raft shards given up |
 | `felix_shard_moves_waiting` | moves that could not advance in the last pass |
 | `felix_shard_assignment_write_conflicts_total` | placement writes skipped because the shard changed after the pass read it |
 | `felix_placement_writes_fenced_total` | passes and operator requests stopped because another placement write landed after they read the store |
 | `felix_placement_lease_held` | 1 while this instance holds the placement lease and runs the timed passes |
 | `felix_placement_lease_takeovers_total` | times this instance took the placement lease |
-| `felix_shard_move_duration_seconds` | histogram: stage (or fence) to cut-over, as this instance observed it |
-| `felix_shard_move_fence_seconds` | histogram: fence to cut-over, as this instance observed it |
 | `felix_shard_reconcile_failures_total` | passes that could not read the catalog at all |
 | `felix_controlplane_auth_rejected_total{reason}` | credentials turned away by any authenticated endpoint, token exchange and token refresh included: `missing_token`, `malformed_token`, `invalid_token`, `tenant_mismatch`, `forbidden`, `actor_refused` for an exchange's `actor_token` that does not verify or lacks `token.delegate`, or a gateway (on the exchange or on `/token/delegate`) whose token predates a revocation of it or that current RBAC no longer grants `token.delegate`, and `refresh_refused` for a refresh token that is unknown, expired, revoked, spent or has the wrong secret (replays and wrong secrets are also counted on their own, below). Each is also an `info` log line with the reason and the message the caller saw, never the token. A rising `invalid_token` or `forbidden` is a broker with a stale credential, or something that is not a broker |
 | `felix_audit_records_dropped_total{reason}` | audit records not committed: `rate_limited` (refusals and requests without a verified credential, over 20 a second per member), `busy` (more than 4,096 queued), `store` (the Raft write failed), `level_pending` (a member below metadata level 49), `closed` (shutting down). Each is also an `error` line at target `felix_audit` carrying the record. See `docs-site/src/content/docs/security/audit-log.md` |

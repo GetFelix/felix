@@ -365,8 +365,8 @@ felixctl inspect shard orders --shard 3
 
 On the stopped copy's broker the role is `none` and the detail names the term
 and the error. On the leader, each other member shows as `shipping` or
-`stalled`. `felix_shard_replicas_halted` and `GET /replication/halted` belong to
-the retired hybrid engine and report nothing on Raft.
+`stalled`. `GET /replication/halted` belongs to the retired hybrid engine and
+reports nothing on Raft.
 
 The same listener answers `GET /backup/offsets`: the committed offset of every
 log of every shard the broker leads, which is what a backup point records (see

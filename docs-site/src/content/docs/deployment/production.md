@@ -89,8 +89,8 @@ Leave room for three things the formula leaves out:
 - **A Quorum follower that is down.** Retention keeps records a majority has
   not acknowledged, so a shard grows past its bound until the follower returns.
 - **Copies in flight.** A move, a restore or a drain copies a whole shard log
-  to another broker. `FELIX_SHARD_MOVES_MAX_CONCURRENT` (1) bounds how many run
-  at once; keep that much free space on every broker.
+  to another broker. Placement starts a bounded number per pass; keep free
+  space for a few shard logs on every broker.
 - **Failing offload.** With `FELIX_DURABLE_OFFLOAD_DIR`, retention cannot delete
   a segment until its archived copy is read back. `felix_storage_offload_held_bytes`
   is the space this is costing. See

@@ -5,10 +5,9 @@
 use felix_common::random::HashMap;
 use std::collections::BTreeSet;
 
-use super::CaughtUp;
 use super::leadership::{Leadership, Shares};
 use super::zones::{Domain, domain, domain_of};
-use crate::model::{Node, ShardAssignment, ShardKey, ShardKind};
+use crate::model::{Node, ShardKey, ShardKind};
 
 /// Highest-scoring node that still keeps the cluster balanced.
 ///
@@ -151,33 +150,6 @@ pub(super) fn choose_replicas<'a>(
         .into_iter()
         .map(|node| node.node_id.clone())
         .collect()
-}
-
-/// The best eligible follower that is caught up, if any.
-///
-/// Ties break on score then node id, the same way leadership does, so the choice
-/// is a deterministic function of the shard and the cluster.
-pub(super) fn promote<'a>(
-    key: &ShardKey,
-    previous: &ShardAssignment,
-    eligible: &[&'a Node],
-    caught_up: &dyn CaughtUp,
-) -> Option<&'a str> {
-    eligible
-        .iter()
-        .filter(|node| previous.replicas.iter().any(|r| r == &node.node_id))
-        .filter(|node| caught_up.is_caught_up(key, &node.node_id))
-        .max_by(|a, b| {
-            // Furthest ahead first. Score only breaks ties, so a replica that
-            // holds more is never passed over for one that merely scores
-            // better — the failover would otherwise discard the difference.
-            caught_up
-                .reported_offset(key, &a.node_id)
-                .cmp(&caught_up.reported_offset(key, &b.node_id))
-                .then_with(|| score(key, &a.node_id).cmp(&score(key, &b.node_id)))
-                .then_with(|| a.node_id.cmp(&b.node_id))
-        })
-        .map(|node| node.node_id.as_str())
 }
 
 /// Score a (shard, node) pair.

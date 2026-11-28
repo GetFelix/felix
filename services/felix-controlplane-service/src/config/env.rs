@@ -166,39 +166,12 @@ fn shard_moves_from_env() -> crate::cluster::placement::MovePolicy {
     };
     let defaults = crate::cluster::placement::MovePolicy::default();
     crate::cluster::placement::MovePolicy {
-        // Zero is meaningful: it holds every move.
-        max_concurrent: parse("FELIX_SHARD_MOVES_MAX_CONCURRENT")
-            .map_or(defaults.max_concurrent, |value| value as usize),
-        // Unset or zero is no per-node limit; a limit of zero would only
-        // repeat what the cluster-wide one already says.
-        max_per_node: parse("FELIX_SHARD_MOVES_MAX_PER_NODE")
-            .filter(|value| *value > 0)
-            .map(|value| value as usize),
-        // The fence, pending-set, election-hold and stuck-leader settings
-        // are retired with the hybrid (`docs/hybrid-retirement.md`) and keep
-        // their defaults until #2262 removes them.
-        fence_max_lag_records: defaults.fence_max_lag_records,
-        // Zero never gives up.
-        timeout_millis: match parse("FELIX_SHARD_MOVE_TIMEOUT_MS") {
-            Some(0) => None,
-            Some(millis) => Some(millis),
-            None => defaults.timeout_millis,
-        },
-        fence_timeout_millis: defaults.fence_timeout_millis,
-        pending_set_timeout_millis: defaults.pending_set_timeout_millis,
         // Zero never replaces a lost follower.
         restore_after_millis: match parse("FELIX_SHARD_RESTORE_AFTER_MS") {
             Some(0) => None,
             Some(millis) => Some(millis),
             None => defaults.restore_after_millis,
         },
-        // Zero waits out the move timeout.
-        restore_stall_millis: match parse("FELIX_SHARD_RESTORE_STALL_MS") {
-            Some(0) => None,
-            Some(millis) => Some(millis),
-            None => defaults.restore_stall_millis,
-        },
-        stuck_leader_millis: defaults.stuck_leader_millis,
         // Zero places new shards on whatever is live.
         settle_millis: match parse("FELIX_PLACEMENT_SETTLE_MS") {
             Some(0) => None,
@@ -207,11 +180,7 @@ fn shard_moves_from_env() -> crate::cluster::placement::MovePolicy {
         },
         // Read from the store each pass, not configured.
         paused: false,
-        replica_election: false,
-        fenced_caches: false,
-        joint_fence: false,
         departed: defaults.departed,
-        raft_streams: defaults.raft_streams,
         regions: defaults.regions,
     }
 }
