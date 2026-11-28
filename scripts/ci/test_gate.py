@@ -250,7 +250,22 @@ class Workflow(unittest.TestCase):
         self.assertNotIn('cp "$CARGO_TARGET_DIR_HEAD/release/felix-loadgen" /tmp/felix-gate/baseline/', text)
         self.assertIn("0.8 wire baseline", text)
         self.assertNotIn('for side in baseline head; do\n            dir=/tmp/felix-gate/$side', text)
-        self.assertIn("side_engine=raft; else side_engine=;", text)
+        self.assertIn("side_engine=raft; else side_engine=$BASELINE_ENGINE; fi", text)
+
+    def test_the_plan_job_validates_the_quick_run_inputs(self):
+        text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
+        self.assertIn('echo "unknown cell: $n"; exit 1', text)
+        self.assertIn('echo "no cells selected"; exit 1', text)
+        self.assertIn("ladder) targets=", text)
+        self.assertIn("6|12|24) targets=$ROUNDS", text)
+        self.assertIn('echo "rounds must be ladder, 6, 12 or 24"; exit 1', text)
+        self.assertIn('""|raft) ;;', text)
+        self.assertIn('echo "baseline_engine must be empty or raft"; exit 1', text)
+
+    def test_compare_expects_the_selected_cells(self):
+        text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
+        self.assertEqual(re.findall(r"--expect-cells (\S+)", text), ['"$CELLS"'])
+        self.assertIn("for target in $TARGETS; do", text)
 
     def test_both_sides_get_the_same_fsync_policy_and_logs_are_kept(self):
         root = pathlib.Path(__file__).parents[2]
