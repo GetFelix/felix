@@ -29,16 +29,14 @@ pub use node::{
 pub use shard::AbandonEpochStart;
 pub(crate) use shard::AbandonError;
 pub(crate) use shard::{
-    AloneFacts, Learning, ShardOwner, check_elected_generation, first_generation,
-    generation_at_least, previous_generation,
+    AloneFacts, Learning, ShardOwner, first_generation, generation_at_least, previous_generation,
 };
 pub use shard::{
-    HaltedCopy, MoveReason, PendingSet, PlacedInEpoch, RaftBases, RaftEpochBase, RaftFloor,
-    RaftFloorError, RaftFloorReport, RaftFormed, RaftLeader, RaftLogId, RaftOrdered, RaftSeed,
-    RaftTarget, RaftTargetError, RaftVoters, Readmitted, ReformEpochStart, ReformRecordError,
-    ReplicaReport, SealOrderError, SealReport, SealReportError, SealedSideLog, ShardAssignment,
-    ShardAssignmentChange, ShardAssignmentChangeOp, ShardKey, ShardKind, ShardState, ShardSwitch,
-    ShardValidationError,
+    MoveReason, PendingSet, PlacedInEpoch, RaftBases, RaftEpochBase, RaftFloor, RaftFloorError,
+    RaftFloorReport, RaftFormed, RaftLeader, RaftLogId, RaftOrdered, RaftSeed, RaftTarget,
+    RaftTargetError, RaftVoters, Readmitted, ReformEpochStart, ReformRecordError, SealOrderError,
+    SealReport, SealReportError, SealedSideLog, ShardAssignment, ShardAssignmentChange,
+    ShardAssignmentChangeOp, ShardKey, ShardKind, ShardState, ShardSwitch, ShardValidationError,
 };
 pub(crate) use stream::default_replication_factor;
 pub(crate) use stream::deleted_stream_payload;

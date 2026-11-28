@@ -1,12 +1,10 @@
 //! Shard assignments, and what leaders report about their replicas.
 use super::InMemoryStore;
 use crate::model::{
-    CacheKey, ReplicaReport, ShardAssignment, ShardAssignmentChange, ShardAssignmentChangeOp,
-    ShardKey, ShardKind, StreamKey,
+    CacheKey, ShardAssignment, ShardAssignmentChange, ShardAssignmentChangeOp, ShardKey, ShardKind,
+    StreamKey,
 };
-use crate::store::{
-    AssignmentWrite, ChangeSet, PlacementLease, ReportWrite, Snapshot, StoreError, StoreResult,
-};
+use crate::store::{AssignmentWrite, ChangeSet, PlacementLease, Snapshot, StoreError, StoreResult};
 
 /// Which of a Raft shard's set changes a write refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,8 +407,6 @@ pub(super) async fn delete_shard_assignment(
     }
     state.records.remove(key);
     state.record(ShardAssignmentChangeOp::Unassigned, key, None);
-    // Taken under the assignment lock, so a report cannot slip in between.
-    store.replica_reports.write().await.remove(key);
     metrics::counter!("felix_shard_assignment_changes_total", "op" => "unassigned").increment(1);
     Ok(())
 }
@@ -481,83 +477,6 @@ pub(super) async fn shard_assignment_changes(
     Ok(state
         .changes
         .page(since, store.limit(), |change| change.seq))
-}
-
-/// `readmit`: also record the [`crate::model::Readmitted`] entries the report
-/// adds to the assignment; false for a Raft entry proposed below the level
-/// that stores them.
-pub(super) async fn record_replica_report(
-    store: &InMemoryStore,
-    report: ReplicaReport,
-    leader: Option<&str>,
-    readmit: bool,
-) -> StoreResult<ReportWrite> {
-    // Nodes before shards, the order an assignment write takes them in.
-    let nodes = store.nodes.read().await;
-    // Held across the leadership check and the write, so a promotion or
-    // delete either lands first and is seen, or waits for the report.
-    let mut shards = store.shards.write().await;
-    let Some(assignment) = shards.records.get_mut(&report.key) else {
-        return Err(StoreError::NotFound("shard assignment".into()));
-    };
-    // `None` only from a Raft entry proposed before the check existed, which
-    // must apply as it did then.
-    if let Some(leader) = leader {
-        if assignment.leader != leader {
-            return Ok(ReportWrite::NotLeader);
-        }
-        if assignment.generation != report.generation {
-            return Ok(ReportWrite::Stale);
-        }
-    }
-    // The API checked this against a read from before the lock; a recreate
-    // can land in between.
-    if report
-        .stream_incarnation
-        .is_some_and(|incarnation| incarnation != assignment.incarnation)
-    {
-        return Ok(ReportWrite::Stale);
-    }
-    let mut reports = store.replica_reports.write().await;
-    let mut report = report;
-    report.stream_incarnation = None;
-    if let Some(held) = reports.get(&report.key) {
-        if !report.supersedes(held) {
-            return Ok(ReportWrite::Stale);
-        }
-        report.carry_halts(&held.halted);
-    } else {
-        report.carry_halts(&Default::default());
-    }
-    // A report the leader check above did not hold to its generation adds
-    // nothing: `readmitted_by` needs the stamped leader anyway.
-    if readmit {
-        let registered = |node: &str| {
-            let node = nodes.records.get(node)?;
-            Some((node.status.storage_id.clone()?, node.status.incarnation))
-        };
-        let entries = assignment.readmitted_by(&report, &registered);
-        assignment.readmit(entries);
-    }
-    reports.insert(report.key.clone(), report);
-    Ok(ReportWrite::Stored)
-}
-
-pub(super) async fn list_replica_reports(store: &InMemoryStore) -> StoreResult<Vec<ReplicaReport>> {
-    Ok(sorted_replica_reports(store).await)
-}
-
-/// Every report, in shard order.
-pub(super) async fn sorted_replica_reports(store: &InMemoryStore) -> Vec<ReplicaReport> {
-    let mut reports: Vec<ReplicaReport> = store
-        .replica_reports
-        .read()
-        .await
-        .values()
-        .cloned()
-        .collect();
-    reports.sort_by(|a, b| shard_order(&a.key).cmp(&shard_order(&b.key)));
-    reports
 }
 
 fn invalid_shard(err: crate::model::ShardValidationError) -> StoreError {

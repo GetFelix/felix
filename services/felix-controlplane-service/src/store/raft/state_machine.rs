@@ -395,11 +395,13 @@ impl MetadataStateMachine {
                 .await
                 .map(|node| MetaResponse::Node { node })
                 .map_err(Into::into),
+            // `forget_reports` dropped stamps from the replica reports, which
+            // went with the hybrid.
             MetaCommand::DeleteNode {
                 node_id,
-                forget_reports,
+                forget_reports: _,
             } => {
-                store.apply_delete_node(&node_id, forget_reports).await?;
+                store.delete_node(&node_id).await?;
                 self.node_reset(Some(&node_id));
                 Ok(MetaResponse::Unit)
             }
@@ -512,19 +514,6 @@ impl MetadataStateMachine {
                     taken: lease.taken,
                 })
             }
-            MetaCommand::RecordReplicaReport {
-                report,
-                leader,
-                readmit,
-            } => store
-                .apply_replica_report(report, leader.as_deref(), readmit)
-                .await
-                .map(|written| match written {
-                    crate::store::ReportWrite::Stored => MetaResponse::Unit,
-                    crate::store::ReportWrite::Stale => MetaResponse::StaleReport,
-                    crate::store::ReportWrite::NotLeader => MetaResponse::NotLeaderReport,
-                })
-                .map_err(Into::into),
             MetaCommand::RecordClusterIdentity {
                 group_id,
                 shard_engine,

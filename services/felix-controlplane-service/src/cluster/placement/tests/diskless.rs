@@ -22,15 +22,8 @@ fn in_memory(name: &str, shards: u32) -> Stream {
     }
 }
 
-/// Both engines.
-fn policies() -> [MovePolicy; 2] {
-    [
-        MovePolicy::default(),
-        MovePolicy {
-            raft_streams: true,
-            ..MovePolicy::default()
-        },
-    ]
+fn policies() -> [MovePolicy; 1] {
+    [MovePolicy::default()]
 }
 
 fn holders(plan: &Plan, name: &str) -> BTreeSet<String> {
@@ -109,10 +102,7 @@ fn a_raft_member_on_a_diskless_node_is_replaced() {
     let mut nodes = live(&["a", "b", "c"]);
     nodes.push(diskless("bare"));
     let streams = vec![replicated_stream("orders", 1, 3)];
-    let raft = MovePolicy {
-        raft_streams: true,
-        ..MovePolicy::default()
-    };
+    let raft = MovePolicy::default();
 
     let plan = plan_with(
         &streams,
@@ -143,9 +133,9 @@ fn an_operator_moves_only_in_memory_shards_onto_a_diskless_node() {
     let mut on_a = assigned("sessions", "a", &[]);
     on_a.key.kind = ShardKind::Cache;
     let existing = vec![
-        assigned("orders", "a", &[]),
-        assigned("ticks", "a", &[]),
-        on_a,
+        formed(assigned("orders", "a", &[])),
+        formed(assigned("ticks", "a", &[])),
+        formed(on_a),
     ];
     let catalog = Catalog {
         streams: &streams,
@@ -185,7 +175,7 @@ fn an_operator_moves_zone_report_leaves_out_a_diskless_node() {
         .map(|id| zoned(id))
         .collect();
     let streams = vec![replicated_stream("orders", 1, 3)];
-    let existing = vec![assigned("orders", "a1", &["b1", "d1"])];
+    let existing = vec![formed(assigned("orders", "a1", &["b1", "d1"]))];
     let catalog = Catalog {
         streams: &streams,
         caches: &[],

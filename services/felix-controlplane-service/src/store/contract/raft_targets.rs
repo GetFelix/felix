@@ -20,7 +20,7 @@ pub(crate) async fn run_raft_target_contract(store: Arc<dyn ControlPlaneStore>) 
     on_streams_of_its_own(store, async {
         copy_ids_write_the_target_and_only_a_change_moves_it(store).await;
         only_a_broker_in_a_raft_shards_set_reports(store).await;
-        reports_of_other_kinds_keep_the_counter(store).await;
+        a_seal_report_sent_again_keeps_the_counter(store).await;
         a_report_from_an_earlier_process_is_refused(store).await;
         a_report_from_before_a_delete_is_refused(store).await;
         each_target_is_listed_in_the_write_that_stores_it(store).await;
@@ -618,8 +618,8 @@ async fn a_report_from_before_a_delete_is_refused(store: &dyn ControlPlaneStore)
     clear(store).await;
 }
 
-/// A seal report sent again and a replica report leave the target as it is.
-async fn reports_of_other_kinds_keep_the_counter(store: &dyn ControlPlaneStore) {
+/// A seal report sent again leaves the target as it is.
+async fn a_seal_report_sent_again_keeps_the_counter(store: &dyn ControlPlaneStore) {
     let shard = switched(store).await;
     report(store, &shard, "broker-x", 21).await;
     report(store, &shard, "broker-y", 22).await;
@@ -628,12 +628,6 @@ async fn reports_of_other_kinds_keep_the_counter(store: &dyn ControlPlaneStore) 
         .accept_seal_report(&shard.key, both(shard.generation), "broker-x")
         .await
         .expect("report again");
-    let _ = store
-        .record_replica_report(
-            super::replica_reports::report(shard.key.shard, shard.generation, &["broker-y"], 0),
-            "broker-x",
-        )
-        .await;
     assert_eq!(read(store, &shard.key).await, before);
     clear(store).await;
 }

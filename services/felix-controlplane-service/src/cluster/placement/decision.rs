@@ -32,117 +32,9 @@ pub enum Decision {
 /// generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoveStep {
-    /// The destination joins the replica set as `successor`.
-    Stage { successor: String },
-    /// The destination is caught up: the assignment goes `Draining` and the
-    /// leader stops serving.
-    Fence,
-    /// The leader has stopped. `to` leads from the next generation.
-    CutOver { from: String, to: String },
-    /// A move's destination, or a follower being copied in, stopped being
-    /// live before it finished, or a staged balance move met a broker down;
-    /// its staging is undone. After the fence, the leader serves again.
-    Abandon { successor: String },
-    /// A move's destination, or a follower being copied in, stopped
-    /// following: its leader reported it halted for `reason`. Undone as for
-    /// `Abandon`, and the next pass picks somewhere else.
-    Halted { successor: String, reason: String },
-    /// A move's destination, or a follower being copied in, did not get
-    /// close enough within `MovePolicy::timeout_millis` and is dropped, giving
-    /// its slot to the next move.
-    TimedOut { successor: String },
-    /// A restore's new copy went `MovePolicy::restore_stall_millis` without
-    /// its reported position moving. Dropped as for `TimedOut`, and the shard
-    /// waits behind every other one for its next slot.
-    Stalled { successor: String },
-    /// A follower on a draining node starts being replaced: `to` joins the
-    /// replica set beside it.
-    Reseat { from: String, to: String },
-    /// A follower's broker has been gone past
-    /// `MovePolicy::restore_after_millis` (`replacing`), or the replica set
-    /// is short of the replication factor: `to` joins the set.
-    Restore {
-        replacing: Option<String>,
-        to: String,
-    },
-    /// The replacement has caught up, and the follower it replaces leaves.
-    /// A restore that only tops the set up replaces nobody.
-    Seat { from: Option<String>, to: String },
-    /// On a fenced stream, the leader stops serving before a seat that
-    /// leaves an even set, so `to` can be seen holding its whole log first.
-    SeatFence { to: String },
-    /// On a fenced stream, the leader stops serving before a replacement is
-    /// undone beside an even set, so the rest can be seen holding its whole
-    /// log before `successor` leaves.
-    UndoFence { successor: String },
-    /// The leader of a set above the replication factor stops serving, so
-    /// a follower can leave once the rest hold its whole log.
-    TrimFence,
-    /// A set above the replication factor drops `from`, and its leader
-    /// serves again.
-    Trim { from: String },
-    /// An operator cancelled a move or replacement before the fence: its
-    /// destination is dropped, as for `TimedOut`.
-    Cancel { successor: String },
-    /// An operator cancelled a fenced move: the leader that was stopped
-    /// serves again, at a new generation. `successor` is the destination
-    /// dropped, if the move still had one.
-    Retake { successor: Option<String> },
-    /// The leader stayed fenced past `MovePolicy::fence_timeout_millis`
-    /// without reporting drained: it serves again at a new generation, as for
-    /// `Retake`, and `successor` is dropped.
-    FenceTimedOut { successor: Option<String> },
-    /// The fenced leader reported, at the fence's generation, that it gave
-    /// its copy up in a crash, so it will never report drained: it is named
-    /// again at a new generation, as for `FenceTimedOut`, but `successor`
-    /// stays in the set as a follower. Its broker leads only if no follower is
-    /// ahead of its copy.
-    LeaderGaveUp { successor: Option<String> },
     /// An operator gave up the log of a shard whose only copies are out of
     /// reach: `to` leads it afresh, and whatever `from` held is lost.
     Discard { from: String, to: String },
-    /// The leader reported its generation's start record acknowledged on a
-    /// majority of the old set and of the pending one: the pending set
-    /// becomes the control plane's.
-    TakePendingSet,
-    /// The leader never reported the joint start within
-    /// `MovePolicy::pending_set_timeout_millis`: the change is dropped and
-    /// the control plane's own set stays, at a new generation.
-    PendingSetTimedOut,
-    /// The leader reported `node`, a member of the set being left, caught up
-    /// under a new storage identity before the joint start: the change is
-    /// dropped and the control plane's own set stays, at a new generation,
-    /// which names `node` by its new storage and holds it as a learner.
-    PendingSetMemberReplaced { node: String },
-    /// The leader reported that it refused to open its generation, having
-    /// promised it to a node whose election the control plane recorded
-    /// without adopting. It is named again at a new generation, above the
-    /// one it promised away, on the same set.
-    ElectionRefused,
-    /// The leader reported that it refused its generation without naming a
-    /// node: its joint fence cannot learn the set that generation leaves, as
-    /// for a shard it learned from a snapshot, or it or a replica of its set
-    /// already accepted a newer generation no assignment named. It is named
-    /// again one generation up, on the same set, whose set before is the one
-    /// it is named on now, or at `at_least` when that is higher: past a newer
-    /// ballot its own copy holds for another node, which a fence one up would
-    /// find promised away and wait on. 0 when there is none.
-    SetUnknown { at_least: u64 },
-    /// The leader's broker is live, but the leader has shown no progress at
-    /// its generation for `MovePolicy::stuck_leader_millis`: it is named
-    /// again one generation up, on the same set, as for `SetUnknown`. A new
-    /// fenced term ends whatever held the old one, and never loses a record.
-    Stuck { reason: super::StuckReason },
-    /// The shard no longer elects (its consistency changed), so a pending
-    /// set can never be reported: the change is dropped.
-    PendingSetDropped,
-    /// An operator cancelled the pending change.
-    PendingSetCancelled,
-    /// A member whose storage was replaced is caught up under its new
-    /// identity: the set is written again at a new generation, naming it by
-    /// that identity and holding it as a learner until it shows the
-    /// generation's start record.
-    Readmit { node: String },
     /// A Raft shard's placement leader moves to another member of its set.
     /// Only `leader` changes: the group keeps its members, and once brokers
     /// follow placement its leader hands over to the one placement names.
@@ -184,45 +76,9 @@ pub enum MoveStep {
 }
 
 impl MoveStep {
-    /// The generation the step's write takes at least, above the next one.
-    /// 0 for the next.
-    pub fn at_least(&self) -> u64 {
-        match self {
-            Self::SetUnknown { at_least } => *at_least,
-            _ => 0,
-        }
-    }
-
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Stage { .. } => "stage",
-            Self::Fence => "fence",
-            Self::CutOver { .. } => "cut_over",
-            Self::Abandon { .. } => "abandon",
-            Self::Halted { .. } => "halted",
-            Self::TimedOut { .. } => "timed_out",
-            Self::Stalled { .. } => "stalled",
-            Self::Reseat { .. } => "reseat",
-            Self::Restore { .. } => "restore",
-            Self::Seat { .. } => "seat",
-            Self::SeatFence { .. } => "seat_fence",
-            Self::UndoFence { .. } => "undo_fence",
-            Self::TrimFence => "trim_fence",
-            Self::Trim { .. } => "trim",
-            Self::Cancel { .. } => "cancel",
-            Self::Retake { .. } => "retake",
-            Self::FenceTimedOut { .. } => "fence_timed_out",
-            Self::LeaderGaveUp { .. } => "leader_gave_up",
             Self::Discard { .. } => "discard",
-            Self::TakePendingSet => "take_pending_set",
-            Self::PendingSetTimedOut => "pending_set_timed_out",
-            Self::PendingSetMemberReplaced { .. } => "pending_set_member_replaced",
-            Self::ElectionRefused => "election_refused",
-            Self::SetUnknown { .. } => "set_unknown",
-            Self::Stuck { .. } => "stuck",
-            Self::PendingSetDropped => "pending_set_dropped",
-            Self::PendingSetCancelled => "pending_set_cancelled",
-            Self::Readmit { .. } => "readmit",
             Self::RaftLeader { .. } => "raft_leader",
             Self::RaftLeaderLanded { .. } => "raft_leader_landed",
             Self::RaftLeaderTimedOut { .. } => "raft_leader_timed_out",

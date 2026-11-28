@@ -267,16 +267,14 @@ Metrics on the control plane:
 
 | Metric | Meaning |
 | --- | --- |
-| `felix_shard_move_steps_total{step}` | steps written: `stage`, `fence`, `cut_over`, `abandon`, `timed_out`, `stalled`, `reseat`, `restore`, `seat`, `stuck` |
+| `felix_shard_move_steps_total{step}` | steps written: `raft_leader`, `raft_leader_landed`, `raft_leader_timed_out`, `raft_replace`, `raft_top_up`, `raft_fill`, `raft_move_dropped`, `raft_move_undone`, `discard`, `owner_replaced` |
 | `felix_shards_under_replicated` | shards with fewer copies on serving brokers than their replication factor |
 | `felix_shard_replicas_missing` | the copies those shards are missing between them |
-| `felix_shard_moves_timed_out_total` | moves and follower replacements given up at `FELIX_SHARD_MOVE_TIMEOUT_MS`, and restores dropped at `FELIX_SHARD_RESTORE_STALL_MS` |
+| `felix_shard_moves_timed_out_total` | operator moves of a Raft shard's leader given up after two minutes |
 | `felix_shard_moves_waiting` | moves that could not advance in the last pass, including balance moves held while the cluster recovers |
 | `felix_shard_assignment_write_conflicts_total` | steps not written because another control-plane instance changed the shard after this pass read it |
 | `felix_placement_writes_fenced_total` | passes and operator requests stopped because another placement write landed after they read the store, which is how the move limits hold across control-plane instances |
 | `felix_placement_lease_held` | 1 on the control-plane instance running placement's timed passes |
-| `felix_shard_move_duration_seconds` | histogram: from a move's first step to its cut-over |
-| `felix_shard_move_fence_seconds` | histogram: from the fence to the cut-over, the window in which the shard is not served |
 
 Metrics on the destination broker:
 
@@ -379,7 +377,7 @@ interval.
 | Symptom | Likely cause |
 | --- | --- |
 | A drain never finishes; `felix_shard_moves_waiting` is `1` | The successor is not catching up. Run `felixctl inspect shard` on the leader and look at its members' states. |
-| `felix_shard_moves_timed_out_total` keeps rising | A destination the leader cannot reach, or a copy slower than the timeout allows: check peer connectivity, `FELIX_SHARD_MOVE_BYTES_PER_SEC`, and the timeout against the shard's size. |
+| `felix_shard_moves_timed_out_total` keeps rising | An operator's leader moves are not landing: the group's leader does not hand over while a majority is not caught up. Check the shard's members with `felixctl inspect shard`. |
 | A drain never finishes; no successor is ever staged | No live broker under its share has capacity (`max_shards`), or `FELIX_SHARD_MOVES_MAX_CONCURRENT` is `0`. |
 | Shards moved, then moved back | The drained broker was put back to `live`, or restarted (which registers it `live`), while under its share. Drain it again. |
 | A removed broker is still listed in a shard's `replicas` | It was stopped before the drain reseated that follower. Placement replaces it once `FELIX_SHARD_RESTORE_AFTER_MS` has passed; to do it sooner, start it again, drain it, and wait for the check above to reach 0. |

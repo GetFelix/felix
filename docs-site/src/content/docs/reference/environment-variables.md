@@ -2334,7 +2334,7 @@ believe they still run the hybrid.
 | `FELIX_INTERNAL_ELECTION` | Opted a broker into the hybrid's replica elections |
 | `FELIX_REPLICATION_REBUILD_MAX_CONCURRENT`, `FELIX_REPLICATION_REBUILD_BYTES_PER_SEC`, `FELIX_SHARD_MOVE_BYTES_PER_SEC` | Limited the hybrid's follower rebuilds and move copies. A Raft member that falls behind, or a move's destination, is sent a snapshot, and no limit applies to it |
 | `FELIX_LEADER_SUSPECT_AFTER_MS`, `FELIX_SHARD_SUSPECT_AFTER_MS`, `FELIX_ELECTION_DEFER_FOR_MS` | Timed the hybrid's suspicion of a leader and its elections. A Raft group's election timeout does this |
-| `FELIX_SHARD_FENCE_TIMEOUT_MS`, `FELIX_SHARD_PENDING_SET_TIMEOUT_MS`, `FELIX_SHARD_ELECTION_HOLD_MS`, `FELIX_SHARD_STUCK_LEADER_MS`, `FELIX_SHARD_MOVE_FENCE_MAX_LAG_RECORDS` | Bounded the control plane's fences, pending sets, promotions and renames for hybrid shards |
+| `FELIX_SHARD_FENCE_TIMEOUT_MS`, `FELIX_SHARD_PENDING_SET_TIMEOUT_MS`, `FELIX_SHARD_ELECTION_HOLD_MS`, `FELIX_SHARD_STUCK_LEADER_MS`, `FELIX_SHARD_MOVE_FENCE_MAX_LAG_RECORDS` | Bounded the control plane's fences, pending sets, promotions and renames for hybrid shards. The config file keys of the same names are retired too: a file that sets one still loads, and the key is logged as retired |
 
 ## Next Steps
 

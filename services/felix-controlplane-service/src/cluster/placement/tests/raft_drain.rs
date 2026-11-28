@@ -6,10 +6,7 @@ use super::*;
 use crate::model::{RaftFormed, RaftTarget, RaftVoters};
 
 fn raft() -> MovePolicy {
-    MovePolicy {
-        raft_streams: true,
-        ..MovePolicy::default()
-    }
+    MovePolicy::default()
 }
 
 /// Shard `shard` of `orders` led by `leader` on `followers`, formed, with
@@ -304,7 +301,6 @@ fn a_drain_move_waits_for_a_dead_old_copy_until_the_destination_votes() {
 /// back to it alone, and the next pass grows it to another live broker.
 #[test]
 fn a_drain_move_whose_destination_dies_unopened_is_undone_first() {
-    use super::restore::{MINUTE, Reports, gone};
     let streams = vec![replicated_stream("orders", 1, 1)];
     let opened = shard_on(0, "broker-a", &["broker-b"], &["broker-a"]);
     let mut unopened = opened.clone();
@@ -327,7 +323,7 @@ fn a_drain_move_whose_destination_dies_unopened_is_undone_first() {
                 &[],
                 nodes,
                 std::slice::from_ref(existing),
-                &Reports::default(),
+                &AsOf(NOW),
                 raft(),
             );
             let (step, undone) = the_move(&plan);
@@ -346,7 +342,7 @@ fn a_drain_move_whose_destination_dies_unopened_is_undone_first() {
             assert!(!existing.holds_set_from(&undone.leader, &undone.replicas));
 
             let back = applied(&undone, &["broker-a"]);
-            let plan = plan_with(&streams, &[], nodes, &[back], &Reports::default(), raft());
+            let plan = plan_with(&streams, &[], nodes, &[back], &AsOf(NOW), raft());
             let (_, regrown) = the_move(&plan);
             assert_eq!(regrown.leader, "broker-a");
             assert_eq!(regrown.replicas, vec!["broker-c".to_string()]);
@@ -493,7 +489,6 @@ fn a_short_drain_keeps_the_old_copy_until_the_new_one_votes() {
 /// throughout, so the shard is never named onto a copy that never led.
 #[test]
 fn a_short_drain_whose_newcomer_dies_gives_its_seat_away_once_lost() {
-    use super::restore::{MINUTE, Reports, gone};
     let streams = vec![replicated_stream("orders", 1, 3)];
     let learning = shard_on(0, "broker-a", &["broker-b"], &["broker-a"]);
 
@@ -525,7 +520,7 @@ fn a_short_drain_whose_newcomer_dies_gives_its_seat_away_once_lost() {
         &[],
         &lost,
         std::slice::from_ref(&learning),
-        &Reports::default(),
+        &AsOf(NOW),
         raft(),
     );
     let (step, swapped) = the_move(&plan);
@@ -546,7 +541,6 @@ fn a_short_drain_whose_newcomer_dies_gives_its_seat_away_once_lost() {
 /// without it needs the newcomer's vote first.
 #[test]
 fn a_short_drain_never_drops_a_dead_old_copy_before_the_new_one_votes() {
-    use super::restore::{MINUTE, Reports, gone};
     let streams = vec![replicated_stream("orders", 1, 3)];
     let learning = shard_on(0, "broker-a", &["broker-b"], &["broker-a"]);
     let down = a_is(NodeLifecycle::Down, &["broker-a", "broker-b", "broker-c"]);
@@ -558,7 +552,7 @@ fn a_short_drain_never_drops_a_dead_old_copy_before_the_new_one_votes() {
             &[],
             nodes,
             std::slice::from_ref(&learning),
-            &Reports::default(),
+            &AsOf(NOW),
             raft(),
         );
         for (_, step, next) in plan.moves() {

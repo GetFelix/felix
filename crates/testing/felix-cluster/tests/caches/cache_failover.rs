@@ -27,52 +27,21 @@ fn replicated_cache() -> ClusterConfig {
     }
 }
 
-/// Wait until the leader has shipped past `before` and reports no lag.
+/// Wait until every member of the cache's shard 0 holds the log through the
+/// leader's last entry, and check that `leader` is the one leading.
 ///
-/// Killing a leader that has shipped nothing tests startup, not failover. The
-/// baseline has to be sampled before the write, because the counter only moves
-/// on a real exchange and an idle pass leaves it alone.
-///
-/// A Raft cache ships and reports nothing of the kind, so there the wait is
-/// for every member to hold the log through the leader's last entry.
-pub(crate) async fn replication_settled(cluster: &Cluster, leader: &str, before: f64) {
-    if cluster.raft() {
-        let elected = cluster
-            .wait_for_every_cache_member_level(CACHE, Duration::from_secs(30))
-            .await
-            .expect("every member of a healthy Raft cache shard should hold the write");
-        // The caller kills `leader` next. Were it a follower, the test would
-        // pass with no failover at all.
-        assert_eq!(
-            elected, leader,
-            "the Raft group is led by {elected}, not by placement's {leader}"
-        );
-        return;
-    }
-    felix_cluster::wait::until(
-        Duration::from_secs(30),
-        "the cache write to reach every follower",
-        || async {
-            let shipped = cluster
-                .metric(leader, "felix_broker_replication_shipped_total")
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(0.0);
-            let lag = cluster
-                .metric(leader, "felix_broker_replication_lag_records")
-                .await
-                .ok()
-                .flatten();
-            shipped > before && matches!(lag, Some(lag) if lag == 0.0)
-        },
-    )
-    .await
-    .expect("a healthy replicated cache shard should reach its followers");
-    cluster
-        .wait_for_replica_report(ShardKind::Cache, CACHE, 0)
+/// Killing a leader that has replicated nothing tests startup, not failover.
+pub(crate) async fn replication_settled(cluster: &Cluster, leader: &str) {
+    let elected = cluster
+        .wait_for_every_cache_member_level(CACHE, Duration::from_secs(30))
         .await
-        .expect("the control plane should hear that the cache followers are caught up");
+        .expect("every member of a healthy Raft cache shard should hold the write");
+    // The caller kills `leader` next. Were it a follower, the test would
+    // pass with no failover at all.
+    assert_eq!(
+        elected, leader,
+        "the Raft group is led by {elected}, not by placement's {leader}"
+    );
 }
 
 /// Wait until the control plane has named an owner other than `gone`.
@@ -135,12 +104,6 @@ async fn a_cache_value_survives_the_loss_of_its_owner() {
         .shard_owner_of("cache", CACHE, 0)
         .await
         .expect("cache shard owner");
-    let shipped_before = cluster
-        .metric(&leader, "felix_broker_replication_shipped_total")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0.0);
 
     cluster
         .cache_put_via(&leader, CACHE, "k", b"survives")
@@ -156,7 +119,7 @@ async fn a_cache_value_survives_the_loss_of_its_owner() {
         Some(b"survives".to_vec()),
     );
 
-    replication_settled(&cluster, &leader, shipped_before).await;
+    replication_settled(&cluster, &leader).await;
     cluster.kill_node(&leader).expect("kill the owner");
 
     assert!(
@@ -231,18 +194,12 @@ async fn a_retained_watch_survives_the_loss_of_the_owner() {
         .shard_owner_of("cache", CACHE, 0)
         .await
         .expect("cache shard owner");
-    let shipped_before = cluster
-        .metric(&leader, "felix_broker_replication_shipped_total")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0.0);
 
     cluster
         .cache_put_via(&leader, CACHE, "k", b"retained")
         .await
         .expect("cache put");
-    replication_settled(&cluster, &leader, shipped_before).await;
+    replication_settled(&cluster, &leader).await;
     cluster.kill_node(&leader).expect("kill the owner");
 
     assert!(
@@ -832,43 +789,14 @@ async fn a_deposed_cache_leader_rejoins_after_a_failover() {
         .drain_node(&other)
         .await
         .expect("drain the other follower");
-    if cluster.raft() {
-        // The group never dropped the dead broker from its voters, so it
-        // rejoins as the member it was: its log has to be cut back to the
-        // committed prefix and then catch up with the leader.
-        let elected = cluster
-            .wait_for_every_cache_member_level(CACHE, Duration::from_secs(60))
-            .await
-            .unwrap_or_else(|err| panic!("{old} did not rejoin after the failover: {err:#}"));
-        assert_eq!(elected, new, "the group is led by {elected}, not by {new}");
-    } else {
-        let level = felix_cluster::wait::until(
-            Duration::from_secs(60),
-            "the old leader to rejoin the replica set",
-            || async {
-                cluster.place_shards().await;
-                let halted = cluster
-                    .metric(&new, "felix_broker_replication_halted")
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or(0.0);
-                let report = cluster.cache_replica_report(CACHE, 0).await.ok().flatten();
-                // The report leaves out a halted or stalled follower.
-                halted == 0.0
-                    && report.is_some_and(|report| {
-                        report.leader_offset.is_some()
-                            && report.offsets.get(&old).copied() == report.leader_offset
-                    })
-            },
-        )
-        .await;
-        let report = cluster.cache_replica_report(CACHE, 0).await.ok().flatten();
-        assert!(
-            level.is_ok(),
-            "{old} did not rejoin after the failover; last report {report:?}",
-        );
-    }
+    // The group never dropped the dead broker from its voters, so it
+    // rejoins as the member it was: its log has to be cut back to the
+    // committed prefix and then catch up with the leader.
+    let elected = cluster
+        .wait_for_every_cache_member_level(CACHE, Duration::from_secs(60))
+        .await
+        .unwrap_or_else(|err| panic!("{old} did not rejoin after the failover: {err:#}"));
+    assert_eq!(elected, new, "the group is led by {elected}, not by {new}");
 
     // Drain the new leader too, so the only place the shard can go is the
     // broker that rejoined, and read every committed key from it there.

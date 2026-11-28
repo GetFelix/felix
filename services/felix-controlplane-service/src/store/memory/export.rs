@@ -123,7 +123,6 @@ impl InMemoryStore {
             fleet_enabled,
             declared_dead,
             audit: self.audit.read().await.clone(),
-            replica_reports: super::shards::sorted_replica_reports(self).await,
             placement_token,
             placement_holder,
             refresh_tokens,
@@ -245,11 +244,6 @@ impl InMemoryStore {
         *self.moves_paused.write().await = state.moves_paused;
         *self.identity.write().await = state.cluster_identity;
         *self.root_sequences.write().await = state.root_sequences.into_iter().collect();
-        *self.replica_reports.write().await = state
-            .replica_reports
-            .into_iter()
-            .map(|report| (report.key.clone(), report))
-            .collect();
         *self.refresh_tokens.write().await = state
             .refresh_tokens
             .into_iter()
