@@ -86,7 +86,7 @@ impl StreamDeleteFence {
     }
 
     /// The stream's or cache's key, with the cache's name as `stream`.
-    pub(crate) fn key(&self) -> StreamKey {
+    pub fn key(&self) -> StreamKey {
         StreamKey {
             tenant_id: self.tenant_id.clone(),
             namespace: self.namespace.clone(),

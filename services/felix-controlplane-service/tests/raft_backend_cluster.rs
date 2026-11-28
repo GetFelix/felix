@@ -463,3 +463,185 @@ fn peer_security() -> felix_controlplane_service::raft::PeerSecurity {
         tls: None,
     }
 }
+
+/// **A delete served by a follower reads its fence from the leader**
+/// (#3433). The follower forwards the delete, which the leader applies
+/// first; read locally, a follower that has not applied it yet sees no
+/// fence and would answer the delete as done while the old groups still
+/// acknowledge writes. Here the follower is cut off from the leader's
+/// appends, so it never applies the delete at all.
+#[tokio::test]
+#[serial_test::serial(raft_cluster)]
+async fn a_follower_answering_a_delete_reads_the_leaders_fence() {
+    use felix_controlplane_service::model::{
+        ConsistencyLevel, DeliveryGuarantee, Namespace, RetentionPolicy, ShardAssignment, ShardKey,
+        ShardKind, ShardState, Stream, StreamKey, StreamKind,
+    };
+    let dirs: Vec<tempfile::TempDir> = (0..3)
+        .map(|_| tempfile::tempdir().expect("tempdir"))
+        .collect();
+    let mut nodes = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        nodes.push(start_node((i + 1) as NodeId, dir.path()).await);
+    }
+    let members: BTreeMap<NodeId, String> = nodes
+        .iter()
+        .map(|n| (n.handle.status().id, n.addr.to_string()))
+        .collect();
+    nodes[0]
+        .handle
+        .initialize(members)
+        .await
+        .expect("initialize");
+    wait_for_leader(&nodes).await;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    for node in &nodes {
+        drop(
+            node.store
+                .spawn_identity_recorder("raft".to_string(), shutdown.clone()),
+        );
+    }
+    let leader_id = nodes
+        .iter()
+        .find_map(|n| n.handle.status().leader)
+        .expect("leader");
+    let leader = nodes
+        .iter()
+        .find(|n| n.handle.status().id == leader_id)
+        .expect("leader node");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !matches!(
+        leader.store.group_identity().await.expect("identity"),
+        GroupIdentity::Recorded(_)
+    ) {
+        assert!(Instant::now() < deadline, "no identity recorded");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let store = &leader.store;
+    store
+        .create_tenant(Tenant {
+            tenant_id: "t1".to_string(),
+            display_name: "T1".to_string(),
+        })
+        .await
+        .expect("tenant");
+    store
+        .create_namespace(Namespace {
+            tenant_id: "t1".to_string(),
+            namespace: "ns".to_string(),
+            display_name: "ns".to_string(),
+        })
+        .await
+        .expect("namespace");
+    let stream = store
+        .create_stream(Stream {
+            tenant_id: "t1".to_string(),
+            namespace: "ns".to_string(),
+            stream: "orders".to_string(),
+            kind: StreamKind::Stream,
+            shards: 1,
+            replication_factor: 1,
+            retention: RetentionPolicy {
+                max_age_seconds: None,
+                max_size_bytes: None,
+            },
+            consistency: ConsistencyLevel::Leader,
+            delivery: DeliveryGuarantee::AtLeastOnce,
+            durable: true,
+            region: None,
+            routing: Default::default(),
+            incarnation: 0,
+            mount: None,
+        })
+        .await
+        .expect("stream");
+    store.register_node(node_named("b1")).await.expect("node");
+    store
+        .put_shard_assignment(ShardAssignment {
+            key: ShardKey {
+                tenant_id: "t1".to_string(),
+                namespace: "ns".to_string(),
+                stream: "orders".to_string(),
+                shard: 0,
+                kind: ShardKind::Stream,
+            },
+            leader: "b1".to_string(),
+            replicas: Vec::new(),
+            generation: 0,
+            state: ShardState::Assigning,
+            successor: None,
+            joining: None,
+            move_started_at_millis: None,
+            move_reason: None,
+            incarnation: stream.incarnation,
+            fence_storage_ids: Default::default(),
+            member_storage_ids: Default::default(),
+            learners: Default::default(),
+            pending_set: None,
+            previous_generation: None,
+            readmitted: Default::default(),
+            placed: None,
+            switch: None,
+            raft_copy_ids: Default::default(),
+            raft_target_counter: 0,
+            raft_target: None,
+            raft_floor: None,
+            raft_formed: None,
+            raft_voters: None,
+            raft_seed: None,
+            raft_bases: None,
+            raft_leader: None,
+            raft_ordered: None,
+        })
+        .await
+        .expect("assignment");
+
+    let follower = nodes
+        .iter()
+        .find(|n| n.handle.status().id != leader_id)
+        .expect("follower");
+    let key = StreamKey {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "orders".to_string(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while follower.store.get_stream(&key).await.is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the follower never applied the stream"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // From here the leader's appends no longer reach the follower.
+    follower.server.abort();
+
+    follower
+        .store
+        .delete_stream(&key)
+        .await
+        .expect("delete through the follower");
+    assert!(
+        follower
+            .store
+            .stream_delete_fences()
+            .await
+            .expect("local fences")
+            .is_empty(),
+        "the follower applied the delete, so this case shows nothing"
+    );
+    let confirmed = follower
+        .store
+        .confirmed_delete_fences()
+        .await
+        .expect("the leader's fences");
+    assert_eq!(confirmed.len(), 1, "{confirmed:?}");
+    assert_eq!(confirmed[0].key(), key);
+
+    shutdown.cancel();
+    for node in &nodes {
+        let _ = node.handle.shutdown().await;
+        node.server.abort();
+    }
+}
