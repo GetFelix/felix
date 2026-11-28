@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795886180009,
+  "lastUpdate": 1795890078299,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -75452,6 +75452,58 @@ window.BENCHMARK_DATA = {
             "range": "64859.04",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 960049.24\nmean: 934030.89\nstdev: 64859.04\ncv: 6.94%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7e384233879e448265d459cf41ee151aa2d45b18",
+          "message": "fix(broker): a start from the control-plane view works on Raft release builds (#3420) (#3435)\n\n* fix(broker): a start from the control-plane view no longer needs replica_election (#3420)\n\nFELIX_START_WITHOUT_CONTROLPLANE always refused on a release build:\nfrom_view::qualify required the view's fleet to have finalized\nreplica_election, which no release broker reports since the hybrid\nengine was retired, so no view ever carried it.\n\nOn Raft each shard's group elects its own leader, and a start from the\nview opens no Raft member until the control plane has answered its\nrestore check (votes_unchecked is false with the unified fence always\non). The fleet-feature check guarded nothing, so it is removed. The\ncluster test that starts from the view no longer sets\nFELIX_TEST_FLEET_FEATURES or finalizes the hybrid features, checks the\nrestarted broker leads nothing while the control plane is down, and\nthat it catches up once it answers.\n\nSpec-Unaffected: broker startup gate on the saved view; no TLA-modelled election, commit or offset behaviour changes.\n\n* fix(broker): a start from the view opens Raft members only on answered routes (#3420)\n\nThe view's routes can still name a stream deleted while the broker was\ndown. Members opened on them would rejoin a group whose delete the\ncontrol plane already counted as done. A start from the view now holds\nevery member open until the routing feed has applied an answer from the\ncontrol plane (RaftShards::hold_for_routes), on top of the restore check.\n\nThe release-build failover gate runs the start-from-view test again, and\nthe failover page describes what a broker does on Raft when it starts\nfrom its view while the control plane is down.\n\nSpec-Unaffected: holds member opens at startup until routes are answered; no TLA-modelled election, commit or offset behaviour changes.",
+          "timestamp": "2026-11-28T10:14:55-08:00",
+          "tree_id": "80b51099dae823979a7c9eeafd4ef39e163d1b03",
+          "url": "https://github.com/GetFelix/felix/commit/7e384233879e448265d459cf41ee151aa2d45b18"
+        },
+        "date": 1795890077570,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 650579.11,
+            "range": "38397.32",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 650579.11\nmean: 656448.24\nstdev: 38397.32\ncv: 5.85%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 650579.11,
+            "range": "38397.32",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 650579.11\nmean: 656448.24\nstdev: 38397.32\ncv: 5.85%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 166511.72,
+            "range": "6587.11",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 166511.72\nmean: 163591.49\nstdev: 6587.11\ncv: 4.03%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1665117.16,
+            "range": "65871.12",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1665117.16\nmean: 1635914.94\nstdev: 65871.12\ncv: 4.03%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
