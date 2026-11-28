@@ -304,6 +304,8 @@ expectations=(
   "FelixRaftPipelineEveryConflict violates ConflictAboveMatch"
   "FelixRaftPipelineReachTwo violates NeverTwoInFlight"
   "FelixRaftPipelineReachQuiet violates NeverQuietEnd"
+  "FelixRaftPipelineCrash pass"
+  "FelixRaftPipelineCrashAckUnsynced violates AckedSurvive"
   "FelixRaftBatch pass"
   "FelixRaftBatchKeepsCut pass"
   "FelixRaftBatchEachRecord violates BatchExactlyOnce"
