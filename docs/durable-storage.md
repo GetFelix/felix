@@ -1907,6 +1907,14 @@ so both resume when the disk does. Restoring a single shard
 directory is unsupported for that reason. See `docs/per-shard-raft.md`, "What
 this does not catch".
 
+The file is grown with zeros 64 KiB at a time, in the same write and sync as
+the frame that needs the room, and later frames are written over the zeros.
+Most mark syncs then change neither the size nor the blocks, so they flush
+data without a journal commit, and the segment flushes do not wait behind
+one (`writes_land_on_zeros_ahead_of_the_frames`). Zeros never decode as a
+frame, so an open reads them as the end of the frames and keeps them. A
+torn write over them is cut as before (`a_torn_last_write_is_cut`).
+
 ## Restoring to a backup point
 
 A backup point (see
