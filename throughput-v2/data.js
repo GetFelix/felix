@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795873424943,
+  "lastUpdate": 1795879798267,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -75244,6 +75244,58 @@ window.BENCHMARK_DATA = {
             "range": "10390.53",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1245582.83\nmean: 1244357.29\nstdev: 10390.53\ncv: 0.84%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6fb6554dfc94f7d957adedbb5ed3a0da40b2b3f9",
+          "message": "refactor(controlplane)!: confirmed reads, suspicions, replica status and adoption go with the hybrid (#2262) (#3419)\n\n* refactor(controlplane)!: remove the confirmed shard-assignment read\n\nOnly the hybrid's brokers read /v1/shard-assignments/confirmed, before\nvoting for a leader. A Raft group elects from its own log, and nothing\nin the broker calls the route since the hybrid was deleted. The link\nmethods and their leader requests go with it. The confirmed feed head,\nwhich heartbeats still read, stays.\n\nSpec-Unaffected: removes a REST read the Raft engine never makes\n\n* refactor(controlplane)!: remove leader suspicions\n\nA heartbeat's suspects list fed the hybrid's failover on the followers'\nword. No broker sends it on Raft, where a group's election timeout\nnotices a dead leader. The soft-state record, the store methods, the\nplacement inputs and the election hold go. The shard_election_hold_ms\nconfig key is accepted and reported as retired.\n\nSpec-Unaffected: removes a hybrid placement input that no Raft broker sends\n\n* refactor(controlplane)!: remove the replica-status route\n\nOnly the hybrid's leaders posted replica reports; no Raft broker calls\nthe route since the hybrid was deleted. The handler took the report,\nadopted an elected leader and moved a collided generation on, and all\nof that goes with it. The link method, the wake hint's fence lag and\nfelix_replica_status_rejected_total go too.\n\nSpec-Unaffected: removes a REST write the Raft engine never makes\n\n* refactor(controlplane)!: remove the adoption of elected leaders\n\nThe hybrid's replicas elected a leader and the control plane adopted\nit into the assignment. A Raft group elects its own and reports it as a\nrouting hint. AdoptElectedLeader, the store method and the model's\nadopting and reissuing steps go. The command's op is kept on a reserved\nlist: decoding one answers Unsupported with a reason, and a test checks\nthat no live command serializes under a reserved op.\n\nSpec-Unaffected: removes a hybrid-only metadata command; FelixRaft never models adoption\n\n* docs(hybrid-retirement): say what PR 6 has removed so far\n\nSpec-Unaffected: docs only\n\n* test(controlplane): drop the replica-status API tests with the route\n\nSpec-Unaffected: tests only\n\n* ci: felix-replication no longer depends on felix-router\n\nSpec-Unaffected: CI fixture only",
+          "timestamp": "2026-11-28T15:20:26Z",
+          "tree_id": "76f8d98772849a87027de1b73119fedbb7cf50bd",
+          "url": "https://github.com/GetFelix/felix/commit/6fb6554dfc94f7d957adedbb5ed3a0da40b2b3f9"
+        },
+        "date": 1795879797346,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 346196.44,
+            "range": "20602.17",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 346196.44\nmean: 351131.83\nstdev: 20602.17\ncv: 5.87%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 346196.44,
+            "range": "20602.17",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 346196.44\nmean: 351131.83\nstdev: 20602.17\ncv: 5.87%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 81187.47,
+            "range": "4792.61",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 81187.47\nmean: 79100.99\nstdev: 4792.61\ncv: 6.06%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 811874.65,
+            "range": "47926.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 811874.65\nmean: 791009.91\nstdev: 47926.08\ncv: 6.06%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
