@@ -1024,6 +1024,11 @@ fn finalized_level(feature: String) -> u16 {
     .version()
 }
 
+/// Snapshot state fields retired with the hybrid. Accepted on load and
+/// ignored: `replica_reports` held the hybrid leaders' reports, which nothing
+/// reads now.
+const RETIRED_STATE_FIELDS: &[&str] = &["replica_reports"];
+
 /// Panics if the snapshot carries fields this build would drop.
 ///
 /// A snapshot from a newer build (a member rolled back past a level already
@@ -1035,7 +1040,18 @@ fn refuse_unknown_fields(
     applied: &AppliedIds,
     levels_used: u16,
 ) {
-    let original: serde_json::Value = serde_json::from_slice(raw).expect("snapshot is JSON");
+    let mut original: serde_json::Value = serde_json::from_slice(raw).expect("snapshot is JSON");
+    // A retired field is known, not new: an older snapshot may carry it, and
+    // it is read as nothing.
+    let state_object = match original.get_mut("state") {
+        Some(state) => state.as_object_mut(),
+        None => original.as_object_mut(),
+    };
+    if let Some(state_object) = state_object {
+        for field in RETIRED_STATE_FIELDS {
+            state_object.remove(*field);
+        }
+    }
     // Compared in whichever of the two shapes it arrived in.
     let decoded = if original.get("state").is_some() {
         let mut decoded = serde_json::json!({ "state": state, "applied": applied });

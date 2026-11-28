@@ -2274,26 +2274,23 @@ A listed move has a `step` (`staged`, `fenced`, `replacing`, `restoring`, or
 where `leader` is the member the group last reported leading),
 the `reason` it started (`drain`, `balance`, `operator`, `replace` or
 `restore`, stored on the
-assignment as `move_reason`), `started_at_millis`, and from the leader's
-latest report at the assignment's generation `lag_records`, `caught_up` and,
-for a fenced move, `drained`:
+assignment as `move_reason`) and `started_at_millis`:
 
 ```json
 { "paused": false,
   "items": [ { "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0, "kind": "stream",
                "leader": "broker-1", "destination": "broker-3", "step": "staged", "reason": "operator",
-               "started_at_millis": 1790000000000, "generation": 12, "lag_records": 4210,
-               "caught_up": false, "drained": false } ] }
+               "started_at_millis": 1790000000000, "generation": 12 } ] }
 ```
 
-The replication listing counts a copy once it is seated, so a copy being
-added shows under `restoring` and not in `current_replicas`:
+The replication listing counts a copy once its group reports it voting, so
+a learner still catching up is not in `current_replicas`:
 
 ```json
 { "under_replicated": 1,
   "items": [ { "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0, "kind": "stream",
                "leader": "broker-1", "desired_replicas": 3, "current_replicas": 2,
-               "under_replicated": true, "unavailable": ["broker-2"], "restoring": "broker-4" } ] }
+               "under_replicated": true, "unavailable": ["broker-2"] } ] }
 ```
 
 **Starting a move** takes the shard's key and a `destination`. It is refused

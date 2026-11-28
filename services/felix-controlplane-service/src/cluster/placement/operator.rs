@@ -520,6 +520,23 @@ pub fn cancel_move(catalog: &Catalog<'_>, key: &ShardKey) -> Result<OperatorStep
     Err(Refused::NotMoving)
 }
 
+/// Why `key`, which [`abandons_on_raft`] turned down, cannot be abandoned:
+/// it has no assignment, its stream or cache is gone, the in-place switch
+/// sealed it, or it is an in-memory shard with no log to give up.
+pub fn abandon_refused(catalog: &Catalog<'_>, key: &ShardKey) -> Refused {
+    let existing = match assignment_of(catalog, key) {
+        Ok(existing) => existing,
+        Err(refused) => return refused,
+    };
+    if let Err(refused) = refuse_switched(existing) {
+        return refused;
+    }
+    if placeable_of(catalog, key).is_none() {
+        return Refused::UnknownShard;
+    }
+    Refused::NotStranded
+}
+
 /// Whether `key` is a shard on Raft, whose abandon is [`abandon_raft_log`].
 pub fn abandons_on_raft(catalog: &Catalog<'_>, key: &ShardKey) -> bool {
     let Ok(existing) = assignment_of(catalog, key) else {

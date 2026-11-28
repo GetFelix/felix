@@ -211,6 +211,31 @@ async fn a_snapshot_with_a_field_this_build_does_not_know_is_refused() {
     crate::raft::AppStateMachine::restore(&machine(), &newer).await;
 }
 
+/// A snapshot that still holds the hybrid's replica reports loads, and the
+/// reports are dropped: the field is retired, not unknown.
+#[tokio::test]
+async fn a_snapshot_with_replica_reports_loads() {
+    let original = machine();
+    run_script(&original).await;
+    let snapshot = crate::raft::AppStateMachine::snapshot(&original).await;
+    let mut value: serde_json::Value = serde_json::from_slice(&snapshot).expect("json");
+    value["state"]["replica_reports"] = serde_json::json!([{
+        "key": {"tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0},
+        "generation": 3,
+        "caught_up": ["broker-b"],
+        "offsets": {"broker-b": 7},
+        "reported_at_millis": 5
+    }]);
+    let older = serde_json::to_vec(&value).expect("json");
+
+    let restored = machine();
+    crate::raft::AppStateMachine::restore(&restored, &older).await;
+    assert_eq!(
+        crate::raft::AppStateMachine::snapshot(&restored).await,
+        snapshot
+    );
+}
+
 /// An entry carrying a level-10 field raises the mark, whether or not it
 /// succeeds; the mark rides the snapshot and sets the join floor. Entries at
 /// a released level leave it at 0 and out of the snapshot, which a

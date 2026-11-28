@@ -20,7 +20,7 @@ use crate::auth::bearer::require_cluster_action;
 use crate::auth::rbac::authorize::ACTION_NODE_MANAGE;
 use crate::cluster::placement::{
     Decision, MoveStep, OperatorError, OperatorStep, PlacementRead, Refused, abandon_raft_log,
-    abandons_on_raft, cancel_move, preview_operator, run_operator, start_move,
+    abandon_refused, abandons_on_raft, cancel_move, preview_operator, run_operator, start_move,
 };
 use crate::model::{MoveReason, ShardKey, ShardKind, ShardState};
 use crate::store::StoreError;
@@ -238,10 +238,7 @@ pub(crate) async fn abandon_shard_log(
         shard,
         kind: query.kind,
     };
-    let response = match abandon_on_raft(&state, &key).await? {
-        Some(response) => response,
-        None => return Err(operator_error(OperatorError::Refused(Refused::NotStranded))),
-    };
+    let response = abandon_on_raft(&state, &key).await?;
     tracing::warn!(
         kind = %key.kind,
         name = %key.stream,
@@ -253,13 +250,14 @@ pub(crate) async fn abandon_shard_log(
     Ok(response)
 }
 
-/// The abandon of a shard on Raft, or `None` for one placement places. One
-/// command the store checks and writes in one compare and swap; see
+/// The abandon of a shard on Raft, or the reason a shard that is not on
+/// Raft cannot be abandoned. One command the store checks and writes in one
+/// compare and swap; see
 /// [`crate::cluster::placement::abandon_raft_log`].
 async fn abandon_on_raft(
     state: &AppState,
     key: &ShardKey,
-) -> Result<Option<Json<ShardMoveResponse>>, ApiError> {
+) -> Result<Json<ShardMoveResponse>, ApiError> {
     let refused = |refused: Refused| operator_error(OperatorError::Refused(refused));
     // Read before the catalog, which is not held across an await.
     let finalized =
@@ -275,7 +273,7 @@ async fn abandon_on_raft(
     let (start, from) = {
         let catalog = read.catalog(state.move_policy.clone());
         if !abandons_on_raft(&catalog, key) {
-            return Ok(None);
+            return Err(refused(abandon_refused(&catalog, key)));
         }
         if !finalized {
             return Err(refused(Refused::AbandonUnsupported));
@@ -303,12 +301,12 @@ async fn abandon_on_raft(
             ref other => api_internal("abandon a Raft shard's log", other),
         })?;
     state.placement_wakes.request_pass();
-    Ok(Some(Json(response(OperatorStep {
+    Ok(Json(response(OperatorStep {
         step: MoveStep::Discard { from, to },
         assignment,
         expected_generation,
         zones: None,
-    }))))
+    })))
 }
 
 #[utoipa::path(

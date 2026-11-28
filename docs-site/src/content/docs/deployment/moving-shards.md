@@ -58,19 +58,15 @@ felixctl placement replication
 ```
 
 ```text
-SHARD           LEADER    COPIES  UNAVAILABLE  HALTED                      RESTORING
-t1/ns/orders/0  broker-1  2/3     broker-2     -                           broker-4
-t1/ns/orders/3  broker-3  2/3     -            broker-2 (needs_bootstrap)  -
+SHARD           LEADER    COPIES  UNAVAILABLE
+t1/ns/orders/0  broker-1  2/3     broker-2
+t1/ns/orders/3  broker-3  2/3     -
 ```
 
 The shards with fewer copies on serving brokers than their replication factor.
-`COPIES` is current over desired. A copy being added does not count until it
-is seated. `UNAVAILABLE` lists members whose broker is not serving. `HALTED`
-lists members whose broker is serving but whose leader has stopped shipping to
-them, with the reason: `diverged` (its bytes disagree with the leader's) or
-`needs_bootstrap` (it needs records the leader's retention has removed). A
-halted copy is in no quorum, so it does not count either. `RESTORING` is the
-broker a copy is going to. `--json` prints the full listing
+`COPIES` is current over desired: a copy counts once the shard's group
+reports it voting, so a learner still catching up does not. `UNAVAILABLE`
+lists members whose broker is not serving. `--json` prints the full listing
 from `GET /v1/placement/replication`, every shard included.
 
 Placement fills these in on its own. Once a follower's broker has been down or
