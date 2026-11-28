@@ -142,6 +142,7 @@ async fn open_store(
                 config.shard_engine.as_str().to_string(),
                 api_shutdown.child_token(),
             ));
+            drop(store.spawn_target_history_start(api_shutdown.child_token()));
             let parts = RaftParts {
                 handle,
                 peer_task,

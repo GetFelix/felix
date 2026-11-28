@@ -589,6 +589,7 @@ async fn a_shard_write_holds_its_cache_until_it_lands() {
         let store = std::sync::Arc::clone(&store);
         tokio::spawn(async move {
             store.delete_cache(&key).await.expect("delete");
+            crate::store::contract::shards::stop_deleted_groups(&*store).await;
             store.create_cache(cache(2)).await.expect("create again");
             let _ = resume.send(());
         })
