@@ -1650,7 +1650,8 @@ for `gate-perf.yml` (it always starts with six rounds).
 
 For a quick A/B, `gate-perf.yml` also takes `cells` (a comma-separated list such as
 `rf3-1k,rf3-1k-b1`, empty for all eight) and `rounds` (`ladder` by default, or a
-fixed `6`, `12` or `24` with no escalation).
+fixed `6`, `12` or `24` with no escalation). A baseline built after the hybrid's removal
+needs `baseline_engine: raft`; leave it empty for a v0.7.x baseline.
 
 The perf and failover parts build the baseline (default `v0.7.1`, the last
 v0.7.x release) and this commit, then alternate the two sides trial by trial

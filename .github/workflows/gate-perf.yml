@@ -39,6 +39,10 @@ on:
         description: "ladder (6, then 12 and 24 where undecided) or a fixed 6, 12 or 24"
         type: string
         default: ladder
+      baseline_engine:
+        description: "Engine the baseline's brokers run: empty is the release default (a v0.7.x hybrid), raft for a Raft-only baseline"
+        type: string
+        default: ""
   workflow_call:
     inputs:
       engine: { type: string, default: raft }
@@ -46,6 +50,7 @@ on:
       seconds: { type: string, default: "30" }
       cells: { type: string, default: "" }
       rounds: { type: string, default: ladder }
+      baseline_engine: { type: string, default: "" }
 
 permissions:
   contents: read
@@ -73,8 +78,13 @@ jobs:
           SECONDS_PER_TRIAL: ${{ inputs.seconds }}
           CELLS: ${{ inputs.cells }}
           ROUNDS: ${{ inputs.rounds }}
+          BASELINE_ENGINE: ${{ inputs.baseline_engine }}
         run: |
           set -euo pipefail
+          case "$BASELINE_ENGINE" in
+            ""|raft) ;;
+            *) echo "baseline_engine must be empty or raft"; exit 1 ;;
+          esac
           case "$ENGINE" in
             raft) echo "run=true" >> "$GITHUB_OUTPUT" ;;
             *) echo "engine must be raft: the hybrid engine was removed"; exit 1 ;;
@@ -181,6 +191,7 @@ jobs:
           SECONDS_PER_TRIAL: ${{ inputs.seconds }}
           CELL_SPECS: ${{ needs.plan.outputs.specs }}
           TARGETS: ${{ needs.plan.outputs.targets }}
+          BASELINE_ENGINE: ${{ inputs.baseline_engine }}
           # The shipped defaults, named so both sides run the same policy; both
           # releases read these exact variables.
           FELIX_DURABLE_FSYNC_MODE: periodic
@@ -204,8 +215,9 @@ jobs:
                 for side in $sides; do
                   dir=/tmp/felix-gate/${side%_aa}
                   # Head's brokers run Raft. The baseline's own harness starts
-                  # its brokers on whatever engine that release has.
-                  if [ "$dir" = /tmp/felix-gate/head ]; then side_engine=raft; else side_engine=; fi
+                  # its brokers on its release default unless baseline_engine
+                  # names one (a Raft-only baseline refuses an empty engine).
+                  if [ "$dir" = /tmp/felix-gate/head ]; then side_engine=raft; else side_engine=$BASELINE_ENGINE; fi
                   ENGINE=$side_engine scripts/ci/gate-perf-cell.sh "$dir" "$side" "$name" "$rf" "$payload" "$batch" \
                     "$SECONDS_PER_TRIAL" "$round" "$results" \
                     || echo "::warning::$side $name round $round failed"
@@ -288,6 +300,7 @@ jobs:
           ROUNDS: ${{ inputs.rounds }}
           BASELINE: ${{ inputs.baseline_ref }}
           SECONDS_PER_TRIAL: ${{ inputs.seconds }}
+          BASELINE_ENGINE: ${{ inputs.baseline_engine }}
         run: |
           set -euo pipefail
           out=gate-perf
@@ -308,7 +321,7 @@ jobs:
             echo "Each side runs its own load generator and cluster harness: the 0.8 client refuses a broker that does not advertise the 0.8 wire baseline, so it cannot drive the baseline release."
             echo
             if [ "$ROUNDS" = ladder ]; then rounds_text="6 rounds and more where a cell is undecided"; else rounds_text="$ROUNDS rounds, no escalation"; fi
-            echo "RF 1 on one broker and RF 3 on three, 1 KiB and 64 KiB, batch 64 for throughput and batch 1 for p50 and p99. Cells run: ${CELLS//,/, }. $SECONDS_PER_TRIAL s per trial, $rounds_text. Paired rule: the median of the per-round candidate/baseline ratios with its exact interval. Throughput passes when the lower end is above 0.97, p99 when the upper end is under 1.10, p50 turned over like throughput at 0.97. A cell with a void A/A check fails."
+            echo "RF 1 on one broker and RF 3 on three, 1 KiB and 64 KiB, batch 64 for throughput and batch 1 for p50 and p99. Cells run: ${CELLS//,/, }. $SECONDS_PER_TRIAL s per trial, $rounds_text, baseline engine: ${BASELINE_ENGINE:-release default}. Paired rule: the median of the per-round candidate/baseline ratios with its exact interval. Throughput passes when the lower end is above 0.97, p99 when the upper end is under 1.10, p50 turned over like throughput at 0.97. A cell with a void A/A check fails."
             echo
             if [ -f verdict/table.md ]; then cat verdict/table.md; else echo "No table."; fi
           } > "$out/section.md"
