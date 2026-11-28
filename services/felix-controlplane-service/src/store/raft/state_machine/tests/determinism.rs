@@ -160,110 +160,6 @@ async fn a_restored_machine_has_the_leaders_refresh_tokens() {
     );
 }
 
-/// A member restored from a snapshot holds the replica reports the leader
-/// had, so it can still promote a replica of a leader that died before the
-/// snapshot was taken: that leader will never report again.
-#[tokio::test]
-async fn a_restored_machine_can_fail_over_on_the_leaders_reports() {
-    use crate::cluster::placement::{CaughtUp, ReplicaPositions};
-
-    let leader = machine();
-    let mut assignment = shard_assignment("t-a", "ns-1", "orders", "broker-0");
-    assignment.replicas = vec!["broker-1".to_string()];
-    let report = replica_report("t-a", "ns-1", "orders", crate::clock::now_millis());
-    for command in [
-        MetaCommand::CreateTenant {
-            tenant: tenant("t-a"),
-        },
-        MetaCommand::CreateNamespace {
-            namespace: namespace("t-a", "ns-1"),
-        },
-        MetaCommand::CreateStream {
-            needs_identity: false,
-            names: false,
-            stream: stream("t-a", "ns-1", "orders"),
-            incarnations: false,
-        },
-        MetaCommand::RegisterNode {
-            node: node("broker-0", 7_000),
-        },
-        MetaCommand::RegisterNode {
-            node: node("broker-1", 7_001),
-        },
-        MetaCommand::PutShardAssignmentIf {
-            seq_generation: false,
-            assignment: assignment.clone(),
-            expected_generation: None,
-        },
-    ] {
-        leader.dispatch(command).await.expect("apply");
-    }
-    let generation = leader
-        .store()
-        .get_shard_assignment(&assignment.key)
-        .await
-        .expect("assignment")
-        .generation;
-    let report = crate::model::ReplicaReport {
-        generation,
-        ..report
-    };
-    let stored = leader
-        .dispatch(MetaCommand::RecordReplicaReport {
-            report: report.clone(),
-            leader: Some("broker-0".to_string()),
-            readmit: false,
-        })
-        .await
-        .expect("report");
-    assert!(matches!(stored, MetaResponse::Unit), "{stored:?}");
-
-    let snapshot = crate::raft::AppStateMachine::snapshot(&leader).await;
-    let follower = machine();
-    crate::raft::AppStateMachine::restore(&follower, &snapshot).await;
-
-    assert_eq!(
-        follower
-            .store()
-            .list_replica_reports()
-            .await
-            .expect("reports"),
-        vec![report],
-    );
-    let positions = ReplicaPositions::load(follower.store().as_ref(), &Default::default())
-        .await
-        .expect("positions");
-    assert!(positions.is_caught_up(&assignment.key, "broker-1"));
-}
-
-/// A snapshot from a member that predates snapshotted reports still loads,
-/// with no reports.
-#[tokio::test]
-async fn a_snapshot_without_replica_reports_still_restores() {
-    let original = machine();
-    run_script(&original).await;
-    let snapshot = crate::raft::AppStateMachine::snapshot(&original).await;
-    let mut value: serde_json::Value = serde_json::from_slice(&snapshot).expect("json");
-    let state = value["state"].as_object_mut().expect("state");
-    assert!(state.remove("replica_reports").is_some());
-    let old = serde_json::to_vec(&value).expect("json");
-
-    let restored = machine();
-    crate::raft::AppStateMachine::restore(&restored, &old).await;
-    assert!(
-        restored
-            .store()
-            .list_replica_reports()
-            .await
-            .expect("reports")
-            .is_empty()
-    );
-    // Everything else came back as it was.
-    let again = crate::raft::AppStateMachine::snapshot(&restored).await;
-    let again: serde_json::Value = serde_json::from_slice(&again).expect("json");
-    assert_eq!(again, value);
-}
-
 /// A jump-hash stream is still one after a restore.
 #[tokio::test]
 async fn a_restored_stream_keeps_its_routing() {
@@ -313,6 +209,31 @@ async fn a_snapshot_with_a_field_this_build_does_not_know_is_refused() {
     let newer = serde_json::to_vec(&value).expect("json");
 
     crate::raft::AppStateMachine::restore(&machine(), &newer).await;
+}
+
+/// A snapshot that still holds the hybrid's replica reports loads, and the
+/// reports are dropped: the field is retired, not unknown.
+#[tokio::test]
+async fn a_snapshot_with_replica_reports_loads() {
+    let original = machine();
+    run_script(&original).await;
+    let snapshot = crate::raft::AppStateMachine::snapshot(&original).await;
+    let mut value: serde_json::Value = serde_json::from_slice(&snapshot).expect("json");
+    value["state"]["replica_reports"] = serde_json::json!([{
+        "key": {"tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0},
+        "generation": 3,
+        "caught_up": ["broker-b"],
+        "offsets": {"broker-b": 7},
+        "reported_at_millis": 5
+    }]);
+    let older = serde_json::to_vec(&value).expect("json");
+
+    let restored = machine();
+    crate::raft::AppStateMachine::restore(&restored, &older).await;
+    assert_eq!(
+        crate::raft::AppStateMachine::snapshot(&restored).await,
+        snapshot
+    );
 }
 
 /// An entry carrying a level-10 field raises the mark, whether or not it
@@ -395,56 +316,17 @@ async fn the_join_floor_follows_apply_and_restore() {
     assert_eq!(restored.join_floor(), 0);
 }
 
-/// A report carrying `by_round` needs level 11, so applying it raises the
-/// mark and the join floor to 11; one without it leaves both alone. The
-/// proposer strips it below 11 (`record_replica_report`), so only a group
-/// already at 11 ever applies one.
-#[tokio::test]
-async fn a_report_by_round_raises_the_mark_to_11() {
-    use crate::raft::AppStateMachine;
-    let original = machine();
-    let plain = MetaCommand::RecordReplicaReport {
-        report: replica_report("acme", "ns", "orders", 1),
-        leader: None,
-        readmit: false,
-    };
-    assert!(plain.version() < 11);
-    original.apply(&encode_command(&plain)).await;
-    assert_eq!(original.levels_used(), 0);
-    assert_eq!(original.join_floor(), 0);
-
-    let by_round = MetaCommand::RecordReplicaReport {
-        report: crate::model::ReplicaReport {
-            by_round: true,
-            leader_incarnation: Some(2),
-            ..replica_report("acme", "ns", "orders", 2)
-        },
-        leader: None,
-        readmit: false,
-    };
-    assert_eq!(by_round.version(), 11);
-    original.apply(&encode_command(&by_round)).await;
-    assert_eq!(original.levels_used(), 11);
-    assert_eq!(original.join_floor(), 11);
-}
-
 /// **Storage identities are plain command data.** A registration carrying a
-/// node's identity and a report carrying its followers' are stored as sent,
-/// with nothing read from a clock or the node table, so two members applying
-/// them serialize the same bytes and a restored member holds the same. Both
-/// need level 12, so applying them raises the mark to it.
+/// node's identity is stored as sent, with nothing read from a clock or the
+/// node table, so two members applying it serialize the same bytes and a
+/// restored member holds the same. It needs level 12, so applying it raises
+/// the mark to it.
 #[tokio::test]
 async fn storage_identities_apply_identically() {
     use crate::raft::AppStateMachine;
     let id = "0123456789abcdef0123456789abcdef".to_string();
     let mut registered = node("broker-1", 7_001);
     registered.status.storage_id = Some(id.clone());
-    let report = crate::model::ReplicaReport {
-        leader: None,
-        node_incarnations: Default::default(),
-        follower_storage: [("broker-1".to_string(), id.clone())].into(),
-        ..replica_report("t-a", "ns-1", "orders", 1_000)
-    };
     let commands = vec![
         MetaCommand::CreateTenant {
             tenant: tenant("t-a"),
@@ -471,29 +353,11 @@ async fn storage_identities_apply_identically() {
     let (first, second) = (machine(), machine());
     for machine in [&first, &second] {
         for command in &commands {
-            machine.dispatch(command.clone()).await.expect("apply");
+            machine.apply(&encode_command(command)).await;
         }
-        let generation = machine
-            .store()
-            .get_shard_assignment(&report.key)
-            .await
-            .expect("assignment")
-            .generation;
-        let command = MetaCommand::RecordReplicaReport {
-            report: crate::model::ReplicaReport {
-                generation,
-                ..report.clone()
-            },
-            leader: Some("broker-0".to_string()),
-            readmit: false,
-        };
-        assert_eq!(command.version(), 12);
-        machine.apply(&encode_command(&command)).await;
     }
     let snapshot = first.snapshot().await;
     assert_eq!(snapshot, second.snapshot().await);
-    let held = first.store().list_replica_reports().await.expect("reports");
-    assert_eq!(held[0].follower_storage, report.follower_storage);
     let node = first.store().get_node("broker-1").await.expect("node");
     assert_eq!(node.status.storage_id, Some(id));
     assert_eq!(first.levels_used(), 12);

@@ -56,7 +56,7 @@ confirmed when stream shards on Raft (#2233) lands.
 | `controlplane_link.rs` | 340 | Part | Registration, heartbeats and the assignment watch stay. Reports, suspicions and confirmed reads go |
 | `metrics.rs` | 239 | Part | See "Metrics" |
 | `rebuild.rs`, `throttle.rs` | 371 | Kept | A snapshot install copies a record range the way a rebuild does, under the same bandwidth limit |
-| `halted.rs`, `status.rs` | 406 | Kept for PR 6 | `HaltedReplicas` is never published on Raft, so `/replication/halted` is always empty and `felix_shard_replicas_halted` stays 0. Both go with the control plane's `halted` replica report and the cluster harness's halted checks in PR 6. A stopped Raft group is reported by `felix_broker_raft_shards_stopped_on_storage_error` and `shard_inspect` |
+| `halted.rs`, `status.rs` | 406 | Kept for PR 6 | `HaltedReplicas` is never published on Raft, so `/replication/halted` is always empty and `felix_shard_replicas_halted` stays 0. The control plane's `halted` report and `felix_shard_replicas_halted` went in PR 6; the broker's `/replication/halted` and the cluster harness's halted checks are left for PR 9. A stopped Raft group is reported by `felix_broker_raft_shards_stopped_on_storage_error` and `shard_inspect` |
 | `shard.rs`, `incarnation.rs` | 178 | Kept | Shard identity and the incarnation a request names |
 | `peer/` | 3,824 | Kept | The broker-to-broker transport |
 
@@ -113,14 +113,25 @@ REST routes removed: `/v1/nodes/{node_id}/replica-status` and
 `/v1/shard-assignments/confirmed`. Moves, placement, the assignment watch,
 heartbeats and fleet features stay.
 
-Done in PR 6 so far: both routes, leader suspicions (soft state, the
-heartbeat's `suspects`, `shard_election_hold_ms`) and adoption
-(`adopt_elected_leader`, now a reserved op in
-`store/raft/command.rs`, `RESERVED_OPS`). Still to go: the
-`record_replica_report` command and the report table, the hybrid branch of
-`plan_once` (promotion, re-admission, reclaim, pending sets, ballots and
-refusals, seat fences, vouching), and the four remaining placement timer
-config keys. Their environment variables were retired in PR 3.
+Done in PR 6: both routes, leader suspicions (soft state, the heartbeat's
+`suspects`, `shard_election_hold_ms`), adoption, the `record_replica_report`
+command with the report table, and the hybrid branch of `plan_once`
+(promotion, re-admission, reclaim, stage, fence and cut-over, restores and
+trims, pending sets, ballots and refusals, seat fences, stuck renames,
+vouching from reports). `adopt_elected_leader` and `record_replica_report`
+are reserved ops in `store/raft/command.rs` (`RESERVED_OPS`). Every durable
+shard with an assignment is planned by `raft_leaders::raft_step`; a shard the
+in-place switch sealed is kept as it is. Learner and voter are read from the
+voters a group's leader reports with its floors (`raft_voters`), not from a
+staged or counted copy (#1615). The five placement timer config keys are
+retired: still accepted, logged at start, without effect.
+
+Left in the model for PR 7, because they are part of the stored assignment
+and the command formats: `generation` and its bump on a write, `successor`,
+`joining`, `pending_set`, `readmitted`, `fence_storage_ids`, the seal and
+switch records, and the level-gated fields of `delete_node`
+(`forget_reports`, now ignored) and `put_shard_assignment_at_least`. No
+placement code writes the hybrid ones any more.
 
 ### Configuration
 
@@ -194,7 +205,8 @@ because it only wraps records kinds and is sent only to a peer that offered
 | `fence_set_unknown_total`, `promotion_truncated_total`, `promotions_opened_total`, `quorum_marks_withheld_total`, `replica_reports_per_request` | `crates/server/felix-replication/src/metrics.rs` | Removed |
 | `fence_refused_ids_beyond_two_total` | `crates/server/felix-replication/src/peer/metrics.rs` | Removed |
 | `shard_confirmed_reads_total` | `services/felix-broker-service/src/shards/watch/metrics.rs` | Removed |
-| `felix_placement_writes_fenced_total`, `felix_shard_move_fence_seconds`, `felix_replica_status_rejected_total` | control plane, `cluster/placement/` and `api/nodes/reports.rs` | Removed |
+| `felix_shard_move_fence_seconds`, `felix_shard_move_duration_seconds`, `felix_shard_replicas_halted`, `felix_replica_status_rejected_total` | control plane, `cluster/placement/` and `api/nodes/reports.rs` | Removed. Each timed or counted a hybrid step |
+| `felix_placement_writes_fenced_total` | `cluster/placement/reconciler.rs` | Kept. It counts placement writes refused by the placement token, which still guards writes from several control-plane instances |
 | Replication lag, halted, rebuild, shipped, scans, slots, `replicated_total`, `replica_reports_per_request`, `quorum_marks_withheld_total` and `publish_quorum_*` | `crates/server/felix-replication/src/metrics.rs` | Removed (PR 4). The Raft engine never fed them. The dashboard and alert rules use the `felix_broker_raft_*` metrics in their place |
 | Peer transport, forwarding, move and watch metrics | | Kept |
 
@@ -391,12 +403,12 @@ The Raft cluster tests are in `felix-cluster/tests/raft_shards.rs`.
 | `failures/replica_election.rs`, `failures/replica_set.rs` | Retired. Elections are checked by the simulator and by the control-plane-down failover test of #2233 | Retired. Landed in their place: `a_leader_lost_with_the_control_plane_down_loses_nothing_acknowledged` |
 | `scale/failover_heal.rs` | Ported. No flag | Landed: `without_election_every_shard_of_a_killed_leader_serves_again` runs on Raft with no flag and kills the broker the groups elected. It is run by `scale-nightly.yml`'s `failover` variant |
 | `failures/majority_ack.rs`, `failures/failover.rs` | Ported: an acknowledged record survives its leader. The cases about reports and finalizing are retired | Landed: `a_followers_subscriber_keeps_every_acknowledged_record_when_the_leader_dies`, `a_leader_stream_lost_with_its_leader_keeps_a_prefix_of_what_was_acknowledged`, `a_raft_cache_keeps_what_it_acknowledged_when_its_leader_dies` |
-| `failures/promotion_fence.rs`, `failures/joint_fence.rs`, `failures/fencing.rs`, `failures/fenced_caches.rs` | Retired as mechanism tests. One ported test each for streams and caches: a deposed leader acknowledges nothing | Landed: `a_cut_off_leader_acknowledges_nothing_the_group_loses_after_its_lease` for streams, `a_cut_off_cache_leader_acknowledges_nothing_the_group_loses` for caches |
+| `failures/promotion_fence.rs` (deleted in PR 6), `failures/joint_fence.rs`, `failures/fencing.rs`, `failures/fenced_caches.rs` | Retired as mechanism tests. One ported test each for streams and caches: a deposed leader acknowledges nothing | Landed: `a_cut_off_leader_acknowledges_nothing_the_group_loses_after_its_lease` for streams, `a_cut_off_cache_leader_acknowledges_nothing_the_group_loses` for caches |
 | `failures/wiped.rs` | Ported: a wiped copy comes back as a learner and an acknowledged record survives (#2250) | Landed: on Raft `a_wiped_follower_is_not_promoted` checks a wiped copy does not count and every record survives, and `learners.rs`'s `a_wiped_follower_counts_only_once_it_holds_the_start` that it counts once swapped in. The simulator wipes copies (`raft_seed_2_with_wipes`) |
 | `routing/generation_start.rs` | Ported: the blank entry of a term takes no offset a consumer sees | Landed: the simulator's subscribers read from offset 0 through every term, and a delivery at a blank's offset is a finding (`raft/deliveries.rs`). In process, `a_term_blank_on_an_idle_shard_ends_no_records`. The file's own tests are about moves and skip on Raft until #2235 |
 | `failures/lease_free_reads.rs`, `failures/lease_free_sessions.rs` | Ported: a `Quorum` read or a group commit on a deposed leader is refused | Landed: both files run on Raft. `a_cut_off_leader_cannot_serve_a_quorum_read_once_a_new_leader_took_writes` and `a_deposed_coordinator_refuses_a_group_ack` partition the old leader from its peers, not from the client, and assert the refusal |
 | `scale/lease_starvation.rs` | Retired. No lease is renewed through the control plane. Starved timers are covered by the groups-per-broker gate | Retired |
-| `failures/followers_word.rs` | Retired. Placement moving a leader on its followers' word is hybrid; a Raft group elects its own leader | Retired: it skips on Raft (`skip_on_raft_retire_with_hybrid`), and `one_leader_throughout` in `failover.rs` checks the election |
+| `failures/followers_word.rs` | Retired. Placement moving a leader on its followers' word is hybrid; a Raft group elects its own leader | Retired: deleted in PR 6 with the replica reports it read, and `one_leader_throughout` in `failover.rs` checks the election |
 | `failures/learners.rs` | Ported to learners and membership (#2235) | Landed: the wiped-copy case runs on Raft (above), and #2235 is closed |
 
 ### TLA+ invariants
@@ -497,12 +509,12 @@ is closed or kept.
 | #2133 interim routing publish copies the map under the lifecycle lock | Resolved in PR 5: the interim publish builds the table from a filtered iterator and copies no assignment |
 | #2131 sim: assert a restarted broker reopens its torn segment | Added with the `power-loss` mode on Raft (#2250) |
 | #2067 moves never complete under placement faults (seed 3) | The `placement` mode is gone. Raft moves are exercised by the history faults `MoveShard`, `Drain` and `InterruptedMove`; a whole-cluster Raft simulation mode is #3394 |
-| #2066 placement abandon refused on a held shard | Retires with the hybrid: no shard switches, so abandon is no longer the way out. Under Raft, #2250 restates the rule against re-forming |
+| #2066 placement abandon refused on a held shard | Retired in PR 6: the hybrid's `abandon_log` is gone. A Raft shard's abandon is `abandon_raft_log`, refused until every broker of its epoch is declared dead |
 | #1998 fsync error must poison the log | Own storage fix, before #2233. A group stops on a storage error, so the error must be sticky |
 | #1931 crash between purge and snapshot install | Track 2 (#2221, pull request #2255) |
 | #1820 balancer moves caches back and forth | Placement. Re-tested after #2235, when leader balance is a transfer |
 | #1774 creating streams before a broker registers skips the feature finalize | Fixed for both engines: Raft needs it too, since a member opens strict (fsync on every commit) until `raft_written_commit` is finalized. A cluster is new until a shard is placed |
-| #1615 a counted copy dropped as staged | Resolved in PR 6. Staged and counted become learner and voter, read from the membership |
+| #1615 a counted copy dropped as staged | Resolved in PR 6: `keep_replicas` and `undo_staged` are gone, and a Raft shard's voters are read from its leader's report (`may_be_voting`) |
 | #1006 lone unbatched publisher slower on a per-log thread | Measured by the single-node cell of #2243 |
 | #2164 publishes time out forever after a whole-cluster wipe | Resolved by #2250: no voter is left, so the shard is re-formed or reported, not retried |
 | #1889 a shard first seen in a snapshot waits for a rewrite | Track 3, the control plane on the segment store (`metadata-raft-design.md`) |

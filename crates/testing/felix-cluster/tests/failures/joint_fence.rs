@@ -43,38 +43,6 @@ async fn assignment(cluster: &Cluster) -> felix_cluster::Assignment {
         .expect("the stream is placed")
 }
 
-/// Publish through `leader` until a report at `generation` names every one of
-/// `followers` level with it.
-async fn level_at(cluster: &Cluster, leader: &str, followers: &[String], generation: u64) {
-    felix_cluster::wait::until(
-        Duration::from_secs(60),
-        "a level report at the generation",
-        || async {
-            if cluster
-                .publish_via(leader, STREAM, b"level".to_vec())
-                .await
-                .is_err()
-            {
-                return false;
-            }
-            cluster
-                .replica_report(STREAM, 0)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|report| {
-                    report.generation == generation
-                        && followers.iter().all(|id| {
-                            report.caught_up.contains(id)
-                                && report.offsets.get(id).copied() == report.leader_offset
-                        })
-                })
-        },
-    )
-    .await
-    .expect("the set holds the leader's writes");
-}
-
 /// The group's voters as its leader last reported them, sorted.
 async fn raft_voters(cluster: &Cluster) -> Vec<String> {
     cluster
@@ -286,87 +254,8 @@ async fn raft_a_two_member_swap_waits_for_the_old_majority(mut cluster: Cluster)
 #[serial]
 #[tokio::test]
 async fn a_two_member_swap_waits_for_the_old_majority() {
-    let mut cluster = start().await;
-    if felix_cluster::suite_runs_on_raft() {
-        raft_a_two_member_swap_waits_for_the_old_majority(cluster).await;
-        return;
-    }
-    // A set is kept from generation 1 on (0 is no set), and a set never kept
-    // is one nobody can stand on. Write the same set again so the leader
-    // keeps it before it changes.
-    let placed = assignment(&cluster).await;
-    let store = &cluster
-        .control_plane
-        .as_ref()
-        .expect("control plane running")
-        .store;
-    let same = store
-        .list_shard_assignments()
-        .await
-        .expect("assignments")
-        .into_iter()
-        .find(|assignment| assignment.key.stream == STREAM)
-        .expect("the stream's assignment");
-    store
-        .put_shard_assignment(same)
-        .await
-        .expect("rewrite the set");
-    let before = assignment(&cluster).await;
-    assert!(before.generation > placed.generation, "{before:?}");
-    let leader = before.leader.clone();
-    assert_eq!(before.replicas.len(), 2, "RF 3: {before:?}");
-    let spares: Vec<String> = cluster
-        .node_ids()
-        .into_iter()
-        .filter(|id| *id != leader && !before.replicas.contains(id))
-        .collect();
-    assert_eq!(spares.len(), 2, "two spares: {spares:?}");
-    level_at(&cluster, &leader, &before.replicas, before.generation).await;
-
-    for follower in &before.replicas {
-        cluster.kill_node(follower).expect("kill an old follower");
-    }
-    let store = &cluster
-        .control_plane
-        .as_ref()
-        .expect("control plane running")
-        .store;
-    let mut swapped = store
-        .list_shard_assignments()
-        .await
-        .expect("assignments")
-        .into_iter()
-        .find(|assignment| assignment.key.stream == STREAM)
-        .expect("the stream's assignment");
-    swapped.replicas = spares.clone();
-    store
-        .put_shard_assignment(swapped)
-        .await
-        .expect("swap both followers");
-    let after = assignment(&cluster).await;
-    assert!(after.generation > before.generation, "{after:?}");
-    assert_eq!(after.leader, leader);
-
-    // Long enough for the leader to see the new set and fence it several
-    // times over.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    while tokio::time::Instant::now() < deadline {
-        assert!(
-            cluster
-                .publish_via(&leader, STREAM, b"too-early".to_vec())
-                .await
-                .is_err(),
-            "the leader served the new set with no majority of the old one"
-        );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-
-    cluster
-        .restart_node(&before.replicas[0])
-        .await
-        .expect("restart one old follower");
-    level_at(&cluster, &leader, &spares, after.generation).await;
-    cluster.shutdown().await;
+    let cluster = start().await;
+    raft_a_two_member_swap_waits_for_the_old_majority(cluster).await;
 }
 
 /// **A stream and a quorum cache created after `joint_fence` is finalized
