@@ -9,15 +9,11 @@ use std::sync::Arc;
 use felix_common::membership::{NODE_ROLE_INTERNAL, NODE_ROLE_LABEL};
 use felix_router::RegionRouter;
 
-use super::restore::{MINUTE, Reports, gone};
 use super::*;
 use crate::model::{PlacedInEpoch, RaftFormed, RaftTarget, RaftVoters};
 
 fn raft() -> MovePolicy {
-    MovePolicy {
-        raft_streams: true,
-        ..MovePolicy::default()
-    }
+    MovePolicy::default()
 }
 
 fn bridged(pairs: &[(&str, &str)]) -> MovePolicy {
@@ -111,7 +107,7 @@ fn pass(
     existing: &[ShardAssignment],
     policy: MovePolicy,
 ) -> Plan {
-    plan_with(streams, &[], nodes, existing, &Reports::default(), policy)
+    plan_with(streams, &[], nodes, existing, &AsOf(NOW), policy)
 }
 
 /// Every broker the plan's writes add to `orders` shard 0, by any step.

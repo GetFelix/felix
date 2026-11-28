@@ -38,13 +38,10 @@ impl Cluster {
         self.control_plane().run_placement(interval);
     }
 
-    /// Step placement once with up to `max_concurrent` shard moves in flight.
-    pub async fn place_shards_moving(&self, max_concurrent: usize) -> ReconcileOutcome {
+    /// Step placement once under the default policy.
+    pub async fn place_shards_moving(&self) -> ReconcileOutcome {
         self.control_plane()
-            .place_shards_with(MovePolicy {
-                max_concurrent,
-                ..MovePolicy::default()
-            })
+            .place_shards_with(MovePolicy::default())
             .await
     }
 
@@ -119,7 +116,7 @@ impl Cluster {
             || async move {
                 // Every move at once, so this shard does not queue behind the
                 // owner's others.
-                self.place_shards_moving(usize::MAX).await;
+                self.place_shards_moving().await;
                 self.shard_fenced(stream, 0).await.unwrap_or(false)
             },
         )
@@ -191,20 +188,13 @@ impl Cluster {
 
     /// Step placement until `node_id` leads nothing, or the budget runs out.
     ///
-    /// Each step advances every move in flight by one stage, so a drain of
-    /// `n` shards at `max_concurrent` moves takes roughly `3n / max_concurrent`
-    /// steps plus the catch-ups in between. On timeout the message says what
-    /// the node still leads and why placement was waiting.
-    pub async fn drain_until_empty(
-        &self,
-        node_id: &str,
-        max_concurrent: usize,
-        timeout: Duration,
-    ) -> Result<()> {
+    /// On timeout the message says what the node still leads and why
+    /// placement was waiting.
+    pub async fn drain_until_empty(&self, node_id: &str, timeout: Duration) -> Result<()> {
         let budget = wait::budget(timeout);
         let deadline = Instant::now() + budget;
         loop {
-            let outcome = self.place_shards_moving(max_concurrent).await;
+            let outcome = self.place_shards_moving().await;
             let owners = self.shard_owners().await?;
             let still: Vec<&String> = owners
                 .iter()
@@ -334,8 +324,7 @@ impl Cluster {
     }
 
     /// Every shard's placement, with what a liveness check needs to say why
-    /// a shard is stuck: the transition it is in, and whether its leader has
-    /// reported a caught-up replica at the current generation.
+    /// a shard is stuck: the transition it is in.
     pub(crate) async fn shard_statuses(&self) -> Result<Vec<ShardStatus>> {
         use felix_controlplane_service::model::ShardState;
         let store = self.control_plane().live_store();
@@ -343,25 +332,14 @@ impl Cluster {
             .list_shard_assignments()
             .await
             .map_err(|err| anyhow!("list shard assignments: {err}"))?;
-        let reports: std::collections::HashMap<_, _> = store
-            .list_replica_reports()
-            .await
-            .map_err(|err| anyhow!("list replica reports: {err}"))?
-            .into_iter()
-            .map(|report| (report.key.clone(), report))
-            .collect();
         Ok(assignments
             .into_iter()
             .map(|a| ShardStatus {
                 kind: a.key.kind.as_str(),
-                caught_up_reported: reports.get(&a.key).is_some_and(|report| {
-                    report.generation == a.generation && !report.caught_up.is_empty()
-                }),
                 name: a.key.stream,
                 shard: a.key.shard,
                 leader: a.leader,
                 generation: a.generation,
-                replicas: a.replicas,
                 successor: a.successor,
                 joining: a.joining,
                 fenced: a.state == ShardState::Draining,
@@ -424,7 +402,6 @@ pub(crate) struct ShardStatus {
     pub(crate) shard: u32,
     pub(crate) leader: String,
     pub(crate) generation: u64,
-    pub(crate) replicas: Vec<String>,
     /// The broker a move is handing leadership to.
     pub(crate) successor: Option<String>,
     /// The broker a follower replacement is copying the log to.
@@ -433,9 +410,6 @@ pub(crate) struct ShardStatus {
     pub(crate) fenced: bool,
     /// Why the move or replacement in flight was started.
     pub(crate) move_reason: Option<&'static str>,
-    /// Whether the leader has reported a caught-up replica at `generation`.
-    /// Without one the shard cannot fail over.
-    pub(crate) caught_up_reported: bool,
 }
 
 fn step_of(response: serde_json::Value) -> Result<String> {

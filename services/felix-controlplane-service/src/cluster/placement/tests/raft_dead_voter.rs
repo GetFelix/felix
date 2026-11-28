@@ -2,7 +2,6 @@
 //! again (#3313). The change dropped the copy ids, and a target waits for
 //! every member's, so placement reports the dead voter's copy from the
 //! voters the group reported, and the swap that replaces it can follow.
-use super::restore::{MINUTE, Reports, gone};
 use super::*;
 use crate::model::{RaftFormed, RaftTarget, RaftVoters};
 
@@ -10,10 +9,7 @@ const VOTER_COPY: u64 = 44;
 const ROTATED_COPY: u64 = 45;
 
 fn raft() -> MovePolicy {
-    MovePolicy {
-        raft_streams: true,
-        ..MovePolicy::default()
-    }
+    MovePolicy::default()
 }
 
 fn copies(ids: &[(&str, u64)]) -> BTreeMap<String, u64> {
@@ -76,7 +72,7 @@ fn pass(existing: &ShardAssignment, nodes: &[Node], rf: u32) -> Plan {
         &[],
         nodes,
         std::slice::from_ref(existing),
-        &Reports::default(),
+        &AsOf(NOW),
         raft(),
     )
 }

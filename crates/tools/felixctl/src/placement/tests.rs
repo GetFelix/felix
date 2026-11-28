@@ -10,15 +10,14 @@ fn moves_are_a_table_with_the_pause_above_it() {
             "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0,
             "kind": "stream", "leader": "broker-a", "destination": "broker-b",
             "step": "staged", "reason": "operator", "generation": 4,
-            "lag_records": 12, "started_at_millis": 1000,
-            "caught_up": false, "drained": false,
+            "started_at_millis": 1000,
         }],
     });
     assert_eq!(
         render_moves(&response),
         "placement is paused: it starts no moves of its own\n\
-         SHARD           STEP    REASON    LEADER    DESTINATION  LAG  STARTED_MS\n\
-         t1/ns/orders/0  staged  operator  broker-a  broker-b     12   1000"
+         SHARD           STEP    REASON    LEADER    DESTINATION  STARTED_MS\n\
+         t1/ns/orders/0  staged  operator  broker-a  broker-b     1000"
     );
     assert_eq!(
         render_moves(&json!({ "paused": false, "items": [] })),
@@ -34,22 +33,18 @@ fn replication_lists_the_short_shards() {
             "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0,
             "kind": "stream", "leader": "broker-a", "desired_replicas": 3,
             "current_replicas": 2, "under_replicated": true,
-            "unavailable": ["broker-c"], "restoring": "broker-d",
+            "unavailable": ["broker-c"],
         }, {
             "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 1,
             "kind": "stream", "leader": "broker-a", "desired_replicas": 3,
             "current_replicas": 2, "under_replicated": true,
-            "halted": [{
-                "node_id": "broker-b", "reason": "diverged", "generation": 4,
-                "since_millis": 1000,
-            }],
         }],
     });
     assert_eq!(
         render_replication(&response),
-        "SHARD           LEADER    COPIES  UNAVAILABLE  HALTED               RESTORING\n\
-         t1/ns/orders/0  broker-a  2/3     broker-c     -                    broker-d\n\
-         t1/ns/orders/1  broker-a  2/3     -            broker-b (diverged)  -"
+        "SHARD           LEADER    COPIES  UNAVAILABLE\n\
+         t1/ns/orders/0  broker-a  2/3     broker-c\n\
+         t1/ns/orders/1  broker-a  2/3     -"
     );
     assert_eq!(
         render_replication(&json!({ "under_replicated": 0, "items": [] })),

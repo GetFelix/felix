@@ -2,7 +2,6 @@
 //! reported (#3313), against a store. The store decides each one against
 //! the record it lands on, as it does a broker's own report.
 use super::super::plan::VouchedCopy;
-use super::super::progress::CopyProgress;
 use super::*;
 use crate::store::ControlPlaneStore;
 use crate::store::contract::raft_floors::entry;
@@ -174,22 +173,16 @@ async fn a_fenced_pass_does_not_vouch() {
     on_streams_of_its_own(&store, async {
         let shard = z_unreported(&store).await;
         let vouched = vec![vouch(&store, &shard, VOTED_Z).await];
-        let mut progress = CopyProgress::default();
-        let mut plan = async || {
-            super::super::reconciler::plan_pass(
-                &store,
-                &Default::default(),
-                MovePolicy::default(),
-                &mut progress,
-            )
-            .await
-            .expect("plan")
+        let plan = async || {
+            super::super::reconciler::plan_pass(&store, &Default::default(), MovePolicy::default())
+                .await
+                .expect("plan")
         };
         let stale = plan().await;
         // A write the stale token stops, ahead of the vouches.
         let write_ahead = ShardPlan {
             key: shard.key.clone(),
-            decision: Decision::Move(MoveStep::PendingSetTimedOut, shard.clone()),
+            decision: Decision::Move(MoveStep::RaftMoveDropped, shard.clone()),
         };
         let stale = stale.with_plan(vec![write_ahead], vouched.clone());
         // Another instance writes first, moving the placement token on.

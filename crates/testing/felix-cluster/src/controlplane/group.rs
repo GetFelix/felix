@@ -793,13 +793,6 @@ impl State {
         {
             stable.push(line("assignment", &assignment));
         }
-        for report in store
-            .list_replica_reports()
-            .await
-            .context("list replica reports")?
-        {
-            volatile.push(line("report", &report));
-        }
         tenants.sort();
         stable.sort();
         volatile.sort();

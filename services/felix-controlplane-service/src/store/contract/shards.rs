@@ -1,11 +1,7 @@
 //! Shard assignment behaviour every backend must satisfy.
-//!
-//! The replica-report cases live in `replica_reports` but run from here,
-//! since they need this suite's catalog.
 use std::sync::Arc;
 
 use super::nodes::node;
-use super::replica_reports;
 use crate::model::{
     Cache, CacheKey, ConsistencyLevel, DeliveryGuarantee, MoveReason, Namespace, RetentionPolicy,
     ShardAssignment, ShardKey, ShardKind, ShardState, Stream, StreamKey, StreamKind,
@@ -224,26 +220,9 @@ pub(crate) async fn run_shard_contract(store: Arc<dyn ControlPlaneStore>) {
     an_unknown_cache_is_rejected(store).await;
     deleting_a_stream_or_cache_takes_its_shard_assignments_with_it(store).await;
     a_recreated_stream_is_announced_and_starts_past_the_deleted_one(store).await;
-    a_cascading_delete_takes_shard_assignments_and_reports(store).await;
-    replica_reports::a_replica_report_is_kept_and_read_back(store).await;
-    replica_reports::a_report_from_a_superseded_leader_is_dropped(store).await;
-    replica_reports::a_report_on_another_incarnation_is_refused_at_the_write(store).await;
-    replica_reports::a_report_at_the_same_generation_is_an_update(store).await;
-    replica_reports::a_report_behind_the_held_one_is_dropped(store).await;
-    replica_reports::a_report_from_a_deposed_leader_is_refused(store).await;
-    replica_reports::a_report_needs_an_assignment_and_goes_with_it(store).await;
+    a_cascading_delete_takes_shard_assignments(store).await;
     a_move_in_progress_is_persisted(store).await;
     a_replacement_in_progress_is_persisted(store).await;
-    replica_reports::a_drained_report_is_kept(store).await;
-    replica_reports::the_leader_offset_is_kept(store).await;
-    replica_reports::halted_copies_are_kept_with_when_they_began(store).await;
-    replica_reports::follower_storage_is_kept(store).await;
-    replica_reports::a_give_up_is_kept(store).await;
-    replica_reports::inherited_storage_is_kept(store).await;
-    replica_reports::a_joint_start_is_kept(store).await;
-    replica_reports::start_holders_are_kept(store).await;
-    replica_reports::a_refusal_is_kept(store).await;
-    replica_reports::a_deleted_node_leaves_no_report_stamp(store).await;
     a_conditional_write_lands_only_at_the_expected_generation(store).await;
     a_write_at_least_a_generation_lands_there_within_the_window(store).await;
     a_write_past_the_next_generation_names_the_one_it_replaced(store).await;
@@ -256,7 +235,6 @@ pub(crate) async fn run_shard_contract(store: Arc<dyn ControlPlaneStore>) {
     learners_are_persisted_until_the_next_write(store).await;
     a_pending_set_is_persisted_until_the_next_write(store).await;
     pausing_moves_is_persisted(store).await;
-    replica_reports::readmitted_copies_are_recorded_from_a_set_naming_them(store).await;
     every_broker_placed_in_the_epoch_stays_on_the_record(store).await;
     // Last: its writes would push other cases' changes out of the feed.
     super::switch::run_switch_contract(store).await;
@@ -1867,52 +1845,10 @@ async fn deleting_a_stream_or_cache_takes_its_shard_assignments_with_it(
     let before = store.list_shard_assignments().await.expect("list");
     assert_eq!(owned(&before, ShardKind::Stream), 2);
     assert_eq!(owned(&before, ShardKind::Cache), 2);
-    let doomed_report = crate::model::ReplicaReport {
-        inherited_storage: Default::default(),
-        given_up: false,
-        counter_offsets: Default::default(),
-        stream_incarnation: None,
-        by_round: false,
-        leader_incarnation: None,
-        key: doomed(0, ShardKind::Stream).key,
-        generation: before
-            .iter()
-            .find(|a| a.key == doomed(0, ShardKind::Stream).key)
-            .expect("assigned")
-            .generation,
-        caught_up: ["broker-y".to_string()].into_iter().collect(),
-        offsets: [("broker-y".to_string(), 10)].into_iter().collect(),
-        reported_at_millis: 7_000,
-        drained: false,
-        leader_offset: Some(10),
-        halted: Default::default(),
-        leader: None,
-        node_incarnations: Default::default(),
-        follower_storage: Default::default(),
-        joint_start_acked: None,
-        refused: None,
-        holds_start: Default::default(),
-    };
-    store
-        .record_replica_report(doomed_report.clone(), "broker-x")
-        .await
-        .expect("report");
-
     store
         .delete_stream(&stream_key)
         .await
         .expect("delete the stream");
-    // A stream created again at the same generation (after a restore rewinds
-    // the change seq) would otherwise inherit the old log's report.
-    assert!(
-        !store
-            .list_replica_reports()
-            .await
-            .expect("reports")
-            .iter()
-            .any(|report| report.key == doomed_report.key),
-        "the deleted stream's replica report outlived its assignments",
-    );
     let after_stream = store.list_shard_assignments().await.expect("list");
     assert_eq!(
         owned(&after_stream, ShardKind::Stream),
@@ -1939,11 +1875,10 @@ async fn deleting_a_stream_or_cache_takes_its_shard_assignments_with_it(
     );
 }
 
-/// A namespace or tenant delete takes its streams' and caches' assignments and
-/// reports, as a stream delete does. Left
-/// behind, a stream created again under the name would be "updated" from the
-/// deleted one's assignment, and its first report weighed against the old log's.
-async fn a_cascading_delete_takes_shard_assignments_and_reports(store: &dyn ControlPlaneStore) {
+/// A namespace or tenant delete takes its streams' and caches' assignments, as
+/// a stream delete does. Left behind, a stream created again under the name
+/// would be "updated" from the deleted one's assignment.
+async fn a_cascading_delete_takes_shard_assignments(store: &dyn ControlPlaneStore) {
     const NAME: &str = "cascaded";
 
     async fn fill(store: &dyn ControlPlaneStore, tenant: &str, namespace: &str) -> Vec<ShardKey> {
@@ -2005,56 +1940,24 @@ async fn a_cascading_delete_takes_shard_assignments_and_reports(store: &dyn Cont
                 shard: 0,
                 kind,
             };
-            let stored = store
+            store
                 .put_shard_assignment(ShardAssignment {
                     key: key.clone(),
                     ..assignment(0, "broker-x")
                 })
                 .await
                 .expect("assign");
-            store
-                .record_replica_report(
-                    crate::model::ReplicaReport {
-                        inherited_storage: Default::default(),
-                        given_up: false,
-                        key: key.clone(),
-                        generation: stored.generation,
-                        caught_up: Default::default(),
-                        offsets: Default::default(),
-                        reported_at_millis: 7_000,
-                        drained: false,
-                        leader_offset: Some(10),
-                        halted: Default::default(),
-                        counter_offsets: Default::default(),
-                        stream_incarnation: None,
-                        by_round: false,
-                        leader_incarnation: None,
-                        leader: None,
-                        node_incarnations: Default::default(),
-                        follower_storage: Default::default(),
-                        joint_start_acked: None,
-                        refused: None,
-                        holds_start: Default::default(),
-                    },
-                    "broker-x",
-                )
-                .await
-                .expect("report");
             keys.push(key);
         }
         keys
     }
-    async fn left(store: &dyn ControlPlaneStore, keys: &[ShardKey]) -> (usize, usize) {
+    async fn left(store: &dyn ControlPlaneStore, keys: &[ShardKey]) -> usize {
         let assignments = store.list_shard_assignments().await.expect("list");
-        let reports = store.list_replica_reports().await.expect("reports");
-        (
-            assignments.iter().filter(|a| keys.contains(&a.key)).count(),
-            reports.iter().filter(|r| keys.contains(&r.key)).count(),
-        )
+        assignments.iter().filter(|a| keys.contains(&a.key)).count()
     }
 
     let keys = fill(store, "cascade-ns-t", "doomed").await;
-    assert_eq!(left(store, &keys).await, (2, 2));
+    assert_eq!(left(store, &keys).await, 2);
     store
         .delete_namespace(&crate::model::NamespaceKey {
             tenant_id: "cascade-ns-t".to_string(),
@@ -2064,20 +1967,20 @@ async fn a_cascading_delete_takes_shard_assignments_and_reports(store: &dyn Cont
         .expect("delete the namespace");
     assert_eq!(
         left(store, &keys).await,
-        (0, 0),
-        "a namespace delete left its shards' assignments or reports behind",
+        0,
+        "a namespace delete left its shards' assignments behind",
     );
 
     let keys = fill(store, "cascade-tenant-t", "doomed").await;
-    assert_eq!(left(store, &keys).await, (2, 2));
+    assert_eq!(left(store, &keys).await, 2);
     store
         .delete_tenant("cascade-tenant-t")
         .await
         .expect("delete the tenant");
     assert_eq!(
         left(store, &keys).await,
-        (0, 0),
-        "a tenant delete left its shards' assignments or reports behind",
+        0,
+        "a tenant delete left its shards' assignments behind",
     );
 }
 

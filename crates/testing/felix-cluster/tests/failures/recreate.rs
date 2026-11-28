@@ -153,36 +153,12 @@ async fn diagnose(cluster: &Cluster, acks: &Acks) -> String {
 
 /// Every follower holds the leader's tail, and none halted.
 async fn every_copy_level(cluster: &Cluster) {
-    if felix_cluster::suite_runs_on_raft() {
-        // A Raft group reports nothing to the control plane; a leader with a
-        // caught-up majority is the same state.
-        cluster
-            .wait_for_replication(STREAM, Duration::from_secs(30))
-            .await
-            .unwrap_or_else(|err| panic!("{err:#}"));
-        return;
-    }
-    felix_cluster::wait::until(Duration::from_secs(30), "every copy level", || async {
-        cluster.place_shards().await;
-        cluster
-            .replica_report(STREAM, 0)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|report| {
-                let Some(tail) = report.leader_offset else {
-                    return false;
-                };
-                report.halted.is_empty()
-                    && report.caught_up.len() == 2
-                    && report
-                        .caught_up
-                        .iter()
-                        .all(|follower| report.offsets.get(follower).is_some_and(|at| *at >= tail))
-            })
-    })
-    .await
-    .unwrap_or_else(|err| panic!("{err:#}"));
+    // A Raft group reports nothing to the control plane; a leader with a
+    // caught-up majority is the same state.
+    cluster
+        .wait_for_replication(STREAM, Duration::from_secs(30))
+        .await
+        .unwrap_or_else(|err| panic!("{err:#}"));
 }
 
 /// **A stream created again on a new cluster replicates from empty.** The
@@ -230,66 +206,52 @@ async fn a_recreated_quorum_stream_replicates_on_a_new_cluster() {
     publish(&cluster, &["new-a", "new-b"], &mut acks).await;
     every_copy_level(&cluster).await;
 
-    if felix_cluster::suite_runs_on_raft() {
-        // The leader holds the new stream's two records and none of the
-        // deleted stream's four.
-        let leader = cluster
-            .serving_leader(STREAM, Duration::from_secs(30))
-            .await
-            .expect("leader");
-        let served_by = leader.clone();
-        let held = felix_cluster::wait::until_some(
-            Duration::from_secs(30),
-            "the new records to replay",
-            || async {
-                let (_client, mut replay) = cluster.replay_on(&leader, STREAM).await.ok()?;
-                let mut held = Vec::new();
-                while let Ok(Ok(Some(event))) =
-                    tokio::time::timeout(Duration::from_secs(2), replay.next_event()).await
-                {
-                    held.push((
-                        event.offset,
-                        String::from_utf8_lossy(&event.payload).to_string(),
-                    ));
-                }
-                held.iter().any(|(_, v)| v == "new-b").then_some(held)
-            },
-        )
-        .await;
-        let held = match held {
-            Ok(held) => held,
-            Err(err) => panic!(
-                "no replay held new-b ({err:#}); serving leader {served_by}\n{}",
-                diagnose(&cluster, &acks).await
-            ),
-        };
-        let missing_new_a = !held.iter().any(|(_, v)| v == "new-a");
-        let has_old = held.iter().any(|(_, v)| v.starts_with("old-"));
-        if missing_new_a || has_old {
-            let problem = match (missing_new_a, has_old) {
-                (true, true) => {
-                    "new-a is missing from the replay and the deleted stream's records are present"
-                }
-                (true, false) => "new-a is missing from the replay",
-                _ => "the deleted stream's records are present in the replay",
-            };
-            panic!(
-                "{problem}: {served_by} replayed (offset, value) {held:?}\n{}",
-                diagnose(&cluster, &acks).await
-            );
-        }
-        cluster.shutdown().await;
-        return;
-    }
-    let report = cluster
-        .replica_report(STREAM, 0)
+    // The leader holds the new stream's two records and none of the
+    // deleted stream's four.
+    let leader = cluster
+        .serving_leader(STREAM, Duration::from_secs(30))
         .await
-        .expect("report")
-        .expect("a report");
-    // The deleted stream's four records and the new two would be six.
-    assert!(
-        report.leader_offset.is_some_and(|tail| tail < 6),
-        "the new stream holds the deleted one's records: {report:?}"
-    );
+        .expect("leader");
+    let served_by = leader.clone();
+    let held = felix_cluster::wait::until_some(
+        Duration::from_secs(30),
+        "the new records to replay",
+        || async {
+            let (_client, mut replay) = cluster.replay_on(&leader, STREAM).await.ok()?;
+            let mut held = Vec::new();
+            while let Ok(Ok(Some(event))) =
+                tokio::time::timeout(Duration::from_secs(2), replay.next_event()).await
+            {
+                held.push((
+                    event.offset,
+                    String::from_utf8_lossy(&event.payload).to_string(),
+                ));
+            }
+            held.iter().any(|(_, v)| v == "new-b").then_some(held)
+        },
+    )
+    .await;
+    let held = match held {
+        Ok(held) => held,
+        Err(err) => panic!(
+            "no replay held new-b ({err:#}); serving leader {served_by}\n{}",
+            diagnose(&cluster, &acks).await
+        ),
+    };
+    let missing_new_a = !held.iter().any(|(_, v)| v == "new-a");
+    let has_old = held.iter().any(|(_, v)| v.starts_with("old-"));
+    if missing_new_a || has_old {
+        let problem = match (missing_new_a, has_old) {
+            (true, true) => {
+                "new-a is missing from the replay and the deleted stream's records are present"
+            }
+            (true, false) => "new-a is missing from the replay",
+            _ => "the deleted stream's records are present in the replay",
+        };
+        panic!(
+            "{problem}: {served_by} replayed (offset, value) {held:?}\n{}",
+            diagnose(&cluster, &acks).await
+        );
+    }
     cluster.shutdown().await;
 }

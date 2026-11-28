@@ -56,8 +56,7 @@ use async_trait::async_trait;
 use tokio::sync::RwLock;
 
 use super::{
-    AuthStore, ChangeSet, ControlPlaneStore, Page, PageRequest, ReportWrite, Snapshot, StoreConfig,
-    StoreResult,
+    AuthStore, ChangeSet, ControlPlaneStore, Page, PageRequest, Snapshot, StoreConfig, StoreResult,
 };
 use crate::auth::felix_token::{SigningKey, TenantSigningKeys};
 use crate::auth::idp_registry::IdpIssuerConfig;
@@ -65,9 +64,9 @@ use crate::auth::rbac::policy_store::{GroupingRule, PolicyRule};
 use crate::auth::refresh_token::{RefreshToken, RefreshTokenTake};
 use crate::model::{
     Cache, CacheChange, CacheKey, CachePatchRequest, Namespace, NamespaceChange, NamespaceKey,
-    Node, NodeChange, NodeChangeOp, NodeLifecycle, NodePatchRequest, ReplicaReport,
-    ShardAssignment, ShardAssignmentChange, ShardAssignmentChangeOp, ShardKey, ShardKind, Stream,
-    StreamChange, StreamKey, StreamPatchRequest, Tenant, TenantChange,
+    Node, NodeChange, NodeChangeOp, NodeLifecycle, NodePatchRequest, ShardAssignment,
+    ShardAssignmentChange, ShardAssignmentChangeOp, ShardKey, ShardKind, Stream, StreamChange,
+    StreamKey, StreamPatchRequest, Tenant, TenantChange,
 };
 use change_log::ChangeLog;
 
@@ -122,11 +121,6 @@ pub struct InMemoryStore {
     /// Shard ownership and its change log, under one lock for the same reason
     /// as `nodes`: a snapshot must read records and log position as one value.
     shards: Arc<RwLock<ShardState>>,
-    /// What each shard's leader last reported about its replicas. Transient:
-    /// not exported, because a report expires within seconds and the next one
-    /// replaces it, and a report a restored snapshot carried would be judged
-    /// stale by then anyway.
-    replica_reports: Arc<RwLock<HashMap<ShardKey, ReplicaReport>>>,
     /// What each broker last said about the leaders it cannot reach. As
     /// transient as the reports, and not exported for the same reason.
     /// Bounded change log for tenant changes.
@@ -341,19 +335,6 @@ impl InMemoryStore {
         caches::delete_cache(self, key, cleanup, decide).await
     }
 
-    /// [`ControlPlaneStore::record_replica_report`], with the leadership
-    /// check optional for the Raft apply of entries that predate it, and
-    /// `readmit` false for entries proposed below the level that records
-    /// [`crate::model::Readmitted`] evidence.
-    pub(crate) async fn apply_replica_report(
-        &self,
-        report: ReplicaReport,
-        leader: Option<&str>,
-        readmit: bool,
-    ) -> StoreResult<ReportWrite> {
-        shards::record_replica_report(self, report, leader, readmit).await
-    }
-
     /// [`ControlPlaneStore::register_node`], with the fleet check optional
     /// for the Raft apply of entries that predate it.
     pub(crate) async fn apply_register_node(
@@ -453,7 +434,6 @@ impl InMemoryStore {
                 placement: PlacementState::default(),
                 written: Arc::new(tokio::sync::watch::Sender::new(0)),
             })),
-            replica_reports: Arc::new(RwLock::new(HashMap::default())),
             tenant_changes: Arc::new(RwLock::new(ChangeLog::new(capacity))),
             namespace_changes: Arc::new(RwLock::new(ChangeLog::new(capacity))),
             stream_changes: Arc::new(RwLock::new(ChangeLog::new(capacity))),
@@ -516,12 +496,6 @@ impl InMemoryStore {
             for key in &dropped {
                 state.record(ShardAssignmentChangeOp::Unassigned, key, None);
             }
-        }
-        if cleanup.takes_shards() {
-            self.replica_reports
-                .write()
-                .await
-                .retain(|key, _| !of_it(key));
         }
     }
 
@@ -773,7 +747,7 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn delete_node(&self, node_id: &str) -> StoreResult<()> {
-        nodes::delete_node(self, node_id, true).await
+        nodes::delete_node(self, node_id).await
     }
 
     async fn record_node_heartbeat(
@@ -962,23 +936,6 @@ impl ControlPlaneStore for InMemoryStore {
 
     async fn watch_shard_assignment_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.shards.read().await.written.subscribe()
-    }
-
-    async fn record_replica_report_with(
-        &self,
-        report: ReplicaReport,
-        leader: &str,
-        readmits: bool,
-    ) -> StoreResult<ReportWrite> {
-        shards::record_replica_report(self, report, Some(leader), readmits).await
-    }
-
-    async fn list_replica_reports(&self) -> StoreResult<Vec<ReplicaReport>> {
-        shards::list_replica_reports(self).await
-    }
-
-    async fn get_replica_report(&self, key: &ShardKey) -> StoreResult<Option<ReplicaReport>> {
-        Ok(self.replica_reports.read().await.get(key).cloned())
     }
 
     async fn root_sequence(

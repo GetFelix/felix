@@ -72,9 +72,6 @@ async fn retention_waits_for_the_followers_of_a_quorum_stream() {
         last_early = offset.unwrap_or(last_early);
     }
     let early = early.expect("a durable publish reports its offset");
-    // The leader's tail once both followers hold every early record. A report
-    // can lag the last ack, so the tail must also be past the last early
-    // offset, or the first waiting record could not be told apart.
     let raft = felix_cluster::suite_runs_on_raft();
     if raft {
         cluster
@@ -82,25 +79,6 @@ async fn retention_waits_for_the_followers_of_a_quorum_stream() {
             .await
             .expect("both followers hold the early records");
     }
-    let settled_tail = if raft {
-        last_early
-    } else {
-        felix_cluster::wait::until_some(
-            Duration::from_secs(20),
-            "both followers at the leader's tail",
-            || async {
-                let report = cluster.replica_report(STREAM, 0).await.ok().flatten()?;
-                let tail = report.leader_offset.filter(|tail| *tail > last_early)?;
-                followers
-                    .iter()
-                    .all(|f| report.offsets.get(f) == Some(&tail))
-                    .then_some(tail)
-            },
-        )
-        .await
-        .expect("both followers hold the early records")
-    };
-
     let settled_index = if raft {
         last_index(&cluster, &leader).await
     } else {
@@ -135,28 +113,6 @@ async fn retention_waits_for_the_followers_of_a_quorum_stream() {
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-        } else if i == 1 {
-            // The first waiting record lands alone, in the segment that holds
-            // the early ones. Arriving together, the rest can start a new
-            // segment there, leaving one wholly below the commit offset that
-            // retention may delete, and a replay from the start then waits for
-            // the commit offset to move. Wait for the leader to have appended
-            // it before sending the rest.
-            felix_cluster::wait::until(
-                Duration::from_secs(20),
-                "the leader's tail to pass the commit offset",
-                || async {
-                    cluster
-                        .replica_report(STREAM, 0)
-                        .await
-                        .ok()
-                        .flatten()
-                        .and_then(|report| report.leader_offset)
-                        .is_some_and(|tail| tail > settled_tail)
-                },
-            )
-            .await
-            .expect("the first waiting record reached the leader");
         }
         let (tenant, namespace) = (cluster.tenant_id.clone(), cluster.namespace.clone());
         let payload = format!("{i}-{filler}").into_bytes();
