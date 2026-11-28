@@ -498,3 +498,36 @@ async fn a_re_forms_gap_snapshot_folds_the_group_table_through_the_base() {
     }
     assert!(stored.windows(2).all(|pair| pair[0] == pair[1]));
 }
+
+/// **Group writes proposed as one are appended at consecutive indexes and
+/// fold in the order given.** A consumer group's settle relies on it: its
+/// finish, ack and advance go out as one write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn group_writes_proposed_together_fold_in_order() {
+    let led = led().await;
+    let groups = led.engine.groups(&shard(0)).expect("groups");
+    let writes = writes();
+    let written = led
+        .engine
+        .propose_groups(&shard(0), led.term, 1_700_000_000, &writes)
+        .await
+        .expect("written");
+    led.engine
+        .await_commit(&shard(0), written, PATIENCE)
+        .await
+        .expect("committed");
+    let last = written.end - 1;
+    let folded = groups.read().table().clone();
+    assert_eq!(folded.applied(), last);
+    let a = folded.group("a").expect("a");
+    assert_eq!(a.cursor, 5);
+    assert_eq!(a.dead.iter().copied().collect::<Vec<_>>(), [3]);
+    assert_eq!(a.redriven.iter().copied().collect::<Vec<_>>(), [2]);
+    // Deleted after it was created: in the order given.
+    assert!(folded.group("b").is_none());
+    assert_eq!(folded.group("c").expect("c").cursor, 4);
+    // The delete was second to last, one index below the seek.
+    assert_eq!(folded.last_delete(), last - 1);
+    let mut cluster = led.cluster;
+    cluster.stop().await;
+}

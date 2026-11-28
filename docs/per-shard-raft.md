@@ -5235,7 +5235,8 @@ operation on one is refused as `invalid_request`, since an older member
 refuses the entry. Only the shard's leader serves its groups. Every
 operation, read or write, first confirms the leader's term by a read index
 and waits for this member to apply it, so it sees every group write
-committed before it. A write is proposed at that term, refused by openraft
+committed before it. An ack on a tracker of the term still served skips the
+round: its term-bound entries confirm it (`docs/group-claims-design.md`). A write is proposed at that term, refused by openraft
 if the member no longer leads it, and answered only once applied. If the
 append's outcome is unknown, the leader closes the term before answering, so
 only a later term's read index can see the entry. A write is retryable

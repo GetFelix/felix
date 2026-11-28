@@ -18,6 +18,8 @@
 //! - Hydrate and every operation first wait for the shard's last proposed
 //!   group entry, which a timed-out write leaves unanswered. An ack on a
 //!   current tracker does not: its own entries follow that one in the log.
+//!   While its term is still served it skips the read index as well, since
+//!   its entries are bound to that term and answered only once applied.
 //! - A record that is not data is settled in the tracker alone. No entry is
 //!   proposed for it; the next advance over a data record covers it.
 //! - A poll answers only once a claim entry for what it hands out has
@@ -52,9 +54,16 @@ pub trait GroupConsensus: Send + Sync {
         deadline: Instant,
     ) -> impl Future<Output = Result<FreshGroups>> + Send;
 
-    /// Append `entry` to the shard's log without waiting for it to commit.
-    /// Refused unless this member still leads the shard in `term`: the entry
-    /// was decided from state read in that term.
+    /// The term this member serves the shard in and its folded groups as
+    /// applied so far, with no read-index round: nothing says another
+    /// leader has not been elected since. `None` when it serves none.
+    fn leading(&self, key: &GroupKey) -> Option<FreshGroups>;
+
+    /// Append `entries` to the shard's log, in order at consecutive
+    /// indexes, all or none, without waiting for them to commit. Refused
+    /// unless this member still leads the shard in `term`: the entries were
+    /// decided from state read in that term. The answer is the last one's
+    /// place; `entries` is never empty.
     ///
     /// Any error means nothing was appended in `term`. An implementation that
     /// cannot tell must stop leading `term` before it returns the error, so
@@ -65,7 +74,7 @@ pub trait GroupConsensus: Send + Sync {
         &self,
         key: &GroupKey,
         term: u64,
-        entry: &GroupEntry,
+        entries: &[GroupEntry],
     ) -> impl Future<Output = Result<Proposed>> + Send;
 
     /// Wait, until `deadline`, for `proposed` to commit and apply. An error
@@ -78,12 +87,13 @@ pub trait GroupConsensus: Send + Sync {
     ) -> impl Future<Output = Result<()>> + Send;
 }
 
-/// What [`GroupConsensus::fresh`] found.
+/// What [`GroupConsensus::fresh`] or [`GroupConsensus::leading`] found.
 #[derive(Debug, Clone)]
 pub struct FreshGroups {
     /// The term this member leads the shard in.
     pub term: u64,
-    /// The shard's folded groups, as of at least the read index.
+    /// The shard's folded groups: from `fresh`, as of at least the read
+    /// index.
     pub groups: Arc<RwLock<ShardGroups>>,
 }
 
@@ -757,16 +767,20 @@ impl<C: GroupConsensus> RaftGroups<C> {
             .map_or(0, |state| state.cursor);
         let ahead =
             how == Settled::Acked && offset >= cursor && advanced.is_none_or(|to| to <= offset);
-        let ops = [
+        let ops: Vec<GroupOp> = [
             redriven.then_some(GroupOp::FinishRedrive { cre, offset }),
             ahead.then_some(GroupOp::Ack { cre, offset }),
             advanced.map(|to| GroupOp::Advance { cre, to }),
-        ];
-        let mut last = None;
-        for op in ops.into_iter().flatten() {
-            last = Some(self.propose_held(key, guard, op).await?);
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if ops.is_empty() {
+            return Ok(None);
         }
-        Ok(last)
+        // One proposal: appended together in this order, so the settle
+        // waits for one local write, not one per entry.
+        self.propose_held(key, guard, ops).await.map(Some)
     }
 
     /// Write a tracker-decided entry. The tracker is forgotten when the
@@ -786,7 +800,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
         offset: u64,
         deadline: Instant,
     ) -> Result<()> {
-        let pending = self.propose_held(key, guard, op).await?;
+        let pending = self.propose_held(key, guard, vec![op]).await?;
         if !self.applied_kept(key, &pending, deadline).await? {
             guard.take();
             return Err(BrokerError::GroupClaimLapsed { offset });
@@ -794,20 +808,24 @@ impl<C: GroupConsensus> RaftGroups<C> {
         Ok(())
     }
 
-    /// Propose a tracker-decided entry. A refusal forgets the tracker.
+    /// Propose tracker-decided entries as one write. A refusal forgets the
+    /// tracker.
     async fn propose_held(
         &self,
         key: &GroupKey,
         guard: &mut OwnedMutexGuard<Option<Tracked>>,
-        op: GroupOp,
+        ops: Vec<GroupOp>,
     ) -> Result<Pending> {
-        let entry = GroupEntry {
-            group: key.group.clone(),
-            op,
-        };
+        let entries: Vec<GroupEntry> = ops
+            .into_iter()
+            .map(|op| GroupEntry {
+                group: key.group.clone(),
+                op,
+            })
+            .collect();
         let held = guard.as_ref().expect("hydrated");
         let (cre, term, groups) = (held.cre, held.term, Arc::clone(&held.groups));
-        match self.propose(key, term, &entry).await {
+        match self.propose(key, term, &entries).await {
             Ok(proposed) => Ok(Pending {
                 proposed,
                 cre,
@@ -846,15 +864,15 @@ impl<C: GroupConsensus> RaftGroups<C> {
         entry: &GroupEntry,
         deadline: Instant,
     ) -> Result<()> {
-        let proposed = self.propose(key, term, entry).await?;
+        let proposed = self.propose(key, term, std::slice::from_ref(entry)).await?;
         self.consensus
             .applied(key, proposed, deadline)
             .await
             .map_err(unsettled)
     }
 
-    async fn propose(&self, key: &GroupKey, term: u64, entry: &GroupEntry) -> Result<Proposed> {
-        let proposed = self.consensus.propose(key, term, entry).await?;
+    async fn propose(&self, key: &GroupKey, term: u64, entries: &[GroupEntry]) -> Result<Proposed> {
+        let proposed = self.consensus.propose(key, term, entries).await?;
         let mut last = self.last_proposed.lock();
         let slot = last.entry(shard_id(key)).or_insert(proposed);
         *slot = (*slot).max(proposed);
@@ -893,7 +911,9 @@ impl<C: GroupConsensus> RaftGroups<C> {
 
     /// [`Self::locked`]. With [`Await::Own`], a tracker that is current skips
     /// the wait for this leader's earlier entries: what it decides next is
-    /// proposed after them, so it cannot apply without them.
+    /// proposed after them, so it cannot apply without them. It skips the
+    /// read index too when this member still serves the tracker's term; the
+    /// [`FreshGroups`] returned is then [`GroupConsensus::leading`]'s.
     async fn locked_with(
         &self,
         key: &GroupKey,
@@ -917,12 +937,25 @@ impl<C: GroupConsensus> RaftGroups<C> {
             self.evict_idle(now);
         }
         let mut guard = slot.lock_owned().await;
-        let fresh = self.consensus.fresh(key, deadline).await?;
-        let current = |guard: &Option<Tracked>| {
+        let current_in = |fresh: &FreshGroups, guard: &Option<Tracked>| {
             guard.as_ref().is_some_and(|held| {
                 held.term == fresh.term && fresh.groups.read().tracker(&key.group) == Some(held.cre)
             })
         };
+        // A write from a current tracker needs no read-index round. The
+        // tracker was hydrated after one in this term, and the table has
+        // since taken only this leader's entries, which apply ahead of the
+        // write. The write is proposed bound to the term and answered only
+        // once applied, so if another leader exists it cannot commit, and
+        // a new leader's log holds it ahead of anything it decides.
+        if wait == Await::Own
+            && let Some(leading) = self.consensus.leading(key)
+            && current_in(&leading, &guard)
+        {
+            return Ok((leading, guard));
+        }
+        let fresh = self.consensus.fresh(key, deadline).await?;
+        let current = |guard: &Option<Tracked>| current_in(&fresh, guard);
         // A hydrate always waits: it reads the table, which must hold every
         // entry this leader may already have answered from its tracker.
         if wait == Await::All || !current(&guard) {
@@ -1116,8 +1149,11 @@ impl<C: GroupConsensus> RaftGroups<C> {
 enum Await {
     /// Every entry this leader proposed in the term.
     All,
-    /// None if the tracker is current, which already holds them; all of
-    /// them before a hydrate.
+    /// None if the tracker is current, which already holds them, and no
+    /// read index while its term is still served; all of them, after a
+    /// read index, before a hydrate. Only for an operation whose answer
+    /// rests on entries it writes in the tracker's term, or on the applied
+    /// cursor, never on the table being current.
     Own,
 }
 

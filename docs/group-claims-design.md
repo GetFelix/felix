@@ -60,6 +60,25 @@ leader cuts fails the wait (`queue/raft.rs:829`). The next ack on a current
 tracker skips the wait for the leader's earlier entries for the same reason;
 a hydrate still waits for all of them, since it reads the table.
 
+An ack on a tracker hydrated in the term this member still serves skips the
+read-index round too (`RaftGroups::locked_with`, `Await::Own`). The round
+would only confirm the term, and the ack's own entries already do: they are
+proposed bound to that term (openraft's `expect_leader`) and answered only
+once applied. If another leader was elected meanwhile, they cannot commit
+and the ack fails. If they commit, every later leader holds them ahead of
+anything it decides, and hydrates from a table that includes them. The
+tracker is current only if its term is the one served and the applied table
+still names it, so a forgotten tracker or a new term falls back to the read
+index and a hydrate. A poll, an extension and every other operation keep the
+round: they answer from the table or hand records out.
+
+A settle's entries (the finish of a redriven record, an ack above a gap, the
+advance it closes) go out as one proposal, appended at consecutive indexes
+in that order or not at all (`RaftEngine::propose_groups`). The ack waits
+for one local write instead of up to three in a row. A change of leader can
+still commit a prefix of them, exactly as when they were proposed one by
+one; the ack is answered only once the last has applied.
+
 ### The issue's claims
 
 - "A poll answers only once a claim entry for what it hands out has applied,

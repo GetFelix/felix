@@ -49,6 +49,10 @@ struct FakeState {
     new_term_after_propose: bool,
     /// Entries fold under this term instead of the one they were proposed in.
     fold_term: Option<u64>,
+    /// Read-index rounds taken: calls to `fresh`.
+    read_rounds: u64,
+    /// The entries of each proposal, in the order proposed.
+    proposals: Vec<Vec<GroupOp>>,
     applied: Vec<(GroupEntry, Folded)>,
 }
 
@@ -104,6 +108,7 @@ impl Fake {
 impl GroupConsensus for Fake {
     async fn fresh(&self, _key: &GroupKey, _deadline: Instant) -> Result<FreshGroups> {
         let mut state = self.state.lock();
+        state.read_rounds += 1;
         if !state.stalled && !state.lag_reads {
             self.apply_through(&mut state, u64::MAX);
         }
@@ -113,7 +118,20 @@ impl GroupConsensus for Fake {
         })
     }
 
-    async fn propose(&self, _key: &GroupKey, term: u64, entry: &GroupEntry) -> Result<Proposed> {
+    fn leading(&self, _key: &GroupKey) -> Option<FreshGroups> {
+        Some(FreshGroups {
+            term: self.state.lock().term(),
+            groups: Arc::clone(&self.groups),
+        })
+    }
+
+    async fn propose(
+        &self,
+        _key: &GroupKey,
+        term: u64,
+        entries: &[GroupEntry],
+    ) -> Result<Proposed> {
+        assert!(!entries.is_empty(), "an empty proposal");
         let mut state = self.state.lock();
         if std::mem::take(&mut state.new_term_before_propose) {
             state.new_term();
@@ -130,12 +148,19 @@ impl GroupConsensus for Fake {
             state.pending.push_back((at, injected));
             self.apply_through(&mut state, at.index);
         }
-        state.next_index += 1;
-        let proposed = Proposed {
-            term: state.term(),
-            index: state.next_index,
-        };
-        state.pending.push_back((proposed, entry.clone()));
+        let mut proposed = None;
+        for entry in entries {
+            state.next_index += 1;
+            let at = Proposed {
+                term: state.term(),
+                index: state.next_index,
+            };
+            state.pending.push_back((at, entry.clone()));
+            proposed = Some(at);
+        }
+        let ops = entries.iter().map(|entry| entry.op.clone()).collect();
+        state.proposals.push(ops);
+        let proposed = proposed.expect("not empty");
         if std::mem::take(&mut state.new_term_after_propose) {
             state.new_term();
         }
@@ -1174,4 +1199,119 @@ async fn an_applied_ack_whose_tracker_was_forgotten_is_lapsed() {
             "ack {offset}: {answer:?}"
         );
     }
+}
+
+fn read_rounds(fx: &Fixture) -> u64 {
+    fx.fake().state.lock().read_rounds
+}
+
+/// An ack from a tracker current in the term this member still serves
+/// takes no read-index round: its entries are bound to that term and
+/// answered once applied.
+#[tokio::test]
+async fn an_ack_on_a_current_tracker_takes_no_read_index() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
+    let before = read_rounds(&fx);
+    fx.groups.ack(&key(G), 0, later()).await.expect("ack 0");
+    fx.groups.ack(&key(G), 2, later()).await.expect("ack 2");
+    fx.groups.ack(&key(G), 1, later()).await.expect("ack 1");
+    assert_eq!(read_rounds(&fx), before, "an ack took a read index");
+    assert_eq!(fx.cursor(G), Some(3));
+}
+
+/// After a change of leader the tracker is of an older term, so the ack
+/// confirms the new term by a read index and hydrates before it decides.
+#[tokio::test]
+async fn an_ack_after_a_change_of_leader_takes_a_read_index() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
+    fx.fake().new_term();
+    let before = read_rounds(&fx);
+    // The rebuilt tracker has handed nothing out until it inherits.
+    let refused = fx.groups.ack(&key(G), 0, later()).await;
+    assert!(
+        matches!(refused, Err(BrokerError::GroupOffsetNotHandedOut { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(
+        read_rounds(&fx),
+        before + 1,
+        "the ack skipped the read index"
+    );
+    assert!(
+        fx.groups
+            .inherit_below(&key(G), 3, 0, later())
+            .await
+            .expect("inherit")
+    );
+    let before = read_rounds(&fx);
+    fx.groups.ack(&key(G), 0, later()).await.expect("ack");
+    assert_eq!(
+        read_rounds(&fx),
+        before,
+        "the new term's tracker is current"
+    );
+    assert_eq!(fx.cursor(G), Some(1));
+    // The rebuilt tracker kept the other claims.
+    assert_eq!(fx.poll(G, 3).await.expect("poll"), Vec::<u64>::new());
+}
+
+/// A settle that writes more than one entry proposes them as one write, in
+/// order, and they apply in that order.
+#[tokio::test]
+async fn a_settle_proposes_its_entries_as_one_write() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    // 0's dead letter committed and the advance over it did not, so its
+    // redriven ack writes a finish and an ack of its own.
+    let cre = fx.fake().groups.read().table().group(G).expect("group").cre;
+    let index = {
+        let mut state = fx.fake().state.lock();
+        state.next_index += 1;
+        state.next_index
+    };
+    let dead = GroupEntry {
+        group: G.to_owned(),
+        op: GroupOp::DeadLetter { cre, offset: 0 },
+    };
+    fx.fake().groups.write().apply(TERM, index, &dead);
+    fx.fake().new_term();
+    assert!(
+        fx.groups
+            .redrive(&key(G), 0, later())
+            .await
+            .expect("redrive")
+    );
+    let worker = GroupConsumer::new("svc", "w", 1, false);
+    let handed = fx.poll_as(1, Instant::now(), &worker).await.expect("poll");
+    assert_eq!(handed.first().map(|(offset, _)| *offset), Some(0));
+    let cre = fx.fake().groups.read().table().group(G).expect("group").cre;
+    let settle = vec![
+        GroupOp::FinishRedrive { cre, offset: 0 },
+        GroupOp::Ack { cre, offset: 0 },
+    ];
+    let proposals = fx.fake().state.lock().proposals.len();
+    fx.groups.ack(&key(G), 0, later()).await.expect("ack");
+    let state = fx.fake().state.lock();
+    assert_eq!(
+        &state.proposals[proposals..],
+        std::slice::from_ref(&settle),
+        "the settle's entries were not one proposal"
+    );
+    let applied: Vec<GroupOp> = state
+        .applied
+        .iter()
+        .rev()
+        .take(2)
+        .rev()
+        .map(|(entry, folded)| {
+            assert_eq!(*folded, Folded::Applied);
+            entry.op.clone()
+        })
+        .collect();
+    assert_eq!(applied, settle);
 }
