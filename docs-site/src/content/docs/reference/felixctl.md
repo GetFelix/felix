@@ -1446,7 +1446,7 @@ felixctl shard move cancel sessions 0 --cache
 
 ### `felixctl shard moves`
 
-List the shard moves in progress: the step each is at, why it started, the old and new leader and how far the destination's copy lags. Says so when placement is paused.
+List the shard moves in progress: the step each is at, why it started, and the old and new leader. Says so when placement is paused.
 
 ```text
 felixctl shard moves [OPTIONS]
@@ -1493,7 +1493,7 @@ felixctl placement plan
 
 ### `felixctl placement replication`
 
-Show the shards with fewer copies than their replication factor: how many they have, which copies are on brokers that are unavailable, which are halted and why, and the broker a copy is being added on.
+Show the shards with fewer copies than their replication factor: how many they have, and which copies are on brokers that are unavailable.
 
 ```text
 felixctl placement replication [OPTIONS]

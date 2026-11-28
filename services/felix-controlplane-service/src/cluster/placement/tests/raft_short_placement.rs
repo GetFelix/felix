@@ -391,7 +391,6 @@ fn filled_without(leader: &str, followers: &[&str], nodes: &[Node]) -> ShardAssi
 /// would hold the shard for good.
 #[test]
 fn a_thin_raft_shard_whose_lone_leader_is_down_lost_or_draining_is_filled_without_it() {
-    use super::restore::{MINUTE, gone};
     let mut down = live(&ABCD);
     down[0].status.lifecycle = NodeLifecycle::Down;
     let mut lost = live(&ABCD);

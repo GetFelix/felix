@@ -74,19 +74,14 @@ async fn a_busy_followers_answer_moves_the_mark_without_the_tick() {
         .await
         .expect("every broker enables the fleet features");
 
-    // Finalizing runs after the startup wait, so let the leaders and their
-    // replica reports settle again before the clock starts.
+    // Finalizing runs after the startup wait, so let placement settle again
+    // before the clock starts.
     felix_cluster::wait::until(Duration::from_secs(60), "the cluster to settle", || async {
         let placed = cluster.place_shards().await;
-        placed.moved == 0
-            && placed.waiting == 0
-            && cluster
-                .unreported_shards()
-                .await
-                .is_ok_and(|s| s.is_empty())
+        placed.moved == 0 && placed.waiting == 0
     })
     .await
-    .expect("every shard has a leader and reported replicas");
+    .expect("every shard has a leader");
 
     let mut clients = Vec::new();
     for _ in 0..CONNECTIONS {

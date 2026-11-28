@@ -224,8 +224,7 @@ is not a halt and needs no rebuild.
 
 A value that stays above zero is a copy that cannot catch up. With one replica,
 or when every copy stopped, the shard needs a re-form. Check the disk either
-way. `felix_shard_replicas_halted` and `GET /replication/halted` are not fed on
-Raft and stay zero and empty.
+way. `GET /replication/halted` is not fed on Raft and stays empty.
 
 ### `shard_unavailable`
 

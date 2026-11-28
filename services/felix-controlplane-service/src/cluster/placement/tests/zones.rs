@@ -1,7 +1,7 @@
-//! A shard's copies are spread across the zones brokers register: at first
-//! placement, through moves and drains, and by replacing a follower that
-//! crowds a zone. Where that cannot be done the copies are placed anyway and
-//! the shard is reported in `Plan::unspread`.
+//! A shard's copies are spread across the zones brokers register at first
+//! placement. Where that cannot be done the copies are placed anyway and the
+//! shard is reported in `Plan::unspread`. An operator's move says what it
+//! does to the spread.
 use super::*;
 
 fn zoned(id: &str, zone: Option<&str>) -> Node {
@@ -25,22 +25,6 @@ fn key_of(stream: &str, shard: u32) -> ShardKey {
     }
 }
 
-/// A stream name whose shard 0 scores so that `wanted` holds, so a test can
-/// make the zone-blind choice the wrong one.
-fn named_so_that(wanted: impl Fn(&ShardKey) -> bool) -> String {
-    (0..10_000)
-        .map(|i| format!("s{i}"))
-        .find(|name| wanted(&key_of(name, 0)))
-        .expect("some name scores that way")
-}
-
-fn highest<'a>(key: &ShardKey, ids: &[&'a str]) -> &'a str {
-    ids.iter()
-        .copied()
-        .max_by_key(|id| (score(key, id), id.to_string()))
-        .expect("ids")
-}
-
 fn zone_of<'a>(nodes: &'a [Node], id: &str) -> Option<&'a str> {
     nodes
         .iter()
@@ -61,39 +45,6 @@ fn placed_sets(plan: &Plan) -> Vec<Vec<String>> {
 fn only_decision(plan: &Plan) -> &Decision {
     assert_eq!(plan.shards.len(), 1);
     &plan.shards[0].decision
-}
-
-struct Reported {
-    caught_up: BTreeSet<String>,
-    drained: bool,
-}
-
-impl Reported {
-    fn caught_up(nodes: &[&str]) -> Self {
-        Self {
-            caught_up: nodes.iter().map(|n| n.to_string()).collect(),
-            drained: false,
-        }
-    }
-
-    fn drained(mut self) -> Self {
-        self.drained = true;
-        self
-    }
-}
-
-impl CaughtUp for Reported {
-    fn is_caught_up(&self, _key: &ShardKey, node_id: &str) -> bool {
-        self.caught_up.contains(node_id)
-    }
-
-    fn is_drained(&self, _key: &ShardKey, generation: u64) -> bool {
-        self.drained && generation == 3
-    }
-
-    fn reported_generation(&self, _key: &ShardKey) -> Option<u64> {
-        Some(3)
-    }
 }
 
 #[test]
@@ -199,169 +150,6 @@ fn no_zones_places_as_if_every_broker_had_its_own() {
     );
 }
 
-/// At the cut-over the old leader stays as a copy only if that keeps the
-/// zones: here it would put both copies in `a`, so the one in `b` is kept.
-#[test]
-fn a_cut_over_keeps_the_copy_in_the_zone_the_shard_would_lose() {
-    let nodes = in_zones(&["a1", "a2", "b1"]);
-    let mut fenced = assigned("orders", "a1", &["b1", "a2"]);
-    fenced.successor = Some("a2".to_string());
-    fenced.state = ShardState::Draining;
-
-    let plan = plan(
-        &[replicated_stream("orders", 1, 2)],
-        &[],
-        &nodes,
-        &[fenced],
-        &Reported::caught_up(&["a2", "b1"]).drained(),
-    );
-
-    match only_decision(&plan) {
-        Decision::Move(MoveStep::CutOver { to, .. }, next) => {
-            assert_eq!(to, "a2");
-            assert_eq!(next.replicas, vec!["b1".to_string()]);
-        }
-        other => panic!("expected a cut-over, got {other:?}"),
-    }
-}
-
-/// A draining leader whose follower holds nothing yet: moving to `b2` would
-/// leave both copies in `b`, so the move goes to a node that keeps `a`, even
-/// though `b2` scores highest.
-#[test]
-fn a_drain_goes_where_the_shard_keeps_its_zones() {
-    let name = named_so_that(|key| highest(key, &["a2", "b1", "b2"]) == "b2");
-    let mut nodes = in_zones(&["a1", "a2", "b1", "b2"]);
-    nodes[0].status.lifecycle = NodeLifecycle::Draining;
-
-    let plan = plan(
-        &[replicated_stream(&name, 1, 2)],
-        &[],
-        &nodes,
-        &[assigned(&name, "a1", &["b1"])],
-        &NothingCaughtUp,
-    );
-
-    match only_decision(&plan) {
-        Decision::Move(MoveStep::Stage { successor }, _) => {
-            assert_ne!(successor, "b2", "the shard would lose zone a");
-        }
-        other => panic!("expected a stage, got {other:?}"),
-    }
-}
-
-/// Rebalancing is optional, so it never costs a zone. `b1` is down; the
-/// shard's live copies are in `a` and `c`, and `b2` could take the missing
-/// one. Moving leadership to `a2` would leave `a1` and `c1` as the copies
-/// and no room for `b`, however well `a2` scores.
-#[test]
-fn a_rebalance_never_narrows_the_zones() {
-    let name = named_so_that(|key| highest(key, &["a2", "b2", "c1"]) == "a2");
-    let mut nodes = in_zones(&["a1", "a2", "b1", "b2", "c1"]);
-    nodes[2].status.lifecycle = NodeLifecycle::Down;
-    // Every shard led by a1, which puts it over its share.
-    let existing: Vec<ShardAssignment> = (0..4)
-        .map(|shard| ShardAssignment {
-            key: key_of(&name, shard),
-            ..assigned(&name, "a1", &["b1", "c1"])
-        })
-        .collect();
-
-    let plan = plan(
-        &[replicated_stream(&name, 4, 3)],
-        &[],
-        &nodes,
-        &existing,
-        &NothingCaughtUp,
-    );
-
-    let staged: Vec<_> = plan
-        .moves()
-        .filter_map(|(key, step, _)| match step {
-            MoveStep::Stage { successor } => Some((key.shard, successor.clone())),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        staged.iter().any(|(shard, _)| *shard == 0),
-        "the rebalance still happens: {staged:?}"
-    );
-    for (shard, successor) in staged {
-        assert_ne!(successor, "a2", "shard {shard} would lose zone b");
-    }
-}
-
-/// A follower leaving a draining broker is replaced in the zone the shard
-/// would otherwise lose, not by the best-scoring broker.
-#[test]
-fn a_draining_follower_is_replaced_in_its_own_zone() {
-    let name = named_so_that(|key| score(key, "a2") > score(key, "b2"));
-    let mut nodes = in_zones(&["a1", "a2", "b1", "b2"]);
-    nodes[2].status.lifecycle = NodeLifecycle::Draining;
-
-    let plan = plan(
-        &[replicated_stream(&name, 1, 2)],
-        &[],
-        &nodes,
-        &[assigned(&name, "a1", &["b1"])],
-        &NothingCaughtUp,
-    );
-
-    assert!(
-        matches!(
-            only_decision(&plan),
-            Decision::Move(MoveStep::Reseat { from, to }, _) if from == "b1" && to == "b2"
-        ),
-        "{:?}",
-        only_decision(&plan)
-    );
-}
-
-/// Copies placed before a zone was available (or before zones were
-/// reported) are spread once a broker in the missing zone can take one: the
-/// crowded follower is replaced beside itself, then leaves.
-#[test]
-fn a_follower_crowding_a_zone_is_moved_to_one_the_shard_lacks() {
-    let nodes = in_zones(&["a1", "a2", "b1"]);
-    let streams = vec![replicated_stream("orders", 1, 2)];
-    let crowded = assigned("orders", "a1", &["a2"]);
-
-    let plan_a = plan(
-        &streams,
-        &[],
-        &nodes,
-        std::slice::from_ref(&crowded),
-        &NothingCaughtUp,
-    );
-    let joining = match only_decision(&plan_a) {
-        Decision::Move(MoveStep::Reseat { from, to }, next) => {
-            assert_eq!((from.as_str(), to.as_str()), ("a2", "b1"));
-            next.clone()
-        }
-        other => panic!("expected a reseat, got {other:?}"),
-    };
-    assert_eq!(plan_a.unspread, Vec::<ShardKey>::new(), "b1 is on its way");
-
-    let joining = ShardAssignment {
-        generation: 3,
-        ..joining
-    };
-    let plan_b = plan(
-        &streams,
-        &[],
-        &nodes,
-        &[joining],
-        &Reported::caught_up(&["a2", "b1"]),
-    );
-    match only_decision(&plan_b) {
-        Decision::Move(MoveStep::Seat { from, to }, next) => {
-            assert_eq!((from.as_deref(), to.as_str()), (Some("a2"), "b1"));
-            assert_eq!(next.replicas, vec!["b1".to_string()]);
-        }
-        other => panic!("expected a seat, got {other:?}"),
-    }
-}
-
 /// The same copies with no zones reported are left alone: nothing crowds.
 #[test]
 fn without_zones_nothing_is_reseated() {
@@ -398,26 +186,6 @@ fn operator_move(
     start_move(&catalog, &key_of("orders", 0), to)
 }
 
-/// An operator may move a shard where its copies span fewer zones: the move
-/// starts, and the response says what it costs. Three copies over three
-/// zones, the replication factor since lowered to two, led from a2 next.
-#[test]
-fn an_operator_move_that_narrows_the_spread_starts_and_says_so() {
-    let nodes = in_zones(&["a1", "a2", "b1", "c1"]);
-    let decided = operator_move(
-        &[replicated_stream("orders", 1, 2)],
-        &nodes,
-        &[assigned("orders", "a1", &["b1", "c1"])],
-        "a2",
-    )
-    .expect("a narrowing move is not refused");
-
-    assert_eq!(decided.assignment.successor.as_deref(), Some("a2"));
-    let zones = decided.zones.expect("brokers report zones");
-    assert_eq!((zones.before, zones.after), (3, 2));
-    assert!(zones.narrows());
-}
-
 /// A move to a zone the shard lacks reports the zone it gains.
 #[test]
 fn an_operator_move_reports_the_zone_it_adds() {
@@ -425,7 +193,7 @@ fn an_operator_move_reports_the_zone_it_adds() {
     let decided = operator_move(
         &[replicated_stream("orders", 1, 3)],
         &nodes,
-        &[assigned("orders", "a1", &["a2", "b1"])],
+        &[formed(assigned("orders", "a1", &["a2", "b1"]))],
         "c1",
     )
     .expect("started");
@@ -450,7 +218,7 @@ fn without_zones_an_operator_move_reports_none() {
     let decided = operator_move(
         &[replicated_stream("orders", 1, 2)],
         &nodes,
-        &[assigned("orders", "a1", &["b1"])],
+        &[formed(assigned("orders", "a1", &["b1"]))],
         "a2",
     )
     .expect("started");
