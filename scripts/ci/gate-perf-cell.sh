@@ -17,11 +17,11 @@
 #   brokers as they are.
 #   UP_LOG_DIR=<dir>       keeps the cluster's up.log there, gzipped, win or lose.
 #   Without ENGINE the side must carry no raft marker, so a baseline that ran on Raft fails.
-#   LEDGER_DIR=<dir>       turns on the brokers' latency ledger (FELIX_LATENCY_LEDGER) and
-#                          keeps each broker's JSON under <dir>/<side>-<cell>-r<round>/.
-#                          A build without the ledger ignores it. It costs the side it is on.
-#   LOADGEN_IN_FLIGHT, LOADGEN_CONCURRENCY override the ingest load (8 and 4), so a run can
-#                          measure one publish at a time (1 and 1).
+#   BROKER_ENV="K=V K2=V2" exported for the brokers only (felix-cluster and its children), not for
+#                          the loadgen. Keys must match ^[A-Z][A-Z0-9_]*$ and values hold no spaces.
+#                          Never evaluated: each pair goes to `env` as one argument.
+#   IN_FLIGHT=N            ingest only: N acked batches outstanding in total (one publisher,
+#                          --in-flight N). Unset keeps the gate's 4 publishers x 8 in flight.
 #   FANOUT_TOTAL=N         runs felix-loadgen's pubsub scenario instead of ingest: one
 #                          publisher sends N records unacked in <batch>-record batches to
 #                          FANOUT subscribers (default 4) and <secs> is ignored. msg_s is
@@ -38,18 +38,20 @@ export TMPDIR=$work
 # Brokers would otherwise reserve full segments up front.
 export FELIX_DURABLE_PREALLOCATE=false
 cluster_pid=
+# Word-splitting without globbing; every pair is checked before anything starts.
+broker_env=()
+read -ra broker_env <<<"${BROKER_ENV:-}"
+for kv in ${broker_env[@]+"${broker_env[@]}"}; do
+  [[ "$kv" =~ ^[A-Z][A-Z0-9_]*= ]] || { echo "BROKER_ENV needs KEY=VALUE with KEY matching ^[A-Z][A-Z0-9_]*\$" >&2; exit 2; }
+done
+in_flight=8; publishers=4
+if [ -n "${IN_FLIGHT:-}" ]; then
+  [[ "$IN_FLIGHT" =~ ^[1-9][0-9]{0,2}$ ]] || { echo "IN_FLIGHT must be a number" >&2; exit 2; }
+  in_flight=$IN_FLIGHT; publishers=1
+fi
 engine=${ENGINE:-}
 case "$engine" in ''|raft|hybrid) ;; *) echo "ENGINE must be raft or hybrid" >&2; exit 2 ;; esac
 [ -z "$engine" ] || export FELIX_SHARD_ENGINE=$engine
-if [ -n "${LEDGER_DIR:-}" ]; then
-  export FELIX_LATENCY_LEDGER=1 FELIX_LATENCY_LEDGER_OUT=$work/ledger/
-  mkdir -p "$work/ledger"
-fi
-keep_ledger() {
-  [ -n "${LEDGER_DIR:-}" ] && [ -d "$work/ledger" ] || return 0
-  local to="$LEDGER_DIR/$side-$cell-r$round"
-  mkdir -p "$to" && cp "$work"/ledger/*.json "$to/" 2>/dev/null || true
-}
 cleanup() {
   if [ -n "${UP_LOG_DIR:-}" ] && [ -f "$work/up.log" ]; then
     mkdir -p "$UP_LOG_DIR" && gzip -c "$work/up.log" > "$UP_LOG_DIR/$side-$cell-r$round.up.log.gz" || true
@@ -58,8 +60,6 @@ cleanup() {
     kill "$cluster_pid" 2>/dev/null || true
     wait "$cluster_pid" 2>/dev/null || true
   fi
-  # Again after the stop: a broker that shut down cleanly wrote its last copy.
-  keep_ledger
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -67,7 +67,7 @@ trap cleanup EXIT
 # RF 1 is the single-node cell: one broker, no peers.
 nodes=3
 [ "$rf" = 1 ] && nodes=1
-"$bin/felix-cluster" up --nodes "$nodes" --stream perf --replication-factor "$rf" >"$work/up.log" 2>&1 &
+env ${broker_env[@]+"${broker_env[@]}"} "$bin/felix-cluster" up --nodes "$nodes" --stream perf --replication-factor "$rf" >"$work/up.log" 2>&1 &
 cluster_pid=$!
 for _ in $(seq 1 240); do
   grep -q '^cluster up\.' "$work/up.log" && break
@@ -78,7 +78,7 @@ grep -q '^cluster up\.' "$work/up.log" || { cat "$work/up.log"; echo "cluster di
 
 # What the brokers resolved, once per side and cell, so a mislabelled side shows in the log.
 if [ "$round" = 1 ]; then
-  echo "broker settings: $side $cell (FELIX_DURABLE_FSYNC_MODE=${FELIX_DURABLE_FSYNC_MODE:-unset} FELIX_DURABLE_FSYNC_INTERVAL_MS=${FELIX_DURABLE_FSYNC_INTERVAL_MS:-unset} FELIX_SHARD_ENGINE=${FELIX_SHARD_ENGINE:-unset})"
+  echo "broker settings: $side $cell (FELIX_DURABLE_FSYNC_MODE=${FELIX_DURABLE_FSYNC_MODE:-unset} FELIX_DURABLE_FSYNC_INTERVAL_MS=${FELIX_DURABLE_FSYNC_INTERVAL_MS:-unset} FELIX_SHARD_ENGINE=${FELIX_SHARD_ENGINE:-unset} extra broker env: ${broker_env[*]:-none} in-flight: ${IN_FLIGHT:-default})"
   sed 's/\x1b\[[0-9;]*m//g' "$work/up.log" | grep -iE "fsync every|engine|ack level|ack_level|AckLevel|quorum" | sort -u | head -8 | sed "s/^/  [$side $cell] /" || true
 fi
 
@@ -89,7 +89,7 @@ sleep 5
 if [ -n "${FANOUT_TOTAL:-}" ]; then
   load=(--scenario pubsub --fanout "${FANOUT:-4}" --warmup 2000 --total "$FANOUT_TOTAL")
 else
-  load=(--scenario ingest --in-flight "${LOADGEN_IN_FLIGHT:-8}" --concurrency "${LOADGEN_CONCURRENCY:-4}" --duration-secs "$secs")
+  load=(--scenario ingest --in-flight "$in_flight" --concurrency "$publishers" --duration-secs "$secs")
 fi
 echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat "$bin/loadgen.version" 2>/dev/null || echo unknown)"
 "$bin/felix-loadgen" --brokers "$brokers" \
@@ -98,8 +98,6 @@ echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat 
   --stream perf --payload-bytes "$payload" --batch "$batch" "${load[@]}" \
   --environment "gate-$side-$cell" >"$work/loadgen.out" 2>"$work/loadgen.err" \
   || { tail -20 "$work/loadgen.err"; echo "loadgen failed" >&2; exit 1; }
-# The ledger is rewritten every two seconds.
-if [ -n "${LEDGER_DIR:-}" ]; then sleep 3; keep_ledger; fi
 
 markers=$(find "$work" -type f -name engine -exec grep -lx raft {} + 2>/dev/null | wc -l | tr -d ' ')
 echo "engine check: $side $cell round $round asked for ${engine:-the release default}, $markers shard directories carry the raft marker"
