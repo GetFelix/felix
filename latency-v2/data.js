@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795901947301,
+  "lastUpdate": 1795908291479,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -96030,6 +96030,72 @@ window.BENCHMARK_DATA = {
             "range": "1056.12",
             "unit": "us",
             "extra": "trials: 5\nmedian: 744.00\nmean: 1213.20\nstdev: 1056.12\ncv: 87.05%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "31bc2d8494d8da73d8548fb8a97e79c4bfead98b",
+          "message": "fix(controlplane)!: a delete answers only once the deleted groups can no longer commit (#3433) (#3437)\n\n* wip(controlplane): stream deletes record a fence of the deleted groups' voters (#3433)\n\nSpec-Unaffected: stream delete fencing is in no TLA model\n\n* wip: fence waits, heartbeat reports, tests (#3433)\n\nSpec-Unaffected: stream delete fencing is in no TLA model\n\n* fix(controlplane)!: a stream delete answers only once its Raft groups can no longer commit (#3433)\n\nDELETE on a durable stream, or on the namespace or tenant holding one,\nrecords a fence: per shard, every voter set the group could be running.\nBrokers learn the fences on their heartbeat answers and report one\nstopped once the delete is recorded on disk and no member of the\nincarnation is open. The delete answers 204 once a majority of every\nset has reported; after 20 s it answers 503 deleting, a create of the\nname is refused with 503 deleting meanwhile, and a retried delete waits\non the same fence. The fence is replicated (metadata level 57), so a\ncontrol-plane leader change keeps it.\n\nSpec-Unaffected: stream delete fencing is in no TLA model\n\n* test(cluster): no broker acks a publish to a stream once its delete answered (#3433)\n\nSpec-Unaffected: test only\n\n* test(cluster): bound the publish after a delete (#3433)\n\nSpec-Unaffected: test only\n\n* wip: fence caches, keep issued targets, count declared-dead voters (#3433)\n\nSpec-Unaffected: delete fencing is in no TLA model\n\n* fix(controlplane): cache deletes are fenced, a fence covers every target issued, and a voter declared dead counts as stopped (#3433)\n\nCache deletes, and namespace and tenant deletes over caches, record the\nsame fence as streams, keyed by kind; brokers answer cache_fences with\nstopped_caches. Each shard keeps every distinct target stored at its\nincarnation, so a fence covers a target the group committed after the\ncontrol plane replaced it. A broker declared dead counts as stopped;\na deleted node record does not. RaftShards::stopped has unit tests.\n\nSpec-Unaffected: delete fencing is in no TLA model\n\n* style: collapse the cascade fence checks (#3433)\n\nSpec-Unaffected: lint only\n\n* wip: leader-read fences, gated target history, fenced-voter node deletes (#3433)\n\nSpec-Unaffected: delete fencing is in no TLA model\n\n* test(controlplane): a delete served by a follower reads the leader's fence (#3433)\n\nSpec-Unaffected: test only\n\n* fix(controlplane): a delete reads its fence on the leader, target history starts at level 57 on every member, and a fenced voter's record stays until it is declared dead (#3433)\n\nA delete served by a follower now reads the fences from the leader behind\na read-index (LeaderRequest::DeleteFences), so it cannot answer before its\nown fence is visible. Each shard's target history is recorded only from\nthe first applied level-57 entry, which every member reaches at the same\nindex and a restored snapshot carries; the leader proposes one once every\nmember is at 57. The history drops earlier targets once a leader reports\nthe current one, stored once, as committed. Deleting a node a pending\nfence names is refused until it is declared dead. A cluster test races\npublishes through brokers cut off from the control plane against the\ndelete.\n\nSpec-Unaffected: delete fencing is in no TLA model\n\n* fix(controlplane): a delete fence keeps every target of the incarnation (#3433)\n\nPruning earlier targets once the current one was reported committed could\nend a fence while a stale leader or a lagging member still ran an older\nconfiguration. The history now keeps each distinct target for the life of\nthe incarnation.\n\nSpec-Unaffected: delete fencing is in no TLA model\n\n* fix(controlplane): an older leader means no fence, a failed fence read is 503, and the history is seeded at level 57 (#3433)\n\nA leader that cannot read delete fences leads a group below level 57,\nwhose deletes carry no fence, so a delete answers as before; a failed\nread answers 503 unavailable. The first applied level-57 entry seeds each\nshard's history with its current target and last reported voters, on every\nmember at the same index. Docs say what the history misses and how a new\ncontrol plane reaches the level, and what declaring a down node dead asserts.\n\nSpec-Unaffected: delete fencing is in no TLA model\n\n* fix(controlplane): a shard whose group never formed is not fenced (#3433)\n\nFleet setup in the cluster harness places a shard that never gets a\ntarget, deletes its stream, then deletes the broker's record. The delete\nfenced that shard, so the record delete was refused. A broker forms a\ngroup only on a stored target, and a re-formed epoch starts from one, so\na shard with no target now or in its history, no reported voters and no\nformed mark, epoch bases or seed has no member that can commit. Such a\nshard now gets no fence. Test fixtures that fence now store a target.\n\nSpec-Unaffected: delete fencing is in no TLA model",
+          "timestamp": "2026-11-28T23:17:23Z",
+          "tree_id": "3c545df59f8b5db193e0267207a4bc828b596c8b",
+          "url": "https://github.com/GetFelix/felix/commit/31bc2d8494d8da73d8548fb8a97e79c4bfead98b"
+        },
+        "date": 1795908266376,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 74,
+            "range": "0.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 74.00\nmean: 74.00\nstdev: 0.00\ncv: 0.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 127,
+            "range": "2.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 127.00\nmean: 127.00\nstdev: 2.45\ncv: 1.93%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 150,
+            "range": "5.79",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 150.00\nmean: 151.00\nstdev: 5.79\ncv: 3.83%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 90,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 90.00\nmean: 90.00\nstdev: 0.71\ncv: 0.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 193,
+            "range": "19.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 193.00\nmean: 201.40\nstdev: 19.55\ncv: 9.71%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 714,
+            "range": "496.66",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 714.00\nmean: 812.40\nstdev: 496.66\ncv: 61.13%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
