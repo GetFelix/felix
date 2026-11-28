@@ -177,6 +177,11 @@ pub(crate) fn write_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Resu
     if let Some(mem) = file.as_mem() {
         return mem.write_at(buf, offset);
     }
+    #[cfg(all(
+        target_os = "linux",
+        any(test, debug_assertions, feature = "fault-injection")
+    ))]
+    let _written = WriteNoted(file, Some(offset));
     let file = os(file);
     while !buf.is_empty() {
         #[cfg(unix)]
@@ -620,6 +625,16 @@ fn before_sync_dir(path: &std::path::Path) -> io::Result<()> {
 /// without `fault-injection` is compiled out. An injected failure writes half
 /// of `buf` before it reports, like a disk that fills mid-batch.
 pub(crate) fn write_all(mut file: &File, buf: &[u8]) -> io::Result<()> {
+    #[cfg(all(
+        target_os = "linux",
+        any(test, debug_assertions, feature = "fault-injection")
+    ))]
+    let start = os_file(file).and_then(|os| io::Seek::stream_position(&mut &*os).ok());
+    #[cfg(all(
+        target_os = "linux",
+        any(test, debug_assertions, feature = "fault-injection")
+    ))]
+    let _written = WriteNoted(file, start);
     #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
     {
         crate::fault::refresh();
@@ -632,6 +647,28 @@ pub(crate) fn write_all(mut file: &File, buf: &[u8]) -> io::Result<()> {
         }
     }
     file.write_all(buf)
+}
+
+/// Tells the power-loss model where a write began once it has landed, on
+/// every way out, so a file overwritten in place is captured from there.
+/// After the write rather than before: a capture between the two would
+/// otherwise take the note and read the bytes from before the write.
+#[cfg(all(
+    target_os = "linux",
+    any(test, debug_assertions, feature = "fault-injection")
+))]
+struct WriteNoted<'a>(&'a File, Option<u64>);
+
+#[cfg(all(
+    target_os = "linux",
+    any(test, debug_assertions, feature = "fault-injection")
+))]
+impl Drop for WriteNoted<'_> {
+    fn drop(&mut self) {
+        if let (Some(file), Some(start)) = (os_file(self.0), self.1) {
+            power_loss::observe_write(file, start);
+        }
+    }
 }
 
 /// A slow or failing device, from `crate::fault`.
