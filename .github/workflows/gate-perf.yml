@@ -90,7 +90,7 @@ jobs:
           if [ -n "$want" ]; then
             IFS=, read -ra names <<<"$want"
             for n in "${names[@]}"; do
-              [[ " $table " == *" $n:"* ]] || { echo "unknown cell: $n"; exit 1; }
+              [[ "$n" =~ ^[a-z0-9-]+$ && " $table " == *" $n:"* ]] || { echo "unknown cell: $n"; exit 1; }
             done
           fi
           specs=; cells=
@@ -101,6 +101,7 @@ jobs:
             fi
           done
           cells=${cells#,}; specs=${specs# }
+          [ -n "$specs" ] || { echo "no cells selected"; exit 1; }
           case "$ROUNDS" in
             ladder) targets="6 12 24" ;;
             6|12|24) targets=$ROUNDS ;;
