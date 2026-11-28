@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795886175488,
+  "lastUpdate": 1795890075187,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -95832,6 +95832,72 @@ window.BENCHMARK_DATA = {
             "range": "269.07",
             "unit": "us",
             "extra": "trials: 5\nmedian: 520.00\nmean: 592.80\nstdev: 269.07\ncv: 45.39%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7e384233879e448265d459cf41ee151aa2d45b18",
+          "message": "fix(broker): a start from the control-plane view works on Raft release builds (#3420) (#3435)\n\n* fix(broker): a start from the control-plane view no longer needs replica_election (#3420)\n\nFELIX_START_WITHOUT_CONTROLPLANE always refused on a release build:\nfrom_view::qualify required the view's fleet to have finalized\nreplica_election, which no release broker reports since the hybrid\nengine was retired, so no view ever carried it.\n\nOn Raft each shard's group elects its own leader, and a start from the\nview opens no Raft member until the control plane has answered its\nrestore check (votes_unchecked is false with the unified fence always\non). The fleet-feature check guarded nothing, so it is removed. The\ncluster test that starts from the view no longer sets\nFELIX_TEST_FLEET_FEATURES or finalizes the hybrid features, checks the\nrestarted broker leads nothing while the control plane is down, and\nthat it catches up once it answers.\n\nSpec-Unaffected: broker startup gate on the saved view; no TLA-modelled election, commit or offset behaviour changes.\n\n* fix(broker): a start from the view opens Raft members only on answered routes (#3420)\n\nThe view's routes can still name a stream deleted while the broker was\ndown. Members opened on them would rejoin a group whose delete the\ncontrol plane already counted as done. A start from the view now holds\nevery member open until the routing feed has applied an answer from the\ncontrol plane (RaftShards::hold_for_routes), on top of the restore check.\n\nThe release-build failover gate runs the start-from-view test again, and\nthe failover page describes what a broker does on Raft when it starts\nfrom its view while the control plane is down.\n\nSpec-Unaffected: holds member opens at startup until routes are answered; no TLA-modelled election, commit or offset behaviour changes.",
+          "timestamp": "2026-11-28T10:14:55-08:00",
+          "tree_id": "80b51099dae823979a7c9eeafd4ef39e163d1b03",
+          "url": "https://github.com/GetFelix/felix/commit/7e384233879e448265d459cf41ee151aa2d45b18"
+        },
+        "date": 1795890053083,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 65,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 65.00\nmean: 65.20\nstdev: 0.84\ncv: 1.28%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 88,
+            "range": "3.44",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 88.00\nmean: 89.40\nstdev: 3.44\ncv: 3.84%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 111,
+            "range": "238.82",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 111.00\nmean: 217.80\nstdev: 238.82\ncv: 109.65%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 83,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 83.00\nmean: 83.00\nstdev: 0.71\ncv: 0.85%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 178,
+            "range": "10.57",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 178.00\nmean: 183.20\nstdev: 10.57\ncv: 5.77%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 284,
+            "range": "83.21",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 284.00\nmean: 318.00\nstdev: 83.21\ncv: 26.17%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
