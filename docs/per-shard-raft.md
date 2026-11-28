@@ -3336,9 +3336,7 @@ checks the leader's lease is never younger than the wait.
 Right after a leader commits, openraft sends each follower an AppendEntries
 with no entries whose only news is the new commit index. When writes come
 one at a time, that is one extra message and one extra answer per follower
-per write. And openraft
-sends one append at a time to a follower, so the next write's append waited
-for the answer to it.
+per write.
 
 Felix's client to each follower (`raft/network/client.rs`) holds such an
 append for up to `RuntimeConfig::commit_hold`, 1 ms by default and always
@@ -3371,16 +3369,17 @@ What waits on it. A follower learns a commit up to the hold later when no
 write follows it; tokio's timer fires on whole milliseconds, so the default
 hold lasts 1 to 2 ms. Applying on a follower, delivering to a follower's subscribers
 and serving a read on a follower wait for that. Under load the next append
-follows at once, and it no longer waits behind a commit-only append's round
-trip. A write that comes just after the hold ends does wait: the held append
-has gone out, and openraft sends one append at a time, so that write can
-take up to one follower round trip longer than without the hold. The leader's acknowledgement to a publisher, written reports, lease
-reads, elections and heartbeats do not wait on it, and heartbeats do not go
-through this path. No member applies or decides anything differently:
-followers apply what the leader committed, only later, and Raft's safety
-never rests on how soon they hear of it. The models agree: in
-`docs/formal/FelixRaft.tla` a follower learns the commit in a step of its
-own that may come at any time.
+follows at once. The leader's acknowledgement to a publisher, written
+reports, lease reads, elections and heartbeats do not wait on it. Raft's
+safety never rests on how soon followers hear of a commit: in
+`docs/formal/FelixRaft.tla` a follower learns it in a step of its own.
+
+## Appends in flight to a follower
+
+The client to each follower keeps up to three appends in flight, answered to
+openraft in send order. One that reaches the follower out of order is refused,
+never taken out of place, and openraft resends from what was acknowledged.
+[Raft appends in flight](raft-appends-in-flight.md) has the rules.
 
 ## Write fence, leases and read bound under Raft
 
