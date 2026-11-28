@@ -552,6 +552,7 @@ where
                 restore_checked: restore_checked.clone(),
                 votes_unchecked: membership::votes_unchecked(&config, view.is_some())
                     .then(|| clients.clone()),
+                from_view: view.is_some(),
                 link: link.clone(),
                 node_id: membership.node_id.clone(),
                 storage_id,

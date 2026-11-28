@@ -134,15 +134,16 @@ Marking the pull request ready starts the jobs.
 requests, where it fails if line coverage drops by more than 0.3 points. On a
 pull request it is also the workspace test run: `task coverage` runs every
 crate's tests, `felix-cluster` included, so `Coverage ok` fails on a failing
-test, and the job summary lists the failed tests by name. `ci.yml`'s `test` job
-then runs only what coverage skips (coverage's timeout scale is 5, CI's 3) (`task test:residual`: doctests, and the
-tests that need the `telemetry` feature off), plus the stress test. Pushes to
-main still run the full `task test:workspace` there.
+test, and the job summary lists the failed tests by name. That result arrives
+about 90 minutes after the push, so `ci.yml`'s `test` job runs the doctests and
+every lib and integration test target of the affected crates (`task
+test:residual`, on default features) and shows a failure in minutes, plus the
+stress test. Pushes to main run the full `task test:workspace` there.
 
 Its jobs, in [`ci.yml`](https://github.com/GetFelix/felix/blob/main/.github/workflows/ci.yml),
 which is the authority for what each one runs:
 
-- `test`: on main, the workspace tests except `felix-cluster`, then the stress tests. On a pull request, the stress tests and the tests `coverage.yml` does not run (see above).
+- `test`: on main, the workspace tests except `felix-cluster`, then the stress tests. On a pull request, the doctests, lib and integration tests of the affected crates, and the stress tests (see above).
 - `cluster`: the `felix-cluster` suites, split into `routing`, `failures`, `history` and the rest.
 - `checks`: lint, `cargo-deny`, publish and toolchain checks, `task docs:evidence`, the changelog and release-version checks, and `task demo:check`.
 - `images`: builds the broker and control-plane images and checks each starts, serves `/ready` and does not run as root.

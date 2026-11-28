@@ -7,10 +7,7 @@ use crate::model::{RaftLeader, RaftTarget, RaftVoters};
 const ABC: [&str; 3] = ["broker-a", "broker-b", "broker-c"];
 
 fn raft() -> MovePolicy {
-    MovePolicy {
-        raft_streams: true,
-        ..MovePolicy::default()
-    }
+    MovePolicy::default()
 }
 
 /// Shard 0 of `orders` led by `leader`, every other broker of `set` a
@@ -352,19 +349,6 @@ fn a_leaving_follower_is_swapped_unless_the_set_is_degraded() {
 
 const NOW: u64 = 10_000_000_000;
 
-/// No copy caught up, as of the time it holds.
-struct At(u64);
-
-impl CaughtUp for At {
-    fn is_caught_up(&self, _key: &ShardKey, _node_id: &str) -> bool {
-        false
-    }
-
-    fn as_of_millis(&self) -> Option<u64> {
-        Some(self.0)
-    }
-}
-
 /// One pass over `existing` at `now`.
 fn pass_at(existing: &ShardAssignment, nodes: &[Node], now: u64) -> Decision {
     let streams = vec![replicated_stream("orders", 1, 3)];
@@ -373,7 +357,7 @@ fn pass_at(existing: &ShardAssignment, nodes: &[Node], now: u64) -> Decision {
         &[],
         nodes,
         std::slice::from_ref(existing),
-        &At(now),
+        &AsOf(now),
         raft(),
     )
     .shards[0]

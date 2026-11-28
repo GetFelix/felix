@@ -600,28 +600,12 @@ fn shard_move_pacing_comes_from_the_environment() {
     assert_eq!(defaults, crate::cluster::placement::MovePolicy::default());
 
     unsafe {
-        env::set_var("FELIX_SHARD_MOVES_MAX_CONCURRENT", "0");
-        env::set_var("FELIX_SHARD_MOVES_MAX_PER_NODE", "2");
-        env::set_var("FELIX_SHARD_MOVE_TIMEOUT_MS", "0");
-        env::set_var("FELIX_SHARD_RESTORE_STALL_MS", "0");
         env::set_var("FELIX_PLACEMENT_SETTLE_MS", "0");
     }
     let config = ControlPlaneConfig::from_env()
         .expect("from_env")
         .shard_moves;
     assert_eq!(config.settle_millis, None);
-    assert_eq!(config.max_concurrent, 0);
-    assert_eq!(config.max_per_node, Some(2));
-    assert_eq!(config.timeout_millis, None);
-    assert_eq!(config.restore_stall_millis, None);
-
-    unsafe {
-        env::set_var("FELIX_SHARD_MOVES_MAX_PER_NODE", "0");
-    }
-    let config = ControlPlaneConfig::from_env()
-        .expect("from_env")
-        .shard_moves;
-    assert_eq!(config.max_per_node, None);
 
     unsafe {
         env::set_var("FELIX_PLACEMENT_SETTLE_MS", "2500");
@@ -861,11 +845,9 @@ change_retention_max_rows: 100000
 shutdown_drain_timeout_ms: 12000
 max_concurrent_shard_moves: 3
 max_shard_moves_per_node: 2
-shard_move_fence_max_lag_records: 500
 shard_move_timeout_ms: 60000
 shard_restore_after_ms: 90000
 shard_restore_stall_ms: 45000
-shard_stuck_leader_ms: 90000
 oidc_allowed_algorithms: ["ES256", "RS256"]
 node_liveness:
   heartbeat_interval_ms: 1100
@@ -904,13 +886,7 @@ bootstrap:
         assert_eq!(
             config.shard_moves,
             crate::cluster::placement::MovePolicy {
-                max_concurrent: 3,
-                max_per_node: Some(2),
-                fence_max_lag_records: 500,
-                timeout_millis: Some(60_000),
                 restore_after_millis: Some(90_000),
-                restore_stall_millis: Some(45_000),
-                stuck_leader_millis: Some(90_000),
                 paused: false,
                 ..Default::default()
             }

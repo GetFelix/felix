@@ -377,12 +377,10 @@ async fn raft_ready_to_elect(
                         shard: 0,
                         leader,
                         generation: term,
-                        replicas: Vec::new(),
                         successor: None,
                         joining: None,
                         fenced: false,
                         move_reason: None,
-                        caught_up_reported: true,
                     }),
                     Ok(_) => {}
                     Err(why) => waiting.push(format!("{kind} {name}/0: {why}")),
@@ -548,8 +546,7 @@ async fn halted_replicas(cluster: &Cluster) -> Vec<HaltedReplica> {
 }
 
 /// What keeps a shard from serving, as its placement shows it: a leader that
-/// is down, a move or replacement still in flight, or no replica known to be
-/// caught up.
+/// is down, or a move or replacement still in flight.
 fn transition(cluster: &Cluster, status: &ShardStatus) -> Option<String> {
     let reason = status
         .move_reason
@@ -566,14 +563,10 @@ fn transition(cluster: &Cluster, status: &ShardStatus) -> Option<String> {
         ))
     } else if let Some(successor) = &status.successor {
         Some(format!("moving to {successor}{reason}"))
-    } else if let Some(joining) = &status.joining {
-        Some(format!("replacing a follower with {joining}{reason}"))
-    } else if !status.replicas.is_empty() && !status.caught_up_reported {
-        Some(format!(
-            "no replica of {} reported caught up at this generation, so it cannot fail over",
-            status.replicas.join(",")
-        ))
     } else {
-        None
+        status
+            .joining
+            .as_ref()
+            .map(|joining| format!("replacing a follower with {joining}{reason}"))
     }
 }

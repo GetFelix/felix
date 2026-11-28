@@ -2,6 +2,37 @@
 //! leaves alone.
 use super::*;
 
+/// A retired op is answered as unsupported, the same on every member, and
+/// never read as a live command.
+#[test]
+fn a_reserved_op_is_refused_by_name() {
+    for op in RESERVED_OPS {
+        let entry = format!(r#"{{"v":1,"op":"{op}"}}"#);
+        match decode_command(entry.as_bytes()) {
+            Err(MetaError::Unsupported(reason)) => {
+                assert!(reason.contains("retired"), "{op}: {reason}")
+            }
+            other => panic!("{op} decoded: {other:?}"),
+        }
+    }
+}
+
+/// A replica report as a hybrid leader's member proposed it. Answered as
+/// retired, not as a command this build cannot read, and its clock is no
+/// longer rewritten on the way into the log.
+#[test]
+fn a_replica_report_entry_is_retired() {
+    let entry = br#"{"v":1,"op":"record_replica_report","report":{"key":{"tenant_id":"t1","namespace":"ns","stream":"orders","shard":0},"generation":3,"caught_up":["broker-b"],"offsets":{},"reported_at_millis":5},"leader":"broker-a"}"#;
+    match decode_command(entry) {
+        Err(MetaError::Unsupported(reason)) => assert!(
+            reason.contains("record_replica_report was retired"),
+            "{reason}"
+        ),
+        other => panic!("a replica report decoded: {other:?}"),
+    }
+    assert!(restamp(entry, 9_000).is_none());
+}
+
 #[test]
 fn a_heartbeat_is_restamped() {
     // Goes through `encode_command` rather than a hand-written string, so a
@@ -73,113 +104,6 @@ fn restamping_twice_is_the_same_as_once() {
     let once = restamp(&encoded, 222).expect("restamps");
     let twice = restamp(&once, 222).expect("restamps again");
     assert_eq!(once, twice);
-}
-
-/// A replica report carries a clock reading for the same reason a heartbeat
-/// does, and gets the same treatment: the leader's reading, not the
-/// proposer's, is what enters the log.
-#[test]
-fn a_replica_report_is_restamped() {
-    let report = crate::model::ReplicaReport {
-        inherited_storage: Default::default(),
-        given_up: false,
-        counter_offsets: Default::default(),
-        stream_incarnation: None,
-        by_round: false,
-        leader_incarnation: None,
-        key: crate::model::ShardKey {
-            tenant_id: "t1".to_string(),
-            namespace: "ns".to_string(),
-            stream: "orders".to_string(),
-            shard: 0,
-            kind: crate::model::ShardKind::Stream,
-        },
-        generation: 4,
-        caught_up: ["broker-b".to_string()].into_iter().collect(),
-        offsets: [("broker-b".to_string(), 10)].into_iter().collect(),
-        reported_at_millis: 111,
-        drained: false,
-        leader_offset: None,
-        halted: Default::default(),
-        leader: None,
-        node_incarnations: Default::default(),
-        follower_storage: Default::default(),
-        joint_start_acked: None,
-        refused: None,
-        holds_start: Default::default(),
-    };
-    let encoded = encode_command(&MetaCommand::RecordReplicaReport {
-        report: report.clone(),
-        leader: Some("broker-a".to_string()),
-        readmit: false,
-    });
-
-    let restamped = restamp(&encoded, 222).expect("a report carries a clock");
-    match decode_command(&restamped).expect("decodes") {
-        MetaCommand::RecordReplicaReport {
-            report: stamped,
-            leader,
-            ..
-        } => {
-            assert_eq!(leader.as_deref(), Some("broker-a"));
-            assert_eq!(stamped.reported_at_millis, 222);
-            assert_eq!(
-                crate::model::ReplicaReport {
-                    reported_at_millis: 111,
-                    drained: false,
-                    ..stamped
-                },
-                report,
-                "something besides the clock changed",
-            );
-        }
-        other => panic!("restamping changed the command: {other:?}"),
-    }
-}
-
-/// A report entry written before the leadership check existed has no
-/// `leader`, and must still decode: it applies unchecked, as it did then.
-#[test]
-fn a_report_without_a_leader_is_the_old_wire_form() {
-    let report = crate::model::ReplicaReport {
-        inherited_storage: Default::default(),
-        given_up: false,
-        counter_offsets: Default::default(),
-        stream_incarnation: None,
-        by_round: false,
-        leader_incarnation: None,
-        key: crate::model::ShardKey {
-            tenant_id: "t1".to_string(),
-            namespace: "ns".to_string(),
-            stream: "orders".to_string(),
-            shard: 0,
-            kind: crate::model::ShardKind::Stream,
-        },
-        generation: 4,
-        caught_up: Default::default(),
-        offsets: Default::default(),
-        reported_at_millis: 111,
-        drained: false,
-        leader_offset: None,
-        halted: Default::default(),
-        leader: None,
-        node_incarnations: Default::default(),
-        follower_storage: Default::default(),
-        joint_start_acked: None,
-        refused: None,
-        holds_start: Default::default(),
-    };
-    let encoded = encode_command(&MetaCommand::RecordReplicaReport {
-        report,
-        leader: None,
-        readmit: false,
-    });
-    let json: serde_json::Value = serde_json::from_slice(&encoded).expect("json");
-    assert!(json.get("leader").is_none(), "{json}");
-    match decode_command(&encoded).expect("decodes") {
-        MetaCommand::RecordReplicaReport { leader, .. } => assert_eq!(leader, None),
-        other => panic!("decoded as {other:?}"),
-    }
 }
 
 /// A stamped command still decodes to the same command. The id rides beside

@@ -26,6 +26,10 @@ tasks:
       - "cargo check -p felix-common"
       # On its own defaults, without `raft`: the broker service turns it on.
       - "cargo check -p felix-replication"
+      # Each broker-service feature alone on top of its defaults, for the same
+      # reason: unification hides a gate that needs another crate's feature.
+      # (--no-default-features does not build yet.)
+      - "for f in demo telemetry perf_debug fault-injection; do cargo check -p felix-broker-service --features $f || exit 1; done"
       # felix-broker must not depend on openraft, and openraft's types stay
       # in the Raft log adapter, the per-shard runtime and the control
       # plane's Raft module.
@@ -52,14 +56,15 @@ tasks:
   test:workspace:
     cmds:
       - "cargo test --workspace --exclude felix-cluster"
-  # What `task coverage` does not run, for a pull request: doctests (llvm-cov
-  # skips them) and the tests behind `cfg(not(feature = ...))` in the crates
-  # that have a `telemetry` feature, which coverage's --all-features switches
-  # off. Everything else in `test:workspace` runs under `task coverage`.
+  # A pull request's fast test run: doctests (llvm-cov skips them), then every
+  # lib and integration test target on default features, which also runs the
+  # tests behind `cfg(not(feature = ...))` that coverage's --all-features
+  # switches off. Coverage runs the same tests ~90 minutes later; this shows a
+  # failure in minutes.
   test:residual:
     cmds:
       - "cargo test --workspace --exclude felix-cluster --doc"
-      - "cargo test -p felix-broker -p felix-client -p felix-broker-service --lib"
+      - "cargo test --workspace --exclude felix-cluster --lib --tests"
   test:cluster:
     vars:
       # The suites that each get a CI job of their own (ci.yml, `cluster`).

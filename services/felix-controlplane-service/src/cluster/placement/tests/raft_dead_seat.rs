@@ -2,15 +2,11 @@
 //! is stored for a set until every member reports a copy id, so the swap
 //! that seated it never reaches the group. The seat goes to another live
 //! broker, as long as the group's reported voters do not name it.
-use super::restore::{MINUTE, Reports, gone};
 use super::*;
 use crate::model::{RaftFormed, RaftVoters};
 
 fn raft() -> MovePolicy {
-    MovePolicy {
-        raft_streams: true,
-        ..MovePolicy::default()
-    }
+    MovePolicy::default()
 }
 
 /// `orders` shard 0 placed on `leader` and `followers` with no target
@@ -52,7 +48,7 @@ fn pass(existing: &ShardAssignment, nodes: &[Node], rf: u32, policy: MovePolicy)
         &[],
         nodes,
         std::slice::from_ref(existing),
-        &Reports::default(),
+        &AsOf(NOW),
         policy,
     )
 }

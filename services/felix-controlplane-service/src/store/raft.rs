@@ -33,9 +33,8 @@ use crate::auth::rbac::policy_store::{GroupingRule, PolicyRule};
 use crate::auth::refresh_token::{RefreshToken, RefreshTokenTake};
 use crate::model::{
     Cache, CacheChange, CacheKey, CachePatchRequest, Namespace, NamespaceChange, NamespaceKey,
-    Node, NodeChange, NodeLifecycle, NodePatchRequest, ReplicaReport, ShardAssignment,
-    ShardAssignmentChange, ShardKey, Stream, StreamChange, StreamKey, StreamPatchRequest, Tenant,
-    TenantChange,
+    Node, NodeChange, NodeLifecycle, NodePatchRequest, ShardAssignment, ShardAssignmentChange,
+    ShardKey, Stream, StreamChange, StreamKey, StreamPatchRequest, Tenant, TenantChange,
 };
 use crate::raft::{AskLeaderError, RaftHandle};
 
@@ -50,16 +49,8 @@ const BARRIER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// identities a replica report names.
 const STORAGE_IDENTITY_LEVEL: u16 = 12;
 
-/// The metadata level whose members store which node made a replica report
-/// and the incarnations it was taken at.
-const REPORT_STAMP_LEVEL: u16 = 13;
-
 /// The metadata level whose members store a cache's incarnation.
 const CACHE_INCARNATION_LEVEL: u16 = 14;
-
-/// The metadata level whose members store that a replica report's leader
-/// gave the shard up.
-const GIVEN_UP_LEVEL: u16 = 15;
 
 /// The metadata level whose members store the storage identities a
 /// promotion's assignment hands the promoted leader's fence.
@@ -83,15 +74,6 @@ const ASSERTION_CUTOFF_LEVEL: u16 = 53;
 /// stream's consistency or durability changes (#1253).
 const PATCH_FENCE_LEVEL: u16 = 19;
 
-/// The metadata level whose members store the identities a replica report
-/// inherits from its leader's promotion (#1574).
-const INHERITED_STORAGE_LEVEL: u16 = 20;
-
-/// The metadata level whose members store a cut-over's pending set and the
-/// joint start a report names (#1009). Finalizing `replica_election` needs
-/// level 26.
-const PENDING_SET_LEVEL: u16 = 21;
-
 /// The metadata level whose members store the storage identity each member of
 /// a shard's set registered with, on the assignment (#1009 S8).
 const MEMBER_STORAGE_LEVEL: u16 = 22;
@@ -104,20 +86,6 @@ const LEARNER_LEVEL: u16 = 23;
 /// The metadata level whose members store a stream's MQTT mount (#1690).
 const MOUNT_LEVEL: u16 = 24;
 
-/// The metadata level whose members store the refusal a leader reports when
-/// its generation was promised to another node (#1730).
-const REFUSED_LEVEL: u16 = 25;
-
-/// The metadata level whose members name a leader elected on another set on
-/// that set when they adopt it, instead of taking only its generation
-/// (#1009).
-const ELECTED_SET_LEVEL: u16 = 26;
-
-/// The metadata level whose members also name the shard's own leader on the
-/// other set it was elected on, instead of taking only its generation
-/// (#1929).
-const OWN_LEADER_SET_LEVEL: u16 = 27;
-
 /// The metadata level whose members store the ballot a leader's refusal
 /// carries and name it past that ballot (#1951).
 const REFUSED_BALLOT_LEVEL: u16 = 28;
@@ -125,11 +93,6 @@ const REFUSED_BALLOT_LEVEL: u16 = 28;
 /// The metadata level whose members record the generation a write past the
 /// next one replaced (#2024).
 const PREVIOUS_GENERATION_LEVEL: u16 = 29;
-
-/// The metadata level whose members record the replaced copies a leader's
-/// report shows caught up on a set that names them
-/// (`ShardAssignment::readmitted`).
-const READMITTED_LEVEL: u16 = 30;
 
 /// The metadata level whose members keep the record of every broker placed
 /// in a shard's epoch (`ShardAssignment::placed`).
@@ -233,7 +196,7 @@ use crate::store::raft::soft_state::{LeaderRequest, SoftState};
 use crate::store::raft::state_machine::MetadataStateMachine;
 use crate::store::{
     AssignmentWrite, AuthStore, ChangeSet, ControlPlaneStore, Page, PageRequest, PlacementLease,
-    ReportWrite, Snapshot, StoreError, StoreResult, TenantAuthSeed,
+    Snapshot, StoreError, StoreResult, TenantAuthSeed,
 };
 
 pub struct RaftStore {
@@ -384,27 +347,6 @@ impl RaftStore {
         assignment.raft_voters = None;
         assignment.raft_ordered = None;
         assignment.raft_leader = None;
-    }
-
-    /// Whether `report` shows caught up a learner the local assignment holds
-    /// no [`crate::model::Readmitted`] entry for.
-    async fn may_readmit(&self, report: &ReplicaReport) -> bool {
-        let Ok(local) = self.local() else {
-            return false;
-        };
-        let Ok(assignment) = local.get_shard_assignment(&report.key).await else {
-            return false;
-        };
-        assignment
-            .learners
-            .iter()
-            .filter(|node| report.caught_up.contains(*node))
-            .any(|node| {
-                !assignment.readmitted.iter().any(|held| {
-                    held.node == *node
-                        && assignment.member_storage_ids.get(node) == Some(&held.storage_id)
-                })
-            })
     }
 
     /// Whether the fleet has finalized `joint_fence`.
@@ -1334,41 +1276,6 @@ impl ControlPlaneStore for RaftStore {
         }
     }
 
-    async fn adopt_elected_leader(
-        &self,
-        key: &ShardKey,
-        expected_generation: u64,
-        elected: crate::model::ElectedLeader,
-    ) -> StoreResult<AssignmentWrite> {
-        // Refused below level 21, before it reaches the log: the generation
-        // stays the one every member holds, and the election is not adopted.
-        // Below 26 every member applies the older form, which takes only the
-        // generation of a leader elected on another set, and below 27 it
-        // still does for the shard's own leader.
-        let level = self.group_level().await?;
-        match self
-            .propose_at(
-                level,
-                MetaCommand::AdoptElectedLeader {
-                    key: key.clone(),
-                    expected_generation,
-                    elected,
-                    elected_set: level >= ELECTED_SET_LEVEL,
-                    own_leader_set: level >= OWN_LEADER_SET_LEVEL,
-                    hold_unformed: level >= FIRST_FORM_LEVEL,
-                    keep_counter: level >= TARGET_COUNTER_LEVEL,
-                },
-            )
-            .await?
-        {
-            MetaResponse::Assignment { assignment } => Ok(AssignmentWrite::Written(assignment)),
-            MetaResponse::StaleAssignment { current_generation } => Ok(AssignmentWrite::Stale {
-                current: current_generation,
-            }),
-            _ => Err(unexpected_shape("assignment")),
-        }
-    }
-
     async fn seal_shard(
         &self,
         key: &ShardKey,
@@ -1509,56 +1416,6 @@ impl ControlPlaneStore for RaftStore {
         self.local()?.get_shard_assignment(key).await
     }
 
-    /// Read on the leader after a read-index. Never from local state: the
-    /// caller asked for a confirmed read because this member's may lag.
-    async fn confirmed_shard_assignment(
-        &self,
-        key: &ShardKey,
-    ) -> StoreResult<crate::store::ConfirmedAssignment> {
-        let asked = self
-            .ask_leader(LeaderRequest::ShardAssignment { key: key.clone() })
-            .await;
-        match asked {
-            Ok(Some(MetaResponse::Assignment { assignment })) => {
-                Ok(crate::store::ConfirmedAssignment::Assigned(assignment))
-            }
-            Ok(Some(_)) => Err(unexpected_shape("assignment")),
-            Ok(None) => Ok(crate::store::ConfirmedAssignment::NotServed),
-            Err(err) => crate::store::ConfirmedAssignment::from_read(Err(err)),
-        }
-    }
-
-    async fn confirmed_shard_assignments(
-        &self,
-        keys: &[ShardKey],
-    ) -> StoreResult<Vec<crate::store::ConfirmedAssignment>> {
-        let asked = self
-            .ask_leader(LeaderRequest::ShardAssignments {
-                keys: keys.to_vec(),
-            })
-            .await?;
-        match asked {
-            Some(MetaResponse::Assignments { assignments }) if assignments.len() == keys.len() => {
-                Ok(assignments
-                    .into_iter()
-                    .map(|assignment| match assignment {
-                        Some(assignment) => crate::store::ConfirmedAssignment::Assigned(assignment),
-                        None => crate::store::ConfirmedAssignment::Unassigned,
-                    })
-                    .collect())
-            }
-            Some(_) => Err(unexpected_shape("assignments")),
-            // A leader that predates the batch: one read each.
-            None => {
-                let mut confirmed = Vec::with_capacity(keys.len());
-                for key in keys {
-                    confirmed.push(self.confirmed_shard_assignment(key).await?);
-                }
-                Ok(confirmed)
-            }
-        }
-    }
-
     async fn confirmed_shard_assignment_head(&self) -> StoreResult<Option<u64>> {
         match self.ask_leader(LeaderRequest::ShardAssignmentHead).await? {
             Some(MetaResponse::AssignmentHead { next_seq }) => Ok(Some(next_seq)),
@@ -1617,169 +1474,6 @@ impl ControlPlaneStore for RaftStore {
         // Not `local()`: a member still replaying wakes its waiters as it
         // catches up, and their reads then answer.
         self.machine.store().watch_shard_assignment_changes().await
-    }
-
-    async fn record_replica_report_with(
-        &self,
-        report: ReplicaReport,
-        leader: &str,
-        readmits: bool,
-    ) -> StoreResult<ReportWrite> {
-        let mut report = report;
-        let level = self.group_level().await?;
-        // Without it the leader is replaced only on its storage identity, and
-        // never reclaimed. Dropped first.
-        if report.given_up && level < GIVEN_UP_LEVEL {
-            report.given_up = false;
-        }
-        // Without them the report is read as before: from any leader, and a
-        // follower without an identity across its restarts. Dropped first.
-        if (report.leader.is_some() || !report.node_incarnations.is_empty())
-            && level < REPORT_STAMP_LEVEL
-        {
-            report.leader = None;
-            report.node_incarnations.clear();
-        }
-        // Without them every follower is judged by the report's age alone,
-        // as before identities existed. Dropped first, like `by_round`.
-        if !report.follower_storage.is_empty() && level < STORAGE_IDENTITY_LEVEL {
-            report.follower_storage.clear();
-        }
-        // Without them a member its leader had not reached is named by none,
-        // which refuses its fence answer, as before. Dropped first.
-        if !report.inherited_storage.is_empty() && level < INHERITED_STORAGE_LEVEL {
-            report.inherited_storage.clear();
-        }
-        // Without it the pending set stays pending, which is the safe side.
-        // Dropped first.
-        if report.joint_start_acked.is_some() && level < PENDING_SET_LEVEL {
-            report.joint_start_acked = None;
-        }
-        // Without it a replaced copy is never re-admitted, which is the safe
-        // side. Dropped first.
-        if !report.holds_start.is_empty() && level < LEARNER_LEVEL {
-            report.holds_start.clear();
-        }
-        // Without it the shard waits on the leader's silence, as before.
-        if report.refused.is_some() && level < REFUSED_LEVEL {
-            report.refused = None;
-        }
-        // Without it the leader is named one up, as before.
-        if let Some(refused) = report.refused.as_mut()
-            && refused.ballot != 0
-            && level < REFUSED_BALLOT_LEVEL
-        {
-            refused.ballot = 0;
-        }
-        // The API's own check still stands for a group that cannot apply
-        // the field.
-        if report.stream_incarnation.is_some()
-            && self.handle.cluster_version().await < INCARNATION_LEVEL
-        {
-            report.stream_incarnation = None;
-        }
-        // Without `by_round` placement waits the leader's lease out, which is
-        // safe, so a group that cannot apply it records the rest. Dropped
-        // first: the levels below are measured with it gone.
-        let by_round_level = MetaCommand::RecordReplicaReport {
-            report: ReplicaReport {
-                halted: Default::default(),
-                counter_offsets: Default::default(),
-                ..report.clone()
-            },
-            leader: None,
-            readmit: false,
-        }
-        .version();
-        if report.by_round && self.handle.cluster_version().await < by_round_level {
-            report.by_round = false;
-            report.leader_incarnation = None;
-        }
-        // Halts and counter positions are advisory: a group with a member that
-        // would drop them records the rest of the report, which placement
-        // needs.
-        let counters_level = MetaCommand::RecordReplicaReport {
-            report: ReplicaReport {
-                halted: Default::default(),
-                ..report.clone()
-            },
-            leader: None,
-            readmit: false,
-        }
-        .version();
-        if !report.counter_offsets.is_empty()
-            && self.handle.cluster_version().await < counters_level
-        {
-            report.counter_offsets.clear();
-        }
-        let halts_level = MetaCommand::RecordReplicaReport {
-            report: report.clone(),
-            leader: None,
-            readmit: false,
-        }
-        .version();
-        if !report.halted.is_empty() && self.handle.cluster_version().await < halts_level {
-            report.halted.clear();
-        }
-        let mut command = MetaCommand::RecordReplicaReport {
-            report,
-            leader: Some(leader.to_string()),
-            readmit: false,
-        };
-        // A member that predates the leadership check would apply the report
-        // unchecked while the others refuse it. Until every member has it,
-        // every member applies it unchecked.
-        if self.handle.cluster_version().await < command.version()
-            && let MetaCommand::RecordReplicaReport { leader, .. } = &mut command
-        {
-            *leader = None;
-        }
-        // Set last, so the levels above are measured without it, and only
-        // when the local copy says the report may record something: the flag
-        // raises the entry's level, and so the group's join floor. A lagging
-        // copy only delays the record to a later report. Below the level
-        // nothing is recorded, and a fence trusts a replaced copy only on
-        // what the copy itself says.
-        if let MetaCommand::RecordReplicaReport {
-            report,
-            leader: Some(_),
-            readmit,
-        } = &mut command
-            && readmits
-            && self.may_readmit(report).await
-            && level >= READMITTED_LEVEL
-        {
-            *readmit = true;
-        }
-        match self.propose_at(level, command).await? {
-            MetaResponse::Unit => Ok(ReportWrite::Stored),
-            MetaResponse::StaleReport => Ok(ReportWrite::Stale),
-            MetaResponse::NotLeaderReport => Ok(ReportWrite::NotLeader),
-            _ => Err(unexpected_shape("unit")),
-        }
-    }
-
-    async fn list_replica_reports(&self) -> StoreResult<Vec<ReplicaReport>> {
-        self.local()?.list_replica_reports().await
-    }
-
-    async fn get_replica_report(&self, key: &ShardKey) -> StoreResult<Option<ReplicaReport>> {
-        self.local()?.get_replica_report(key).await
-    }
-
-    async fn record_suspicion(&self, suspicion: crate::model::NodeSuspicion) -> StoreResult<()> {
-        // `None` is a leader without soft state, which keeps none.
-        self.ask_leader(LeaderRequest::Suspicion {
-            node_id: suspicion.node_id,
-            incarnation: suspicion.incarnation,
-            suspects: suspicion.suspects,
-        })
-        .await
-        .map(|_| ())
-    }
-
-    async fn list_suspicions(&self) -> StoreResult<Vec<crate::model::NodeSuspicion>> {
-        Ok(self.soft.suspicions())
     }
 
     async fn group_identity(&self) -> StoreResult<crate::store::identity::GroupIdentity> {

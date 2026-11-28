@@ -331,9 +331,9 @@ export FELIX_CONTROLPLANE_SYNC_INTERVAL_MS="10000" # Slow polling
 
 **Description**: Lets a cluster member with durable storage start while the
 control plane is down, from the control-plane view kept in its data
-directory, so it rejoins its shards' elections during the outage. It votes
-and follows its shards' leaders, but stands for election and serves clients
-only once it registers. Used
+directory. It opens its storage during the outage, rejoins its shards' Raft
+groups as soon as the control plane answers, and serves clients once it
+registers. Used
 only when the startup lookup found the control plane down (no answer or a
 5xx, never a 401 or another 4xx) and the directory qualifies; otherwise the
 broker waits for the control plane as it does with the switch off. The
@@ -1826,9 +1826,7 @@ export FELIX_SHUTDOWN_HANDOFF_TIMEOUT_MS="0"       # Fail over instead, e.g. a s
 ```
 
 **Note**: Spent before `FELIX_SHUTDOWN_DRAIN_TIMEOUT_MS`, and inside the platform's
-kill deadline, so `terminationGracePeriodSeconds` must cover both. Moves are paced by
-`FELIX_SHARD_MOVES_MAX_CONCURRENT` and `FELIX_SHARD_MOVES_MAX_PER_NODE` like any
-other. See [Graceful Shutdown](/deployment/graceful-shutdown/#handing-shards-off).
+kill deadline, so `terminationGracePeriodSeconds` must cover both. See [Graceful Shutdown](/deployment/graceful-shutdown/#handing-shards-off).
 
 ### `FELIX_INTERNAL_MAX_INBOUND_CONNECTIONS`
 
@@ -2334,7 +2332,8 @@ believe they still run the hybrid.
 | `FELIX_INTERNAL_ELECTION` | Opted a broker into the hybrid's replica elections |
 | `FELIX_REPLICATION_REBUILD_MAX_CONCURRENT`, `FELIX_REPLICATION_REBUILD_BYTES_PER_SEC`, `FELIX_SHARD_MOVE_BYTES_PER_SEC` | Limited the hybrid's follower rebuilds and move copies. A Raft member that falls behind, or a move's destination, is sent a snapshot, and no limit applies to it |
 | `FELIX_LEADER_SUSPECT_AFTER_MS`, `FELIX_SHARD_SUSPECT_AFTER_MS`, `FELIX_ELECTION_DEFER_FOR_MS` | Timed the hybrid's suspicion of a leader and its elections. A Raft group's election timeout does this |
-| `FELIX_SHARD_FENCE_TIMEOUT_MS`, `FELIX_SHARD_PENDING_SET_TIMEOUT_MS`, `FELIX_SHARD_ELECTION_HOLD_MS`, `FELIX_SHARD_STUCK_LEADER_MS`, `FELIX_SHARD_MOVE_FENCE_MAX_LAG_RECORDS` | Bounded the control plane's fences, pending sets, promotions and renames for hybrid shards |
+| `FELIX_SHARD_FENCE_TIMEOUT_MS`, `FELIX_SHARD_PENDING_SET_TIMEOUT_MS`, `FELIX_SHARD_ELECTION_HOLD_MS`, `FELIX_SHARD_STUCK_LEADER_MS`, `FELIX_SHARD_MOVE_FENCE_MAX_LAG_RECORDS` | Bounded the control plane's fences, pending sets, promotions and renames for hybrid shards. The config file keys of the same names are retired too: a file that sets one still loads, and the key is logged as retired |
+| `FELIX_SHARD_MOVES_MAX_CONCURRENT`, `FELIX_SHARD_MOVES_MAX_PER_NODE`, `FELIX_SHARD_MOVE_TIMEOUT_MS`, `FELIX_SHARD_RESTORE_STALL_MS` | Paced and timed the hybrid's move and restore copies. A Raft group changes its own members, and placement starts a bounded number of leader changes and replacements per pass. The config file keys `max_concurrent_shard_moves`, `max_shard_moves_per_node`, `shard_move_timeout_ms` and `shard_restore_stall_ms` are retired with them |
 
 ## Next Steps
 
@@ -2463,11 +2462,7 @@ absent. They are listed in that script rather than here.
 | `FELIX_NODE_REGRANT_MARGIN_MS` | a quarter of `FELIX_NODE_EXPIRY_TIMEOUT_MS` | How much longer than the expiry timeout a silent node stays live before it is marked down and its shards are handed on. Covers clock drift between a broker and the control plane. Startup fails below a quarter of the timeout. The silence has to be seen on the sweeping instance's own monotonic clock too, so a wall-clock step cannot shorten it. |
 | `FELIX_SHARD_RECONCILE_INTERVAL_MS` | `5000` | How often placement re-plans. Bounds how quickly a failover happens, and how quickly a shard move advances a step. A pass fails over at most 64 shards to nodes that hold no copy of them. The rest wait for the next pass. |
 | `FELIX_PLACEMENT_SETTLE_MS` | `10000` | How long after the cluster's first broker registered a new shard waits for as many live brokers as its replication factor, so a cluster started all at once is not placed on the first brokers to register. Placement runs as each broker registers, and places on whatever is live when the window ends. A cluster older than this places new shards straight away. `0` never waits. |
-| `FELIX_SHARD_MOVES_MAX_CONCURRENT` | `1` | Copies in flight across the cluster: shard moves, followers being replaced on a draining broker, and restores. Each is a full copy of a shard's log. A restore that tops up a shard whose leader holds at most 1,000 records more does not count. `0` holds every move. |
-| `FELIX_SHARD_MOVES_MAX_PER_NODE` | unset | Copies in flight into or out of any one broker. Unset or `0` is no limit beyond the cluster-wide one. |
-| `FELIX_SHARD_MOVE_TIMEOUT_MS` | `1800000` | A move that has not reached its fence, or a follower replacement that has not caught up, this long after it started is abandoned and its slot goes to the next move. A fenced move is not held to it. `0` never gives up. |
 | `FELIX_SHARD_RESTORE_AFTER_MS` | `300000` | How long a follower's broker may be down or gone, or its copy reported halted by its leader, before placement replaces the copy on another live broker, bringing the shard back to its replication factor. Keep it above the longest broker restart. `0` never replaces a lost or halted follower; a replica set left short of its factor by a failover is still topped up. |
-| `FELIX_SHARD_RESTORE_STALL_MS` | `120000` | How long the copy a restore is adding may go without its reported position moving (for a cache, in either its own log or its counter log) before the restore is dropped and its move slot goes to the next shard. The shard retries after the shards that have not had a slot. `0` waits for `FELIX_SHARD_MOVE_TIMEOUT_MS`. |
 | `FELIX_CP_URL`, `FELIX_CP_SYNC_INTERVAL_MS` | unset | Short aliases used by the demos and cluster harness. |
 
 ### Peer protocol, between brokers

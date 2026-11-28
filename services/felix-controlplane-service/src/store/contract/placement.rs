@@ -6,8 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::shards::{assignment, clear, key, seed, token};
-use crate::cluster::placement::{MovePolicy, PlacementRead, start_move};
-use crate::model::ShardState;
 use crate::store::{AssignmentWrite, ControlPlaneStore};
 
 /// Fencing and the move limits across two writers. Every backend.
@@ -17,7 +15,6 @@ pub(crate) async fn run_placement_contract(
 ) {
     seed(a.as_ref()).await;
     a_placement_write_is_fenced_by_any_placement_write_since_its_read(a.as_ref(), b.as_ref()).await;
-    two_instances_cannot_both_take_the_last_move_slot(a.as_ref(), b.as_ref()).await;
 }
 
 /// A lease that expires by the store's clock. Every backend.
@@ -84,67 +81,6 @@ async fn a_placement_write_is_fenced_by_any_placement_write_since_its_read(
         "{chained:?}"
     );
     assert_eq!(token(a).await, read + 2);
-}
-
-/// Two instances each decide a move from a read with one free slot, on
-/// different shards, so the generation check has nothing to catch. Only
-/// the first write lands; the second was decided without it.
-async fn two_instances_cannot_both_take_the_last_move_slot(
-    a: &dyn ControlPlaneStore,
-    b: &dyn ControlPlaneStore,
-) {
-    clear(a).await;
-    for shard in [0, 1] {
-        let placed = a
-            .put_shard_assignment_if(assignment(shard, "broker-x"), None, token(a).await)
-            .await
-            .expect("place");
-        assert!(matches!(placed, AssignmentWrite::Written(_)), "{placed:?}");
-    }
-    let liveness = Default::default();
-    let policy = MovePolicy::default();
-    assert_eq!(policy.max_concurrent, 1, "the case needs a single slot");
-
-    let (fence_a, read_a) = PlacementRead::load_fenced(a, &liveness)
-        .await
-        .expect("read a");
-    let (fence_b, read_b) = PlacementRead::load_fenced(b, &liveness)
-        .await
-        .expect("read b");
-    let move_a =
-        start_move(&read_a.catalog(policy.clone()), &key(0), "broker-y").expect("a decides");
-    let move_b =
-        start_move(&read_b.catalog(policy.clone()), &key(1), "broker-y").expect("b decides");
-
-    let written_a = a
-        .put_shard_assignment_if(move_a.assignment, Some(move_a.expected_generation), fence_a)
-        .await
-        .expect("write a");
-    assert!(
-        matches!(written_a, AssignmentWrite::Written(_)),
-        "{written_a:?}"
-    );
-    let written_b = b
-        .put_shard_assignment_if(move_b.assignment, Some(move_b.expected_generation), fence_b)
-        .await
-        .expect("write b");
-    assert!(
-        matches!(written_b, AssignmentWrite::Fenced { .. }),
-        "the second move landed beside the first: {written_b:?}"
-    );
-
-    let moving = a
-        .list_shard_assignments()
-        .await
-        .expect("list")
-        .into_iter()
-        .filter(|assignment| {
-            assignment.successor.is_some()
-                || assignment.joining.is_some()
-                || assignment.state == ShardState::Draining
-        })
-        .count();
-    assert_eq!(moving, policy.max_concurrent, "moves in flight");
 }
 
 async fn the_placement_lease_has_one_holder_until_released(

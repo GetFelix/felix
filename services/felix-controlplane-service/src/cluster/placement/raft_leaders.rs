@@ -19,7 +19,7 @@ use super::moves::Moves;
 use super::rendezvous::score;
 use super::zones::{domain, unspread};
 use super::{Blocked, Decision, Leaving, MoveStep};
-use crate::model::{Node, ShardAssignment, ShardKind, ShardState};
+use crate::model::{Node, ShardAssignment, ShardState};
 
 /// Most Raft shards one pass names a new leader for. Once brokers follow
 /// placement each write asks for a leadership transfer, which closes the
@@ -37,16 +37,12 @@ pub(super) const RAFT_REPLACEMENTS_PER_PASS: usize = 16;
 pub(super) const RAFT_OPERATOR_LEADER_MILLIS: u64 = 120_000;
 
 /// Whether placement treats `existing` as a shard a Raft group runs: a
-/// durable stream's shard or a cache's shard on a cluster that runs shards on
-/// Raft. A cache counts as durable: a Raft broker always has a disk, so its
-/// cache is a log and every cache shard runs as a group. A shard that
-/// switched from the hybrid is left out, since the store takes no placement
-/// write for it.
-pub(super) fn on_raft(existing: &ShardAssignment, raft_streams: bool, durable: bool) -> bool {
-    raft_streams
-        && durable
-        && matches!(existing.key.kind, ShardKind::Stream | ShardKind::Cache)
-        && !existing.switched()
+/// durable stream's shard or a cache's shard. A cache counts as durable: a
+/// broker always has a disk, so its cache is a log and every cache shard
+/// runs as a group. A shard the in-place switch sealed is left out, since
+/// the store takes no placement write for it.
+pub(super) fn on_raft(existing: &ShardAssignment, durable: bool) -> bool {
+    durable && !existing.switched()
 }
 
 /// What to do about a Raft shard that has an assignment.

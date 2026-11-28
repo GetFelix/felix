@@ -1,17 +1,12 @@
 //! Applying a plan to the store, on a timer or when woken.
 use felix_common::random::{HashMap, HashSet};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::Instant;
 
-use super::metrics::MoveClock;
-use super::progress::CopyProgress;
-use super::{
-    CaughtUp, MovePolicy, PlacementWakes, Plan, ReplicaPositions, assignment_for, plan_with,
-};
-use crate::config::ShardEngine;
+use super::held_log::HeldLog;
+use super::{AsOf, MovePolicy, PlacementWakes, Plan, assignment_for, plan_with};
 use crate::model::{Cache, Node, ShardAssignment, ShardKey, Stream};
 use crate::store::AssignmentWrite;
-use crate::store::identity::GroupIdentity;
 
 /// Shards assigned a leader.
 pub const SHARDS_PLACED_TOTAL: &str = "felix_shards_placed_total";
@@ -32,12 +27,6 @@ pub const SHARDS_UNDER_REPLICATED: &str = "felix_shards_under_replicated";
 
 /// The copies under-replicated shards are missing between them.
 pub const SHARD_REPLICAS_MISSING: &str = "felix_shard_replicas_missing";
-
-/// Copies whose leader has stopped shipping to them (a follower that diverged
-/// or needs history the leader no longer holds). Placement keeps new copies
-/// off those nodes and replaces a copy halted for longer than the restore
-/// delay; `GET /v1/placement/replication` names them.
-pub const SHARD_REPLICAS_HALTED: &str = "felix_shard_replicas_halted";
 
 /// Passes that could not read the catalog at all.
 pub const RECONCILE_FAILURES_TOTAL: &str = "felix_shard_reconcile_failures_total";
@@ -124,24 +113,15 @@ pub(super) struct PlannedPass {
     plan: Plan,
     /// Absent for a shard that had no assignment when the pass read.
     read: HashMap<ShardKey, u64>,
-    /// Shards that had a successor staged when the pass read.
-    staged: HashSet<ShardKey>,
     /// Placements that take an assigned shard to a node that held no copy of
     /// it: the failovers [`FAILOVERS_PER_PASS`] limits.
     unseeded: HashSet<ShardKey>,
     /// Shards whose engine is Raft. The store takes no placement for them,
     /// so the pass skips them rather than spend its failover budget.
     switched: HashSet<ShardKey>,
-    /// For each placement that promotes a follower, the storage identities
-    /// the report it was decided on named, read from the same positions.
-    fence_storage: HashMap<ShardKey, BTreeMap<String, String>>,
     /// The storage identity each node had registered when the pass read,
     /// named on every assignment it writes (#1009 S8).
     registered: BTreeMap<String, String>,
-    /// With `joint_fence`, each assignment the pass read and which of its
-    /// learners a report had shown holding the generation's start, so a
-    /// write can say who stays a learner (#1737). `None` without it.
-    learning: Option<HashMap<ShardKey, (ShardAssignment, BTreeSet<String>)>>,
     /// No node has registered, so there is nothing to place onto yet. The
     /// development stack runs this way: its broker serves its own shards.
     no_nodes: bool,
@@ -149,13 +129,9 @@ pub(super) struct PlannedPass {
 
 impl PlannedPass {
     /// Name `assignment`'s members by the identities they are registered
-    /// with, and hold its learners.
+    /// with.
     fn name_members(&self, assignment: &mut ShardAssignment) {
-        let learning = self.learning.as_ref().and_then(|learning| {
-            let (previous, admitted) = learning.get(&assignment.key)?;
-            Some(crate::model::Learning { previous, admitted })
-        });
-        assignment.name_members(&self.registered, learning);
+        assignment.name_members(&self.registered, None);
     }
 
     #[cfg(test)]
@@ -207,36 +183,31 @@ pub async fn reconcile_once(
     liveness: &crate::config::NodeLivenessConfig,
     policy: MovePolicy,
 ) -> ReconcileOutcome {
-    // One pass watches nothing move, so it gives no restore up as stalled.
-    match plan_pass(store, liveness, policy, &mut CopyProgress::default()).await {
-        Some(pass) => apply_pass(store, &pass, &mut MoveClock::default()).await,
+    match plan_pass(store, liveness, policy).await {
+        Some(pass) => apply_pass(store, &pass, &mut HeldLog::default()).await,
         None => ReconcileOutcome::default(),
     }
 }
 
-/// What placement remembers between passes: when it saw each move start,
-/// each fence and each suspicion. A process keeps it in memory, so a new
-/// process starts with none.
+/// What placement remembers between passes: when it saw each move start.
+/// A process keeps it in memory, so a new process starts with none.
 #[derive(Default)]
 pub struct PlacementMemory {
-    clock: MoveClock,
-    progress: CopyProgress,
+    clock: HeldLog,
     /// Shards short of their replication factor at the last pass, so the
     /// change is logged once.
     under_replicated: usize,
 }
 
 /// One pass of the running loop ([`spawn_reconciler`]): [`reconcile_once`]
-/// that keeps what it saw in `memory`, so time based decisions (fence
-/// timeouts, ageing suspicions and pending sets, stalled restores) fire
-/// across passes.
+/// that keeps what it saw in `memory`, so a move is timed across passes.
 pub async fn reconcile_remembering(
     store: &dyn crate::store::ControlPlaneStore,
     liveness: &crate::config::NodeLivenessConfig,
     policy: MovePolicy,
     memory: &mut PlacementMemory,
 ) -> ReconcileOutcome {
-    let Some(pass) = plan_pass(store, liveness, policy, &mut memory.progress).await else {
+    let Some(pass) = plan_pass(store, liveness, policy).await else {
         return ReconcileOutcome::default();
     };
     let outcome = apply_pass(store, &pass, &mut memory.clock).await;
@@ -250,7 +221,8 @@ pub struct PlacementRead {
     pub caches: Vec<Cache>,
     pub nodes: Vec<Node>,
     pub existing: Vec<ShardAssignment>,
-    pub positions: ReplicaPositions,
+    /// The store's clock when this was read.
+    pub clock: AsOf,
     /// Whether placement's own moves are paused.
     pub paused: bool,
     /// The fleet features finalized when this was read.
@@ -258,9 +230,6 @@ pub struct PlacementRead {
     /// Nodes that left while their lease may still run, seen as draining in
     /// [`Self::nodes`].
     pub departed: std::collections::BTreeSet<String>,
-    /// The cluster runs durable stream shards on Raft, as its identity
-    /// records ([`MovePolicy::raft_streams`]).
-    pub raft_streams: bool,
 }
 
 impl PlacementRead {
@@ -275,48 +244,27 @@ impl PlacementRead {
         Ok((fence, Self::load(store, liveness).await?))
     }
 
-    /// Read the catalog, the reports and the pause switch.
+    /// Read the catalog, the store's clock and the pause switch.
     pub async fn load(
         store: &dyn crate::store::ControlPlaneStore,
         liveness: &crate::config::NodeLivenessConfig,
     ) -> crate::store::StoreResult<Self> {
         let (streams, caches, nodes, existing) = load(store).await?;
-        // Read once, as of the store's clock: one instant for the whole pass,
-        // so a report cannot be fresh for one shard and stale for the next
-        // within the same plan, and the same clock the reports and heartbeats
-        // were stamped with.
-        let reports = store.list_replica_reports().await?;
-        let suspicions = store.list_suspicions().await?;
+        // One instant for the whole pass, on the clock heartbeats are
+        // stamped with.
         let enabled = store.enabled_fleet_features().await?;
         let now_millis = store.now_millis().await?;
-        let incarnations = nodes
-            .iter()
-            .map(|node| (node.node_id.clone(), node.status.incarnation))
-            .collect();
-        let positions = ReplicaPositions::new(reports, liveness, now_millis)
-            .with_suspicions(suspicions, incarnations, liveness, &enabled)
-            .with_nodes(&nodes, &existing)
-            .with_joint_fence(enabled.contains(felix_common::fleet::JOINT_FENCE.name()));
         let (nodes, departed) = fence_departed(nodes, liveness, now_millis);
         let paused = store.moves_paused().await?;
-        let raft_streams = match store.group_identity().await? {
-            GroupIdentity::NoGroup { shard_engine } => shard_engine == ShardEngine::Raft.as_str(),
-            GroupIdentity::Recorded(identity) => {
-                identity.shard_engine == ShardEngine::Raft.as_str()
-            }
-            // Nothing is created before the identity is recorded.
-            GroupIdentity::Pending => false,
-        };
         Ok(Self {
             streams,
             caches,
             nodes,
             existing,
-            positions,
+            clock: AsOf(now_millis),
             paused,
             enabled,
             departed,
-            raft_streams,
         })
     }
 
@@ -324,17 +272,7 @@ impl PlacementRead {
     pub fn policy(&self, policy: MovePolicy) -> MovePolicy {
         MovePolicy {
             paused: self.paused,
-            replica_election: self
-                .enabled
-                .contains(felix_common::fleet::REPLICA_ELECTION.name()),
-            fenced_caches: self
-                .enabled
-                .contains(felix_common::fleet::FENCED_CACHES.name()),
-            joint_fence: self
-                .enabled
-                .contains(felix_common::fleet::JOINT_FENCE.name()),
             departed: self.departed.clone(),
-            raft_streams: self.raft_streams,
             ..policy
         }
     }
@@ -346,7 +284,7 @@ impl PlacementRead {
             &self.caches,
             &self.nodes,
             &self.existing,
-            &self.positions,
+            &self.clock,
             self.policy(policy),
         )
     }
@@ -358,7 +296,7 @@ impl PlacementRead {
             caches: &self.caches,
             nodes: &self.nodes,
             existing: &self.existing,
-            caught_up: &self.positions,
+            caught_up: &self.clock,
             policy: self.policy(policy),
         }
     }
@@ -377,7 +315,6 @@ pub(super) async fn plan_pass(
     store: &dyn crate::store::ControlPlaneStore,
     liveness: &crate::config::NodeLivenessConfig,
     policy: MovePolicy,
-    progress: &mut CopyProgress,
 ) -> Option<PlannedPass> {
     let read = match PlacementRead::load_fenced(store, liveness).await {
         Ok(read) => read,
@@ -387,66 +324,14 @@ pub(super) async fn plan_pass(
             return None;
         }
     };
-    let (fence, mut read) = read;
-    let progressed = progress.observe(&read.existing, &read.positions);
-    read.positions.set_progress(progressed);
-    let fenced = progress.observe_fences(&read.existing, &read.positions);
-    read.positions.set_fences(fenced);
-    let opened = progress.observe_opened(&read.existing, &read.positions);
-    read.positions.set_opened(opened);
-    let pending = progress.observe_pending(&read.existing, &read.positions);
-    read.positions.set_pending(pending);
-    let suspected = progress.observe_suspicions(&read.positions);
-    read.positions.set_suspected_since(suspected);
-    read.positions
-        .set_give_ups(progress.give_ups(&read.existing));
-    // Below two report TTLs a leader that reports late but on time by the
-    // TTL would be taken for stuck.
-    let mut policy = policy;
-    policy.stuck_leader_millis = policy
-        .stuck_leader_millis
-        .map(|bound| bound.max(2 * super::replica_positions::report_ttl_millis(liveness)));
-    let stuck = progress.observe_stuck(&read.existing, &read.positions, policy.stuck_leader_millis);
-    read.positions.set_stuck(stuck);
+    let (fence, read) = read;
     let plan = read.plan(policy);
-    progress.note_give_ups(&plan, read.positions.as_of_millis());
-    progress.note_stuck_renames(&plan, read.positions.as_of_millis());
     let no_nodes = read.nodes.is_empty();
     let registered = registered_storage(&read.nodes);
-    let joint_fence = read
-        .enabled
-        .contains(felix_common::fleet::JOINT_FENCE.name());
     let existing = read.existing;
-    let positions = read.positions;
-    let learning = joint_fence.then(|| {
-        existing
-            .iter()
-            .map(|assignment| {
-                let admitted = assignment
-                    .learners
-                    .iter()
-                    .filter(|node| {
-                        positions.holds_start(
-                            &assignment.key,
-                            assignment.generation,
-                            &assignment.leader,
-                            node,
-                        )
-                    })
-                    .cloned()
-                    .collect();
-                (assignment.key.clone(), (assignment.clone(), admitted))
-            })
-            .collect()
-    });
     let read = existing
         .iter()
         .map(|assignment| (assignment.key.clone(), assignment.generation))
-        .collect();
-    let staged = existing
-        .iter()
-        .filter(|assignment| assignment.successor.is_some())
-        .map(|assignment| assignment.key.clone())
         .collect();
     let previous: HashMap<&ShardKey, &ShardAssignment> = existing
         .iter()
@@ -466,39 +351,13 @@ pub(super) async fn plan_pass(
         })
         .map(|(key, _, _)| key.clone())
         .collect();
-    // A reclaim keeps its leader, so only a changed leader is a promotion.
-    let fence_storage = plan
-        .to_place()
-        .filter(|(key, leader, _)| {
-            previous
-                .get(key)
-                .is_some_and(|previous| previous.leader != *leader)
-        })
-        .map(|(key, leader, replicas)| {
-            let old_set: Vec<&str> = previous
-                .get(key)
-                .map(|previous| previous.nodes().map(String::as_str).collect())
-                .unwrap_or_default();
-            let new_set: Vec<&str> = std::iter::once(leader)
-                .chain(replicas.iter().map(String::as_str))
-                .collect();
-            (
-                key.clone(),
-                positions.report_storage_ids(key, &old_set, &new_set),
-            )
-        })
-        .filter(|(_, ids)| !ids.is_empty())
-        .collect();
     Some(PlannedPass {
         fence,
         plan,
         read,
-        staged,
         unseeded,
         switched,
-        fence_storage,
         registered,
-        learning,
         no_nodes,
     })
 }
@@ -511,7 +370,7 @@ pub(super) async fn plan_pass(
 pub(super) async fn apply_pass(
     store: &dyn crate::store::ControlPlaneStore,
     pass: &PlannedPass,
-    clock: &mut MoveClock,
+    clock: &mut HeldLog,
 ) -> ReconcileOutcome {
     let plan = &pass.plan;
     let mut fence = pass.fence;
@@ -528,12 +387,7 @@ pub(super) async fn apply_pass(
         let mut assignment = assignment.clone();
         pass.name_members(&mut assignment);
         match store
-            .put_shard_assignment_at_least(
-                assignment,
-                pass.read.get(key).copied(),
-                fence,
-                step.at_least(),
-            )
+            .put_shard_assignment_at_least(assignment, pass.read.get(key).copied(), fence, 0)
             .await
         {
             Ok(AssignmentWrite::Fenced { token }) => {
@@ -548,37 +402,8 @@ pub(super) async fn apply_pass(
             Ok(AssignmentWrite::Written(written)) => {
                 fence += 1;
                 outcome.moved += 1;
-                if let Some(times) = clock.written(
-                    key,
-                    step,
-                    written.generation,
-                    pass.staged.contains(key),
-                    Instant::now(),
-                ) {
-                    super::metrics::record(times);
-                }
                 metrics::counter!(SHARD_MOVE_STEPS_TOTAL, "step" => step.label()).increment(1);
                 warn_if_unspread(plan, key, &written);
-                if let super::MoveStep::Halted { successor, reason } = step {
-                    tracing::warn!(
-                        kind = %key.kind,
-                        name = %key.stream,
-                        shard = key.shard,
-                        destination = %successor,
-                        reason = %reason,
-                        "a shard move's destination halted; placing the copy elsewhere",
-                    );
-                }
-                if let super::MoveStep::Readmit { node } = step {
-                    tracing::info!(
-                        kind = %key.kind,
-                        name = %key.stream,
-                        shard = key.shard,
-                        member = %node,
-                        generation = written.generation,
-                        "a replaced copy is caught up; its new storage id is named and it stays a learner until it holds the generation's start",
-                    );
-                }
                 if let super::MoveStep::RaftLeaderTimedOut { from, to } = step {
                     metrics::counter!(SHARD_MOVES_TIMED_OUT_TOTAL).increment(1);
                     tracing::warn!(
@@ -588,57 +413,6 @@ pub(super) async fn apply_pass(
                         destination = %from,
                         leader = %to,
                         "an operator's leader move did not land in time and was given up",
-                    );
-                }
-                if let super::MoveStep::TimedOut { successor } = step {
-                    metrics::counter!(SHARD_MOVES_TIMED_OUT_TOTAL).increment(1);
-                    tracing::warn!(
-                        kind = %key.kind,
-                        name = %key.stream,
-                        shard = key.shard,
-                        destination = %successor,
-                        "a shard move ran past its timeout and was abandoned",
-                    );
-                }
-                if let super::MoveStep::FenceTimedOut { successor } = step {
-                    metrics::counter!(SHARD_MOVES_TIMED_OUT_TOTAL).increment(1);
-                    tracing::warn!(
-                        kind = %key.kind,
-                        name = %key.stream,
-                        shard = key.shard,
-                        destination = ?successor,
-                        leader = %written.leader,
-                        "a fenced leader never reported drained; it serves the shard again",
-                    );
-                }
-                if let super::MoveStep::LeaderGaveUp { successor } = step {
-                    tracing::warn!(
-                        kind = %key.kind,
-                        name = %key.stream,
-                        shard = key.shard,
-                        destination = ?successor,
-                        leader = %written.leader,
-                        "a fenced leader gave its copy up in a crash; the move ends and it is named again",
-                    );
-                }
-                if matches!(step, super::MoveStep::PendingSetTimedOut) {
-                    metrics::counter!(SHARD_MOVES_TIMED_OUT_TOTAL).increment(1);
-                    tracing::warn!(
-                        kind = %key.kind,
-                        name = %key.stream,
-                        shard = key.shard,
-                        leader = %written.leader,
-                        "a pending replica set was never reported; the old set stays",
-                    );
-                }
-                if let super::MoveStep::Stalled { successor } = step {
-                    metrics::counter!(SHARD_MOVES_TIMED_OUT_TOTAL).increment(1);
-                    tracing::warn!(
-                        kind = %key.kind,
-                        name = %key.stream,
-                        shard = key.shard,
-                        destination = %successor,
-                        "a restore's new copy stopped moving; giving its slot to the next shard",
                     );
                 }
                 tracing::info!(
@@ -780,9 +554,6 @@ pub(super) async fn apply_pass(
             failovers += 1;
         }
         let mut placed = assignment_for(key, leader, replicas.to_vec());
-        if let Some(ids) = pass.fence_storage.get(key) {
-            placed.fence_storage_ids = ids.clone();
-        }
         pass.name_members(&mut placed);
         match store
             .put_shard_assignment_if(placed, pass.read.get(key).copied(), fence)
@@ -874,7 +645,6 @@ pub(super) async fn apply_pass(
     metrics::gauge!(SHARDS_ZONE_UNSPREAD).set(plan.unspread.len() as f64);
     metrics::gauge!(SHARDS_UNDER_REPLICATED).set(plan.under_replicated.len() as f64);
     metrics::gauge!(SHARD_REPLICAS_MISSING).set(f64::from(plan.missing_copies));
-    metrics::gauge!(SHARD_REPLICAS_HALTED).set(f64::from(plan.halted_copies));
     outcome
 }
 
@@ -954,13 +724,7 @@ pub fn spawn_reconciler(
             if !held && !woken {
                 continue;
             }
-            reconcile_remembering(
-                store.as_ref(),
-                &liveness,
-                pass_policy(&policy, held),
-                &mut memory,
-            )
-            .await;
+            reconcile_remembering(store.as_ref(), &liveness, policy.clone(), &mut memory).await;
         }
         if held {
             // Hand over now rather than when the lease runs out.
@@ -970,18 +734,6 @@ pub fn spawn_reconciler(
             metrics::gauge!(PLACEMENT_LEASE_HELD).set(0.0);
         }
     })
-}
-
-/// The policy one pass of the running loop plans under. Only the lease
-/// holder renames stuck leaders: the rename cap and its backoff live in the
-/// memory of the instance that renamed, so a pass a wake runs on another
-/// instance would rename with a cap of its own. A new holder starts its own
-/// watch, which waits the stuck bound out again first.
-pub(super) fn pass_policy(policy: &MovePolicy, held: bool) -> MovePolicy {
-    MovePolicy {
-        stuck_leader_millis: policy.stuck_leader_millis.filter(|_| held),
-        ..policy.clone()
-    }
 }
 
 /// Log when shards start or stop being short of their replication factor,

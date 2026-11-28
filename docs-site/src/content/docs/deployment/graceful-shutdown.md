@@ -117,8 +117,7 @@ and closes its peer connections. If a shard's followers stay out of reach, it
 logs `stopping while a shard led here is on no follower in full` at WARN.
 
 Moves run under the same limits as any other
-(see [Tuning](/deployment/scaling/#tuning)). With the default
-`FELIX_SHARD_MOVES_MAX_CONCURRENT=1` they go one at a time. A move whose
+(see [Tuning](/deployment/scaling/#tuning)). A move whose
 destination is already a caught-up follower copies nothing, only fences and
 cuts over, so replicated shards go quickly. Watch
 `felix_broker_shutdown_handoff_duration_ms` and size the timeout from it. A

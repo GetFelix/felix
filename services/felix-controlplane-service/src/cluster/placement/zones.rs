@@ -9,7 +9,7 @@
 //! leaving or may never return, so spreading around it gains nothing.
 use std::collections::BTreeSet;
 
-use crate::model::Node;
+use crate::model::{Node, ShardAssignment};
 
 /// A failure domain. The two variants keep a zone named like a node id from
 /// being mistaken for that node.
@@ -79,4 +79,33 @@ pub(super) fn keep_spread<'a>(
     // Back in the order they came, so a set that loses nothing is unchanged.
     kept.sort_by_key(|id| staying.iter().position(|s| s == id));
     kept
+}
+
+/// How many zones the shard's copies would span if `target` led it: the
+/// copies it would keep, plus the zones a top-up could still reach.
+pub(super) fn spread_if_led_by(
+    existing: &ShardAssignment,
+    target: &str,
+    replication_factor: u32,
+    eligible: &[&Node],
+) -> usize {
+    let wanted = replication_factor.saturating_sub(1) as usize;
+    let staying: Vec<&str> = existing
+        .nodes()
+        .map(String::as_str)
+        .filter(|node| *node != target && eligible.iter().any(|e| e.node_id == *node))
+        .collect();
+    let kept = keep_spread(eligible, &[target], &staying, wanted);
+    let used: BTreeSet<Domain<'_>> = std::iter::once(target)
+        .chain(kept.iter().copied())
+        .map(|id| domain(eligible, id))
+        .collect();
+    let free = eligible
+        .iter()
+        .filter(|node| node.node_id != target && !kept.contains(&node.node_id.as_str()))
+        .map(|node| domain_of(node))
+        .filter(|zone| !used.contains(zone))
+        .collect::<BTreeSet<_>>()
+        .len();
+    used.len() + free.min(wanted - kept.len())
 }

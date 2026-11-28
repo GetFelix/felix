@@ -395,11 +395,13 @@ impl MetadataStateMachine {
                 .await
                 .map(|node| MetaResponse::Node { node })
                 .map_err(Into::into),
+            // `forget_reports` dropped stamps from the replica reports, which
+            // went with the hybrid.
             MetaCommand::DeleteNode {
                 node_id,
-                forget_reports,
+                forget_reports: _,
             } => {
-                store.apply_delete_node(&node_id, forget_reports).await?;
+                store.delete_node(&node_id).await?;
                 self.node_reset(Some(&node_id));
                 Ok(MetaResponse::Unit)
             }
@@ -478,26 +480,6 @@ impl MetadataStateMachine {
                 .await
                 .map(assignment_written)
                 .map_err(Into::into),
-            MetaCommand::AdoptElectedLeader {
-                key,
-                expected_generation,
-                elected,
-                elected_set,
-                own_leader_set,
-                hold_unformed,
-                keep_counter,
-            } => store
-                .apply_adopt_elected_leader(
-                    &key,
-                    expected_generation,
-                    &elected,
-                    elected_set,
-                    own_leader_set,
-                    self.set_hold(hold_unformed, keep_counter),
-                )
-                .await
-                .map(assignment_written)
-                .map_err(Into::into),
             MetaCommand::SealShard {
                 key,
                 expected_generation,
@@ -532,19 +514,6 @@ impl MetadataStateMachine {
                     taken: lease.taken,
                 })
             }
-            MetaCommand::RecordReplicaReport {
-                report,
-                leader,
-                readmit,
-            } => store
-                .apply_replica_report(report, leader.as_deref(), readmit)
-                .await
-                .map(|written| match written {
-                    crate::store::ReportWrite::Stored => MetaResponse::Unit,
-                    crate::store::ReportWrite::Stale => MetaResponse::StaleReport,
-                    crate::store::ReportWrite::NotLeader => MetaResponse::NotLeaderReport,
-                })
-                .map_err(Into::into),
             MetaCommand::RecordClusterIdentity {
                 group_id,
                 shard_engine,
@@ -1055,6 +1024,11 @@ fn finalized_level(feature: String) -> u16 {
     .version()
 }
 
+/// Snapshot state fields retired with the hybrid. Accepted on load and
+/// ignored: `replica_reports` held the hybrid leaders' reports, which nothing
+/// reads now.
+const RETIRED_STATE_FIELDS: &[&str] = &["replica_reports"];
+
 /// Panics if the snapshot carries fields this build would drop.
 ///
 /// A snapshot from a newer build (a member rolled back past a level already
@@ -1066,7 +1040,18 @@ fn refuse_unknown_fields(
     applied: &AppliedIds,
     levels_used: u16,
 ) {
-    let original: serde_json::Value = serde_json::from_slice(raw).expect("snapshot is JSON");
+    let mut original: serde_json::Value = serde_json::from_slice(raw).expect("snapshot is JSON");
+    // A retired field is known, not new: an older snapshot may carry it, and
+    // it is read as nothing.
+    let state_object = match original.get_mut("state") {
+        Some(state) => state.as_object_mut(),
+        None => original.as_object_mut(),
+    };
+    if let Some(state_object) = state_object {
+        for field in RETIRED_STATE_FIELDS {
+            state_object.remove(*field);
+        }
+    }
     // Compared in whichever of the two shapes it arrived in.
     let decoded = if original.get("state").is_some() {
         let mut decoded = serde_json::json!({ "state": state, "applied": applied });
