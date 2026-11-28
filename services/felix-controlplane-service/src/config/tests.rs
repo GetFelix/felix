@@ -600,28 +600,12 @@ fn shard_move_pacing_comes_from_the_environment() {
     assert_eq!(defaults, crate::cluster::placement::MovePolicy::default());
 
     unsafe {
-        env::set_var("FELIX_SHARD_MOVES_MAX_CONCURRENT", "0");
-        env::set_var("FELIX_SHARD_MOVES_MAX_PER_NODE", "2");
-        env::set_var("FELIX_SHARD_MOVE_TIMEOUT_MS", "0");
-        env::set_var("FELIX_SHARD_RESTORE_STALL_MS", "0");
         env::set_var("FELIX_PLACEMENT_SETTLE_MS", "0");
     }
     let config = ControlPlaneConfig::from_env()
         .expect("from_env")
         .shard_moves;
     assert_eq!(config.settle_millis, None);
-    assert_eq!(config.max_concurrent, 0);
-    assert_eq!(config.max_per_node, Some(2));
-    assert_eq!(config.timeout_millis, None);
-    assert_eq!(config.restore_stall_millis, None);
-
-    unsafe {
-        env::set_var("FELIX_SHARD_MOVES_MAX_PER_NODE", "0");
-    }
-    let config = ControlPlaneConfig::from_env()
-        .expect("from_env")
-        .shard_moves;
-    assert_eq!(config.max_per_node, None);
 
     unsafe {
         env::set_var("FELIX_PLACEMENT_SETTLE_MS", "2500");
@@ -902,11 +886,7 @@ bootstrap:
         assert_eq!(
             config.shard_moves,
             crate::cluster::placement::MovePolicy {
-                max_concurrent: 3,
-                max_per_node: Some(2),
-                timeout_millis: Some(60_000),
                 restore_after_millis: Some(90_000),
-                restore_stall_millis: Some(45_000),
                 paused: false,
                 ..Default::default()
             }

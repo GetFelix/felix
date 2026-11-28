@@ -38,13 +38,10 @@ impl Cluster {
         self.control_plane().run_placement(interval);
     }
 
-    /// Step placement once with up to `max_concurrent` shard moves in flight.
-    pub async fn place_shards_moving(&self, max_concurrent: usize) -> ReconcileOutcome {
+    /// Step placement once under the default policy.
+    pub async fn place_shards_moving(&self) -> ReconcileOutcome {
         self.control_plane()
-            .place_shards_with(MovePolicy {
-                max_concurrent,
-                ..MovePolicy::default()
-            })
+            .place_shards_with(MovePolicy::default())
             .await
     }
 
@@ -119,7 +116,7 @@ impl Cluster {
             || async move {
                 // Every move at once, so this shard does not queue behind the
                 // owner's others.
-                self.place_shards_moving(usize::MAX).await;
+                self.place_shards_moving().await;
                 self.shard_fenced(stream, 0).await.unwrap_or(false)
             },
         )
@@ -191,20 +188,13 @@ impl Cluster {
 
     /// Step placement until `node_id` leads nothing, or the budget runs out.
     ///
-    /// Each step advances every move in flight by one stage, so a drain of
-    /// `n` shards at `max_concurrent` moves takes roughly `3n / max_concurrent`
-    /// steps plus the catch-ups in between. On timeout the message says what
-    /// the node still leads and why placement was waiting.
-    pub async fn drain_until_empty(
-        &self,
-        node_id: &str,
-        max_concurrent: usize,
-        timeout: Duration,
-    ) -> Result<()> {
+    /// On timeout the message says what the node still leads and why
+    /// placement was waiting.
+    pub async fn drain_until_empty(&self, node_id: &str, timeout: Duration) -> Result<()> {
         let budget = wait::budget(timeout);
         let deadline = Instant::now() + budget;
         loop {
-            let outcome = self.place_shards_moving(max_concurrent).await;
+            let outcome = self.place_shards_moving().await;
             let owners = self.shard_owners().await?;
             let still: Vec<&String> = owners
                 .iter()

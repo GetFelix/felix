@@ -1734,14 +1734,10 @@ does not run placement (a Raft follower) waits for the leader's next tick.
 | Setting | Env | Default |
 | --- | --- | --- |
 | `node_liveness.shard_reconcile_interval_ms` | `FELIX_SHARD_RECONCILE_INTERVAL_MS` | 5000 |
-| `max_concurrent_shard_moves` | `FELIX_SHARD_MOVES_MAX_CONCURRENT` | 1 |
-| `max_shard_moves_per_node` | `FELIX_SHARD_MOVES_MAX_PER_NODE` | unset (no per-node limit) |
-| `shard_move_timeout_ms` | `FELIX_SHARD_MOVE_TIMEOUT_MS` | 1800000 (30 min); `0` never gives up |
 | `shard_restore_after_ms` | `FELIX_SHARD_RESTORE_AFTER_MS` | 300000 (5 min); `0` never replaces a lost follower |
-| `shard_restore_stall_ms` | `FELIX_SHARD_RESTORE_STALL_MS` | 120000 (2 min); `0` waits for the move timeout |
 | `placement_settle_ms` | `FELIX_PLACEMENT_SETTLE_MS` | 10000 (10 s); `0` places new shards on whatever is live |
 
-`shard_move_fence_max_lag_records`, `shard_fence_timeout_ms`, `shard_pending_set_timeout_ms`, `shard_election_hold_ms` and `shard_stuck_leader_ms` (and the `FELIX_SHARD_*` variables of the same names) are retired. A config file that sets one still loads, and each key it sets is logged once at start as retired. Placement no longer has the code they tuned: every durable shard is placed by its Raft group's rules (`cluster/placement/raft_leaders.rs`). The passages below that describe staging, fences, cut-overs, pending sets, promotion on replica reports and restores describe the hybrid, which is gone. See [Retired variables](../docs-site/src/content/docs/reference/environment-variables.md#retired-variables).
+`max_concurrent_shard_moves`, `max_shard_moves_per_node`, `shard_move_timeout_ms`, `shard_restore_stall_ms`, `shard_move_fence_max_lag_records`, `shard_fence_timeout_ms`, `shard_pending_set_timeout_ms`, `shard_election_hold_ms` and `shard_stuck_leader_ms` (and the `FELIX_SHARD_*` variables of the same names) are retired. A config file that sets one still loads, and each key it sets is logged once at start as retired. Placement no longer has the code they tuned: every durable shard is placed by its Raft group's rules (`cluster/placement/raft_leaders.rs`). The passages below that describe staging, fences, cut-overs, pending sets, promotion on replica reports and restores describe the hybrid, which is gone. See [Retired variables](../docs-site/src/content/docs/reference/environment-variables.md#retired-variables).
 
 #### Moving a shard
 

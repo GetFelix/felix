@@ -166,31 +166,11 @@ fn shard_moves_from_env() -> crate::cluster::placement::MovePolicy {
     };
     let defaults = crate::cluster::placement::MovePolicy::default();
     crate::cluster::placement::MovePolicy {
-        // Zero is meaningful: it holds every move.
-        max_concurrent: parse("FELIX_SHARD_MOVES_MAX_CONCURRENT")
-            .map_or(defaults.max_concurrent, |value| value as usize),
-        // Unset or zero is no per-node limit; a limit of zero would only
-        // repeat what the cluster-wide one already says.
-        max_per_node: parse("FELIX_SHARD_MOVES_MAX_PER_NODE")
-            .filter(|value| *value > 0)
-            .map(|value| value as usize),
-        // Zero never gives up.
-        timeout_millis: match parse("FELIX_SHARD_MOVE_TIMEOUT_MS") {
-            Some(0) => None,
-            Some(millis) => Some(millis),
-            None => defaults.timeout_millis,
-        },
         // Zero never replaces a lost follower.
         restore_after_millis: match parse("FELIX_SHARD_RESTORE_AFTER_MS") {
             Some(0) => None,
             Some(millis) => Some(millis),
             None => defaults.restore_after_millis,
-        },
-        // Zero waits out the move timeout.
-        restore_stall_millis: match parse("FELIX_SHARD_RESTORE_STALL_MS") {
-            Some(0) => None,
-            Some(millis) => Some(millis),
-            None => defaults.restore_stall_millis,
         },
         // Zero places new shards on whatever is live.
         settle_millis: match parse("FELIX_PLACEMENT_SETTLE_MS") {

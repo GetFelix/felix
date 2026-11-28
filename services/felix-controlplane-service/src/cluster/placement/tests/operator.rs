@@ -49,10 +49,7 @@ fn an_operator_move_is_refused_where_placement_would_not_make_it() {
         &nodes,
         &existing,
         &caught_up,
-        MovePolicy {
-            max_concurrent: 10,
-            ..MovePolicy::default()
-        },
+        MovePolicy::default(),
     );
     let refused = |stream: &str, to: &str| start_move(&catalog, &key(stream), to).unwrap_err();
 

@@ -32,9 +32,6 @@ pub(super) struct ControlPlaneConfigOverride {
     oidc_allowed_algorithms: Option<Vec<String>>,
     bootstrap: Option<BootstrapOverride>,
     node_liveness: Option<NodeLivenessOverride>,
-    max_concurrent_shard_moves: Option<usize>,
-    max_shard_moves_per_node: Option<usize>,
-    shard_move_timeout_ms: Option<u64>,
     /// Retired with the hybrid: read so an old file still loads, and
     /// reported at start ([`RETIRED_KEYS`]).
     shard_move_fence_max_lag_records: Option<serde::de::IgnoredAny>,
@@ -42,8 +39,11 @@ pub(super) struct ControlPlaneConfigOverride {
     shard_pending_set_timeout_ms: Option<serde::de::IgnoredAny>,
     shard_election_hold_ms: Option<serde::de::IgnoredAny>,
     shard_stuck_leader_ms: Option<serde::de::IgnoredAny>,
+    max_concurrent_shard_moves: Option<serde::de::IgnoredAny>,
+    max_shard_moves_per_node: Option<serde::de::IgnoredAny>,
+    shard_move_timeout_ms: Option<serde::de::IgnoredAny>,
+    shard_restore_stall_ms: Option<serde::de::IgnoredAny>,
     shard_restore_after_ms: Option<u64>,
-    shard_restore_stall_ms: Option<u64>,
     shutdown_drain_timeout_ms: Option<u64>,
     shutdown_predrain_ms: Option<u64>,
 }
@@ -76,13 +76,19 @@ struct BootstrapOverride {
 }
 
 /// Config keys retired with the hybrid, in the order `apply` checks them.
+/// The move limits and timeouts paced the hybrid's copies; a Raft group
+/// changes its own members.
 /// Still read, so a file that sets one loads, and each is reported once.
-const RETIRED_KEYS: [&str; 5] = [
+const RETIRED_KEYS: [&str; 9] = [
     "shard_move_fence_max_lag_records",
     "shard_fence_timeout_ms",
     "shard_pending_set_timeout_ms",
     "shard_election_hold_ms",
     "shard_stuck_leader_ms",
+    "max_concurrent_shard_moves",
+    "max_shard_moves_per_node",
+    "shard_move_timeout_ms",
+    "shard_restore_stall_ms",
 ];
 
 impl ControlPlaneConfig {
@@ -99,6 +105,10 @@ impl ControlPlaneConfig {
             override_cfg.shard_pending_set_timeout_ms.is_some(),
             override_cfg.shard_election_hold_ms.is_some(),
             override_cfg.shard_stuck_leader_ms.is_some(),
+            override_cfg.max_concurrent_shard_moves.is_some(),
+            override_cfg.max_shard_moves_per_node.is_some(),
+            override_cfg.shard_move_timeout_ms.is_some(),
+            override_cfg.shard_restore_stall_ms.is_some(),
         ];
         for (key, set) in RETIRED_KEYS.iter().zip(retired) {
             if set {
@@ -143,20 +153,8 @@ impl ControlPlaneConfig {
                 config.node_liveness.shard_reconcile_interval_ms = value;
             }
         }
-        if let Some(value) = override_cfg.max_concurrent_shard_moves {
-            config.shard_moves.max_concurrent = value;
-        }
-        if let Some(value) = override_cfg.max_shard_moves_per_node {
-            config.shard_moves.max_per_node = (value > 0).then_some(value);
-        }
-        if let Some(value) = override_cfg.shard_move_timeout_ms {
-            config.shard_moves.timeout_millis = (value > 0).then_some(value);
-        }
         if let Some(value) = override_cfg.shard_restore_after_ms {
             config.shard_moves.restore_after_millis = (value > 0).then_some(value);
-        }
-        if let Some(value) = override_cfg.shard_restore_stall_ms {
-            config.shard_moves.restore_stall_millis = (value > 0).then_some(value);
         }
         if let Some(value) = override_cfg.shutdown_drain_timeout_ms
             && value > 0

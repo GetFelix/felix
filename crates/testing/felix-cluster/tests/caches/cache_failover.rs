@@ -805,7 +805,7 @@ async fn a_deposed_cache_leader_rejoins_after_a_failover() {
         .await
         .expect("drain the new leader");
     cluster
-        .drain_until_empty(&new, 1, Duration::from_secs(60))
+        .drain_until_empty(&new, Duration::from_secs(60))
         .await
         .expect("the drain completes");
     let owner = cluster

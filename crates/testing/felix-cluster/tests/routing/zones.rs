@@ -70,7 +70,7 @@ async fn a_shards_copies_span_every_zone_and_a_drain_keeps_them_spread() {
     cluster.drain_node(draining).await.expect("drain");
     let deadline = Instant::now() + felix_cluster::wait::budget(Duration::from_secs(180));
     loop {
-        let outcome = cluster.place_shards_moving(4).await;
+        let outcome = cluster.place_shards_moving().await;
         let now = copies(&cluster).await;
         let settled = now
             .values()

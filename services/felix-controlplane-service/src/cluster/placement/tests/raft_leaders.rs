@@ -265,10 +265,7 @@ fn an_operator_moves_a_raft_leader_to_a_member_in_one_write() {
         nodes: &nodes,
         existing: &existing,
         caught_up: &NothingCaughtUp,
-        policy: MovePolicy {
-            max_concurrent: 0,
-            ..raft()
-        },
+        policy: raft(),
     };
 
     // No move slot is needed: nothing is copied.
@@ -1496,10 +1493,7 @@ fn an_operator_moves_a_raft_cache_leader_to_a_member_or_its_seat_outside() {
         nodes: &nodes,
         existing: &existing,
         caught_up: &NothingCaughtUp,
-        policy: MovePolicy {
-            max_concurrent: 0,
-            ..raft()
-        },
+        policy: raft(),
     };
 
     let outside = start_move(&catalog, &existing[0].key, "broker-d").expect("seat move");

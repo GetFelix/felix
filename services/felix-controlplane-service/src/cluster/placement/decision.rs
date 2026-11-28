@@ -128,11 +128,9 @@ pub enum Blocked {
     /// The shard waits for another copy to take it, or fails over once the
     /// leader's lease has run out.
     LeaderDeparted,
-    /// A move is wanted, and `MovePolicy::max_concurrent` is reached.
+    /// A move is wanted, and this pass already started as many Raft leader
+    /// changes or replacements as one pass may.
     MoveLimit,
-    /// A move is wanted, and `node` already has `MovePolicy::max_per_node`
-    /// copies going in or out.
-    NodeMoveLimit { node: String },
     /// The leader is draining and no live node can take the shard.
     NoDestination,
     /// The leader is draining, and the only live nodes that could take the
@@ -200,7 +198,6 @@ impl std::fmt::Display for Blocked {
                 "the leader has deregistered; waiting for a caught-up copy to take over, or for its lease to run out"
             ),
             Self::MoveLimit => write!(f, "waiting for a move slot"),
-            Self::NodeMoveLimit { node } => write!(f, "waiting for a move slot on {node}"),
             Self::NoDestination => write!(f, "no live node can take this shard"),
             Self::DestinationHalted { node, reason } => write!(
                 f,

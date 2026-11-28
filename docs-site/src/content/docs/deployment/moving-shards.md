@@ -145,9 +145,8 @@ the switch-over and forwarded, and subscriptions follow the shard.
 
 It is refused, with the reason, where placement would not make it: the
 destination is not live, already leads the shard or is full, the shard is
-already moving, its leader is down, or the move limits
-(`FELIX_SHARD_MOVES_MAX_CONCURRENT`, `FELIX_SHARD_MOVES_MAX_PER_NODE`) are
-reached. It is not refused for a pause.
+already moving, a member of its set is down, or its group has not settled
+on its set. It is not refused for a pause.
 
 `--dry-run` shows what the move would do without starting it. When brokers
 report zones, both say how many zones the shard's copies span now and will

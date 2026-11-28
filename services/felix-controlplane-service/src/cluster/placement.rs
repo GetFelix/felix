@@ -55,10 +55,7 @@ mod zones;
 
 pub use caught_up::{AsOf, CaughtUp, NothingCaughtUp};
 pub use decision::{Blocked, Decision, Leaving, MoveStep, Unplaceable};
-pub use moves::{
-    DEFAULT_MAX_CONCURRENT_MOVES, DEFAULT_MOVE_TIMEOUT_MILLIS, DEFAULT_PLACEMENT_SETTLE_MILLIS,
-    DEFAULT_RESTORE_AFTER_MILLIS, DEFAULT_RESTORE_STALL_MILLIS, MovePolicy,
-};
+pub use moves::{DEFAULT_PLACEMENT_SETTLE_MILLIS, DEFAULT_RESTORE_AFTER_MILLIS, MovePolicy};
 pub use operator::{
     Catalog, OperatorError, OperatorStep, Refused, ZoneImpact, abandon_raft_log, abandons_on_raft,
     cancel_move, preview_operator, run_operator, start_move,
