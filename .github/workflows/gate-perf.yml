@@ -35,11 +35,26 @@ on:
         description: "Record head's latency ledger (slows head; for diagnosis, not a verdict)"
         type: boolean
         default: false
+      cells:
+        description: "Cells to run, comma-separated (empty runs all 8, e.g. rf3-1k,rf3-1k-b1)"
+        type: string
+        default: ""
+      rounds:
+        description: "ladder (6, then 12 and 24 where undecided) or a fixed 6, 12 or 24"
+        type: string
+        default: ladder
+      baseline_engine:
+        description: "Engine the baseline's brokers run: empty is the release default (a v0.7.x hybrid), raft for a Raft-only baseline"
+        type: string
+        default: ""
   workflow_call:
     inputs:
       engine: { type: string, default: raft }
       baseline_ref: { type: string, default: "v0.7.1" }
       seconds: { type: string, default: "30" }
+      cells: { type: string, default: "" }
+      rounds: { type: string, default: ladder }
+      baseline_engine: { type: string, default: "" }
 
 permissions:
   contents: read
@@ -55,6 +70,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       run: ${{ steps.plan.outputs.run }}
+      cells: ${{ steps.plan.outputs.cells }}
+      specs: ${{ steps.plan.outputs.specs }}
+      targets: ${{ steps.plan.outputs.targets }}
     steps:
       - name: Plan
         id: plan
@@ -62,14 +80,52 @@ jobs:
           ENGINE: ${{ inputs.engine }}
           BASELINE: ${{ inputs.baseline_ref }}
           SECONDS_PER_TRIAL: ${{ inputs.seconds }}
+          CELLS: ${{ inputs.cells }}
+          ROUNDS: ${{ inputs.rounds }}
+          BASELINE_ENGINE: ${{ inputs.baseline_engine }}
         run: |
           set -euo pipefail
+          case "$BASELINE_ENGINE" in
+            ""|raft) ;;
+            *) echo "baseline_engine must be empty or raft"; exit 1 ;;
+          esac
           case "$ENGINE" in
             raft) echo "run=true" >> "$GITHUB_OUTPUT" ;;
             *) echo "engine must be raft: the hybrid engine was removed"; exit 1 ;;
           esac
           [[ "$BASELINE" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$ ]] || { echo "bad baseline ref"; exit 1; }
           [[ "$SECONDS_PER_TRIAL" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "seconds must be a number"; exit 1; }
+          # The one cell table. name:replication factor:payload bytes:batch.
+          # RF 1 is one broker.
+          table="rf1-1k:1:1024:64 rf1-64k:1:65536:64 rf3-1k:3:1024:64 rf3-64k:3:65536:64
+                 rf1-1k-b1:1:1024:1 rf1-64k-b1:1:65536:1 rf3-1k-b1:3:1024:1 rf3-64k-b1:3:65536:1"
+          # Empty means every cell. A name outside the table is an error.
+          want=${CELLS// /}
+          if [ -n "$want" ]; then
+            IFS=, read -ra names <<<"$want"
+            for n in "${names[@]}"; do
+              [[ "$n" =~ ^[a-z0-9-]+$ && " $table " == *" $n:"* ]] || { echo "unknown cell: $n"; exit 1; }
+            done
+          fi
+          specs=; cells=
+          for spec in $table; do
+            name=${spec%%:*}
+            if [ -z "$want" ] || [[ ",$want," == *",$name,"* ]]; then
+              specs="$specs $spec"; cells="$cells,$name"
+            fi
+          done
+          cells=${cells#,}; specs=${specs# }
+          [ -n "$specs" ] || { echo "no cells selected"; exit 1; }
+          case "$ROUNDS" in
+            ladder) targets="6 12 24" ;;
+            6|12|24) targets=$ROUNDS ;;
+            *) echo "rounds must be ladder, 6, 12 or 24"; exit 1 ;;
+          esac
+          {
+            echo "cells=$cells"
+            echo "specs=$specs"
+            echo "targets=$targets"
+          } >> "$GITHUB_OUTPUT"
 
   ab:
     needs: plan
@@ -137,6 +193,9 @@ jobs:
         id: run
         env:
           SECONDS_PER_TRIAL: ${{ inputs.seconds }}
+          CELL_SPECS: ${{ needs.plan.outputs.specs }}
+          TARGETS: ${{ needs.plan.outputs.targets }}
+          BASELINE_ENGINE: ${{ inputs.baseline_engine }}
           # The shipped defaults, named so both sides run the same policy; both
           # releases read these exact variables.
           FELIX_DURABLE_FSYNC_MODE: periodic
@@ -147,12 +206,9 @@ jobs:
           set -euo pipefail
           results=/tmp/felix-gate/results.jsonl
           : > "$results"
-          # name, replication factor, payload bytes, batch. RF 1 is one broker.
-          cells="rf1-1k:1:1024:64 rf1-64k:1:65536:64 rf3-1k:3:1024:64 rf3-64k:3:65536:64
-                 rf1-1k-b1:1:1024:1 rf1-64k-b1:1:65536:1 rf3-1k-b1:3:1024:1 rf3-64k-b1:3:65536:1"
-          active=$cells
+          active=$CELL_SPECS
           done_rounds=0
-          for target in 6 12 24; do
+          for target in $TARGETS; do
             for round in $(seq $((done_rounds + 1)) "$target"); do
               echo "::group::Round $round of $target"
               # Head always runs in the middle slot; the two baseline runs swap
@@ -164,8 +220,9 @@ jobs:
                 for side in $sides; do
                   dir=/tmp/felix-gate/${side%_aa}
                   # Head's brokers run Raft. The baseline's own harness starts
-                  # its brokers on whatever engine that release has.
-                  if [ "$dir" = /tmp/felix-gate/head ]; then side_engine=raft; else side_engine=; fi
+                  # its brokers on its release default unless baseline_engine
+                  # names one (a Raft-only baseline refuses an empty engine).
+                  if [ "$dir" = /tmp/felix-gate/head ]; then side_engine=raft; else side_engine=$BASELINE_ENGINE; fi
                   # The ledger costs the side it runs on, so only head gets it.
                   if [ "$LEDGER" = true ] && [ "$side" = head ]; then ledger_dir=/tmp/felix-gate/ledger; else ledger_dir=; fi
                   LEDGER_DIR=$ledger_dir ENGINE=$side_engine scripts/ci/gate-perf-cell.sh "$dir" "$side" "$name" "$rf" "$payload" "$batch" \
@@ -191,12 +248,14 @@ jobs:
       - name: Compare
         id: compare
         if: always() && steps.run.outcome != 'skipped'
+        env:
+          CELLS: ${{ needs.plan.outputs.cells }}
         run: |
           set -o pipefail
           # Paired rule: a cell with no rows, a missing or partial round, or a
           # void A/A check fails; a lost trial is never a pass.
           python3 scripts/ci/gate_perf.py compare /tmp/felix-gate/results.jsonl --aa \
-            --expect-cells rf1-1k,rf1-64k,rf3-1k,rf3-64k,rf1-1k-b1,rf1-64k-b1,rf3-1k-b1,rf3-64k-b1 \
+            --expect-cells "$CELLS" \
             --md /tmp/felix-gate/table.md --json /tmp/felix-gate/verdict.json
 
       - name: Upload the raw trials
@@ -253,8 +312,11 @@ jobs:
         env:
           ENGINE: ${{ inputs.engine }}
           RUN: ${{ needs.plan.outputs.run }}
+          CELLS: ${{ needs.plan.outputs.cells }}
+          ROUNDS: ${{ inputs.rounds }}
           BASELINE: ${{ inputs.baseline_ref }}
           SECONDS_PER_TRIAL: ${{ inputs.seconds }}
+          BASELINE_ENGINE: ${{ inputs.baseline_engine }}
         run: |
           set -euo pipefail
           out=gate-perf
@@ -274,7 +336,8 @@ jobs:
             echo
             echo "Each side runs its own load generator and cluster harness: the 0.8 client refuses a broker that does not advertise the 0.8 wire baseline, so it cannot drive the baseline release."
             echo
-            echo "RF 1 on one broker and RF 3 on three, 1 KiB and 64 KiB, batch 64 for throughput and batch 1 for p50 and p99, $SECONDS_PER_TRIAL s per trial, 6 rounds and more where a cell is undecided. Paired rule: the median of the per-round candidate/baseline ratios with its exact interval. Throughput passes when the lower end is above 0.97, p99 when the upper end is under 1.10, p50 turned over like throughput at 0.97. A cell with a void A/A check fails."
+            if [ "$ROUNDS" = ladder ]; then rounds_text="6 rounds and more where a cell is undecided"; else rounds_text="$ROUNDS rounds, no escalation"; fi
+            echo "RF 1 on one broker and RF 3 on three, 1 KiB and 64 KiB, batch 64 for throughput and batch 1 for p50 and p99. Cells run: ${CELLS//,/, }. $SECONDS_PER_TRIAL s per trial, $rounds_text, baseline engine: ${BASELINE_ENGINE:-release default}. Paired rule: the median of the per-round candidate/baseline ratios with its exact interval. Throughput passes when the lower end is above 0.97, p99 when the upper end is under 1.10, p50 turned over like throughput at 0.97. A cell with a void A/A check fails."
             echo
             if [ -f verdict/table.md ]; then cat verdict/table.md; else echo "No table."; fi
           } > "$out/section.md"
