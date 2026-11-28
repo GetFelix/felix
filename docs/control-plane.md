@@ -624,7 +624,8 @@ storage until the control plane is back.
 Set `FELIX_START_WITHOUT_CONTROLPLANE=true` to let it start from what the
 control plane last told it instead. It opens its storage and seeds its routes
 and catalog during the outage, then opens its Raft members, and rejoins its
-shards' groups, as soon as the control plane answers its restore check:
+shards' groups, as soon as the control plane answers its restore check and
+its routes:
 
 | Env | Default | Meaning |
 | --- | --- | --- |
@@ -735,11 +736,13 @@ durably, so a restart during a later outage waits for the control plane
 rather than voting from it. Until the check passes the broker also sends no
 replica report, since a report announces this directory's storage id and
 offsets as current. Only after the check passes does the catalog sync start and
-the broker register. Its Raft members open once the check passes, on the
-routes it holds then. The routes and catalog snapshots then replace what the
-view seeded, and a member of a stream deleted since the view closes at the
-first routes snapshot. It serves nobody before that: registration waits for
-the catalog sync, and clients wait for registration. A stream or cache from the view that the catalog snapshot does
+the broker register. Its Raft members open once the check has passed and the
+broker has applied its first routes answer from the control plane, never on
+the routes the view seeded: those may still name a stream deleted while the
+broker was down, and a member opened on them would rejoin a group whose
+delete the control plane already counted as done. The routes and catalog
+snapshots replace what the view seeded. Registration waits for the catalog
+sync, and clients wait for registration. A stream or cache from the view that the catalog snapshot does
 not list is unregistered and its logs closed, but its data is kept: a control
 plane restored from an older backup lacks streams created after the backup,
 and brokers that stayed up still hold them. Data is deleted only by a delete

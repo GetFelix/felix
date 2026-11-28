@@ -104,6 +104,7 @@ async fn the_raft_root_opens_after_the_restore_check_and_reaches_the_heartbeat()
             witness: None,
             restore_checked: restore_checked.clone(),
             votes_unchecked: None,
+            from_view: false,
             // Answers 503: the control plane has no copy to give.
             link: Some(FakeLink::default()),
             node_id: "broker-a".to_string(),
@@ -181,6 +182,7 @@ async fn a_view_start_under_the_pin_rule_opens_its_raft_root_before_the_restore_
             witness: Some(witness.path().to_path_buf()),
             restore_checked: restore_checked.clone(),
             votes_unchecked: Some(registered.clone()),
+            from_view: false,
             // Answers 503, as a control plane that is down.
             link: Some(FakeLink::default()),
             node_id: "broker-a".to_string(),
@@ -261,6 +263,7 @@ async fn a_raft_root_behind_the_control_plane_rotates_and_stops_the_broker() {
             witness: None,
             restore_checked,
             votes_unchecked: None,
+            from_view: false,
             link: Some(link),
             node_id: "broker-a".to_string(),
             storage_id,
@@ -330,6 +333,7 @@ async fn a_raft_root_under_an_unregistered_storage_id_stops_the_broker() {
             witness: None,
             restore_checked,
             votes_unchecked: None,
+            from_view: false,
             // Answers 503: no copy, so the gate alone would pass the root.
             link: Some(FakeLink::default()),
             node_id: "broker-a".to_string(),
