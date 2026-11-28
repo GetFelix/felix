@@ -186,8 +186,8 @@ pub(super) async fn start(
                             incarnation = view.incarnation,
                             shards = view.routes.len(),
                             "the control plane did not answer; starting from the control-plane \
-                             view in the data directory. This broker votes and replicates but \
-                             serves no client until it registers"
+                             view in the data directory. Its Raft members open once the control \
+                             plane answers, and it serves no client until it registers"
                         );
                         return Ok(Start::FromView(Box::new(view)));
                     }

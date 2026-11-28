@@ -442,11 +442,11 @@ async fn raft_start_with(
     .expect("start cluster")
 }
 
-/// Broker environment for a start from the control-plane view: the switch,
-/// a short startup wait, and the features the view's fleet must name.
+/// Broker environment for a start from the control-plane view: the switch
+/// and a short startup wait. Brokers report what the build reports, so the
+/// view's fleet is a release fleet's (#3420).
 fn start_from_view_env() -> Vec<(String, String)> {
     vec![
-        ("FELIX_TEST_FLEET_FEATURES".to_string(), reported_features()),
         (
             "FELIX_START_WITHOUT_CONTROLPLANE".to_string(),
             "true".to_string(),
@@ -659,9 +659,6 @@ async fn raft_restarted_member_waits_for_the_control_plane(from_view: bool) {
         Vec::new()
     };
     let mut cluster = raft_start_with(3, 3, false, env).await;
-    if from_view {
-        finalize_election_features(&cluster).await;
-    }
     let first = raft_serving(&cluster).await;
     let mut acked = publish_acked(&cluster, &first, "before", 20).await;
     let old = cluster
@@ -701,15 +698,17 @@ async fn raft_restarted_member_waits_for_the_control_plane(from_view: bool) {
             .publish_via(&alone, STREAM, b"too-early".to_vec())
             .await
             .expect_err("one member of three acknowledged a write");
-        assert!(
-            cluster
-                .metric(&alone, "felix_broker_raft_shards_led")
-                .await
-                .ok()
-                .flatten()
-                .is_none_or(|led| led < 1.0),
-            "a lone member led its group"
-        );
+        for node in [&alone, &restarted] {
+            assert!(
+                cluster
+                    .metric(node, "felix_broker_raft_shards_led")
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none_or(|led| led < 1.0),
+                "{node} led its group while the control plane was down"
+            );
+        }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
@@ -728,6 +727,11 @@ async fn raft_restarted_member_waits_for_the_control_plane(from_view: bool) {
         missing.is_empty(),
         "{leader} lost acknowledged records: {missing:?}"
     );
+    // The restarted broker rejoined its shard's group and caught up.
+    cluster
+        .wait_for_every_member_level(STREAM, Duration::from_secs(30))
+        .await
+        .expect("every member, the restarted one included, holds the records");
     cluster.shutdown().await;
 }
 
@@ -1616,8 +1620,8 @@ fn node_logged(cluster: &Cluster, node: &str, message: &str) -> bool {
         .any(|line| line.contains(message))
 }
 
-/// Wait until `node`'s control-plane view names `replica_election` and the
-/// stream's set at `generation`, so a restart has it to start from.
+/// Wait until `node`'s control-plane view names the stream's set at
+/// `generation`, so a restart has it to start from.
 async fn view_written(cluster: &Cluster, node: &str, generation: u64) {
     let path = cluster
         .node(node)
@@ -1627,11 +1631,11 @@ async fn view_written(cluster: &Cluster, node: &str, generation: u64) {
     let wanted = format!("\"generation\":{generation}");
     felix_cluster::wait::until(
         Duration::from_secs(30),
-        "the control-plane view to hold the set and replica_election",
+        "the control-plane view to hold the set",
         || async {
             let body =
                 String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).into_owned();
-            body.contains(fleet::REPLICA_ELECTION.name()) && body.contains(&wanted)
+            body.contains(&wanted)
         },
     )
     .await

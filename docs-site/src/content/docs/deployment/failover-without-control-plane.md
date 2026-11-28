@@ -4,13 +4,65 @@ description: "How a shard's replicas elect a new leader themselves when its lead
 ---
 
 :::caution
-This page describes the replica election of the hybrid engine in 0.7.0. The
-hybrid is retired: Raft is the only shard engine, a Raft group elects its own
-leader, and the settings below (`FELIX_INTERNAL_ELECTION`, `FELIX_INTERNAL_FENCE`,
-`FELIX_UNIFIED_FENCE`, the suspicion and election timers) are ignored and
-reported at start. See [Retired variables](/reference/environment-variables/#retired-variables).
-Nothing on this page needs doing on a current broker.
+Most of this page describes the replica election of the hybrid engine in
+0.7.0. The hybrid is retired: Raft is the only shard engine, a Raft group
+elects its own leader, and the settings in the 0.7.0 sections
+(`FELIX_INTERNAL_ELECTION`, `FELIX_INTERNAL_FENCE`, `FELIX_UNIFIED_FENCE`, the
+suspicion and election timers, the `joint_fence` and `replica_election`
+features) are ignored and reported at start. See
+[Retired variables](/reference/environment-variables/#retired-variables).
+[On Raft](#on-raft) is what a current broker does.
 :::
+
+## On Raft
+
+Every shard is a Raft group of its copies, and the group elects its own
+leader. The control plane is not on that path, so a leader that dies while
+the control plane is down is replaced as soon as a majority of the copies is
+running: with three copies, the two left elect one of themselves and keep
+taking writes. Nothing needs turning on.
+
+**A broker that restarts while the control plane is down** waits for it by
+default before it opens any data. A shard with three copies keeps working
+while the other two are up, and the restarted broker joins when the control
+plane is back.
+
+With
+[`FELIX_START_WITHOUT_CONTROLPLANE=true`](/reference/environment-variables/#felix_start_without_controlplane)
+it starts from what the control plane last told it, kept in its data
+directory. In order:
+
+1. While the control plane is down, it opens its storage and loads its
+   streams, routes and peers' addresses from that saved copy. It runs no
+   shard yet, so it does not vote, and it serves no client.
+2. When the control plane answers, the broker first checks that its data
+   directory is the one the control plane last registered and not a copy put
+   back from a backup. A copy is caught here and the broker stops before it
+   votes.
+3. Once that passes and the broker has the control plane's current routes, it
+   rejoins its shards' groups. It votes in their elections and catches up on
+   whatever the leaders wrote while it was gone. A stream deleted while it was
+   down is not in those routes, so it is never reopened.
+4. It registers, and from then on serves clients. Until then its listeners
+   take no connection and a request forwarded by another broker is refused
+   and retried there.
+
+What the switch saves is the start itself: a broker with a lot of data has
+its storage open and checked by the time the control plane is back, instead
+of starting that work only then. It never lets a restarted broker vote
+before the control plane has checked it, so a failover that needs its vote
+still waits for the control plane.
+
+It starts this way only when the control plane is down rather than refusing
+it, from the data directory the control plane last registered, after a
+restart that keeps `/dev/shm`: the broker process restarting on the same
+Linux machine without a reboot, or its container restarting inside a live
+Kubernetes pod. A fresh container, a reboot and macOS wait for the control
+plane. It also has to come back at its registered address, since peers learn
+addresses only from the control plane. See
+[Starting while the control plane is down](https://github.com/GetFelix/felix/blob/main/docs/control-plane.md#starting-while-the-control-plane-is-down).
+
+## In 0.7.0: the hybrid's replica election
 
 Normally the control plane decides every failover. When a shard's leader dies,
 the control plane picks a follower and names it the new leader. If the control
@@ -25,7 +77,7 @@ leader when it returns. No acknowledged record is lost on the way.
 This ships in 0.7.0. It is off until you turn it on: see
 [Turning it on](#turning-it-on).
 
-## Which shards it covers
+### Which shards it covers
 
 Elections cover the shards whose control plane can already replace a leader
 as soon as a majority of its followers report they cannot reach it, without
@@ -44,7 +96,7 @@ A shard can elect only while a majority of its copies are running. By
 default a copy that restarted since the control plane went down does not
 count. See [Limits](#limits).
 
-## What happens when a leader dies
+### What happens when a leader dies
 
 A few terms first.
 
@@ -132,7 +184,7 @@ The time to a new leader is the suspicion window, plus one pre-vote round, plus
 300 ms per replica ahead of the winner and a second pre-vote round if it waited,
 plus one fence round.
 
-### While the control plane is up
+#### While the control plane is up
 
 Replicas elect whether or not the control plane is reachable. So that the two
 do not race, the control plane waits `FELIX_SHARD_ELECTION_HOLD_MS` (10 s) after
@@ -157,7 +209,7 @@ they are renamed one a pass. With the control plane down, a follower stands for
 such a shard instead, after a longer bound (see
 [Turning it on](#turning-it-on)).
 
-## What you see
+### What you see
 
 On the brokers, at `info`:
 
@@ -184,7 +236,7 @@ Metrics:
   broker that has the feature on. It stands for election only if
   `FELIX_LEADER_SUSPECT_AFTER_MS` is not `0` as well.
 
-## Limits
+### Limits
 
 **By default, a broker that restarts while the control plane is down cannot
 vote.** It waits for the control plane before it opens its data, so it
@@ -195,19 +247,9 @@ the outage began.
 
 Set
 [`FELIX_START_WITHOUT_CONTROLPLANE=true`](/reference/environment-variables/#felix_start_without_controlplane)
-to let it rejoin. It then starts from what the control plane last told it,
-kept in its data directory, votes, and follows its shards' leaders. The unified fence is always on, so that vote does not
-count toward a promotion: the broker attests nothing until it reaches the
-control plane and its restore check has run. A failover that needs its vote
-waits for the control plane. Until the
-control plane is back and it registers, it serves no client and does not stand
-for election. It does not answer pings either, so followers of a shard it led
-treat it as down and elect one of themselves. It starts this way only if the
-control plane is down rather than refusing it, and only from the data
-directory the control plane last registered.
-
-On Raft the restarted broker opens no Raft member, and so does not vote,
-until the control plane answers.
+to let it start anyway, as described in [On Raft](#on-raft). It starts this
+way only if the control plane is down rather than refusing it, and only from
+the data directory the control plane last registered.
 
 It also starts this way only after a restart that keeps `/dev/shm`: the broker
 process restarting on the same Linux machine without a reboot, or its
@@ -241,7 +283,7 @@ the control plane lets you finalize `joint_fence` or `replica_election`, and
 until `replica_election` is finalized no broker stands, even one that offers
 it.
 
-## Turning it on
+### Turning it on
 
 You need:
 
@@ -324,7 +366,7 @@ its own copy already promised the newer generation to itself. After the
 bound, it stands for the shard again one generation up, and its followers
 vote for it.
 
-## How it is checked
+### How it is checked
 
 The election was modelled in TLA+ and each rule above had a test. They went
 with the hybrid's code and are in the
