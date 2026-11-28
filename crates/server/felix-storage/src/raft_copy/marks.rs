@@ -13,6 +13,13 @@
 //! nobody was answered for it, and the open cuts it. One followed by a frame
 //! that decodes is damage, and the open fails. When the file is well past
 //! the size of the live marks it is rewritten whole through a temporary.
+//!
+//! The file is grown with zeros ahead of its frames, [`PADDING`] at a time,
+//! and frames are written over the zeros. A write that does not change the
+//! file's size or extents needs no journal commit, so most mark syncs are a
+//! data flush only and do not queue the segment flushes behind a commit.
+//! Zeros never decode as a frame, so the open reads them as the end, as it
+//! reads a torn write.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -46,6 +53,8 @@ const FLAG_COMMITTED: u8 = 2;
 const FLAG_LOG: u8 = 4;
 /// No rewrite below this size, so a small root never rewrites.
 const COMPACT_FLOOR: u64 = 1 << 20;
+/// How far ahead of its frames the file is grown with zeros.
+const PADDING: u64 = 64 << 10;
 /// How many batch intervals old the batched log marks may get before the
 /// batched shards' appends wait for them. A healthy mark write takes
 /// milliseconds; this rides out a slow disk's stalls of a few seconds while
@@ -130,7 +139,10 @@ enum Update {
 
 struct Writer {
     file: Option<crate::fs::File>,
+    /// Where the frames end.
     len: u64,
+    /// The file's size: `len` and the zeros after it.
+    size: u64,
     compact_at: u64,
     /// How many writes have been taken from the queue.
     taken: u64,
@@ -190,8 +202,9 @@ impl MarkLog {
             }
         };
         let read = read(&bytes).map_err(|why| damaged(&path, &why))?;
-        let file = crate::fs::OpenOptions::new().append(true).open(&path)?;
-        if read.valid < bytes.len() {
+        let file = crate::fs::OpenOptions::new().write(true).open(&path)?;
+        let mut size = bytes.len() as u64;
+        if bytes[read.valid..].iter().any(|&byte| byte != 0) {
             tracing::warn!(
                 path = %path.display(),
                 cut = bytes.len() - read.valid,
@@ -199,6 +212,7 @@ impl MarkLog {
             );
             file.set_len(read.valid as u64)?;
             crate::io::sync_all(&file)?;
+            size = read.valid as u64;
         }
         let len = read.valid as u64;
         Ok(Self {
@@ -212,6 +226,7 @@ impl MarkLog {
                 writer: tokio::sync::Mutex::new(Writer {
                     file: Some(file),
                     len,
+                    size,
                     compact_at: COMPACT_FLOOR.max(len.saturating_mul(4)),
                     taken: 0,
                     failed: None,
@@ -413,7 +428,7 @@ impl MarkLog {
                 state_file::store_through_faults(&root, FILE_NAME, &bytes)
             })?;
             crate::fs::OpenOptions::new()
-                .append(true)
+                .write(true)
                 .open(root.join(FILE_NAME))
         })
         .await
@@ -430,6 +445,7 @@ impl MarkLog {
         }
         writer.file = Some(file);
         writer.len = len;
+        writer.size = len;
         writer.compact_at = inner
             .compact_floor
             .load(Ordering::Relaxed)
@@ -869,6 +885,16 @@ impl MarkLog {
         let witness_dir = inner.witness.clone();
         let id = self.storage_id();
         let frame_len = frame.len() as u64;
+        let at = writer.len;
+        let mut frame = frame;
+        if at + frame_len > writer.size {
+            // Grown in the same write and sync as the frame, so the size
+            // and extents the later in-place writes rely on are durable
+            // before any of them is answered.
+            let size = (at + frame_len + PADDING).next_multiple_of(PADDING);
+            frame.resize((size - at) as usize, 0);
+        }
+        let written_len = frame.len() as u64;
         #[cfg(any(test, feature = "fault-injection"))]
         let refused = inner.fail_writes.load(Ordering::Relaxed);
         #[cfg(not(any(test, feature = "fault-injection")))]
@@ -876,13 +902,17 @@ impl MarkLog {
         let written = felix_common::blocking::spawn(move || {
             let result = if refused {
                 // Half the frame lands, as on a disk that fills mid-write.
-                io::Write::write_all(&mut &file, &frame[..frame.len() / 2])
+                io::Seek::seek(&mut &file, io::SeekFrom::Start(at))
+                    .and_then(|_| {
+                        io::Write::write_all(&mut &file, &frame[..frame_len as usize / 2])
+                    })
                     .and_then(|()| Err(io::Error::other("an injected write failure")))
             } else {
                 // Not held across the write: an append after the removal
                 // goes to the unlinked file and puts nothing back.
                 still_under(&root, id)
-                    .and_then(|()| {
+                    .and_then(|()| io::Seek::seek(&mut &file, io::SeekFrom::Start(at)))
+                    .and_then(|_| {
                         crate::io::write_all_at(crate::io::WriteSite::Mark, &file, &frame)
                     })
                     .and_then(|()| crate::io::sync_data(&file))
@@ -904,6 +934,7 @@ impl MarkLog {
             return Err(self.fail(writer, err));
         }
         writer.len += frame_len;
+        writer.size = writer.size.max(at + written_len);
         inner.live.write().extend(changed);
         inner.sequence.store(sequence, Ordering::Release);
         if writer.len >= writer.compact_at {
@@ -934,7 +965,7 @@ impl MarkLog {
         let reopened = felix_common::blocking::spawn(move || {
             under_id(&root, id, || state_file::store(&root, FILE_NAME, &[&bytes]))?;
             crate::fs::OpenOptions::new()
-                .append(true)
+                .write(true)
                 .open(root.join(FILE_NAME))
         })
         .await
@@ -944,6 +975,7 @@ impl MarkLog {
             Ok(file) => {
                 writer.file = Some(file);
                 writer.len = len;
+                writer.size = len;
                 writer.compact_at = inner
                     .compact_floor
                     .load(Ordering::Relaxed)

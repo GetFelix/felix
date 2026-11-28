@@ -152,11 +152,14 @@ async fn a_torn_last_write_is_cut() {
         .vote(vote(2, "a#7", false))
         .await
         .expect("vote");
+    let frames = log.file_len().await as usize;
     drop(log);
-    let good = std::fs::read(file(&root)).expect("read");
-    // Half of a copy of the last write, as a power cut mid-append leaves.
-    let mut torn = good.clone();
-    torn.extend_from_slice(&good[good.len() - 20..good.len() - 5]);
+    let padded = std::fs::read(file(&root)).expect("read");
+    let good = padded[..frames].to_vec();
+    // Half of a copy of the last write over the zeros after it, as a power
+    // cut mid-write leaves.
+    let mut torn = padded.clone();
+    torn[frames..frames + 15].copy_from_slice(&good[frames - 20..frames - 5]);
     std::fs::write(file(&root), &torn).expect("write");
 
     let reopened = open(&root);
@@ -173,6 +176,40 @@ async fn a_torn_last_write_is_cut() {
         .expect("a write after the cut");
     drop(reopened);
     assert_eq!(open(&root).sequence(), 3);
+}
+
+/// A write lands on zeros the file was grown with, so most writes change
+/// neither its size nor its extents, and the open reads the zeros as the
+/// end without cutting them.
+#[tokio::test]
+async fn writes_land_on_zeros_ahead_of_the_frames() {
+    let root = Root::new();
+    let log = open(&root);
+    log.fresh(Arc::from(SHARD), 7).await.expect("fresh");
+    let size = std::fs::metadata(file(&root)).expect("size").len();
+    for term in 2..20 {
+        log.for_copy(Arc::from(SHARD), 7)
+            .vote(vote(term, "a#7", false))
+            .await
+            .expect("vote");
+    }
+    assert!(log.file_len().await < size, "the frames passed the zeros");
+    assert_eq!(std::fs::metadata(file(&root)).expect("size").len(), size);
+    drop(log);
+    let reopened = open(&root);
+    assert_eq!(reopened.sequence(), 19);
+    assert_eq!(
+        reopened.marks(SHARD).expect("marks").vote,
+        vote(19, "a#7", false)
+    );
+    assert_eq!(std::fs::metadata(file(&root)).expect("size").len(), size);
+    reopened
+        .for_copy(Arc::from(SHARD), 7)
+        .vote(vote(20, "a#7", false))
+        .await
+        .expect("a write after the reopen");
+    drop(reopened);
+    assert_eq!(open(&root).sequence(), 20);
 }
 
 #[tokio::test]

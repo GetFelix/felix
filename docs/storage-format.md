@@ -1281,7 +1281,8 @@ acknowledged, and whether retention is held at that offset.
 24   4  crc          u32  crc32 over bytes 0..24
 ```
 
-Written through a temporary, an fsync, a rename and a directory sync. A raised
+Written through a temporary, an fsync, a rename and a directory sync, except
+for a Raft log's version 3 below. A raised
 generation is on disk before the batch that raised it is stored or
 acknowledged, so a leader this broker has seen replaced is refused after a
 restart too, whatever the routing view says by then.
@@ -1314,6 +1315,29 @@ generation of the committed record before the checksum:
 Every other log, and a Raft log with no committed id yet, writes version 1,
 so those files are unchanged for older builds.
 See "Records as Raft entries" above for how an open uses the generation.
+
+From its first saved committed id on, a Raft log writes version 3 instead:
+two slots, at bytes 0 and 4096, each in a block of its own. The file is
+created whole through a temporary as above. After that, a write overwrites
+the slot that does not hold the highest sequence, in place, with one
+higher, and syncs only the file's data. The size and blocks never change,
+so the write needs no rename, no directory sync and no journal commit.
+An open reads the slot that decodes with the higher sequence. A torn write
+damages only the slot it was writing, which holds an older state, so the
+open reads the state before it, which was synced. A file where neither
+slot decodes fails the open. A build that predates version 3 cannot read
+it.
+
+```text
+ 0   4  magic        u32  "FLRS"
+ 4   2  version      u16  3
+ 6   2  flags        u16  bit 0: retention held at the commit offset
+ 8   8  generation   u64  highest generation accepted
+16   8  commit       u64  one past the last record known committed
+24   8  committed    u64  generation of the record at commit - 1, zero if none
+32   8  sequence     u64  rises by one per write
+40   4  crc          u32  crc32 over bytes 0..40
+```
 
 The flags were a reserved zero before the hold was recorded, and no build
 checked them, so a file without the flag reads as not held and an older build
