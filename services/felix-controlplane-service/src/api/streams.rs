@@ -96,7 +96,7 @@ pub(crate) async fn list_streams(
         (status = 404, description = "Tenant or namespace not found", body = crate::api::types::ErrorResponse),
         (status = 400, description = "Invalid request, such as a `mount` that is not a valid topic prefix or is set on a stream that is not durable", body = crate::api::types::ErrorResponse),
         (status = 409, description = "Stream already exists with a different configuration, `jump_hash` routing was asked for before the fleet finalized it, a stream of this name was deleted before the fleet finalized `stream_incarnations`, `mount` overlaps the mount of another stream of the tenant, or a mount needs a newer metadata level than the group has reached", body = crate::api::types::ErrorResponse),
-        (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry; or `not_ready`: the Raft group has not recorded its identity yet, retry", body = crate::api::types::ErrorResponse)
+        (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry; `not_ready`: the Raft group has not recorded its identity yet, retry; or `deleting`: a stream of this name is deleted but its Raft groups have not all stopped, so retry its delete, then the create", body = crate::api::types::ErrorResponse)
     )
 )]
 pub(crate) async fn create_stream(
@@ -120,6 +120,9 @@ pub(crate) async fn create_stream(
         }
         Err(ref err) if let Some(refusal) = crate::store::reused_name_refusal(err) => {
             Err(api_conflict("conflict", refusal))
+        }
+        Err(ref err) if let Some(refusal) = crate::store::still_deleting_refusal(err) => {
+            Err(crate::api::delete_fence::deleting(refusal))
         }
         Err(ref err)
             if let Some(refusal) = crate::model::mount::refusal(err)
@@ -457,9 +460,9 @@ pub(crate) async fn patch_stream(
         ("stream" = String, Path, description = "Stream identifier")
     ),
     responses(
-        (status = 204, description = "Stream deleted"),
+        (status = 204, description = "Stream deleted, and its Raft groups can no longer acknowledge a write: a majority of every voter set its groups could run stopped their members (a target replaced before the control plane reached metadata level 57 is not counted)"),
         (status = 404, description = "Stream or namespace not found", body = crate::api::types::ErrorResponse),
-        (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry", body = crate::api::types::ErrorResponse)
+        (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry; or `deleting`: the stream is deleted but its Raft groups have not all stopped yet, so retry the delete, which waits on the same fence", body = crate::api::types::ErrorResponse)
     )
 )]
 pub(crate) async fn delete_stream(
@@ -474,11 +477,19 @@ pub(crate) async fn delete_stream(
         namespace,
         stream,
     };
+    let of_key = |fence: &crate::model::StreamDeleteFence| {
+        fence.kind == crate::model::ShardKind::Stream && fence.key() == key
+    };
     match state.store.delete_stream(&key).await {
-        Ok(_) => Ok(StatusCode::NO_CONTENT),
-        Err(StoreError::NotFound(_)) => Err(api_not_found("stream not found")),
-        Err(err) => Err(api_internal("failed to delete stream", &err)),
+        Ok(_) => {}
+        // A retry of a delete that answered `deleting` waits on its fence.
+        Err(StoreError::NotFound(_))
+            if crate::api::delete_fence::pending(&state, of_key).await? => {}
+        Err(StoreError::NotFound(_)) => return Err(api_not_found("stream not found")),
+        Err(err) => return Err(api_internal("failed to delete stream", &err)),
     }
+    crate::api::delete_fence::await_fences(&state, of_key).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) fn stream_object(tenant_id: &str, namespace: &str, stream: &str) -> ParsedObject {

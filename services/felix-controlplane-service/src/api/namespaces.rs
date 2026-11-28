@@ -126,9 +126,9 @@ pub(crate) async fn create_namespace(
         ("namespace" = String, Path, description = "Namespace identifier")
     ),
     responses(
-        (status = 204, description = "Namespace deleted"),
+        (status = 204, description = "Namespace deleted, and the Raft groups of its durable streams can no longer acknowledge a write (a target replaced before the control plane reached metadata level 57 is not counted)"),
         (status = 404, description = "Tenant or namespace not found", body = crate::api::types::ErrorResponse),
-        (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry", body = crate::api::types::ErrorResponse)
+        (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry; or `deleting`: deleted, but some of its streams' Raft groups have not all stopped yet, so retry the delete", body = crate::api::types::ErrorResponse)
     )
 )]
 pub(crate) async fn delete_namespace(
@@ -142,11 +142,19 @@ pub(crate) async fn delete_namespace(
         tenant_id: tenant_id.clone(),
         namespace: namespace.clone(),
     };
+    let within = |fence: &crate::model::StreamDeleteFence| {
+        fence.tenant_id == key.tenant_id && fence.namespace == key.namespace
+    };
     match state.store.delete_namespace(&key).await {
-        Ok(_) => Ok(StatusCode::NO_CONTENT),
-        Err(StoreError::NotFound(_)) => Err(api_not_found("namespace not found")),
-        Err(err) => Err(api_internal("failed to delete namespace", &err)),
+        Ok(_) => {}
+        // A retry of a delete that answered `deleting` waits on its fences.
+        Err(StoreError::NotFound(_))
+            if crate::api::delete_fence::pending(&state, within).await? => {}
+        Err(StoreError::NotFound(_)) => return Err(api_not_found("namespace not found")),
+        Err(err) => return Err(api_internal("failed to delete namespace", &err)),
     }
+    crate::api::delete_fence::await_fences(&state, within).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `ns.manage` over the named namespace, from a token minted for this tenant.

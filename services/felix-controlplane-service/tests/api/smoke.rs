@@ -1042,6 +1042,22 @@ impl ControlPlaneStore for FailingStore {
         Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
     }
 
+    async fn stream_delete_fences(
+        &self,
+    ) -> StoreResult<Vec<felix_controlplane_service::model::StreamDeleteFence>> {
+        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
+    }
+
+    async fn record_stream_stopped(
+        &self,
+        _node_id: &str,
+        _kind: felix_controlplane_service::model::ShardKind,
+        _key: &StreamKey,
+        _incarnation: u64,
+    ) -> StoreResult<bool> {
+        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
+    }
+
     async fn stream_changes(&self, _since: u64) -> StoreResult<ChangeSet<StreamChange>> {
         Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
     }
