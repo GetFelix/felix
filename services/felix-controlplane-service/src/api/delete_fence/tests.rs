@@ -382,3 +382,26 @@ async fn a_voter_declared_dead_counts_as_stopped_and_a_deleted_node_does_not() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
     assert!(store.stream_delete_fences().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn deleting_a_voters_node_record_does_not_stop_its_member() {
+    let (store, _) = placed().await;
+    store.delete_stream(&key()).await.expect("delete");
+    store
+        .record_stream_stopped("broker-x", ShardKind::Stream, &key(), 0)
+        .await
+        .unwrap();
+    store
+        .set_node_lifecycle("broker-y", crate::model::NodeLifecycle::Left)
+        .await
+        .expect("left");
+    store
+        .delete_node("broker-y")
+        .await
+        .expect("delete the node");
+    assert_eq!(
+        store.stream_delete_fences().await.unwrap().len(),
+        1,
+        "the broker's process may still run its member"
+    );
+}

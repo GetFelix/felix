@@ -3992,7 +3992,7 @@ async fn cache_entries_are_flagged_only_once_every_member_is_at_14() {
     store.delete_cache(&key).await.expect("delete");
     assert_eq!(
         store.machine.levels_used(),
-        super::DELETED_NAMES_LEVEL,
+        super::STREAM_FENCE_LEVEL,
         "the delete was not flagged"
     );
 }
