@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795879798267,
+  "lastUpdate": 1795880478114,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -75296,6 +75296,58 @@ window.BENCHMARK_DATA = {
             "range": "47926.08",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 811874.65\nmean: 791009.91\nstdev: 47926.08\ncv: 6.06%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "318e3e4cd54e7537a37f8528f37be741ce825073",
+          "message": "ci(gate): the failover gate measures the one variant Raft runs (#3421)\n\n* ci(gate): the failover gate measures the one variant Raft runs\n\nThe with_election failover-heal test skips itself on Raft (the hybrid's\nelection switch; a Raft group always elects), so the head side printed no\noutage line and the with_election cell failed with no rounds. The gate now\nruns only without_election, which is Raft's failover on the head and the\nbaseline's default and faster configuration. failover-max names a skipped\ntest instead of reporting a missing line.\n\nThe control-plane-down step skips the unified-fence restart test: it starts\na broker from its control-plane view, which needs replica_election\nfinalized, and a release broker never reports it and ignores\nFELIX_TEST_FLEET_FEATURES (debug builds only). Debug CI still runs it.\n\nSpec-Unaffected: CI workflow, gate script and docs only\n\n* ci(gate): the unified-fence skip cites #3420 and ends with it\n\nSpec-Unaffected: CI workflow comment and summary text only",
+          "timestamp": "2026-11-28T15:34:06Z",
+          "tree_id": "af9634eb3263b7f7a73125a96a3f63722e5bfdf4",
+          "url": "https://github.com/GetFelix/felix/commit/318e3e4cd54e7537a37f8528f37be741ce825073"
+        },
+        "date": 1795880477432,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 342884.41,
+            "range": "17976.78",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 342884.41\nmean: 341169.81\nstdev: 17976.78\ncv: 5.27%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 342884.41,
+            "range": "17976.78",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 342884.41\nmean: 341169.81\nstdev: 17976.78\ncv: 5.27%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 81026.47,
+            "range": "461.45",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 81026.47\nmean: 80907.10\nstdev: 461.45\ncv: 0.57%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 810264.69,
+            "range": "4614.51",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 810264.69\nmean: 809071.02\nstdev: 4614.51\ncv: 0.57%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
