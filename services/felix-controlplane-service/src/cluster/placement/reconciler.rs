@@ -207,20 +207,9 @@ pub async fn reconcile_once(
     liveness: &crate::config::NodeLivenessConfig,
     policy: MovePolicy,
 ) -> ReconcileOutcome {
-    reconcile_once_waking(store, liveness, policy, &PlacementWakes::default()).await
-}
-
-/// [`reconcile_once`] that wakes `wakes`' assignment long-polls for each
-/// write, as the running loop does.
-pub async fn reconcile_once_waking(
-    store: &dyn crate::store::ControlPlaneStore,
-    liveness: &crate::config::NodeLivenessConfig,
-    policy: MovePolicy,
-    wakes: &PlacementWakes,
-) -> ReconcileOutcome {
     // One pass watches nothing move, so it gives no restore up as stalled.
     match plan_pass(store, liveness, policy, &mut CopyProgress::default()).await {
-        Some(pass) => apply_pass(store, &pass, &mut MoveClock::default(), wakes).await,
+        Some(pass) => apply_pass(store, &pass, &mut MoveClock::default()).await,
         None => ReconcileOutcome::default(),
     }
 }
@@ -237,7 +226,7 @@ pub struct PlacementMemory {
     under_replicated: usize,
 }
 
-/// One pass of the running loop ([`spawn_reconciler`]): [`reconcile_once_waking`]
+/// One pass of the running loop ([`spawn_reconciler`]): [`reconcile_once`]
 /// that keeps what it saw in `memory`, so time based decisions (fence
 /// timeouts, ageing suspicions and pending sets, stalled restores) fire
 /// across passes.
@@ -245,13 +234,12 @@ pub async fn reconcile_remembering(
     store: &dyn crate::store::ControlPlaneStore,
     liveness: &crate::config::NodeLivenessConfig,
     policy: MovePolicy,
-    wakes: &PlacementWakes,
     memory: &mut PlacementMemory,
 ) -> ReconcileOutcome {
     let Some(pass) = plan_pass(store, liveness, policy, &mut memory.progress).await else {
         return ReconcileOutcome::default();
     };
-    let outcome = apply_pass(store, &pass, &mut memory.clock, wakes).await;
+    let outcome = apply_pass(store, &pass, &mut memory.clock).await;
     memory.under_replicated = log_replication(memory.under_replicated, &pass.plan);
     outcome
 }
@@ -298,15 +286,9 @@ impl PlacementRead {
         // within the same plan, and the same clock the reports and heartbeats
         // were stamped with.
         let reports = store.list_replica_reports().await?;
-        let suspicions = store.list_suspicions().await?;
         let enabled = store.enabled_fleet_features().await?;
         let now_millis = store.now_millis().await?;
-        let incarnations = nodes
-            .iter()
-            .map(|node| (node.node_id.clone(), node.status.incarnation))
-            .collect();
         let positions = ReplicaPositions::new(reports, liveness, now_millis)
-            .with_suspicions(suspicions, incarnations, liveness, &enabled)
             .with_nodes(&nodes, &existing)
             .with_joint_fence(enabled.contains(felix_common::fleet::JOINT_FENCE.name()));
         let (nodes, departed) = fence_departed(nodes, liveness, now_millis);
@@ -408,8 +390,6 @@ pub(super) async fn plan_pass(
     read.positions.set_opened(opened);
     let pending = progress.observe_pending(&read.existing, &read.positions);
     read.positions.set_pending(pending);
-    let suspected = progress.observe_suspicions(&read.positions);
-    read.positions.set_suspected_since(suspected);
     read.positions
         .set_give_ups(progress.give_ups(&read.existing));
     // Below two report TTLs a leader that reports late but on time by the
@@ -515,8 +495,7 @@ pub(super) async fn plan_pass(
     })
 }
 
-/// Write what a planned pass calls for, timing the moves it advances and
-/// waking this instance's long-polls on every write.
+/// Write what a planned pass calls for, timing the moves it advances.
 ///
 /// The writes chain the token: each lands only if the one before it was the
 /// last placement write. The first that finds another writer got in ends the
@@ -525,7 +504,6 @@ pub(super) async fn apply_pass(
     store: &dyn crate::store::ControlPlaneStore,
     pass: &PlannedPass,
     clock: &mut MoveClock,
-    wakes: &PlacementWakes,
 ) -> ReconcileOutcome {
     let plan = &pass.plan;
     let mut fence = pass.fence;
@@ -561,7 +539,6 @@ pub(super) async fn apply_pass(
             }
             Ok(AssignmentWrite::Written(written)) => {
                 fence += 1;
-                wakes.assignment_written();
                 outcome.moved += 1;
                 if let Some(times) = clock.written(
                     key,
@@ -700,7 +677,6 @@ pub(super) async fn apply_pass(
         {
             Ok(changed) => {
                 if changed {
-                    wakes.assignment_written();
                     tracing::info!(
                         kind = %vouched.key.kind,
                         name = %vouched.key.stream,
@@ -814,7 +790,6 @@ pub(super) async fn apply_pass(
             }
             Ok(AssignmentWrite::Written(assignment)) => {
                 fence += 1;
-                wakes.assignment_written();
                 outcome.placed += 1;
                 warn_if_unspread(plan, key, &assignment);
                 tracing::info!(
@@ -975,7 +950,6 @@ pub fn spawn_reconciler(
                 store.as_ref(),
                 &liveness,
                 pass_policy(&policy, held),
-                &wakes,
                 &mut memory,
             )
             .await;

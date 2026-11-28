@@ -327,6 +327,7 @@ expectations=(
   "FelixRaftGroupsStaleByHydrateIndex violates RedrivenOwed"
   "FelixRaftGroupsDeadAfterAdvance violates NoSkip"
   "FelixRaftGroupsNoRefreshOnDrop violates TrackerHeard"
+  "FelixRaftGroupsAckAheadInMemory violates AckedStaysSettled"
   "FelixRaftGroupsTwoChanges pass"
   "FelixRaftStreamPurgeSmall pass"
   "FelixRaftStreamPurgeLearnerSmall pass"
@@ -646,6 +647,8 @@ expectations=(
   "FelixRaftReformAbandonAtFloor violates OffsetNeverReused"
   "FelixRaftReformAbandonFromZero violates OffsetNeverReused"
   "FelixRaftReformAbandonOpen violates AbandonedNotLed"
+  "FelixRaftReformAbandonEarlier pass"
+  "FelixRaftReformAbandonNoEarlier violates OffsetNeverReused"
   "FelixRaftRestore pass"
   "FelixRaftRestoreGap pass"
   "FelixRaftRestoreNoReserve violates BackedUpNeverReused"
@@ -970,7 +973,7 @@ weights=(
   "FelixRaftEntriesSnapshotCrash 25"
   "FelixRaftRestoreRepeatedBatch 11"
   "FelixRaftRestoreRepeatedBatchSkewBucket 7"
-  "FelixRaftFourTerms 45"
+  "FelixRaftFourTerms 110"
   "FelixRaftTermsFull 59"
   "FelixRaftOffsetsFull 20"
   "FelixRaftSnapshotCrashes 21"
@@ -1111,6 +1114,8 @@ weights=(
   "FelixRaftSleepEnds 2"
   "FelixRaftSleepMidHandshake 87"
   "FelixRaftSleepWake 9"
+  "FelixRaftGroups 7"
+  "FelixRaftGroupsTwoChanges 20"
 )
 
 # Minutes a configuration took on a pull request's runner, from the `Finished

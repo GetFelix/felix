@@ -144,7 +144,9 @@ pub type ServableShards = HashMap<ShardKey, u64>;
 
 pub(crate) use super::engine::RaftShard;
 pub(crate) use super::engine::leave_stores_to_engines;
-pub use super::engine::{RaftIdempotentPublish, RaftPublish, RaftRefusal, StreamEngine};
+pub use super::engine::{
+    CommittedReads, RaftIdempotentPublish, RaftPublish, RaftRefusal, StreamEngine,
+};
 
 /// Resolves ingress requests against cluster ownership.
 ///
@@ -468,7 +470,7 @@ impl IngressRouter {
     ///
     /// A shard between its fence and its cut-over is held until the routes
     /// show where it went, then dispatched there; see [`hold`]. So is one this
-    /// broker has just taken and is still fencing. A local answer
+    /// broker has just taken and is still opening. A local answer
     /// comes with the write's place in the fence, entered here so a fence that
     /// closes before the write claims its offsets still counts it and the move
     /// waits for it.
@@ -578,19 +580,16 @@ impl IngressRouter {
         }
     }
 
-    /// Whether this broker has just taken `key` and is opening or fencing it,
-    /// which usually takes a round trip. `Active` too: the lifecycle settles
-    /// the fence a moment before the servable set that says so is published.
+    /// Whether this broker has just taken `key` and is opening it, which
+    /// usually takes a round trip. `Active` too: the lifecycle opens the shard
+    /// a moment before the servable set that says so is published.
     /// Not an open held for a retry (it keeps its error): that waits for
     /// descriptors to free up, which is no round trip, so it is refused now.
     fn taking_over(&self, key: &ShardKey) -> bool {
-        self.fence.awaiting_promotion(key).is_some()
-            || self.fence.phase_of(key).is_some_and(|record| {
-                matches!(
-                    record.phase,
-                    Phase::Opening | Phase::Fencing | Phase::Active
-                ) && !(record.phase == Phase::Opening && record.error.is_some())
-            })
+        self.fence.phase_of(key).is_some_and(|record| {
+            matches!(record.phase, Phase::Opening | Phase::Active)
+                && !(record.phase == Phase::Opening && record.error.is_some())
+        })
     }
 
     fn dispatch_in(&self, view: &View, key: &ShardKey) -> Dispatch {
@@ -641,26 +640,6 @@ impl IngressRouter {
         }
         self.view.store(Arc::new(view));
         self.fence.changed().notify_waiters();
-    }
-}
-
-impl felix_replication::quorum::ShardServing for IngressRouter {
-    fn replicated(&self, key: &ShardKey) -> bool {
-        IngressRouter::replicated(self, key)
-    }
-
-    fn generation(&self, key: &ShardKey) -> Option<u64> {
-        IngressRouter::generation(self, key)
-    }
-
-    fn lease_valid(&self) -> bool {
-        self.fence.lease_valid()
-    }
-
-    fn record_ack_refusal(&self) {
-        crate::cluster::lease::metrics::record_refusal(
-            crate::cluster::lease::metrics::BOUNDARY_ACK,
-        );
     }
 }
 
@@ -752,8 +731,17 @@ pub fn routing_table_from<A: std::hash::BuildHasher, N: std::hash::BuildHasher>(
     assignments: &std::collections::HashMap<ShardKey, crate::shards::watch::ShardAssignment, A>,
     nodes: &std::collections::HashMap<String, felix_router::NodeRef, N>,
 ) -> felix_router::RoutingTable {
+    routing_table_of(assignments.values(), nodes)
+}
+
+/// [`routing_table_from`] for any set of assignments, so a caller can filter
+/// one without copying the map it holds.
+fn routing_table_of<'a, N: std::hash::BuildHasher>(
+    assignments: impl Iterator<Item = &'a crate::shards::watch::ShardAssignment>,
+    nodes: &std::collections::HashMap<String, felix_router::NodeRef, N>,
+) -> felix_router::RoutingTable {
     felix_router::RoutingTable::build_with(
-        assignments.values().map(|assignment| felix_router::Placed {
+        assignments.map(|assignment| felix_router::Placed {
             key: to_router_key(&assignment.key),
             leader: assignment.leader.clone(),
             // While a change is pending the route names the new set, as it
@@ -793,116 +781,6 @@ pub fn routing_table_from<A: std::hash::BuildHasher, N: std::hash::BuildHasher>(
         }),
         nodes,
     )
-}
-
-/// `assignments` with the leaderships the replicas elected laid over them
-/// (`felix_replication::election`): the lifecycle opens one this broker
-/// stood for as a promotion, and the routes send its followers' clients and
-/// batches to it. Each stands until the control plane names its generation
-/// or a newer one.
-fn with_elected(
-    mut assignments: felix_common::random::HashMap<ShardKey, crate::shards::watch::ShardAssignment>,
-    elections: &felix_replication::election::Elections,
-) -> felix_common::random::HashMap<ShardKey, crate::shards::watch::ShardAssignment> {
-    if elections.is_empty() {
-        return assignments;
-    }
-    let by_router_key: HashMap<felix_router::ShardKey, ShardKey> = assignments
-        .keys()
-        .map(|key| (to_router_key(key), key.clone()))
-        .collect();
-    let elected = elections.overlay(|key| {
-        by_router_key
-            .get(key)
-            .and_then(|key| assignments.get(key))
-            .map(|assignment| felix_replication::election::Named {
-                generation: assignment.generation,
-                incarnation: assignment.incarnation,
-                leader: assignment.leader.clone(),
-            })
-    });
-    for (key, elected) in elected {
-        let Some(assignment) = by_router_key
-            .get(&key)
-            .and_then(|key| assignments.get_mut(key))
-        else {
-            continue;
-        };
-        // The route below hides the control plane's set, which a candidate
-        // must still compare its own with.
-        let ids = if assignment.member_storage_ids.is_empty() {
-            &assignment.fence_storage_ids
-        } else {
-            &assignment.member_storage_ids
-        };
-        elections.note_recorded(
-            key.clone(),
-            felix_replication::election::Recorded {
-                generation: assignment.generation,
-                leader: assignment.leader.clone(),
-                members: std::iter::once(&assignment.leader)
-                    .chain(&assignment.replicas)
-                    .map(|node| (node.clone(), ids.get(node).cloned()))
-                    .collect(),
-                pending: assignment.pending_set.is_some(),
-            },
-        );
-        assignment.replicas = elected
-            .set
-            .members
-            .iter()
-            .map(|member| member.node.clone())
-            .filter(|node| *node != elected.leader)
-            .collect();
-        assignment.member_storage_ids = elected
-            .set
-            .members
-            .iter()
-            .filter_map(|member| Some((member.node.clone(), member.storage?.to_hex())))
-            .collect();
-        assignment.leader = elected.leader;
-        assignment.generation = elected.generation;
-        assignment.state = "active".to_string();
-        assignment.successor = None;
-        assignment.fence_storage_ids.clear();
-        assignment.pending_set = None;
-    }
-    assignments
-}
-
-/// The shards `after` names `local` a follower of, by key and incarnation,
-/// that `before`, the assignments the feed last applied, did not. Nothing
-/// while `before` is empty, as in the first view after a start, whose
-/// copies mostly hold promises already and would each start a read for
-/// nothing. A shard's creation naming `local` is left out too, since that
-/// copy skips the read (`ReplicaHandler::created_here`).
-fn newly_named<'a>(
-    before: &'a felix_common::random::HashMap<ShardKey, crate::shards::watch::ShardAssignment>,
-    after: &'a felix_common::random::HashMap<ShardKey, crate::shards::watch::ShardAssignment>,
-    local: &'a str,
-) -> impl Iterator<Item = (felix_router::ShardKey, u64)> + 'a {
-    let follows = move |assignment: &crate::shards::watch::ShardAssignment| {
-        assignment.leader != local
-            && (assignment.successor.as_deref() == Some(local)
-                || assignment.replicas.iter().any(|node| node == local)
-                || assignment
-                    .pending_set
-                    .as_ref()
-                    .is_some_and(|pending| pending.replicas.iter().any(|node| node == local)))
-    };
-    after
-        .values()
-        .filter(move |assignment| {
-            !before.is_empty()
-                && follows(assignment)
-                && !(assignment.generation == 1
-                    && assignment.incarnation != 0
-                    && assignment.member_storage_ids.contains_key(local))
-                && !before
-                    .get(&assignment.key)
-                    .is_some_and(|was| was.incarnation == assignment.incarnation && follows(was))
-        })
-        .map(|assignment| (to_router_key(&assignment.key), assignment.incarnation))
 }
 
 /// The shards an engine took in one pass, each with its stream's key mapping.
@@ -1035,13 +913,6 @@ pub struct FeedState {
     /// Priors are read only once `joint_fence` is finalized here, so they are
     /// built only then.
     pub joint_fence: Option<Arc<felix_common::fleet::FleetGate>>,
-    /// Starts a copy's confirmed read as soon as the assignments name it a
-    /// follower, before the routes are even published, so the read is
-    /// usually done before the leader's first request.
-    pub prefetch: Option<felix_replication::confirmed::Prefetch>,
-    /// Leaderships the replicas elected, laid over the control plane's
-    /// assignments. Notifies `assignments_changed` when it changes.
-    pub elections: Option<Arc<felix_replication::election::Elections>>,
     /// Node addresses to route by until the first catalog read lands: those
     /// a start from the control-plane view kept. Empty otherwise.
     pub nodes: HashMap<String, felix_router::NodeRef>,
@@ -1092,8 +963,6 @@ pub fn spawn_feed<L: ControlPlaneLink>(
         assignments_changed,
         routes_changed,
         joint_fence,
-        prefetch,
-        elections,
         nodes,
         engine_shards,
         memory,
@@ -1173,19 +1042,12 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                 None => Taken::new(),
             };
             // After the Raft engine took the durable ones, so only in-memory
-            // shards are left to take. None of them reaches the elections,
-            // the prefetch or the lifecycle below.
+            // shards are left to take. None of them reaches the lifecycle
+            // below.
             let in_memory = match &memory {
                 Some(memory) => memory.take(&mut assignments),
                 None => HashMap::default(),
             };
-            let assignments = match &elections {
-                Some(elections) => with_elected(assignments, elections),
-                None => assignments,
-            };
-            if let Some(prefetch) = &prefetch {
-                prefetch.named(newly_named(&applied, &assignments, ingress.local_node_id()));
-            }
 
             // Shards new to this pass are routed as they open, not when the
             // whole pass is done: a bulk create opens hundreds one after
@@ -1212,7 +1074,6 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                 &mut early,
             )
             .await;
-            let mut assignments = assignments;
             if let Some(memory) = &memory {
                 memory.apply(&in_memory).await;
                 // Routed like any other shard, so every broker forwards to
@@ -1356,7 +1217,7 @@ fn early_assignments(
 struct EarlyAdditions {
     routes: HashMap<ShardKey, crate::shards::watch::ShardAssignment>,
     /// The new shards in `routes`.
-    added: Vec<ShardKey>,
+    added: felix_common::random::HashSet<ShardKey>,
     /// The new shards' priors.
     priors: HashMap<felix_router::ShardKey, felix_router::PriorSet>,
 }
@@ -1411,16 +1272,14 @@ impl crate::shards::lifecycle::PassProgress for EarlyRoutes<'_> {
         // sees, and hundreds of shards still opening would hold its pass
         // slots while their followers open copies, starving shards that
         // already take writes.
-        let mut routes = early.routes.clone();
-        for key in &early.added {
-            let waiting = routes.get(key).is_some_and(|assignment| {
-                assignment.leader == self.local
-                    && early_servable.get(key) != Some(&assignment.generation)
-            });
-            if waiting {
-                routes.remove(key);
-            }
-        }
+        // Filtered as the table is built, not by copying the map: this runs
+        // under the lifecycle lock, and the map holds every shard (#2133).
+        let routes = early.routes.iter().filter(|(key, assignment)| {
+            let waiting = early.added.contains(*key)
+                && assignment.leader == self.local
+                && early_servable.get(*key) != Some(&assignment.generation);
+            !waiting
+        });
         let mut priors = self.published_priors.clone();
         priors.extend(
             early
@@ -1429,7 +1288,8 @@ impl crate::shards::lifecycle::PassProgress for EarlyRoutes<'_> {
                 .map(|(key, prior)| (key.clone(), prior.clone())),
         );
         self.ingress.publish(
-            routing_table_from(&routes, self.catalog).with_priors(priors),
+            routing_table_of(routes.map(|(_, assignment)| assignment), self.catalog)
+                .with_priors(priors),
             self.catalog,
             early_servable,
         );

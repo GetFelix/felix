@@ -30,7 +30,7 @@ impl FakeLink {
     }
 
     /// Answer `call` with an empty body and this status.
-    #[cfg_attr(not(feature = "sim"), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) fn status(self, call: &'static str, status: StatusCode) -> Self {
         self.statuses.lock().unwrap().insert(call, status);
         self
@@ -140,15 +140,6 @@ impl ControlPlaneLink for FakeLink {
         self.answer("assignment_changes")
     }
 
-    async fn replica_status(
-        &self,
-        _: Option<&str>,
-        _: &str,
-        _: &(impl Serialize + Sync),
-    ) -> Result<LinkResponse> {
-        self.answer("replica_status")
-    }
-
     async fn report_raft_floors(
         &self,
         _: Option<&str>,
@@ -191,23 +182,5 @@ impl ControlPlaneLink for FakeLink {
     ) -> Result<LinkResponse> {
         self.reform_alone.lock().unwrap().push(body.clone());
         self.answer("reform_alone")
-    }
-
-    async fn confirmed_assignment(
-        &self,
-        _: Option<&str>,
-        _: &felix_router::ShardKey,
-        _: Duration,
-    ) -> Result<LinkResponse> {
-        self.answer("confirmed_assignment")
-    }
-
-    async fn confirmed_assignments(
-        &self,
-        _: Option<&str>,
-        _: &[felix_router::ShardKey],
-        _: Duration,
-    ) -> Result<LinkResponse> {
-        self.answer("confirmed_assignments")
     }
 }

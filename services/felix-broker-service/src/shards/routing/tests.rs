@@ -13,7 +13,6 @@ fn no_catalog() -> Option<CatalogSource<HttpControlPlaneLink>> {
 }
 
 mod hold;
-mod quorum;
 
 fn key(shard: u32) -> ShardKey {
     ShardKey {
@@ -430,8 +429,6 @@ mod feed {
                 assignments_changed: Arc::default(),
                 routes_changed: Arc::default(),
                 joint_fence: None,
-                prefetch: None,
-                elections: None,
                 nodes: HashMap::default(),
                 engine_shards: None,
                 memory: None,
@@ -620,7 +617,6 @@ mod feed {
             _key: &ShardKey,
             _generation: u64,
             _incarnation: u64,
-            _begins_here: bool,
         ) -> anyhow::Result<()> {
             tokio::time::sleep(self.delay).await;
             Ok(())
@@ -762,76 +758,6 @@ mod feed {
         let _ = feed.await;
     }
 
-    /// **A shard whose fence finishes mid-pass stays served.** The fence
-    /// publishes it on its own; the pass's interim publishes must not put it
-    /// back to not ready until the pass ends.
-    #[tokio::test]
-    async fn a_shard_fenced_mid_pass_stays_served() {
-        let (mut state, _router) = state(&[assignment(0, "broker-a", 1)]);
-        state.lifecycle.lock().await.fence_promotions();
-        state.store = Arc::new(SlowStore {
-            delay: Duration::from_millis(150),
-        });
-        let ingress = Arc::clone(&state.ingress);
-        let lifecycle = Arc::clone(&state.lifecycle);
-        let ownership = Arc::clone(&state.ownership);
-        let changed = Arc::clone(&state.assignments_changed);
-        let fencing = || async {
-            lifecycle
-                .lock()
-                .await
-                .counts()
-                .get(&crate::shards::lifecycle::Phase::Fencing)
-                .copied()
-                .unwrap_or(0)
-        };
-        let shutdown = CancellationToken::new();
-        let feed = spawn_feed(
-            state,
-            no_catalog(),
-            Duration::from_secs(60),
-            shutdown.clone(),
-        );
-        for _ in 0..200 {
-            if fencing().await == 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        // Let the first pass end and publish shard 0 as not yet servable.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        ownership.write().await.reset(
-            (0..5)
-                .map(|shard| assignment(shard, "broker-a", 1))
-                .collect(),
-        );
-        changed.notify_one();
-        for _ in 0..200 {
-            if fencing().await >= 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        {
-            let mut owned = lifecycle.lock().await;
-            assert!(owned.fenced(&key(0), 1), "shard 0 was not fencing");
-            ingress.publish_servable(owned.servable());
-        }
-        // Long enough for at least one interim publish.
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let mid_pass = ingress.dispatch(&key(0));
-        let opened = fencing().await;
-
-        assert!(opened < 4, "the pass ended before the check");
-        assert!(
-            matches!(mid_pass, Dispatch::Local { generation: 1 }),
-            "shard 0 went back mid-pass: {mid_pass:?}"
-        );
-        shutdown.cancel();
-        let _ = feed.await;
-    }
-
     /// **A removal a fence publishes mid-pass stays published.** The pass
     /// holds back its own removals, but must not put back one the fence's
     /// publish already made.
@@ -878,59 +804,6 @@ mod feed {
         assert!(
             !matches!(mid_pass, Dispatch::Local { .. }),
             "shard 0 was served again mid-pass: {mid_pass:?}"
-        );
-        shutdown.cancel();
-        let _ = feed.await;
-    }
-
-    /// **A fence finishing as the pass publishes stays published.** The pass
-    /// reads the servable set and then publishes it; a fence that lands in
-    /// between must not be overwritten by the older set.
-    #[tokio::test]
-    async fn a_fence_finishing_during_the_end_of_pass_publish_is_kept() {
-        let (state, _router) = state(&[assignment(0, "broker-a", 1)]);
-        state.lifecycle.lock().await.fence_promotions();
-        let ingress = Arc::clone(&state.ingress);
-        let lifecycle = Arc::clone(&state.lifecycle);
-        let publishes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        // A fence finishing just before the view is stored, if it can get
-        // the lock it finishes under.
-        *ingress.before_publish.lock().unwrap() = Some(Box::new({
-            let lifecycle = Arc::clone(&lifecycle);
-            let publishes = Arc::clone(&publishes);
-            move |ingress: &IngressRouter| {
-                if let Ok(mut owned) = lifecycle.try_lock()
-                    && owned.fenced(&key(0), 1)
-                {
-                    ingress.publish_servable(owned.servable());
-                }
-                publishes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-        }));
-        let shutdown = CancellationToken::new();
-        let feed = spawn_feed(
-            state,
-            no_catalog(),
-            Duration::from_secs(60),
-            shutdown.clone(),
-        );
-        // One interim publish for the new shard, then the end-of-pass one.
-        until("the first pass to publish", || {
-            publishes.load(std::sync::atomic::Ordering::SeqCst) >= 2
-        })
-        .await;
-        // The fence finishes after the pass, if the pass kept it out.
-        {
-            let mut owned = lifecycle.lock().await;
-            if owned.fenced(&key(0), 1) {
-                ingress.publish_servable(owned.servable());
-            }
-        }
-
-        let after = ingress.dispatch(&key(0));
-        assert!(
-            matches!(after, Dispatch::Local { generation: 1 }),
-            "the pass undid the fence's publish: {after:?}"
         );
         shutdown.cancel();
         let _ = feed.await;
@@ -1402,156 +1275,6 @@ async fn a_shard_whose_followers_have_no_address_is_still_replicated() {
     assert_eq!(followers, ["broker-b", "broker-c"]);
 }
 
-/// **The feed names a copy for an early confirmed read only when it is new
-/// (#1791):** a move's destination or a follower just added, not the routes
-/// a broker starts with, not a copy it already followed, and not a shard's
-/// creation, which skips the read.
-#[test]
-fn only_newly_named_followers_are_read_early() {
-    let map = |assignments: Vec<ShardAssignment>| {
-        assignments
-            .into_iter()
-            .map(|assignment| (assignment.key.clone(), assignment))
-            .collect::<HashMap<_, _>>()
-    };
-    let named = |before: &HashMap<_, _>, after: &HashMap<_, _>| {
-        let mut shards: Vec<u32> = newly_named(before, after, "broker-b")
-            .map(|(key, _)| key.shard)
-            .collect();
-        shards.sort_unstable();
-        shards
-    };
-    let staged = ShardAssignment {
-        successor: Some("broker-b".to_string()),
-        replicas: vec!["broker-b".to_string()],
-        ..assignment(0, "broker-a", 3)
-    };
-    let followed = ShardAssignment {
-        replicas: vec!["broker-b".to_string()],
-        ..assignment(1, "broker-a", 2)
-    };
-    let created = ShardAssignment {
-        replicas: vec!["broker-b".to_string()],
-        incarnation: 4,
-        member_storage_ids: [("broker-b".to_string(), "00".to_string())].into(),
-        ..assignment(2, "broker-a", 1)
-    };
-    let led = ShardAssignment {
-        replicas: vec!["broker-c".to_string()],
-        ..assignment(3, "broker-b", 1)
-    };
-    let joining = ShardAssignment {
-        replicas: vec!["broker-c".to_string()],
-        pending_set: Some(crate::shards::watch::PendingSet {
-            replicas: vec!["broker-b".to_string(), "broker-c".to_string()],
-            generation: 6,
-        }),
-        ..assignment(4, "broker-a", 5)
-    };
-    let before = map(vec![assignment(0, "broker-a", 2), followed.clone()]);
-    let after = map(vec![
-        staged.clone(),
-        followed.clone(),
-        created,
-        led,
-        joining,
-    ]);
-    assert_eq!(named(&before, &after), [0, 4]);
-    assert!(
-        named(&HashMap::default(), &after).is_empty(),
-        "the first view"
-    );
-    // A re-created stream is another log, so its copy is new again.
-    let recreated = ShardAssignment {
-        incarnation: 9,
-        ..followed
-    };
-    assert_eq!(named(&before, &map(vec![staged, recreated])), [0, 1]);
-}
-
-/// **An elected leadership is laid over the control plane's assignment**
-/// until the control plane names its generation: the elected leader at its
-/// generation, on the set it stood on, with nothing pending or moving. The
-/// control plane's own set is kept aside for a later candidate to compare
-/// with. One for a shard with no assignment is dropped.
-#[test]
-fn an_elected_leadership_is_laid_over_the_assignment_until_named() {
-    use felix_replication::election::{Elected, Elections};
-    use felix_storage::StorageId;
-    use felix_storage::disk_log::{Member, Membership};
-
-    let copy = StorageId::from_bytes([7; 16]);
-    let elections = Elections::new("broker-b", Arc::new(tokio::sync::Notify::new()));
-    let elected = || Elected {
-        leader: "broker-b".to_string(),
-        generation: 6,
-        set: Membership {
-            generation: 5,
-            members: ["broker-a", "broker-b", "broker-c"]
-                .into_iter()
-                .map(|node| Member {
-                    node: node.to_string(),
-                    storage: (node == "broker-a").then_some(copy),
-                    learner: false,
-                    wiped: false,
-                })
-                .collect(),
-        },
-        leaving: None,
-        incarnation: 0,
-    };
-    for shard in [0, 1] {
-        elections.record(to_router_key(&key(shard)), elected());
-    }
-    let mut named = assignment(0, "broker-a", 5);
-    named.replicas = vec!["broker-b".to_string(), "broker-c".to_string()];
-    named.successor = Some("broker-c".to_string());
-    named.fence_storage_ids = [("broker-c".to_string(), "00".to_string())].into();
-    let assignments: HashMap<ShardKey, ShardAssignment> = HashMap::from_iter([(key(0), named)]);
-
-    let laid = with_elected(assignments.clone(), &elections);
-    let route = &laid[&key(0)];
-    assert_eq!(route.leader, "broker-b");
-    assert_eq!(route.generation, 6);
-    assert_eq!(route.replicas, ["broker-a", "broker-c"]);
-    assert_eq!(
-        route.member_storage_ids,
-        [("broker-a".to_string(), copy.to_hex())].into()
-    );
-    assert!(route.fence_storage_ids.is_empty());
-    assert_eq!(route.successor, None);
-    assert_eq!(route.state, "active");
-    let recorded = elections
-        .recorded(&to_router_key(&key(0)))
-        .expect("the control plane's set");
-    assert_eq!(recorded.generation, 5);
-    assert_eq!(
-        recorded
-            .members
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        ["broker-a", "broker-b", "broker-c"]
-    );
-    assert!(
-        elections.get(&to_router_key(&key(1))).is_none(),
-        "no assignment"
-    );
-
-    // Named broker-a at the elected generation: the standing stays, so its
-    // reports can tell the control plane.
-    let mut collided = assignments;
-    collided.get_mut(&key(0)).expect("assigned").generation = 6;
-    let laid = with_elected(collided.clone(), &elections);
-    assert_eq!(laid[&key(0)].leader, "broker-b");
-
-    let mut caught_up = collided;
-    caught_up.get_mut(&key(0)).expect("assigned").generation = 7;
-    let laid = with_elected(caught_up, &elections);
-    assert_eq!(laid[&key(0)].leader, "broker-a");
-    assert!(elections.is_empty());
-}
-
 /// Another engine running `key(0)`, which places its leader on `leader` and
 /// holds a member here when `member` is set. Forwards like the Raft engine.
 struct PlacedOn {
@@ -1874,7 +1597,7 @@ fn kafka_placement(ingress: IngressRouter) -> felix_kafka::Placement {
         Arc::new(crate::serving::auth::BrokerAuth::new(
             "http://127.0.0.1:1".to_string(),
         )),
-        Arc::new(StreamEngine::new(None, Some(Arc::new(ingress)))),
+        Arc::new(StreamEngine::new(Some(Arc::new(ingress)))),
         None,
         "broker-a",
         "127.0.0.1:9092",

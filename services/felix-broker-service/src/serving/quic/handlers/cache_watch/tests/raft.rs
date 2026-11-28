@@ -141,13 +141,14 @@ impl RaftCache {
             retained,
             from_offset,
             peer_features,
+            None,
         )
         .await
     }
 }
 
-/// Open a watch of key `k` in `cache` on `broker` and return its
-/// confirmation and event stream.
+/// Open a watch of key `k` in `cache` on `broker`, as `owner` when given,
+/// and return its confirmation and event stream.
 async fn open_watch(
     broker: &Arc<felix_broker::Broker>,
     engine: &Arc<crate::shards::routing::StreamEngine>,
@@ -155,6 +156,7 @@ async fn open_watch(
     retained: bool,
     from_offset: Option<u64>,
     peer_features: u32,
+    owner: Option<&crate::serving::auth::AuthContext>,
 ) -> Result<(Message, Option<Events>)> {
     let (client, client_conn, connection) = connection().await?;
     let publish_ctx = build_publish_context(
@@ -198,7 +200,7 @@ async fn open_watch(
             subscription_id: Some(7),
         },
         peer_features,
-        None,
+        owner,
     )
     .await?;
     let Outgoing::Message(answer) = out_ack_rx.recv().await.context("ack missing")? else {
@@ -314,11 +316,66 @@ async fn a_raft_cache_shard_serves_a_watch() -> Result<()> {
     Ok(())
 }
 
+/// **A watch ends when the credential it was opened with is revoked**, and
+/// says so: an `error` with the `revoked` code is its last frame.
+#[tokio::test]
+async fn a_raft_cache_watch_ends_when_its_credential_is_revoked() -> Result<()> {
+    let cache = RaftCache::start().await;
+    let revocations = Arc::new(crate::serving::revocation::Revocations::default());
+    let owner = crate::serving::auth::AuthContext {
+        tenant_id: "t1".to_string(),
+        matcher: felix_authz::PermissionMatcher::from_strings(&[]).expect("matcher"),
+        token: "token".to_string(),
+        subject: "alice".to_string(),
+        actor: None,
+        publisher: None,
+        issued_at: 0,
+        expires_at: i64::MAX,
+        lease_token: false,
+        revocable: crate::serving::revocation::Revocable::new(
+            Arc::clone(&revocations),
+            "t1".to_string(),
+            "alice".to_string(),
+            None,
+            100,
+        ),
+        client_chain: None,
+    };
+    let (started, events) = open_watch(
+        &cache.broker,
+        &cache.engine,
+        ORDERS,
+        false,
+        None,
+        felix_wire::FEATURE_ERROR_CODES,
+        Some(&owner),
+    )
+    .await?;
+    assert!(
+        matches!(started, Message::CacheWatchStarted { .. }),
+        "{started:?}"
+    );
+    let mut events = events.expect("events");
+
+    revocations.revoke("t1", "alice", 100);
+    let last = loop {
+        let message = events.next().await?;
+        if let Message::Error { .. } = message {
+            break message;
+        }
+    };
+    let Message::Error { code, .. } = last else {
+        unreachable!()
+    };
+    assert_eq!(code, Some(felix_wire::ErrorCode::Revoked));
+    Ok(())
+}
+
 /// **A resume joins at the applied edge.** From the edge it is handed
 /// nothing until the next change; from below where the member began keeping
 /// changes, every change from there on, replayed from the Raft log as the
-/// hybrid replays its shard log; from past an edge this member never
-/// reaches, a retryable refusal.
+/// hybrid replays its shard log; from past the leader's log, which no
+/// member gave out, the typed in-future refusal.
 #[tokio::test]
 async fn a_raft_cache_watch_resumes_by_offset() -> Result<()> {
     let cache = RaftCache::start().await;
@@ -354,15 +411,16 @@ async fn a_raft_cache_watch_resumes_by_offset() -> Result<()> {
     assert_eq!(events.change().await?, (Some(b"two".to_vec()), now));
     assert_eq!(events.change().await?, (Some(b"three".to_vec()), next));
 
-    let (refused, _) = cache.watch(false, Some(cache.edge() + 5)).await?;
+    let past = cache.edge() + 5;
+    let (refused, _) = cache.watch(false, Some(past)).await?;
     assert!(
         matches!(
             refused,
-            Message::Error {
-                code: Some(felix_wire::ErrorCode::ShardUnavailable),
-                retry: Some(felix_wire::RetryClass::Retry),
+            Message::SubscribeCursorError {
+                reason: felix_wire::CursorErrorReason::InFuture,
+                requested,
                 ..
-            }
+            } if requested == past
         ),
         "{refused:?}"
     );
@@ -771,6 +829,75 @@ async fn a_replay_that_outlasts_the_live_queue_is_resnapshotted() -> Result<()> 
     Ok(())
 }
 
+/// **A leader that cannot confirm it still leads answers a resume past its
+/// log with a retryable refusal, not "in the future".** Cut off, it may have
+/// been deposed while another leader committed past its log, so the offset
+/// may exist; only a read-index round makes its log's end authoritative.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_leader_does_not_call_a_resume_in_the_future() -> Result<()> {
+    use crate::shards::raft::tests::{BROKERS, Loopback, Member};
+    let net = Arc::new(Loopback::default());
+    let sessions = ShardKey {
+        stream: "sessions".to_string(),
+        ..cache_key()
+    };
+    let mut placed = fixture::assigned(sessions.clone(), fixture::INCARNATION);
+    placed.replicas = BROKERS.iter().map(|name| name.to_string()).collect();
+    let mut members = Vec::new();
+    for name in BROKERS {
+        members.push(Member::start_cache(&net, name).await);
+    }
+    let all: Vec<_> = members.iter().map(|member| &member.shards).collect();
+    fixture::form_on(&all, placed).await;
+    let mut leader = 0;
+    fixture::until("a member serves its term", || {
+        members
+            .iter()
+            .position(|member| member.shards.leading(&sessions).is_some())
+            .map(|at| leader = at)
+            .is_some()
+    })
+    .await;
+    let leader = &members[leader];
+    let edge = leader
+        .engine
+        .raft(&sessions)
+        .expect("a member here")
+        .cache_watch_point(&sessions, &|_| false)
+        .expect("a cache group")
+        .tail;
+
+    crate::shards::raft::tests::isolate(&net, leader.name);
+    assert!(
+        leader.engine.raft_term(&sessions).is_some(),
+        "the cut-off leader must still believe it leads for this to test anything"
+    );
+    let (refused, events) = open_watch(
+        &leader.broker,
+        &leader.engine,
+        "sessions",
+        false,
+        Some(edge + 5),
+        0,
+        None,
+    )
+    .await?;
+    assert!(events.is_none());
+    assert!(
+        matches!(
+            refused,
+            Message::Error {
+                code: Some(felix_wire::ErrorCode::ShardUnavailable),
+                retry: Some(felix_wire::RetryClass::Retry),
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    crate::shards::raft::tests::stop(&members).await;
+    Ok(())
+}
+
 /// **A resume the snapshot covers is resnapshotted, and passes the read
 /// barrier first**, as a retained join does: a follower's applied edge can
 /// trail a put its leader acknowledged. A follower that took a snapshot
@@ -844,6 +971,7 @@ async fn a_resnapshotted_raft_resume_needs_the_read_barrier() -> Result<()> {
         false,
         Some(one),
         0,
+        None,
     )
     .await?;
     assert!(
@@ -869,6 +997,7 @@ async fn a_resnapshotted_raft_resume_needs_the_read_barrier() -> Result<()> {
         false,
         Some(one),
         0,
+        None,
     )
     .await?;
     assert!(
