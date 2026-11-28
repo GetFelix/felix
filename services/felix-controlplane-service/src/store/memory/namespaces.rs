@@ -100,16 +100,14 @@ pub(super) async fn delete_namespace(
                 decide,
             )
             .await;
-            if fence {
-                if stream.durable {
-                    super::delete_fences::record(
-                        store,
-                        ShardKind::Stream,
-                        stream_key,
-                        stream.incarnation,
-                    )
-                    .await;
-                }
+            if fence && stream.durable {
+                super::delete_fences::record(
+                    store,
+                    ShardKind::Stream,
+                    stream_key,
+                    stream.incarnation,
+                )
+                .await;
             }
             store
                 .stream_changes

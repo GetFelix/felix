@@ -93,11 +93,9 @@ pub(super) async fn delete_tenant(
             let deleted_through =
                 super::streams::record_tombstone(store, &nodes, key, stream.incarnation, decide)
                     .await;
-            if fence {
-                if stream.durable {
-                    super::delete_fences::record(store, ShardKind::Stream, key, stream.incarnation)
-                        .await;
-                }
+            if fence && stream.durable {
+                super::delete_fences::record(store, ShardKind::Stream, key, stream.incarnation)
+                    .await;
             }
             store
                 .stream_changes
