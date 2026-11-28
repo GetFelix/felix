@@ -1648,6 +1648,10 @@ a dry run: for example `seeds: 8`, `shards: 2`, `modes: off`,
 `nemeses: all`, `duration_secs: 60` for `gate-history.yml`, and `seconds: 5`
 for `gate-perf.yml` (it always starts with six rounds).
 
+For a quick A/B, `gate-perf.yml` also takes `cells` (a comma-separated list such as
+`rf3-1k,rf3-1k-b1`, empty for all eight) and `rounds` (`ladder` by default, or a
+fixed `6`, `12` or `24` with no escalation).
+
 The perf and failover parts build the baseline (default `v0.7.1`, the last
 v0.7.x release) and this commit, then alternate the two sides trial by trial
 with the baseline running on both sides of the head in turn, so runner drift
