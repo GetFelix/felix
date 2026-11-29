@@ -1640,4 +1640,11 @@ PurgeShape ==
     /\ <<rotations', cuts', dead'>> # <<rotations, cuts, dead>> =>
             \E b \in Brokers : purged[b] > 0
 PurgeDepth == TLCGet("level") <= 24
+
+\* The small KeptPurge config: no power cut, so nothing reads `synced` and
+\* the copies never sync, and a shallower bound.
+PurgeShapeSmall ==
+    /\ PurgeShape
+    /\ (log' = log /\ ep' = ep) => synced' = synced
+PurgeDepthSmall == TLCGet("level") <= 20
 ================================================================================
