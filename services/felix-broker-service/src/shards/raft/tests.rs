@@ -3736,6 +3736,7 @@ fn a_member_counts_written_entries_only_on_a_relaxed_run_the_fleet_allows() {
 }
 
 mod alone_in_cluster;
+mod delete_fence;
 mod diskless;
 mod fleet_wait;
 mod groups;
@@ -3744,6 +3745,7 @@ mod reform;
 mod restore;
 mod retarget;
 mod retention;
+mod routes_hold;
 mod seat_move;
 mod short_placement;
 mod stopped_copy;

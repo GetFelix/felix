@@ -304,6 +304,10 @@ pub(super) struct RaftRoot<L> {
     /// waiting for the restore check, and the members that open vote but do
     /// not lead until the broker has registered.
     pub(super) votes_unchecked: Option<CancellationToken>,
+    /// A start from the control-plane view: members also wait for the
+    /// routing feed's first answer from the control plane
+    /// (`RaftShards::hold_for_routes`).
+    pub(super) from_view: bool,
     pub(super) link: Option<L>,
     pub(super) node_id: String,
     /// The storage id this run registers under.
@@ -341,6 +345,9 @@ pub(super) fn open_raft_root<L: ControlPlaneLink>(
     let Some(members) = shards.members.clone() else {
         return;
     };
+    if on.from_view {
+        members.hold_for_routes();
+    }
     writers.spawn(async move {
         match &on.votes_unchecked {
             Some(registered) => members.stand_after(registered.clone()),
@@ -515,6 +522,22 @@ pub(super) fn report_raft_copy_ids<L: ControlPlaneLink>(
         registration,
         stop,
     ));
+}
+
+/// Answer the stream fences heartbeats carry with the Raft members this
+/// broker has stopped. Only a broker that runs Raft shards holds any.
+#[cfg(feature = "raft")]
+pub(super) fn answer_stream_fences(
+    shards: &RaftShards,
+    slot: &crate::cluster::membership::RootSequenceSlot,
+) {
+    let Some(members) = shards.members.clone() else {
+        return;
+    };
+    slot.set_stop_check(Arc::new(move |fences| {
+        let members = Arc::clone(&members);
+        Box::pin(async move { members.stopped(fences).await })
+    }));
 }
 
 /// Answer the control plane's re-form surveys about the Raft copies held

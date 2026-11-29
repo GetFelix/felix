@@ -94,6 +94,10 @@ pub(crate) struct RaftShards {
     /// Set by [`Self::stand_after`]: these members open before the control
     /// plane answers, so they do not wait for the fleet.
     votes_unchecked: std::sync::atomic::AtomicBool,
+    /// Set by [`Self::hold_for_routes`] and cleared by the first answer the
+    /// routing feed applies from the control plane. Until then no member
+    /// opens.
+    routes_unanswered: std::sync::atomic::AtomicBool,
     leading: Arc<Leading>,
     /// Set when a member's log failed to close: its last sync may not have
     /// run, so the broker must not record a clean stop.
@@ -336,6 +340,7 @@ impl RaftShards {
             fleet,
             fleet_wait: parking_lot::Mutex::default(),
             votes_unchecked: std::sync::atomic::AtomicBool::new(false),
+            routes_unanswered: std::sync::atomic::AtomicBool::new(false),
             leading,
             close_failed: std::sync::atomic::AtomicBool::new(false),
             placed: parking_lot::Mutex::default(),
@@ -403,6 +408,14 @@ impl RaftShards {
         self.runtime.stand_after(registered);
     }
 
+    /// Open no member until the routing feed has applied an answer from the
+    /// control plane. For a start from the control-plane view, whose seeded
+    /// routes may still name a stream deleted since: a member opened on them
+    /// would rejoin a group whose delete the control plane counted as done.
+    pub(crate) fn hold_for_routes(&self) {
+        self.routes_unanswered.store(true, Ordering::Release);
+    }
+
     /// The Raft engine, when this broker holds a member of `shard`.
     pub(crate) fn engine_for(&self, shard: &ShardKey) -> Option<&RaftEngine> {
         self.runtime.holds(shard).then_some(&self.engine)
@@ -463,6 +476,88 @@ impl RaftShards {
     }
 
     /// The consumer groups of this broker's Raft stream shards.
+    /// Which of `fences` hold on this broker: no member of the incarnation
+    /// is open, and the broker either recorded the delete on disk, so it
+    /// never registers or opens the incarnation again, or keeps no logs of
+    /// that kind, so it never opens a member of one. The control plane counts
+    /// these toward a delete's fence (`docs/durable-storage.md`, "Deleting a
+    /// stream").
+    pub(crate) async fn stopped(
+        &self,
+        fences: Vec<crate::cluster::membership::Fence>,
+    ) -> Vec<crate::cluster::membership::Fence> {
+        // Held across the checks: a feed pass opens members under it, and a
+        // member closes under it.
+        let open = self.open.lock().await;
+        self.stopped_under(&open, fences).await
+    }
+
+    /// [`Self::stopped`], with the open members held.
+    async fn stopped_under(
+        &self,
+        open: &HashMap<ShardKey, Member>,
+        fences: Vec<crate::cluster::membership::Fence>,
+    ) -> Vec<crate::cluster::membership::Fence> {
+        use crate::cluster::membership::Fence;
+        let mut stopped = Vec::new();
+        for fence in fences {
+            let (kind, tenant, namespace, name, incarnation) = match &fence {
+                Fence::Stream(f) => (
+                    ShardKind::Stream,
+                    &f.tenant_id,
+                    &f.namespace,
+                    &f.stream,
+                    f.incarnation,
+                ),
+                Fence::Cache(f) => (
+                    ShardKind::Cache,
+                    &f.tenant_id,
+                    &f.namespace,
+                    &f.cache,
+                    f.incarnation,
+                ),
+            };
+            let held = open.iter().any(|(key, member)| {
+                key.kind == kind
+                    && &key.tenant_id == tenant
+                    && &key.namespace == namespace
+                    && &key.stream == name
+                    && member.incarnation <= incarnation
+            });
+            if held {
+                continue;
+            }
+            let recorded = match kind {
+                ShardKind::Cache if self.broker.cache().as_log_cache().is_none() => {
+                    stopped.push(fence);
+                    continue;
+                }
+                ShardKind::Cache => {
+                    self.broker
+                        .cache_deleted_through(tenant, namespace, name)
+                        .await
+                }
+                _ if self.broker.durable_storage().is_none() => {
+                    stopped.push(fence);
+                    continue;
+                }
+                _ => {
+                    self.broker
+                        .stream_deleted_through(tenant, namespace, name)
+                        .await
+                }
+            };
+            match recorded {
+                Ok(Some(through)) if through >= incarnation => stopped.push(fence),
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::debug!(name = %name, error = %err, "could not read whether this broker recorded a delete");
+                }
+            }
+        }
+        stopped
+    }
+
     pub(crate) fn groups(&self) -> &Arc<groups::Groups> {
         &self.leading.groups
     }
@@ -1815,6 +1910,12 @@ impl EngineShards for RaftShards {
                         }
                         continue;
                     };
+                    if self.routes_unanswered.load(Ordering::Acquire) {
+                        if keep {
+                            short.push(held());
+                        }
+                        continue;
+                    }
                     // Held for the fleet like the restore gate holds
                     // them: the pass after it is known opens the members.
                     if !*fleet_known.get_or_insert_with(|| self.fleet_known()) {
@@ -2189,6 +2290,12 @@ impl EngineShards for RaftShards {
     /// [`Lead::met_by`]). Told on every pass: the member keeps only a newer
     /// version, or the same one for a newer term.
     fn answered(&self, as_of: Option<tokio::time::Instant>, checkpoint: Option<u64>) {
+        if as_of.is_some()
+            && self.routes_unanswered.swap(false, Ordering::AcqRel)
+            && let Some(wake) = self.leading.wake.get()
+        {
+            wake.notify_one();
+        }
         self.runtime
             .admit_until(as_of.map(|as_of| as_of + ADMITTED_FOR));
         let Some(lease) = self.leading.lease.get() else {

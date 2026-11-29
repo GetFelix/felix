@@ -1,15 +1,11 @@
 //! What the cluster looked like when a campaign failed: who leads each of the
-//! workload's shards and how far each replica had got, from the control plane,
-//! and how each broker says it is doing, from its metrics.
-//!
-//! Brokers do not label their replication metrics by shard (the label set
-//! would grow with every stream), so the per-replica positions come from the
-//! last replica report each shard's leader sent the control plane.
+//! workload's shards, from the control plane, and how each broker says it is
+//! doing, from its metrics.
 
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use felix_controlplane_service::model::{ReplicaReport, ShardAssignment, ShardKind};
+use felix_controlplane_service::model::{ShardAssignment, ShardKind};
 
 use super::campaign::Campaign;
 use crate::Cluster;
@@ -91,8 +87,6 @@ pub(super) async fn state(cluster: &Cluster, campaign: &Campaign) -> String {
             return out;
         }
     };
-    let reports = store.list_replica_reports().await.unwrap_or_default();
-    let now = now_millis();
     for (kind, name) in campaign.shard_names() {
         let mut shards: Vec<&ShardAssignment> = assignments
             .iter()
@@ -109,10 +103,6 @@ pub(super) async fn state(cluster: &Cluster, campaign: &Campaign) -> String {
         shards.sort_by_key(|a| a.key.shard);
         for assignment in shards {
             describe(&mut out, kind, assignment);
-            match reports.iter().find(|r| r.key == assignment.key) {
-                Some(report) => describe_report(&mut out, assignment, report, now),
-                None => out.push_str("    no replica report\n"),
-            }
         }
     }
     out
@@ -141,60 +131,9 @@ fn describe(out: &mut String, kind: &str, a: &ShardAssignment) {
     out.push('\n');
 }
 
-fn describe_report(out: &mut String, a: &ShardAssignment, report: &ReplicaReport, now: u64) {
-    let tail = report
-        .leader_offset
-        .map_or_else(|| "unknown".to_string(), |offset| offset.to_string());
-    let replicas: Vec<String> = report
-        .offsets
-        .iter()
-        .map(|(node, offset)| {
-            let caught_up = if report.caught_up.contains(node) {
-                " caught up"
-            } else {
-                ""
-            };
-            format!("{node} at {offset}{caught_up}")
-        })
-        .collect();
-    let _ = writeln!(
-        out,
-        "    report at generation {} ({}ms old{}): leader log end {tail}, majority at {}; {}",
-        report.generation,
-        now.saturating_sub(report.reported_at_millis),
-        if report.drained { ", drained" } else { "" },
-        majority_mark(a, report).map_or_else(|| "unknown".to_string(), |mark| mark.to_string()),
-        if replicas.is_empty() {
-            "no replica positions".to_string()
-        } else {
-            replicas.join(", ")
-        },
-    );
-}
-
-/// The offset a majority of the shard's copies had reached, by the report:
-/// what the leader could have acknowledged up to. Brokers keep their own
-/// quorum marks to themselves, so this is the control plane's view of it.
-fn majority_mark(a: &ShardAssignment, report: &ReplicaReport) -> Option<u64> {
-    let copies = a.replicas.len() + 1;
-    let mut positions: Vec<u64> = report
-        .leader_offset
-        .into_iter()
-        .chain(report.offsets.values().copied())
-        .collect();
-    positions.sort_unstable_by(|x, y| y.cmp(x));
-    positions.get(copies / 2).copied()
-}
-
 fn kind_name(kind: ShardKind) -> &'static str {
     match kind {
         ShardKind::Stream => "stream",
         ShardKind::Cache => "cache",
     }
-}
-
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }

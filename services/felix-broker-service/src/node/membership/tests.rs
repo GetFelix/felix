@@ -36,7 +36,7 @@ async fn a_standalone_broker_adopts_a_rewritten_token_file() {
 /// A cluster member whose control plane is at `base_url`, with the switch as
 /// given and a short startup wait.
 fn member(base_url: &str, start_without_controlplane: bool) -> BrokerConfig {
-    let features: std::collections::BTreeSet<String> = election_fleet().into_iter().collect();
+    let features: std::collections::BTreeSet<String> = release_fleet().into_iter().collect();
     BrokerConfig {
         controlplane_url: Some(base_url.to_string()),
         start_without_controlplane,
@@ -57,14 +57,11 @@ fn member(base_url: &str, start_without_controlplane: bool) -> BrokerConfig {
     }
 }
 
-fn election_fleet() -> Vec<String> {
-    let mut fleet: Vec<String> =
-        felix_common::fleet::prerequisites(felix_common::fleet::REPLICA_ELECTION.name())
-            .iter()
-            .map(|feature| feature.name().to_owned())
-            .collect();
-    fleet.push(felix_common::fleet::REPLICA_ELECTION.name().to_owned());
-    fleet
+/// What a release broker reports and a release fleet finalizes.
+fn release_fleet() -> Vec<String> {
+    crate::config::cluster_features(true, false, false)
+        .into_iter()
+        .collect()
 }
 
 /// A data directory that qualifies to start from its view.
@@ -76,7 +73,7 @@ fn qualifying_directory() -> tempfile::TempDir {
         node_id: "broker-a".to_string(),
         storage_id: id.to_hex(),
         incarnation: 4,
-        fleet: election_fleet(),
+        fleet: release_fleet(),
         routes: Vec::new(),
         nodes: Vec::new(),
         catalog: Default::default(),

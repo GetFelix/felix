@@ -409,7 +409,7 @@ async fn a_producer_keeps_its_sequence_across_a_planned_move() -> Result<()> {
 
     cluster.drain_node(&owner).await?;
     cluster
-        .drain_until_empty(&owner, 1, Duration::from_secs(60))
+        .drain_until_empty(&owner, Duration::from_secs(60))
         .await?;
     let new_owner = cluster.owner(STREAM).await?;
     assert_ne!(new_owner, owner);

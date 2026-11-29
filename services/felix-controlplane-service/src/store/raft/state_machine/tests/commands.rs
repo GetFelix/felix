@@ -489,7 +489,7 @@ async fn a_field_this_build_does_not_know_is_refused_not_dropped() {
 /// of skipping that broker's disk.
 #[tokio::test]
 async fn an_import_forgets_the_brokers_placed_in_each_epoch() {
-    let source = machine_with_reported_shards().await;
+    let source = machine_with_shards().await;
     let assignment = shard_assignment("t1", "ns", "orders", "broker-0");
     source
         .dispatch(MetaCommand::DeleteShardAssignment {
@@ -647,7 +647,7 @@ async fn a_shard_first_assigned_after_an_import_starts_no_record() {
     assert!(assignment.placed.is_none());
 }
 
-async fn machine_with_reported_shards() -> MetadataStateMachine {
+async fn machine_with_shards() -> MetadataStateMachine {
     let machine = machine();
     let setup = [
         MetaCommand::CreateTenant {
@@ -681,8 +681,6 @@ async fn machine_with_reported_shards() -> MetadataStateMachine {
     ] {
         let mut assignment = shard_assignment("t1", "ns", "orders", "broker-0");
         assignment.key.kind = kind;
-        let mut report = replica_report("t1", "ns", "orders", 1_000);
-        report.key.kind = kind;
         machine
             .dispatch(MetaCommand::PutShardAssignment {
                 seq_generation: false,
@@ -693,35 +691,22 @@ async fn machine_with_reported_shards() -> MetadataStateMachine {
             })
             .await
             .expect("assign");
-        machine
-            .dispatch(MetaCommand::RecordReplicaReport {
-                report,
-                leader: None,
-                readmit: false,
-            })
-            .await
-            .expect("report");
     }
     machine
 }
 
-/// How many shard assignments and replica reports `t1/ns/orders` has left.
-async fn shards_left(machine: &MetadataStateMachine) -> (usize, usize) {
+/// How many shard assignments `t1/ns/orders` has left.
+async fn shards_left(machine: &MetadataStateMachine) -> usize {
     let store = machine.store();
     let of_it = |key: &crate::model::ShardKey| key.tenant_id == "t1" && key.stream == "orders";
     let assignments = store.list_shard_assignments().await.expect("assignments");
-    let reports = store.list_replica_reports().await.expect("reports");
-    (
-        assignments.iter().filter(|a| of_it(&a.key)).count(),
-        reports.iter().filter(|r| of_it(&r.key)).count(),
-    )
+    assignments.iter().filter(|a| of_it(&a.key)).count()
 }
 
 /// A delete entry without its level-10 flag applies as a member before that
 /// level applies it, so a mixed group stays identical: a namespace or tenant
-/// cascade leaves the shards' assignments and reports, and a stream or cache
-/// delete takes its assignments and leaves its reports. With the flag, every
-/// delete takes both.
+/// cascade leaves the shards' assignments, and a stream or cache delete takes
+/// them. With the flag, every delete takes them.
 #[tokio::test]
 async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
     let ns_key = || NamespaceKey {
@@ -736,6 +721,7 @@ async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
                 tenant_id: "t1".to_string(),
                 take_shards: take,
                 incarnations: false,
+                fence: false,
             }],
             vec![MetaCommand::DeleteNamespace {
                 names: false,
@@ -743,10 +729,12 @@ async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
                 key: ns_key(),
                 take_shards: take,
                 incarnations: false,
+                fence: false,
             }],
             vec![
                 MetaCommand::DeleteStream {
                     names: false,
+                    fence: false,
                     unassign: false,
                     key: StreamKey {
                         tenant_id: "t1".to_string(),
@@ -758,6 +746,7 @@ async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
                 },
                 MetaCommand::DeleteCache {
                     names: false,
+                    fence: false,
                     unassign: false,
                     key: crate::model::CacheKey {
                         tenant_id: "t1".to_string(),
@@ -770,9 +759,9 @@ async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
             ],
         ]
     };
-    let legacy_left = [(2, 2), (2, 2), (0, 2)];
+    let legacy_left = [2, 2, 0];
     for (commands, left) in deletes(false).into_iter().zip(legacy_left) {
-        let machine = machine_with_reported_shards().await;
+        let machine = machine_with_shards().await;
         let what = format!("{commands:?}");
         for command in commands {
             machine.dispatch(command).await.expect("delete");
@@ -780,12 +769,12 @@ async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
         assert_eq!(shards_left(&machine).await, left, "{what}");
     }
     for commands in deletes(true) {
-        let machine = machine_with_reported_shards().await;
+        let machine = machine_with_shards().await;
         let what = format!("{commands:?}");
         for command in commands {
             machine.dispatch(command).await.expect("delete");
         }
-        assert_eq!(shards_left(&machine).await, (0, 0), "{what}");
+        assert_eq!(shards_left(&machine).await, 0, "{what}");
     }
 }
 
@@ -793,7 +782,7 @@ async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
 /// refuses an entry carrying one rather than applying the delete without it.
 #[tokio::test]
 async fn an_unknown_flag_on_a_delete_is_refused() {
-    let machine = machine_with_reported_shards().await;
+    let machine = machine_with_shards().await;
     let before = crate::raft::AppStateMachine::snapshot(&machine).await;
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&encode_command(&MetaCommand::DeleteTenant {
@@ -802,6 +791,7 @@ async fn an_unknown_flag_on_a_delete_is_refused() {
             tenant_id: "t1".to_string(),
             take_shards: false,
             incarnations: false,
+            fence: false,
         }))
         .expect("json");
     envelope["take_everything"] = serde_json::json!(true);
@@ -826,7 +816,7 @@ async fn an_unknown_flag_on_a_delete_is_refused() {
 #[tokio::test]
 async fn a_consistency_change_fences_placement_only_when_its_entry_says_so() {
     for fence in [false, true] {
-        let machine = machine_with_reported_shards().await;
+        let machine = machine_with_shards().await;
         let before = machine.store().placement_token().await.expect("token");
         machine
             .dispatch(MetaCommand::PatchStream {

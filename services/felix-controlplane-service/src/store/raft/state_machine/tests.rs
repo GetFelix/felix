@@ -158,37 +158,6 @@ fn shard_assignment(
     }
 }
 
-/// A report that `broker-1` holds all of the shard's log.
-fn replica_report(
-    tenant_id: &str,
-    namespace: &str,
-    stream: &str,
-    reported_at_millis: u64,
-) -> crate::model::ReplicaReport {
-    crate::model::ReplicaReport {
-        inherited_storage: Default::default(),
-        given_up: false,
-        counter_offsets: Default::default(),
-        key: shard_assignment(tenant_id, namespace, stream, "broker-0").key,
-        generation: 0,
-        caught_up: ["broker-1".to_string()].into(),
-        offsets: [("broker-1".to_string(), 42)].into(),
-        reported_at_millis,
-        drained: false,
-        leader_offset: Some(42),
-        halted: Default::default(),
-        stream_incarnation: None,
-        by_round: false,
-        leader_incarnation: None,
-        leader: None,
-        node_incarnations: Default::default(),
-        follower_storage: Default::default(),
-        joint_start_acked: None,
-        refused: None,
-        holds_start: Default::default(),
-    }
-}
-
 fn fixed_keys(seed: u8) -> crate::auth::felix_token::TenantSigningKeys {
     let private = [seed; 32];
     let signing = ed25519_dalek::SigningKey::from_bytes(&private);
@@ -288,11 +257,6 @@ fn script() -> Vec<MetaCommand> {
             expected_generation,
         });
     }
-    commands.push(MetaCommand::RecordReplicaReport {
-        report: replica_report("t-a", "ns-1", "orders", 1_000),
-        leader: None,
-        readmit: false,
-    });
     commands.push(MetaCommand::UpsertIdpIssuer {
         tenant_id: "t-a".to_string(),
         issuer: IdpIssuerConfig {
@@ -395,9 +359,11 @@ fn script() -> Vec<MetaCommand> {
         tenant_id: "t-c".to_string(),
         take_shards: true,
         incarnations: false,
+        fence: false,
     });
     commands.push(MetaCommand::DeleteStream {
         names: false,
+        fence: false,
         unassign: false,
         key: StreamKey {
             tenant_id: "t-a".to_string(),
@@ -409,6 +375,7 @@ fn script() -> Vec<MetaCommand> {
     });
     commands.push(MetaCommand::DeleteNamespace {
         names: false,
+        fence: false,
         unassign: false,
         key: NamespaceKey {
             tenant_id: "t-b".to_string(),
