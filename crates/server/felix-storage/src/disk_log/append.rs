@@ -38,7 +38,7 @@ impl DiskLog {
         order: Option<&Arc<CommitSequencer>>,
         writers: WrittenBy,
     ) -> Result<std::result::Result<Written, Offset>> {
-        Self::write_batch_keeping(inner, records, condition, order, writers)
+        Self::write_batch_keeping(inner, records, condition, order, writers, None)
             .await
             .map(|(written, _records)| written)
             .map_err(|refused| refused.error)
@@ -53,10 +53,18 @@ impl DiskLog {
         condition: WriteIf,
         order: Option<&Arc<CommitSequencer>>,
         writers: WrittenBy,
+        clock: Option<&Arc<WriteClock>>,
     ) -> std::result::Result<(std::result::Result<Written, Offset>, Vec<AppendRecord>), Refused>
     {
         if records.is_empty() {
             return Err(Refused::with(StorageError::InvalidRange, records));
+        }
+        #[cfg(test)]
+        if inner.fail_next_append.swap(false, Ordering::AcqRel) {
+            return Err(Refused::with(
+                StorageError::Io(std::io::Error::other("an injected append failure")),
+                records,
+            ));
         }
         if let Err(error) = inner.check_healthy() {
             return Err(Refused::with(error, records));
@@ -100,6 +108,8 @@ impl DiskLog {
 
         let appender = Arc::clone(&inner);
         let order = order.cloned();
+        let clock = clock.cloned();
+        let submitted = std::time::Instant::now();
         let appended = inner
             .appender
             .run_then(
@@ -115,10 +125,10 @@ impl DiskLog {
                         &writers,
                         gone,
                     );
-                    appender.last_write_us.store(
-                        crate::io::log_thread::micros(began.elapsed()),
-                        Ordering::Relaxed,
-                    );
+                    // Before the reply, so the caller reads its own job.
+                    if let Some(clock) = &clock {
+                        clock.add(began.saturating_duration_since(submitted), began.elapsed());
+                    }
                     let (reply, index) = match kept {
                         Ok(Ok(kept)) => (
                             Ok(Ok((kept.written, kept.prepare_roll, kept.extension))),
@@ -321,6 +331,35 @@ pub(super) enum HoldAt {
 
 /// An append that failed, with its records when the caller can have them
 /// back.
+/// Where one caller's appends spent their time, summed over its batches:
+/// waiting for the append thread to start each (behind earlier jobs, or
+/// for a blocking-pool thread), and writing. Set inside the job, before
+/// its reply, so it is the caller's own and never another job's.
+#[derive(Debug, Default)]
+pub(crate) struct WriteClock {
+    started_after_us: std::sync::atomic::AtomicU64,
+    wrote_us: std::sync::atomic::AtomicU64,
+}
+
+impl WriteClock {
+    fn add(&self, started_after: std::time::Duration, wrote: std::time::Duration) {
+        let micros =
+            |took: std::time::Duration| u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.started_after_us
+            .fetch_add(micros(started_after), Ordering::Relaxed);
+        self.wrote_us.fetch_add(micros(wrote), Ordering::Relaxed);
+    }
+
+    /// The summed wait to start, and the summed write.
+    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
+    pub(crate) fn read(&self) -> (std::time::Duration, std::time::Duration) {
+        let read = |us: &std::sync::atomic::AtomicU64| {
+            std::time::Duration::from_micros(us.load(Ordering::Relaxed))
+        };
+        (read(&self.started_after_us), read(&self.wrote_us))
+    }
+}
+
 pub(crate) struct Refused {
     pub(crate) error: StorageError,
     /// `None` once the records were lost with the append thread's reply.

@@ -41,23 +41,40 @@ pub(super) struct Timed<'a> {
     write: Option<WriteTimes>,
 }
 
-/// Where an append's write went, for its warning.
-#[derive(Debug, Clone, Copy)]
+/// Where an append's write went, for its warning. Each field is this
+/// append's own, summed over its batches and tries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct WriteTimes {
-    /// From handing the write to the log's append thread to being polled
-    /// with its answer.
+    /// From the first try to the last answer, polled.
     pub(super) waited: Duration,
-    /// In the append thread's queue.
-    pub(super) queued: Duration,
-    /// The write itself, on that thread.
+    /// Waiting for the append thread (or a blocking-pool thread) to start.
+    pub(super) started_after: Duration,
+    /// Writing, on that thread.
     pub(super) wrote: Duration,
+    /// Sleeping between tries of a write the log refused.
+    pub(super) backed_off: Duration,
 }
 
 impl WriteTimes {
-    /// What is left of `waited` once the queue and the write are taken out:
-    /// the answer was in and the caller's thread had not polled it yet.
+    pub(super) fn of(
+        waited: Duration,
+        clock: &crate::disk_log::WriteClock,
+        backed_off: Duration,
+    ) -> Self {
+        let (started_after, wrote) = clock.read();
+        Self {
+            waited,
+            started_after,
+            wrote,
+            backed_off,
+        }
+    }
+
+    /// What is left of `waited` once the rest is taken out: answers that
+    /// were in but not yet polled, so the caller's thread was busy.
     pub(super) fn polled_late(&self) -> Duration {
-        self.waited.saturating_sub(self.queued + self.wrote)
+        self.waited
+            .saturating_sub(self.started_after + self.wrote + self.backed_off)
     }
 }
 
@@ -93,8 +110,9 @@ impl Drop for Timed<'_> {
                 ?took,
                 ?threshold,
                 write_waited = ?write.waited,
-                queued = ?write.queued,
+                started_after = ?write.started_after,
                 wrote = ?write.wrote,
+                backed_off = ?write.backed_off,
                 polled_late = ?write.polled_late(),
                 "a Raft log call held the Raft core for longer than a heartbeat"
             ),

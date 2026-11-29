@@ -224,18 +224,17 @@ fn start_group_threads(count: usize) -> Option<GroupThreads> {
         .ok()
 }
 
-/// The thread cache groups run on, whenever stream groups have threads of
-/// their own. A cache shard holds small coordination state such as leases,
-/// read and renewed on a deadline, and on a thread shared with hundreds of
-/// stream groups being opened at once its core waits its turn behind theirs
-/// (#3470). Cache shards are few, so one thread serves them.
+/// Cache groups' own threads, as many as the stream groups have. Tenants
+/// size caches themselves, so they are not assumed few; separate pools keep
+/// a cache's core from queueing behind stream groups opened in bulk, which
+/// left lease reads waiting seconds (#3470).
 fn start_cache_threads(group_threads: usize) -> Option<GroupThreads> {
     if group_threads == 0 {
         return None;
     }
-    GroupThreads::start_named(1, "felix-raft-group-cache")
+    GroupThreads::start_named(group_threads, "felix-raft-group-cache")
         .inspect_err(|err| {
-            tracing::warn!(error = %err, "could not start the Raft cache group thread, so cache groups share the stream groups' threads");
+            tracing::warn!(error = %err, "could not start the Raft cache group threads, so cache groups share the stream groups' threads");
         })
         .ok()
 }
@@ -1743,7 +1742,7 @@ impl GroupRuntime {
             .map_or_else(Vec::new, GroupThreads::placed)
     }
 
-    /// How many groups run on the cache group thread. Empty without it.
+    /// How many groups run on each cache group thread. Empty without them.
     #[cfg(test)]
     pub(crate) fn cache_thread_loads(&self) -> Vec<usize> {
         self.inner

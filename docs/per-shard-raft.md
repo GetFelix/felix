@@ -3077,8 +3077,8 @@ lease. So the purge only writes its purged id and returns, and the segments
 are unlinked behind it (`docs/durable-storage.md`, "Deleting below the
 floor"). A log call that outlasts a heartbeat is counted in
 `felix_storage_raft_log_slow_calls_total` by `call` and warned of at most
-every ten seconds. A slow `append` names its write's `queued`, `wrote` and
-`polled_late` (the answer waiting for the group's thread).
+every ten seconds. A slow `append` names its own `started_after`, `wrote`,
+`backed_off` and `polled_late` (the answer waiting for the group's thread).
 
 > `services/felix-broker-service/src/shards/raft/tests/retention.rs`,
 > `the_leader_trims_what_the_streams_retention_drops`,
@@ -3214,8 +3214,8 @@ So a broker runs every group's tasks on a few group threads instead
 (`raft/executor.rs`): one per four cores it may use, at most 8. Under four
 cores it runs none, because a group thread would take half the machine or
 more from the broker runtime. Operators have no setting for it. Cache groups
-get a thread of their own, so a lease read never queues behind stream groups
-opening in bulk. Each thread is a single-threaded tokio runtime; a group goes
+get as many threads again, apart, so a lease read never queues behind stream
+groups opening in bulk. Each is a single-threaded tokio runtime; a group goes
 to the emptiest thread of its kind and stays until it closes.
 openraft spawns its tasks on the runtime it is started from, so starting a
 group's `Raft` on its thread puts all of them there without changing

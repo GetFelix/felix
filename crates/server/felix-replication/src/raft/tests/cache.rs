@@ -2087,3 +2087,22 @@ async fn a_cache_answers_while_the_stream_groups_thread_is_busy() {
     drop(held);
     cluster.stop().await;
 }
+
+/// Cache groups spread over as many threads as stream groups get, so many
+/// tenant caches do not all land on one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cache_groups_spread_over_their_own_threads() {
+    let threads = RuntimeConfig {
+        group_threads: 2,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(threads, true);
+    cluster.form(N).await;
+    cluster.form(N + 1).await;
+    for broker in BROKERS {
+        let runtime = cluster.runtime(broker);
+        assert_eq!(runtime.cache_thread_loads(), vec![1, 1], "{broker}");
+        assert_eq!(runtime.group_thread_loads(), vec![0, 0], "{broker}");
+    }
+    cluster.stop().await;
+}

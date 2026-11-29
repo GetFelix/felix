@@ -17,7 +17,7 @@
 //! after every job. See `docs/storage-performance.md` for the measurements.
 
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -50,8 +50,6 @@ pub(crate) struct LogThread {
     /// under this lock, and the thread clears it under the same lock before
     /// exiting, so no job can be left behind in a queue nobody reads.
     queue: Arc<Mutex<Option<mpsc::Sender<Sent>>>>,
-    /// Microseconds the last job started waited in the queue.
-    queued_us: Arc<AtomicU64>,
     /// The thread's polls, by how they ended.
     #[cfg(test)]
     polls: Arc<PollCounts>,
@@ -81,18 +79,9 @@ impl LogThread {
             spin: Duration::ZERO,
             pending: Arc::new(AtomicUsize::new(0)),
             queue: Arc::new(Mutex::new(None)),
-            queued_us: Arc::default(),
             #[cfg(test)]
             polls: Arc::default(),
         }
-    }
-
-    /// How long the last job the thread started waited in its queue. Set
-    /// before the job runs, so a caller that has its answer reads its own
-    /// job's wait or a later one's.
-    #[cfg(feature = "raft")]
-    pub(crate) fn last_queued(&self) -> Duration {
-        Duration::from_micros(self.queued_us.load(Ordering::Relaxed))
     }
 
     /// Run `work` behind every job already submitted: on the calling thread
@@ -211,10 +200,9 @@ impl LogThread {
             polls: Arc::clone(&self.polls),
         };
         let idle = self.idle;
-        let queued_us = Arc::clone(&self.queued_us);
         let started = std::thread::Builder::new()
             .name(self.name.clone())
-            .spawn(move || serve(receiver, slot, &pending, idle, &spin, &queued_us));
+            .spawn(move || serve(receiver, slot, &pending, idle, &spin));
         match started {
             Ok(_) => {
                 // The thread cannot exit before it takes the lock held here.
@@ -302,7 +290,6 @@ fn serve(
     pending: &AtomicUsize,
     idle: Duration,
     spin: &Spin,
-    queued_us: &AtomicU64,
 ) {
     // Whether the last job was sent within the window after the one before
     // it finished. A job that came later says the log is not that busy, and
@@ -332,16 +319,11 @@ fn serve(
             }
         };
         busy = sent.saturating_duration_since(finished) < spin.window;
-        queued_us.store(micros(sent.elapsed()), Ordering::Relaxed);
         // A panic is this job's failure, not the thread's: if it took the
         // thread down, jobs already queued behind it would fail with it.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(pending)));
         finished = Instant::now();
     }
-}
-
-pub(crate) fn micros(took: Duration) -> u64 {
-    u64::try_from(took.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// The next job, if one arrives within the spin window.
