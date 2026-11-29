@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795920019495,
+  "lastUpdate": 1795925166082,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -75816,6 +75816,58 @@ window.BENCHMARK_DATA = {
             "range": "5930.78",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1241496.04\nmean: 1241907.60\nstdev: 5930.78\ncv: 0.48%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "43fa456e47866ba10b09a2dee135f71d169f1c44",
+          "message": "perf(broker): mimalloc as the felix-broker global allocator (#3439) (#3461)\n\n* perf(broker): mimalloc as the felix-broker global allocator behind a default-on feature (#3439)\n\nSpec-Unaffected: allocator choice, no modelled behaviour\n\n* build: keep Cargo.lock to the mimalloc packages only\n\nSpec-Unaffected: lockfile only\n\n* build: the standalone demo lockfiles gain the mimalloc packages\n\nSpec-Unaffected: lockfiles only",
+          "timestamp": "2026-11-29T03:58:05Z",
+          "tree_id": "96b5f0dd2478423fdfd90af3be0c0f33c8b2d08d",
+          "url": "https://github.com/GetFelix/felix/commit/43fa456e47866ba10b09a2dee135f71d169f1c44"
+        },
+        "date": 1795925165376,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 532631.49,
+            "range": "28271.37",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 532631.49\nmean: 536314.55\nstdev: 28271.37\ncv: 5.27%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 532631.49,
+            "range": "28271.37",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 532631.49\nmean: 536314.55\nstdev: 28271.37\ncv: 5.27%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 124110.16,
+            "range": "8552.95",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 124110.16\nmean: 120557.57\nstdev: 8552.95\ncv: 7.09%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1241101.61,
+            "range": "85529.55",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1241101.61\nmean: 1205575.74\nstdev: 85529.55\ncv: 7.09%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
