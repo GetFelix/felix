@@ -3732,10 +3732,12 @@ fn a_calls_deadline_is_under_the_election_timeout_and_no_less_than_the_heartbeat
 }
 
 #[test]
-fn group_threads_are_one_per_four_cores_and_none_under_four() {
+fn group_threads_are_one_per_four_cores_and_none_under_eight() {
     assert_eq!(runtime::group_threads_for(1), 0);
     assert_eq!(runtime::group_threads_for(3), 0);
-    assert_eq!(runtime::group_threads_for(4), 1);
+    assert_eq!(runtime::group_threads_for(4), 0);
+    assert_eq!(runtime::group_threads_for(7), 0);
+    assert_eq!(runtime::group_threads_for(8), 2);
     assert_eq!(runtime::group_threads_for(16), 4);
     assert_eq!(runtime::group_threads_for(64), 8);
     assert_eq!(

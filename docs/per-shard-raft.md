@@ -3211,10 +3211,11 @@ broker's multi-thread runtime each of those wakes can be a hop to another
 worker thread, which costs a scheduler pass and a kernel wake-up.
 
 So a broker runs every group's tasks on a few group threads instead
-(`raft/executor.rs`): one per four cores it may use, at most 8. Under four
-cores it runs none, because a group thread would take half the machine or
-more from the broker runtime. Operators have no setting for it. Each thread is a single-threaded tokio runtime, and a
-group is placed on the thread with the fewest groups when it opens. It
+(`raft/executor.rs`): one per four cores, at most 8, and none under eight
+cores, where the runtime already has a worker per core. Operators have no
+setting for it. Each is a single-threaded tokio runtime. A group opens on
+the least busy thread by sampled time share, near ties going to the one with
+fewer groups, and opens since the last sample count, so a burst spreads. It
 stays there until it closes, since a task cannot move between runtimes.
 openraft spawns its tasks on the runtime it is started from, so starting a
 group's `Raft` on its thread puts all of them there without changing
@@ -3230,9 +3231,8 @@ one wake-up of the thread runs every ready task of every group on it.
   still crosses threads where it enters a group (publisher to publish task,
   peer to core) and where it leaves (answers, fanout, network sends).
 - A group thread does not wait on disk in normal operation. Log work goes
-  to the log thread or a blocking task and is awaited. A caller of the log
-  thread on a group thread does not poll for its answer, since other
-  groups' tasks are waiting behind it. A flush capture that runs inline
+  to the log thread or a blocking task and is awaited. No caller of the log
+  thread polls for its answer, since other tasks wait behind it. A flush capture that runs inline
   only tries the segment lock: if an append is rolling a segment under it,
   the capture goes to the log thread instead of waiting there.
 - A hot group shares its thread: the thread runs ready tasks in turn, and
@@ -3254,8 +3254,8 @@ running without them.
 The simulator never uses group threads: it runs every broker on one
 simulated runtime. `FELIX_TEST_RAFT_GROUP_THREADS=<n>` overrides the count
 for tests and A/B runs, on a broker or for the `raft::` unit tests. It is
-not supported in production. `0` runs
-the groups without group threads, which keeps that path tested.
+not supported in production. `0` runs the groups without group threads, and
+CI runs the `raft::` suite with both counts (`task test:raft-other-group-threads`).
 
 `FELIX_TEST_RAFT_ELECTION_MAX_MS=<ms>` sets the longest election timeout, which
 is also how long a leader with no answer from a majority keeps accepting
