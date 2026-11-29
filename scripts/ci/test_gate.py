@@ -3,7 +3,9 @@ import io
 import json
 import math
 import pathlib
+import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -250,7 +252,22 @@ class Workflow(unittest.TestCase):
         self.assertNotIn('cp "$CARGO_TARGET_DIR_HEAD/release/felix-loadgen" /tmp/felix-gate/baseline/', text)
         self.assertIn("0.8 wire baseline", text)
         self.assertNotIn('for side in baseline head; do\n            dir=/tmp/felix-gate/$side', text)
-        self.assertIn("side_engine=raft; else side_engine=;", text)
+        self.assertIn("side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi", text)
+
+    def test_the_plan_job_validates_the_quick_run_inputs(self):
+        text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
+        self.assertIn('echo "unknown cell: $n"; exit 1', text)
+        self.assertIn('echo "no cells selected"; exit 1', text)
+        self.assertIn("ladder) targets=", text)
+        self.assertIn("6|12|24) targets=$ROUNDS", text)
+        self.assertIn('echo "rounds must be ladder, 6, 12 or 24"; exit 1', text)
+        self.assertIn('""|raft) ;;', text)
+        self.assertIn('echo "baseline_engine must be empty or raft"; exit 1', text)
+
+    def test_compare_expects_the_selected_cells(self):
+        text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
+        self.assertIn('--expect-cells "$CELLS"', text)
+        self.assertIn("for target in $TARGETS; do", text)
 
     def test_both_sides_get_the_same_fsync_policy_and_logs_are_kept(self):
         root = pathlib.Path(__file__).parents[2]
@@ -262,9 +279,343 @@ class Workflow(unittest.TestCase):
         self.assertIn("default:0) ;;", cell)  # a baseline with no engine must show no raft marker
         self.assertNotIn('if [ -n "$engine" ]; then\n  markers', cell)
 
+    def plan_step(self, **env):
+        """Run the plan job's script with the given inputs; returns (exit code, outputs, stderr)."""
+        text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
+        script = re.search(r"      - name: Plan\n.*?        run: \|\n(.*?)\n\n  ab:", text, re.S).group(1)
+        script = "\n".join(line[10:] for line in script.splitlines())
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp) / "out"
+            base = dict(os.environ, ENGINE="raft", BASELINE="v0.7.1", SECONDS_PER_TRIAL="30",
+                        CELLS="rf3-1k,rf1-1k-b1", ROUNDS="ladder", BASELINE_ENGINE="", HEAD_ENV="",
+                        IN_FLIGHT="", PARALLEL="false", CLUSTER="on", GITHUB_OUTPUT=str(out),
+                        GITHUB_STEP_SUMMARY=str(pathlib.Path(tmp) / "summary"))
+            base.update(env)
+            done = subprocess.run(["bash", "-c", script], env=base, capture_output=True, text=True)
+            outputs = dict(l.split("=", 1) for l in out.read_text().splitlines()) if out.exists() else {}
+        return done.returncode, outputs, done.stdout + done.stderr
+
+    def test_defaults_plan_one_job_with_no_head_env(self):
+        code, out, _ = self.plan_step()
+        self.assertEqual(code, 0)
+        self.assertEqual(out["head_env"], "")
+        self.assertEqual(json.loads(out["matrix"]), [{"id": "all", "specs": out["specs"]}])
+
+    def test_parallel_plans_one_job_per_cell(self):
+        code, out, _ = self.plan_step(PARALLEL="true")
+        self.assertEqual(code, 0)
+        self.assertEqual([m["id"] for m in json.loads(out["matrix"])], ["rf3-1k", "rf1-1k-b1"])
+        self.assertEqual(" ".join(m["specs"] for m in json.loads(out["matrix"])), out["specs"])
+
+    def test_head_env_accepts_newline_and_space_pairs_as_data(self):
+        code, out, _ = self.plan_step(HEAD_ENV="FELIX_ACK_ELICITING_THRESHOLD=2\nFOO_1=a/b:c  BAR=")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["head_env"], "FELIX_ACK_ELICITING_THRESHOLD=2 FOO_1=a/b:c BAR=")
+
+    def test_head_env_refuses_bad_keys_values_and_reserved_names(self):
+        for bad in ("lower=1", "1A=1", "NOEQ", "A B=1", "A=$(id)", "A=1;rm", "A=`id`", "A=\"x",
+                    "PATH=/x", "LD_PRELOAD=x", "FELIX_SHARD_ENGINE=raft", "GITHUB_ENV=x"):
+            code, out, msg = self.plan_step(HEAD_ENV=bad)
+            self.assertEqual(code, 1, bad)
+            self.assertIn("head_env", msg, bad)
+            self.assertNotIn("head_env", out, bad)
+
+    def test_in_flight_is_a_small_number_or_empty(self):
+        self.assertEqual(self.plan_step(IN_FLIGHT="1")[0], 0)
+        for bad in ("0", "1x", "-1", "1000", "1 2"):
+            self.assertEqual(self.plan_step(IN_FLIGHT=bad)[0], 1, bad)
+
+    def test_head_env_reaches_only_the_head_brokers(self):
+        root = pathlib.Path(__file__).parents[2]
+        text = (root / ".github/workflows/gate-perf.yml").read_text()
+        self.assertIn("side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi", text)
+        self.assertIn("BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh", text)
+        cell = (root / "scripts/ci/gate-perf-cell.sh").read_text()
+        self.assertIn('env ${broker_env[@]+"${broker_env[@]}"} "$bin/felix-cluster" up', cell)
+        self.assertIsNone(re.search(r"\beval\b", cell))
+        self.assertIsNone(re.search(r"\beval\b", text))
+
+    def test_cluster_mode_is_detected_per_side_and_reported(self):
+        root = pathlib.Path(__file__).parents[2]
+        cell = (root / "scripts/ci/gate-perf-cell.sh").read_text()
+        self.assertIn("loadgen-supports-cluster.sh", cell)
+        self.assertIn("load+=(--cluster)", cell)
+        self.assertIn("forwarded_sends", cell)
+        self.assertIn("cluster mode forwarded", cell)
+        text = (root / ".github/workflows/gate-perf.yml").read_text()
+        self.assertIn("export CLUSTER", text)
+        self.assertIn("forwarded through non-owners", text)
+        self.assertIn("cluster: { type: string, default: \"on\" }", text)
+        self.assertNotIn("CLUSTER=off\n", text)  # no quiet fallback
+        self.assertEqual(self.run_cell(CLUSTER="auto").returncode, 2)
+        self.assertEqual(self.run_cell(CLUSTER="bogus").returncode, 2)
+
+    def test_topology_reports_modes_and_flags_a_mismatch(self):
+        row = lambda cluster, fwd: {"round": 1, "cluster": cluster, "forwarded_sends": fwd}
+        same = {"c": {"baseline": [row(True, 0)], "head": [row(True, 3)], "baseline_aa": [row(True, 0)]}}
+        lines = gate_perf.topology(same)
+        self.assertIn("c head: cluster, forwarded sends 3 over 1 trials", lines)
+        self.assertFalse([l for l in lines if l.startswith("::warning::")])
+        mixed = {"c": {"baseline": [{"round": 1}], "head": [row(True, 0)]}}
+        self.assertEqual(gate_perf.topology(mixed), ["c head: cluster, forwarded sends 0 over 1 trials"])
+        diff = {"c": {"baseline": [row(False, None)], "head": [row(True, 0)]}}
+        self.assertTrue([l for l in gate_perf.topology(diff) if l.startswith("::warning::")])
+
+    def test_cluster_detection_ignores_the_exit_code_of_help(self):
+        root = pathlib.Path(__file__).parents[2]
+        script = root / "scripts/ci/loadgen-supports-cluster.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            for text, want in (("  --cluster  accepted", 0), ("  --direct  only", 1)):
+                fake = pathlib.Path(tmp) / "felix-loadgen"
+                # Like the real binary: usage on stderr, exit 2.
+                fake.write_text(f"#!/bin/sh\necho '{text}' >&2\nexit 2\n")
+                fake.chmod(0o755)
+                done = subprocess.run(["bash", "-c", f"set -euo pipefail; {script} {fake}"], capture_output=True)
+                self.assertEqual(done.returncode, want, text)
+        for path in ("scripts/ci/gate-perf-cell.sh", ".github/workflows/gate-perf.yml", ".github/workflows/perf-raft-pr.yml"):
+            self.assertIn("loadgen-supports-cluster.sh", (root / path).read_text(), path)
+            self.assertNotIn("--help 2>&1 | grep", (root / path).read_text(), path)
+
+    def test_cluster_input_values_are_strings_not_yaml_booleans(self):
+        import yaml
+        root = pathlib.Path(__file__).parents[2]
+        doc = yaml.safe_load((root / ".github/workflows/gate-perf.yml").read_text())
+        trigger = doc.get("on", doc.get(True))
+        dispatch = trigger["workflow_dispatch"]["inputs"]["cluster"]
+        self.assertEqual(dispatch["options"], ["on", "off"])
+        self.assertEqual(dispatch["default"], "on")
+        self.assertEqual(trigger["workflow_call"]["inputs"]["cluster"]["default"], "on")
+
+    def stub_bins(self, directory, help_text="--cluster ok"):
+        """felix-cluster and felix-loadgen stubs; the loadgen logs its arguments to <dir>/args."""
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "felix-cluster").write_text(
+            '#!/bin/sh\necho "cluster up."\n'
+            '[ "${FELIX_SHARD_ENGINE:-}" != raft ] || { mkdir -p "$TMPDIR/s"; echo raft > "$TMPDIR/s/engine"; }\n'
+            'echo \'{"tenant_id":"t","namespace":"n","client_token":"x","nodes":[{"client_addr":"127.0.0.1:1"}]}\''
+            ' > "$TMPDIR/felix-cluster.json"\nexec sleep 60\n')
+        (directory / "felix-loadgen").write_text(
+            '#!/bin/sh\ncase "$1" in --help) echo "%s" >&2; exit 2;; esac\n'
+            'echo "$@" >> "%s/args"\n'
+            'echo \'LOADGEN_JSON {"acked_throughput_msg_s":1,"batch_ack_latency_us":{"p50":1,"p99":2},'
+            '"failed_sends":0,"acked_sends":100,"forwarded_sends":0}\'\n' % (help_text, directory))
+        for f in directory.iterdir():
+            f.chmod(0o755)
+
+    def run_workflow_step(self, workflow, name, tmp, values, paths):
+        """Run one `run:` step of a workflow the way Actions would: its env block with the
+        ${{ }} expressions filled from `values`, under `bash -e`, from the repo root. The
+        fixed /tmp paths in `paths` are moved under tmp."""
+        import yaml
+        root = pathlib.Path(__file__).parents[2]
+        doc = yaml.safe_load((root / ".github/workflows" / workflow).read_text())
+        step = next(st for job in doc["jobs"].values() for st in job["steps"] if st.get("name") == name)
+
+        def fill(text):
+            def one(match):
+                for part in match.group(1).split("||"):
+                    part = part.strip()
+                    if part.startswith("'"):
+                        return part.strip("'")
+                    if values[part] != "":
+                        return str(values[part])
+                return ""
+            return re.sub(r"\$\{\{\s*(.*?)\s*\}\}", one, text)
+
+        env = dict(os.environ, GITHUB_STEP_SUMMARY=str(pathlib.Path(tmp) / "summary"), GITHUB_OUTPUT=str(pathlib.Path(tmp) / "out"))
+        env.update({k: fill(str(v)) for k, v in step.get("env", {}).items()})
+        script = step["run"]
+        for old, new in paths.items():
+            script = script.replace(old, new)
+            env = {k: v.replace(old, new) for k, v in env.items()}
+        return subprocess.run(["bash", "-e", "-c", script], cwd=root, env=env, capture_output=True, text=True)
+
+    def test_the_run_step_drives_both_sides_in_cluster_mode(self):
+        values = {"inputs.seconds": "1", "inputs.baseline_ref": "v0.7.3", "inputs.baseline_engine": "",
+                  "inputs.in_flight": "", "inputs.cluster": "on", "inputs.engine": "raft",
+                  "inputs.rounds": "1", "inputs.parallel": "false",
+                  "matrix.specs": "c:3:1024:64", "needs.plan.outputs.targets": "1",
+                  "needs.plan.outputs.head_env": ""}
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = pathlib.Path(tmp) / "g"
+            for side in ("baseline", "head"):
+                self.stub_bins(gate / side)
+            done = self.run_workflow_step("gate-perf.yml", "Run the cells, alternating sides", tmp, values,
+                                          {"/tmp/felix-gate": str(gate)})
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            for side in ("baseline", "head"):
+                calls = (gate / side / "args").read_text().splitlines()
+                self.assertTrue(calls and all("--cluster" in c for c in calls), (side, calls))
+            values["inputs.cluster"] = "off"
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = pathlib.Path(tmp) / "g"
+            self.stub_bins(gate / "baseline", "--direct only")
+            self.stub_bins(gate / "head")
+            done = self.run_workflow_step("gate-perf.yml", "Run the cells, alternating sides", tmp, values,
+                                          {"/tmp/felix-gate": str(gate)})
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertNotIn("--cluster", (gate / "baseline" / "args").read_text())
+            self.assertIn("forwarded through non-owners", (pathlib.Path(tmp) / "summary").read_text())
+            values["inputs.cluster"] = "on"
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = pathlib.Path(tmp) / "g"
+            self.stub_bins(gate / "baseline", "--direct only")
+            self.stub_bins(gate / "head")
+            done = self.run_workflow_step("gate-perf.yml", "Run the cells, alternating sides", tmp, values,
+                                          {"/tmp/felix-gate": str(gate)})
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("::error::the baseline felix-loadgen (v0.7.3) has no --cluster", done.stdout)
+
+    def test_the_raft_pr_run_step_drives_both_sides_in_cluster_mode(self):
+        values = {"inputs.seconds": "", "inputs.rounds": "1"}
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp) / "r"
+            for side in ("baseline", "head"):
+                self.stub_bins(base / side)
+            done = self.run_workflow_step("perf-raft-pr.yml", "Run the cells, alternating sides", tmp, values,
+                                          {"/tmp/felix-raft-pr": str(base)})
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            for side in ("baseline", "head"):
+                calls = (base / side / "args").read_text().splitlines()
+                self.assertTrue(calls and all("--cluster" in c for c in calls), (side, calls))
+
+    def test_the_plan_and_result_steps_run_with_cluster_on(self):
+        values = {"inputs.engine": "raft", "inputs.baseline_ref": "v0.7.3", "inputs.seconds": "1",
+                  "inputs.cells": "", "inputs.rounds": "ladder", "inputs.baseline_engine": "",
+                  "inputs.head_env": "", "inputs.in_flight": "", "inputs.parallel": "false",
+                  "inputs.cluster": "on", "needs.plan.outputs.run": "true",
+                  "needs.plan.outputs.cells": "rf3-1k", "needs.plan.outputs.head_env": ""}
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.run_workflow_step("gate-perf.yml", "Plan", tmp, values, {})
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.run_workflow_step("gate-perf.yml", "Write the result", tmp, values, {})
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def fake_side(self, tmp, help_text, forwarded=0):
+        """A bin dir whose felix-cluster and felix-loadgen are shell stubs."""
+        b = pathlib.Path(tmp) / "bin"
+        b.mkdir()
+        (b / "felix-cluster").write_text(
+            '#!/bin/sh\necho "cluster up."\n'
+            'echo \'{"tenant_id":"t","namespace":"n","client_token":"x","nodes":[{"client_addr":"127.0.0.1:1"}]}\''
+            ' > "$TMPDIR/felix-cluster.json"\nexec sleep 60\n')
+        (b / "felix-loadgen").write_text(
+            '#!/bin/sh\ncase "$1" in --help) echo "%s" >&2; exit 2;; esac\n'
+            'echo "$@" > "%s/args"\n'
+            'echo \'LOADGEN_JSON {"acked_throughput_msg_s":1,"batch_ack_latency_us":{"p50":1,"p99":2},'
+            '"failed_sends":0,"acked_sends":100,"forwarded_sends":%d}\'\n' % (help_text, tmp, forwarded))
+        for f in b.iterdir():
+            f.chmod(0o755)
+        return b
+
+    def cell_on(self, tmp, bin_dir, **env):
+        root = pathlib.Path(__file__).parents[2]
+        args = [str(root / "scripts/ci/gate-perf-cell.sh"), str(bin_dir), "head", "c", "3", "1024", "64", "1", "1", tmp + "/r"]
+        return subprocess.run(args, env=dict(os.environ, **env), capture_output=True, text=True)
+
+    def test_cluster_on_with_an_unsupported_side_fails_before_starting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_side(tmp, "--direct only"))
+            self.assertEqual(done.returncode, 2)
+            self.assertIn("::error::head's felix-loadgen has no --cluster", done.stderr)
+            self.assertFalse(pathlib.Path(tmp, "r").exists())
+
+    def test_cluster_on_passes_the_flag_and_off_runs_plain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok"))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("--cluster", pathlib.Path(tmp, "args").read_text())
+            self.assertTrue(json.loads(pathlib.Path(tmp, "r").read_text())["cluster"])
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_side(tmp, "--direct only"), CLUSTER="off")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("--cluster", pathlib.Path(tmp, "args").read_text())
+            self.assertIn("cluster=false (CLUSTER=off)", done.stdout)
+            self.assertFalse(json.loads(pathlib.Path(tmp, "r").read_text())["cluster"])
+
+    def test_forwarding_in_cluster_mode_fails_the_trial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 4 publishers by default: up to 4 first sends may precede the owner lookup.
+            done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok", forwarded=4))
+            self.assertEqual(done.returncode, 0, done.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok", forwarded=5))
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("::error::head c round 1: cluster mode forwarded 5", done.stderr)
+            self.assertFalse(pathlib.Path(tmp, "r").exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok", forwarded=50), CLUSTER="off")
+            self.assertEqual(done.returncode, 0, done.stderr)
+
+    def run_cell(self, **env):
+        root = pathlib.Path(__file__).parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            args = [str(root / "scripts/ci/gate-perf-cell.sh"), tmp, "head", "c", "1", "1024", "64", "1", "1", tmp + "/r"]
+            return subprocess.run(args, env=dict(os.environ, **env), capture_output=True, text=True)
+
+    def test_the_cell_script_refuses_a_bad_broker_env_or_in_flight_before_starting(self):
+        for env in ({"BROKER_ENV": "lower=1"}, {"BROKER_ENV": "NOEQ"}, {"IN_FLIGHT": "x"}):
+            done = self.run_cell(**env)
+            self.assertEqual(done.returncode, 2, env)
+
+    def test_in_flight_sets_one_publisher_with_that_window(self):
+        cell = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-cell.sh").read_text()
+        self.assertIn("in_flight=$IN_FLIGHT; publishers=1", cell)
+        self.assertIn('--in-flight "$in_flight" --concurrency "$publishers"', cell)
+        self.assertIn("in_flight=8; publishers=4", cell)
+
+    def test_the_result_job_merges_every_jobs_trials_and_judges_once(self):
+        text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
+        self.assertIn("pattern: gate-perf-trials-*", text)
+        self.assertIn("gate_perf.py merge verdict/results.jsonl $files", text)
+        self.assertEqual(re.findall(r"--expect-cells (\S+)", text), ['"${cells#,}"', '"$CELLS"'])
+        self.assertIn("name: gate-perf-trials-${{ matrix.id }}", text)
+
     def test_a_non_pass_verdict_fails_the_part(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
         self.assertIn('if .status == "pass" then "pass" else "fail" end', text)
+
+
+class Merge(unittest.TestCase):
+    def write(self, tmp, name, rows):
+        path = pathlib.Path(tmp) / name
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        return str(path)
+
+    def rows(self, cell, ratio):
+        return [{"side": s, "cell": cell, "round": i, "msg_s": v}
+                for i in range(6) for s, v in (("baseline", 100.0), ("head", 100.0 * ratio), ("baseline_aa", 100.0))]
+
+    def test_per_cell_files_merge_into_the_same_verdicts_as_one_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.write(tmp, "a", self.rows("rf1-1k", 1.0) + self.rows("rf1-1k-b1", 1.0))
+            b = self.write(tmp, "b", self.rows("rf3-1k", 0.9))
+            out = str(pathlib.Path(tmp) / "m")
+            self.assertEqual(gate_perf.merge(out, [a, b]), 54)
+            merged = gate_perf.judge(gate_perf.load(out), require_aa=True)
+            one_file = self.write(tmp, "one", self.rows("rf1-1k", 1.0) + self.rows("rf1-1k-b1", 1.0) + self.rows("rf3-1k", 0.9))
+            self.assertEqual(merged, gate_perf.judge(gate_perf.load(one_file), require_aa=True))
+            status = {v["cell"]: v["status"] for v in merged if v["metric"] == "msg_s"}
+            self.assertEqual(status, {"rf1-1k": "pass", "rf3-1k": "fail"})
+
+    def test_a_cell_in_two_files_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.write(tmp, "a", self.rows("rf3-1k", 1.0))
+            b = self.write(tmp, "b", self.rows("rf3-1k", 1.0))
+            with self.assertRaises(ValueError):
+                gate_perf.merge(str(pathlib.Path(tmp) / "m"), [a, b])
+            with self.assertRaises(SystemExit):
+                gate_perf.main(["merge", str(pathlib.Path(tmp) / "m"), a, b])
+
+    def test_a_job_that_lost_its_trials_leaves_its_cell_failing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.write(tmp, "a", self.rows("rf1-1k", 1.0))
+            out = str(pathlib.Path(tmp) / "m")
+            gate_perf.merge(out, [a])
+            v = gate_perf.judge(gate_perf.load(out), expected=["rf1-1k", "rf3-1k"], require_aa=True)
+            self.assertEqual({x["cell"]: x["status"] for x in v if x["metric"] == "msg_s"},
+                             {"rf1-1k": "pass", "rf3-1k": "fail"})
 
 
 class EngineRule(unittest.TestCase):

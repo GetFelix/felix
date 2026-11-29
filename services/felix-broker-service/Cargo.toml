@@ -58,6 +58,7 @@ path = "src/bin/soak/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+mimalloc = { workspace = true, optional = true }
 # The shard lifecycle drives local state through a trait object, so its two
 # async methods need boxing.
 async-trait = { workspace = true }
@@ -152,7 +153,10 @@ felix-cluster = { path = "../../crates/testing/felix-cluster" }
 felix-loadgen = { path = "../../crates/testing/felix-loadgen", version = "0.8.0-preview.2" }
 
 [features]
-default = ["raft"]
+default = ["raft", "mimalloc"]
+# mimalloc as the felix-broker binary's global allocator. Only the binary
+# sets it; the library crates keep the system allocator.
+mimalloc = ["dep:mimalloc"]
 # `serving::auth::demo`: a fixed signing key and a token minted with it, so a
 # demo broker needs no control plane. Never for a deployed broker.
 demo = []

@@ -35,10 +35,10 @@ pub struct IngestOptions {
     /// bytes, so a `subscribe` run in another process can report delivery
     /// latency.
     pub stamp_send_time: bool,
-    /// Publish through one shared `Client` per generator, which sends
-    /// each shard's records straight to the shard's owner, instead of one
-    /// plain connection per publisher whose batches a non-owner forwards.
-    pub cluster: bool,
+    /// Publish over plain connections spread across the brokers, whose
+    /// batches a non-owner forwards. Off by default: the generator shares one
+    /// cluster `Client` that sends each shard's records straight to its owner.
+    pub direct: bool,
     /// Publish at this many records per second across all publishers, instead
     /// of as fast as acks allow. A publisher that falls behind catches up, so
     /// the achieved rate stays at the target unless the broker cannot keep up.
@@ -139,10 +139,11 @@ pub(crate) async fn ingest(
     let IngestOptions {
         in_flight,
         stamp_send_time: stamp,
-        cluster: use_cluster,
+        direct,
         rate,
         ..
     } = *opts;
+    let use_cluster = !direct;
     let publishers = common.concurrency.max(1);
     let per = (common.total / publishers).max(1);
     let batch = common.batch.max(1);

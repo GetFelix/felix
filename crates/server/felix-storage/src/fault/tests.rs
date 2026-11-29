@@ -152,3 +152,44 @@ fn a_new_write_generation_rearms_the_write_failure() {
     assert!(!rearms_write(Some(&write_once(1)), &write_once(1)));
     assert!(!rearms(Some(&write_once(1)), &write_once(2)));
 }
+
+#[test]
+fn the_file_names_a_write_target() {
+    for (value, target) in [
+        ("segments", WriteTarget::Segments),
+        ("marks", WriteTarget::Marks),
+        ("any", WriteTarget::Any),
+        ("explode", WriteTarget::Any),
+    ] {
+        let setting = FileSetting::parse(&format!("write=eio_once\nwrite_to={value}\n"));
+        assert_eq!(setting.write_to, target, "write_to={value}");
+    }
+    assert_eq!(FileSetting::parse("write=eio\n").write_to, WriteTarget::Any);
+}
+
+/// A one-off failure aimed at segment appends is not used up by a mark
+/// write, and the reverse. Local atomics, so no other test's writes fail.
+#[test]
+fn a_targeted_one_off_failure_fails_only_its_own_kind_of_write() {
+    for (target, hit, missed) in [
+        (WriteTarget::Segments, WriteSite::Segment, WriteSite::Mark),
+        (WriteTarget::Marks, WriteSite::Mark, WriteSite::Segment),
+    ] {
+        let failure = AtomicU8::new(WriteFailure::IoOnce as u8);
+        let aimed = AtomicU8::new(target as u8);
+        for site in [missed, WriteSite::Other] {
+            assert!(
+                take_write_failure(&failure, &aimed, site).is_none(),
+                "{target:?} failed a {site:?} write"
+            );
+        }
+        assert!(
+            take_write_failure(&failure, &aimed, hit).is_some(),
+            "{target:?} let a {hit:?} write through"
+        );
+        assert!(take_write_failure(&failure, &aimed, hit).is_none(), "once");
+    }
+    let failure = AtomicU8::new(WriteFailure::IoOnce as u8);
+    let any = AtomicU8::new(WriteTarget::Any as u8);
+    assert!(take_write_failure(&failure, &any, WriteSite::Mark).is_some());
+}
