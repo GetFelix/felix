@@ -87,7 +87,9 @@
 (* and purge its log there (Purge, issue 2689). The snapshot's metadata    *)
 (* holds only the newest membership at or below the purge point, so the    *)
 (* re-form reads the memberships above it from the log and that one from  *)
-(* the snapshot. A purge hides the older ones.                             *)
+(* the snapshot. A purge hides the older ones. Each is one half of a joint *)
+(* change whose other half and target are on the control plane's record,   *)
+(* so the voter sets stay whole.                                           *)
 (*                                                                         *)
 (* With Abandon, an operator gives the log up when every copy is gone      *)
 (* ("Abandoning a lost group"). In one store step, refused unless every    *)
@@ -194,11 +196,7 @@
 (*                     vote read counts toward T, not only one a majority  *)
 (*                     of some voter set reached (#3351).                  *)
 (*   Purges         -- FALSE, or PurgesOn: a copy can purge its log below  *)
-(*                     a snapshot (Purge). Two knobs go with it, each      *)
-(*                     removing a rule: SnapshotUnread (SnapshotUnreadOn)  *)
-(*                     reads memberships from the log only, OrderedUnread  *)
-(*                     (OrderedUnreadOn) leaves the targets the control    *)
-(*                     plane ordered out of the voter sets.                *)
+(*                     a snapshot (Purge).                                 *)
 (*   EarlierBound   -- FALSE, or EarlierBoundOn: an epoch's first index is *)
 (*                     at or above every earlier epoch's, as the code      *)
 (*                     holds it (raft_copy/vouch.rs, plan_reform_as; the   *)
@@ -382,10 +380,6 @@ EarlierNotBound == FALSE
 \* Snapshot purges, set by override in a cfg (see the header).
 Purges == FALSE
 PurgesOn == TRUE
-SnapshotUnread == FALSE
-SnapshotUnreadOn == TRUE
-OrderedUnread == FALSE
-OrderedUnreadOn == TRUE
 Yes == TRUE
 
 \* What an entry that holds no record takes.
@@ -1100,7 +1094,7 @@ LoneVoteCountsOn == TRUE
 \* newest one (raft_copy/report.rs, epoch_memberships).
 ReadCfgIdx(c, E) ==
     LET below == {j \in 1..Min(c.pg, Len(c.log)) : c.log[j].k = "cfg"}
-        snap == IF below = {} \/ SnapshotUnread THEN {} ELSE {MaxOf(below)}
+        snap == IF below = {} THEN {} ELSE {MaxOf(below)}
     IN {j \in CfgIdx(c.log, E) : j > c.pg} \cup {j \in snap : c.log[j].e = E}
 
 \* An epoch-e copy agrees with today's log only up to the lowest base end of
@@ -1115,7 +1109,7 @@ Cap(e, E) ==
 \* placed brokers: a placed broker need not be a voter.
 VoterSets(E, R) ==
     (IF E = 0 THEN {InitConfig.o} ELSE {f.voters : f \in {g \in forms : g.e = E}})
-        \cup (IF OrderedUnread THEN {} ELSE UNION {Sets(o.v) : o \in {x \in ordered : x.e = E}})
+        \cup UNION {Sets(o.v) : o \in {x \in ordered : x.e = E}}
         \cup UNION {UNION {Sets(c.log[j].v) : j \in ReadCfgIdx(c, E)} : c \in R}
 
 \* A member's epoch-E vote is read when the re-form read the copy it gave it
@@ -1634,4 +1628,16 @@ EarlierShape ==
 \* reaches the second re-form with one write, one return, one rotation and
 \* the dead declarations fits in it; the AllDeadNoEarlier violation is at 14.
 EarlierDepth == TLCGet("level") <= 22
+
+\* The shape of the KeptPurge configs (issue 2689): a write only before the
+\* move, a purge only once the move is done and only to the saved commit,
+\* and the faults only after some copy purged. They stop at depth 24
+\* (PurgeDepth), which holds a move, a purge on every copy and a re-form.
+PurgeShape ==
+    /\ writes' # writes => steps = 0
+    /\ purged' # purged =>
+            steps = MaxChangeSteps /\ \A b \in Brokers : purged'[b] \in {purged[b], commit[b]}
+    /\ <<rotations', cuts', dead'>> # <<rotations, cuts, dead>> =>
+            \E b \in Brokers : purged[b] > 0
+PurgeDepth == TLCGet("level") <= 24
 ================================================================================
