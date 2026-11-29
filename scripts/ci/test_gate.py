@@ -718,6 +718,7 @@ class GroupsPart(unittest.TestCase):
 
     def test_idle_cpu_over_the_bound_fails(self):
         a, b, c, d = self.full()
+        b = self.cell([200] * 3, cpu=0.5)
         self.assertEqual(self.judge(self.cell([400] * 3, cpu=2.5), b, c, d), "fail")
 
     def test_missing_baseline_is_unavailable(self):
@@ -742,6 +743,19 @@ class GroupsPart(unittest.TestCase):
         self.assertEqual(gate_groups.verdict(checks), "fail")
         self.assertIn("612 s", checks[0]["detail"])
         self.assertEqual(self.judge(a, b, lost, d), "fail")
+
+    def test_cpu_over_the_bound_passes_only_when_v07_is_as_busy(self):
+        a, b, c, d = self.full()
+        noisy = self.cell([400] * 3, cpu=2.5)
+        busy_base = self.cell([200] * 3, cpu=2.0)
+        self.assertEqual(self.judge(noisy, busy_base, c, d), "pass")
+        quiet_base = self.cell([200] * 3, cpu=0.5)
+        self.assertEqual(self.judge(noisy, quiet_base, c, d), "fail")
+
+    def test_twice_the_time_to_leaders_fails(self):
+        a, b, c, d = self.full()
+        slow = dict(a, up_secs=100)
+        self.assertEqual(self.judge(slow, b, c, d), "fail")
 
     def test_baseline_that_never_formed_is_unavailable(self):
         a, b, c, d = self.full()

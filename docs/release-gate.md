@@ -302,15 +302,27 @@ limit for 2,000 members, under 2% of one core. A ratio would not work for
 either: v0.7's idle CPU is close to zero, and a small base makes a ratio
 of memory swing.
 
-`gate-groups.yml` measures it on one hosted runner: the v0.7 release and the
-candidate each start three brokers with one RF 3 stream of N shards, one after
-the other, and the job reads every broker's resident memory and CPU from
-`/proc` after a 60 s settle and a 60 s idle window. At 5,000 shards the
-candidate then takes ingest load, one broker is killed ten seconds in, and the
-survivors' peak memory minus v0.7's idle mean is the figure held under 1 GB.
-Anything the job could not run is `unavailable` in the report, never a pass.
-10,000 members are not run there: three brokers of them do not fit a hosted
-runner.
+`gate-groups.yml` measures it: the v0.7 release and the candidate each start
+three brokers with one RF 3 stream of N shards, one after the other in the
+same job. Each waits (at most ten minutes) until every group has its placed
+leader, and the time that took is recorded. The job then settles until the
+busiest broker's CPU holds within 10% across two 30 s windows (ten minutes
+at most) and reads every broker's resident memory and CPU from `/proc` over
+a 60 s idle window. At 5,000 shards the candidate then takes ingest load,
+one broker is killed ten seconds in, and the survivors' peak memory minus
+v0.7's idle mean is the figure held under 1 GB. A candidate that does not
+get every group a leader in ten minutes fails, with that time.
+
+The memory limits are absolute. Time to every leader and idle CPU are
+judged against v0.7 measured in the same job, because a hosted runner is
+noisy: a candidate fails on time only when it is more than twice v0.7's, and
+on idle CPU only when it is over the bound and more than twice v0.7's. The
+absolute numbers are always reported. The hosted run screens for gross
+failures. The deciding numbers come from a dedicated runner, where
+`scripts/ci/gate-groups-cell.sh` runs as it is (plain bash, inputs from
+arguments and the environment). Anything the job could not run is
+`unavailable` in the report, never a pass. 10,000 members are not run on a
+hosted runner: three brokers of them do not fit.
 
 The 0.95 of cells 7, 8 and 12 covers the failure-detection timer, which
 quantizes an outage. Cells 7 to 9 also follow the failover rule: a cost

@@ -43,22 +43,48 @@ def formed(cell, shards, side):
                  + ("" if cell.get("settled", True) else " (cap reached, CPU still moving)"))
 
 
+def slower(head, base, shards):
+    """Head's time to every leader against v0.7's in the same job: worse than 2x is a fail."""
+    name = f"{shards}: time to every leader at most 2x v0.7's"
+    if base is None or base.get("failed"):
+        return check(name, "unavailable", "the v0.7 baseline did not form, so there is nothing to compare")
+    ratio = head["up_secs"] / max(base["up_secs"], 1)
+    return check(name, "pass" if ratio <= 2 else "fail",
+                 f"head {head['up_secs']} s, v0.7 {base['up_secs']} s ({ratio:.2f}x)")
+
+
+def cpu_check(head, base, shards, cpu_limit):
+    """Idle CPU: met when under the criterion's bound, or when no worse than 2x v0.7 on this runner.
+
+    A hosted runner is noisy, so a figure over the bound only fails when v0.7 measured in the
+    same job is also less than half of it. The absolute numbers are always shown."""
+    top = max(head["cpu_percent"])
+    shown = "head " + ", ".join(f"{c:.2f}%" for c in head["cpu_percent"])
+    name = f"{shards}: idle CPU per broker under {cpu_limit}% of one core, or within 2x v0.7's"
+    if top < cpu_limit:
+        if base is not None and not base.get("failed"):
+            shown += "; v0.7 " + ", ".join(f"{c:.2f}%" for c in base["cpu_percent"])
+        return check(name, "pass", shown)
+    if base is None or base.get("failed"):
+        return check(name, "fail", shown + f"; over the {cpu_limit}% bound and no v0.7 run to excuse it")
+    floor = max(base["cpu_percent"])
+    shown += "; v0.7 " + ", ".join(f"{c:.2f}%" for c in base["cpu_percent"])
+    return check(name, "pass" if top <= 2 * floor else "fail",
+                 shown + f"; over the bound, {top / max(floor, 0.01):.2f}x v0.7's busiest")
+
+
 def small_checks(head, base, shards, cpu_limit, over_mb):
     lead = [formed(head, shards, "head"), formed(base, shards, "baseline")]
     if head is None or head.get("failed"):
         return lead
+    lead.append(slower(head, base, shards))
     if base is not None and base.get("failed"):
         base = None
     return lead + _small(head, base, shards, cpu_limit, over_mb)
 
 
 def _small(head, base, shards, cpu_limit, over_mb):
-    top = max(head["cpu_percent"])
-    out = [check(
-        f"{shards}: idle CPU per broker under {cpu_limit}% of one core",
-        "pass" if top < cpu_limit else "fail",
-        "head " + ", ".join(f"{c:.2f}%" for c in head["cpu_percent"]),
-    )]
+    out = [cpu_check(head, base, shards, cpu_limit)]
     if base is None:
         out.append(check(
             f"{shards}: resident memory per broker at most {over_mb} MB over v0.7",
@@ -81,17 +107,14 @@ def large_checks(head, base, shards, cpu_limit, kill_mb):
     lead = [formed(head, shards, "head"), formed(base, shards, "baseline")]
     if head is None or head.get("failed"):
         return lead
+    lead.append(slower(head, base, shards))
     if base is not None and base.get("failed"):
         base = None
     return lead + _large(head, base, shards, cpu_limit, kill_mb)
 
 
 def _large(head, base, shards, cpu_limit, kill_mb):
-    out = [check(
-        f"{shards}: idle CPU per broker under {cpu_limit}% of one core",
-        "pass" if max(head["cpu_percent"]) < cpu_limit else "fail",
-        "head " + ", ".join(f"{c:.2f}%" for c in head["cpu_percent"]),
-    )]
+    out = [cpu_check(head, base, shards, cpu_limit)]
     total = f"head total {mb(sum(head['rss_kb'])):.0f} MB idle"
     if base is not None:
         total += f"; v0.7 total {mb(sum(base['rss_kb'])):.0f} MB idle"
@@ -148,7 +171,9 @@ def main(argv):
         {"part": "groups", "engine": a.engine, "status": status, "summary": summary,
          "checks": checks}), encoding="utf-8")
     lines = [f"### 6. Groups per broker: {status}", "",
-             "Three brokers, RF 3, idle, resident memory and CPU read from `/proc` per broker.", "",
+             "Three brokers, RF 3, idle, resident memory and CPU read from `/proc` per broker. "
+             "A hosted runner screens for gross failures: time and CPU are judged against v0.7 "
+             "measured in the same job, and deciding numbers come from a dedicated runner.", "",
              "| Check | Status | Measured |", "|---|---|---|"]
     lines += [f"| {c['name']} | {c['status']} | {c['detail']} |" for c in checks]
     lines += ["", "10,000 members are not measured on a hosted runner."]
