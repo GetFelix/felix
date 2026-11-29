@@ -359,9 +359,11 @@ fn script() -> Vec<MetaCommand> {
         tenant_id: "t-c".to_string(),
         take_shards: true,
         incarnations: false,
+        fence: false,
     });
     commands.push(MetaCommand::DeleteStream {
         names: false,
+        fence: false,
         unassign: false,
         key: StreamKey {
             tenant_id: "t-a".to_string(),
@@ -373,6 +375,7 @@ fn script() -> Vec<MetaCommand> {
     });
     commands.push(MetaCommand::DeleteNamespace {
         names: false,
+        fence: false,
         unassign: false,
         key: NamespaceKey {
             tenant_id: "t-b".to_string(),

@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 56;
+pub const METADATA_VERSION: u16 = 57;
 
 /// The metadata level whose members' placement acts on the internal node
 /// role ([`MetaCommand::label_level`]).
@@ -91,6 +91,10 @@ pub enum MetaCommand {
         /// again before the finalize (`store::memory::Decide::Named`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         names: bool,
+        /// Level 57: hold each deleted durable stream's name until its Raft
+        /// groups stopped ([`crate::model::StreamDeleteFence`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fence: bool,
     },
     CreateNamespace {
         namespace: Namespace,
@@ -111,6 +115,10 @@ pub enum MetaCommand {
         /// again before the finalize (`store::memory::Decide::Named`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         names: bool,
+        /// Level 57: hold each deleted durable stream's name until its Raft
+        /// groups stopped ([`crate::model::StreamDeleteFence`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fence: bool,
     },
     CreateStream {
         stream: Stream,
@@ -153,6 +161,10 @@ pub enum MetaCommand {
         /// again before the finalize (`store::memory::Decide::Named`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         names: bool,
+        /// Level 57: hold each deleted durable stream's name until its Raft
+        /// groups stopped ([`crate::model::StreamDeleteFence`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fence: bool,
     },
     CreateCache {
         cache: Cache,
@@ -188,6 +200,10 @@ pub enum MetaCommand {
         /// again before the finalize (`store::memory::Decide::Named`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         names: bool,
+        /// Level 57: hold the deleted cache's name until its Raft groups
+        /// stopped ([`crate::model::StreamDeleteFence`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fence: bool,
     },
     /// Registers without fleet features: the entry predates them, and an
     /// older member applies it that way, so this build does too.
@@ -616,6 +632,17 @@ pub enum MetaCommand {
         node_id: String,
         start: crate::model::ReformEpochStart,
     },
+    /// A broker's word that it holds no member of `incarnation` of `key`, a
+    /// stream or cache, and
+    /// opens none again
+    /// ([`crate::store::ControlPlaneStore::record_stream_stopped`]). Level 57.
+    RecordStreamStopped {
+        node_id: String,
+        /// `Stream` or `Cache`; a cache's name is `key.stream`.
+        kind: crate::model::ShardKind,
+        key: StreamKey,
+        incarnation: u64,
+    },
     /// Give up a lost Raft group's log and start its next epoch empty
     /// ([`crate::store::ControlPlaneStore::abandon_raft_epoch`]). Level 56.
     AbandonRaftEpoch {
@@ -798,6 +825,9 @@ impl MetaCommand {
             // A member before level 56 would refuse the entry and keep the
             // lost epoch where the others start the next one.
             Self::AbandonRaftEpoch { .. } => 56,
+            // A member before level 57 would refuse the entry and keep a
+            // fence the others ended.
+            Self::RecordStreamStopped { .. } => 57,
             // Listed, not a wildcard: a new variant must pick its level.
             Self::CreateTenant { .. }
             | Self::DeleteTenant { .. }
@@ -940,6 +970,15 @@ pub enum MetaResponse {
     /// What `TakeRefreshToken` found, carried back from the apply.
     RefreshTokenTake {
         take: RefreshTokenTake,
+    },
+    /// The leader's delete fences, for `LeaderRequest::DeleteFences`. Never
+    /// the answer to a command.
+    DeleteFences {
+        fences: Vec<crate::model::StreamDeleteFence>,
+    },
+    /// `RecordStreamStopped`'s answer: whether no fence is left.
+    StreamStopped {
+        fenced: bool,
     },
     /// How many rows a revoke or purge affected.
     Count {

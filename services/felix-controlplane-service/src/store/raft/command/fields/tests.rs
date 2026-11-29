@@ -427,6 +427,23 @@ fn exported() -> ExportedState {
         audit,
         deleted_stream_names: vec![stream_key()],
         deleted_cache_names: vec![cache_key()],
+        issued_targets: vec![crate::model::IssuedTargets {
+            key: shard_key(),
+            incarnation: 2,
+            sets: vec![[s("a"), s("b")].into()],
+        }],
+        stream_fences: vec![crate::model::StreamDeleteFence {
+            kind: ShardKind::Stream,
+            tenant_id: s("t"),
+            namespace: s("n"),
+            stream: s("s"),
+            incarnation: 2,
+            shards: vec![crate::model::FencedShard {
+                shard: 0,
+                voter_sets: vec![[s("a"), s("b")].into()],
+            }],
+            stopped: [s("a")].into(),
+        }],
         cluster_identity: Some(crate::store::identity::ClusterIdentity {
             group_id: s("g"),
             shard_engine: s("hybrid"),
@@ -539,6 +556,7 @@ fn commands() -> Vec<MetaCommand> {
             tenant_id: s("t"),
             take_shards: true,
             incarnations: true,
+            fence: true,
         },
         MetaCommand::CreateNamespace {
             namespace: namespace(),
@@ -549,6 +567,7 @@ fn commands() -> Vec<MetaCommand> {
             key: namespace_key(),
             take_shards: true,
             incarnations: true,
+            fence: true,
         },
         MetaCommand::CreateStream {
             needs_identity: true,
@@ -567,6 +586,7 @@ fn commands() -> Vec<MetaCommand> {
             key: stream_key(),
             take_reports: true,
             incarnations: true,
+            fence: true,
         },
         MetaCommand::CreateCache {
             needs_identity: true,
@@ -582,6 +602,7 @@ fn commands() -> Vec<MetaCommand> {
         },
         MetaCommand::DeleteCache {
             names: true,
+            fence: true,
             unassign: true,
             key: cache_key(),
             take_reports: true,
@@ -700,6 +721,12 @@ fn commands() -> Vec<MetaCommand> {
                 dead: BTreeSet::from([s("b")]),
                 starts: any_map(wire_start()),
             },
+        },
+        MetaCommand::RecordStreamStopped {
+            node_id: s("b"),
+            kind: ShardKind::Cache,
+            key: stream_key(),
+            incarnation: 2,
         },
         MetaCommand::AbandonRaftEpoch {
             key: shard_key(),
@@ -935,6 +962,7 @@ fn op_of(command: &MetaCommand) -> &'static str {
         MetaCommand::StartReformedEpoch { .. } => "start_reformed_epoch",
         MetaCommand::StartAloneEpoch { .. } => "start_alone_epoch",
         MetaCommand::AbandonRaftEpoch { .. } => "abandon_raft_epoch",
+        MetaCommand::RecordStreamStopped { .. } => "record_stream_stopped",
         MetaCommand::SealShard { .. } => "seal_shard",
         MetaCommand::AcceptSealReport { .. } => "accept_seal_report",
         MetaCommand::GiveUpSeal { .. } => "give_up_seal",
