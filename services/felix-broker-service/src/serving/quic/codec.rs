@@ -232,11 +232,12 @@ pub async fn read_frame_limited_into(
 pub(super) async fn write_frame(send: &mut SendStream, frame: &Frame) -> Result<()> {
     let mut header_bytes = [0u8; FrameHeader::LEN];
     frame.header.encode_into(&mut header_bytes);
-    // Chunks, so quinn takes the payload without copying it.
-    let mut chunks = [Bytes::copy_from_slice(&header_bytes), frame.payload.clone()];
-    send.write_all_chunks(&mut chunks)
+    send.write_all(&header_bytes)
         .await
-        .context("write frame")?;
+        .context("write frame header")?;
+    send.write_all(&frame.payload)
+        .await
+        .context("write frame payload")?;
     #[cfg(feature = "telemetry")]
     {
         let counters = telemetry::frame_counters();
