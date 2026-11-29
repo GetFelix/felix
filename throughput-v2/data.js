@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795928892826,
+  "lastUpdate": 1795932692804,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -76128,6 +76128,58 @@ window.BENCHMARK_DATA = {
             "range": "4991.55",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1208851.06\nmean: 1206938.29\nstdev: 4991.55\ncv: 0.41%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ff66340d595e6df261d95d80af4bcabaa902e370",
+          "message": "perf(raft): apply reads entries it has not applied from memory, not the segments (#3428) (#3460)\n\n* perf(raft): apply reads entries it has not applied from memory, not the segments (#3428)\n\nopenraft's state machine worker reads every committed entry back through\nthe log reader. The tail cache kept only the newest 4 MiB, so once commit\nran more than 4 MiB ahead of apply, apply read the whole range back from\nthe segments in 4 MiB pages. On a busy single-member group that is\nself-sustaining: each read lets the next range fall further behind the\ncache, and every record was read back before its write was acknowledged.\n\nThe state machine now reports what it has applied (LogReader::applied_below),\nand the tail cache keeps records above that past its 4 MiB capacity, up to\n64 MiB per log. The broker-wide budget's eviction ignores the pin, so the\nmemory bound is unchanged. What the cache holds, and when it may serve a\nread, is unchanged.\n\nSpec-Unaffected: a read cache's retention only; no ordering, commit, apply or durability rule changes\n\n* fix(raft): a replication read from the tail cache returns at most a page (#3428)\n\nWith records still to apply pinned, the tail cache can hold up to 64 MiB\nper log, and limited_get_log_entries handed back every cached record in\nthe range. openraft sends that as one AppendEntries, which could pass the\n64 MiB frame limit and stall the follower. A read that is not of the whole\nrange now takes one page from memory, as it does from the segments.\n\nDocs: the budget no longer claims every log keeps 4 MiB, and say that a\nlog idle after a burst keeps its pinned bytes until an eviction pass.\n\nSpec-Unaffected: bounds the size of a cached read; no ordering, commit, apply or durability rule changes\n\n* docs(raft): the tail-cache paragraph fits the page ceiling again\n\nSpec-Unaffected: docs only",
+          "timestamp": "2026-11-28T22:03:54-08:00",
+          "tree_id": "af6c987c8a479fc5af153d2daecd59bf30485f99",
+          "url": "https://github.com/GetFelix/felix/commit/ff66340d595e6df261d95d80af4bcabaa902e370"
+        },
+        "date": 1795932692150,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 495520.66,
+            "range": "40935.13",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 495520.66\nmean: 509042.28\nstdev: 40935.13\ncv: 8.04%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 495520.66,
+            "range": "40935.13",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 495520.66\nmean: 509042.28\nstdev: 40935.13\ncv: 8.04%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 120022.95,
+            "range": "3292.87",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 120022.95\nmean: 119001.95\nstdev: 3292.87\ncv: 2.77%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1200229.54,
+            "range": "32928.69",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1200229.54\nmean: 1190019.52\nstdev: 32928.69\ncv: 2.77%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
