@@ -439,6 +439,116 @@ async fn a_group_whose_relaxed_followers_lose_power_re_forms_with_every_ack() {
     cluster.shutdown().await;
 }
 
+/// **A relaxed leader and one follower lose power, and the re-form loses
+/// only records no disk holds.** The third broker is killed with its page
+/// cache, so it keeps its copy id and the group is left one voter of three.
+/// A record the two cut brokers wrote and never synced can be on no disk.
+/// The plan must still need no loss accepted, as it drops nothing a disk it
+/// read holds: every record acknowledged below its base is served at its
+/// offset, every one above is held nowhere, and the new epoch gives out no
+/// offset again.
+#[tokio::test]
+#[serial]
+async fn a_relaxed_leader_and_follower_lose_power_and_the_re_form_keeps_what_a_disk_holds() {
+    if !opted_in() {
+        return;
+    }
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: a simulated power loss needs Linux");
+        return;
+    }
+    let mut cluster = Cluster::start(ClusterConfig {
+        power_loss: true,
+        broker_env: vec![
+            engine("raft"),
+            (
+                "FELIX_DURABLE_FSYNC_MODE".to_string(),
+                "periodic".to_string(),
+            ),
+        ],
+        ..raft_cluster()
+    })
+    .await
+    .expect("start cluster");
+    let nodes = cluster.node_ids();
+    voters_become(&cluster, &nodes, ELECTED_WITHIN).await;
+    let leader = leader_among(&cluster, &nodes).await;
+    let others: Vec<String> = nodes.iter().filter(|n| **n != leader).cloned().collect();
+    let (follower, kept) = (others[0].clone(), others[1].clone());
+    let mut sent = Sent::default();
+    publish_before(&cluster, &leader, "before", &mut sent).await;
+    let highest = sent
+        .acked
+        .iter()
+        .map(|(offset, _)| *offset)
+        .max()
+        .expect("records before the loss");
+
+    cluster
+        .power_off_nodes(0x2251, &[leader.as_str(), follower.as_str()])
+        .await
+        .expect("cut the leader's and a follower's power");
+    cluster.kill_node(&kept).expect("kill the third broker");
+    for node in &nodes {
+        cluster.restart_node(node).await.expect("restart a broker");
+    }
+    let mut probes = Vec::new();
+    closed_for(
+        &cluster,
+        &nodes,
+        "with two voters of three back from a relaxed power cut",
+        &mut probes,
+    )
+    .await;
+
+    let before_loss = sent.acked.len();
+    let (voters, planned) = plan_and_apply(&cluster).await;
+    let plan = planned.plan.as_ref().expect("a reform shard has a plan");
+    assert!(
+        plan.marked.is_none() && !plan.needs_accept_loss,
+        "every vote is known, so the plan drops nothing a disk it read holds: {plan:?}"
+    );
+    let base_end = plan.base_last.map_or(0, |(index, _, _)| index + 1);
+    publish_after(&cluster, &voters, &mut sent).await;
+    assert!(
+        sent.acked[before_loss..]
+            .iter()
+            .all(|(offset, _)| *offset > highest),
+        "the new epoch gave out an offset at or below {highest}"
+    );
+    let (held, lost): (Vec<_>, Vec<_>) = sent
+        .acked
+        .iter()
+        .cloned()
+        .enumerate()
+        .partition(|(at, (offset, _))| *at >= before_loss || *offset < base_end);
+    eprintln!(
+        "{} acknowledged records were on no disk the re-form read",
+        lost.len()
+    );
+    let lost: Vec<Vec<u8>> = lost.into_iter().map(|(_, (_, payload))| payload).collect();
+    let served = Sent {
+        acked: held.into_iter().map(|(_, ack)| ack).collect(),
+        ..sent.clone()
+    };
+    for node in &voters {
+        holds_every_ack(&cluster, node, &served, &probes).await;
+        let payloads: Vec<Vec<u8>> = replay_with_offsets(&cluster, node, &served)
+            .await
+            .into_iter()
+            .map(|(_, payload)| payload)
+            .collect();
+        for payload in &lost {
+            assert!(
+                !payloads.contains(payload),
+                "{node} holds {:?}, acknowledged above the base the plan said was all a disk held",
+                String::from_utf8_lossy(payload)
+            );
+        }
+    }
+    cluster.shutdown().await;
+}
+
 /// **A data directory put back from a copy never votes.** `b`'s directory
 /// is copied while it is stopped, and `b` then takes records the copy does
 /// not hold while `c` is down. With the leader down too, `b` is put back
