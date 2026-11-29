@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795957579278,
+  "lastUpdate": 1795966896965,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -97020,6 +97020,72 @@ window.BENCHMARK_DATA = {
             "range": "259.12",
             "unit": "us",
             "extra": "trials: 5\nmedian: 273.00\nmean: 426.60\nstdev: 259.12\ncv: 60.74%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "aa5331b7242d0e9ce8d33d2d562474fe9bc1e8b4",
+          "message": "fix(raft): cache groups get their own group threads, so a busy stream group cannot starve lease reads (#3470) (#3481)\n\n* feat(storage): a slow Raft log append says where its write waited (#3470)\n\nThe lease canary's slow reads under bulk create line up with follower\ncores held 200 to 550 ms in the lease cache's own log `append`, with\nperiodic fsync, so no fsync is on that path. The warning now splits the\nwrite into time queued on the log's append thread, the write call itself,\nand the time the answer waited for the group thread to poll it, so the\nnext failing run says whether the kernel held the write or the group\nthread was starved.\n\nSpec-Unaffected: diagnostics only; no change to what is written, acked or served.\n\n* fix(raft): cache groups get a group thread of their own (#3470)\n\nThe diagnostics from the previous commit caught a failing canary run\n(46227692055, 3.3 s reads). Every slow lease-cache append on the three\nbrokers spent its time waiting for the group thread to poll its answer:\ntook 209-419 ms, queued under 2.3 ms, wrote 62-107 us, polled_late\n208-416 ms. Across all 1011 slow appends no write took over 5 ms. So the\nkernel was not holding writes; the one group thread a 4-core broker runs\nwas busy with hundreds of stream groups opening at once, and the lease\ngroup's core, which answers the read's heartbeats, waited its turn.\n\nCache groups now run on one thread of their own whenever stream groups\nhave group threads. Below four cores nothing changes: every group still\nruns on the broker runtime.\n\nSpec-Unaffected: changes which thread runs a cache group's tasks; no change to what is written, acked or served.\n\n* fix(raft): cache group threads scale with the stream pool; slow-append times are the append's own\n\nCache groups get as many threads as stream groups, apart from them,\nplaced on the emptiest. Tenants size their caches, so one thread for every\ncache shard would pile bulk-created caches together and shrink a large\nhost's cache parallelism.\n\nA slow append's warning now reports, for that append alone and summed\nover its batches and tries: started_after (waiting for the append thread\nor a blocking-pool thread), wrote, backed_off (sleeps between refused\ntries) and what is left as polled_late. The times are measured inside the\nappend's own job, so another job on the same log no longer overwrites\nthem and a refused write's backoff no longer reads as a starved thread.\n\nSpec-Unaffected: thread placement and diagnostics only; no change to what is written, acked or served.\n\n* docs(raft): cache group threads follow the stream pool down to none (#3470)\n\nSpec-Unaffected: comment and docs only.",
+          "timestamp": "2026-11-29T15:33:02Z",
+          "tree_id": "bdc7a7d3985f566881285baacbce84718545813c",
+          "url": "https://github.com/GetFelix/felix/commit/aa5331b7242d0e9ce8d33d2d562474fe9bc1e8b4"
+        },
+        "date": 1795966879161,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 147,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 147.00\nmean: 146.80\nstdev: 0.45\ncv: 0.30%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 195,
+            "range": "5.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 195.00\nmean: 197.00\nstdev: 5.10\ncv: 2.59%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 258,
+            "range": "898.39",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 258.00\nmean: 758.20\nstdev: 898.39\ncv: 118.49%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 190,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 190.00\nmean: 190.20\nstdev: 0.45\ncv: 0.24%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 371,
+            "range": "11.16",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 371.00\nmean: 373.00\nstdev: 11.16\ncv: 2.99%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 775,
+            "range": "761.77",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 775.00\nmean: 968.00\nstdev: 761.77\ncv: 78.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
