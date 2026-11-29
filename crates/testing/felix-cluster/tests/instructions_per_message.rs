@@ -67,11 +67,19 @@ const IDLE_WINDOW: Duration = Duration::from_secs(20);
 /// How long a `b1` rep publishes for.
 const B1_REP: Duration = Duration::from_secs(300);
 
-/// The `b64` pace and how long a rep publishes for: 80,000 messages. The
-/// slowest unpaced rep seen took 13.3 s on aarch64 (6,000 msg/s) and 10.3 s on
-/// x86_64, so both architectures hold 4,000 msg/s with room to spare.
-const B64_PACE: u64 = 4_000;
-const B64_REP: Duration = Duration::from_secs(20);
+/// The `b64` pace in messages a second and how long a rep publishes for.
+/// x86_64 holds 4,000 msg/s for 20 s (80,000 messages) with room to spare. The
+/// lone caller awaits the append thread's oneshot, which costs aarch64 runners
+/// more wall time per message, and at 4,000 msg/s some of their reps ran
+/// 21.6 s against 20 s. aarch64 paces at 3,000 msg/s for 27 s (81,000
+/// messages), so the count is close to x86_64's. Changing a pace changes the
+/// figure, so the baseline records it.
+fn b64_pace() -> (u64, Duration) {
+    match std::env::consts::ARCH {
+        "aarch64" => (3_000, Duration::from_secs(27)),
+        _ => (4_000, Duration::from_secs(20)),
+    }
+}
 
 /// How far a paced rep's issue rate and wall time may stray from the target
 /// before the rep is not comparable with the baseline.
@@ -119,6 +127,13 @@ struct Cell {
     warmup: usize,
 }
 
+impl Load {
+    fn paced_b64() -> Load {
+        let (rate, secs) = b64_pace();
+        Load::Paced(rate, secs)
+    }
+}
+
 impl Cell {
     fn messages(&self) -> usize {
         let Load::Paced(rate, secs) = self.load;
@@ -146,7 +161,7 @@ fn cells() -> Vec<Cell> {
         Cell {
             name: "b64",
             batch: 64,
-            load: Load::Paced(B64_PACE, B64_REP),
+            load: Load::paced_b64(),
             warmup: 320_000,
         },
     ]
@@ -155,12 +170,14 @@ fn cells() -> Vec<Cell> {
 /// The same load as `b64` on a broker whose MQTT listener is on and idle. The
 /// gate holds it to `b64` from the same run: a listener nobody uses must cost
 /// the QUIC path nothing.
-const MQTT_IDLE_CELL: Cell = Cell {
-    name: "b64_mqtt_idle",
-    batch: 64,
-    load: Load::Paced(B64_PACE, B64_REP),
-    warmup: 320_000,
-};
+fn mqtt_idle_cell() -> Cell {
+    Cell {
+        name: "b64_mqtt_idle",
+        batch: 64,
+        load: Load::paced_b64(),
+        warmup: 320_000,
+    }
+}
 
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -618,7 +635,7 @@ async fn broker_instructions_per_message() {
     ];
     let mut plan: Vec<(Cell, Vec<(String, String)>)> =
         cells().into_iter().map(|cell| (cell, Vec::new())).collect();
-    plan.push((MQTT_IDLE_CELL, mqtt_env));
+    plan.push((mqtt_idle_cell(), mqtt_env));
 
     let mut cells = serde_json::Map::new();
     let mut problems = Vec::new();

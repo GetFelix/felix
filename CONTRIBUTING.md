@@ -178,7 +178,8 @@ filler that restates what was just said.
     fixed time, and its figure includes the same per-second work in every rep
     and every run:
     - `b1`: 20 msg/s on aarch64 and 100 msg/s on x86_64, for 300 s.
-    - `b64`: 4,000 msg/s for 20 s on both.
+    - `b64`: 3,000 msg/s for 27 s on aarch64 and 4,000 msg/s for 20 s on
+      x86_64.
 
     Unpaced, a rep on a fast runner finishes sooner and picks up less
     per-second work. More reps do not help with that, since every rep in a
