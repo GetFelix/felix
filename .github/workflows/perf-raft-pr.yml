@@ -131,7 +131,8 @@ jobs:
           # sides never compare different topologies.
           CLUSTER=on
           for side in baseline head; do
-            /tmp/felix-raft-pr/$side/felix-loadgen --help 2>&1 | grep -q -- '--cluster' || CLUSTER=off
+            scripts/ci/loadgen-supports-cluster.sh /tmp/felix-raft-pr/$side/felix-loadgen \
+              || { CLUSTER=off; echo "::warning::$side's felix-loadgen lacks --cluster; both sides run ingest through plain connections"; }
           done
           export CLUSTER
           echo "Ingest cluster mode: $CLUSTER" | tee -a "$GITHUB_STEP_SUMMARY"

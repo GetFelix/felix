@@ -343,7 +343,7 @@ mkdir -p /var/tmp/felix-cells
 o=/var/tmp/felix-cells/${name}.out; e=/var/tmp/felix-cells/${name}.err
 s=\$(date +%s.%N)
 # Ingest goes straight to each shard's leader when this build can; older builds run plain.
-cl=; case " $* " in *" --scenario ingest "*) felix-loadgen --help 2>&1 | grep -q -- --cluster && cl=--cluster;; esac
+cl=; case " $* " in *" --scenario ingest "*) h=\$(felix-loadgen --help 2>&1 || true); case "\$h" in *--cluster*) cl=--cluster;; esac;; esac
 felix-loadgen --brokers '${BROKER_ADDRS}' --tenant perf --token-file '${TOKEN_FILE}' --environment '${CLOUD:-azure}-${SESSION}-${name}' $* \${cl} ${start_at:+--start-at ${start_at}} > \$o 2> \$e || { echo '!! case failed'; tail -15 \$e; exit 1; }
 t=\$(date +%s.%N)
 echo gen.launch=\$s

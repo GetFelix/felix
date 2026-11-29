@@ -338,7 +338,7 @@ class Workflow(unittest.TestCase):
     def test_cluster_mode_is_detected_per_side_and_reported(self):
         root = pathlib.Path(__file__).parents[2]
         cell = (root / "scripts/ci/gate-perf-cell.sh").read_text()
-        self.assertIn("grep -q -- '--cluster'", cell)
+        self.assertIn("loadgen-supports-cluster.sh", cell)
         self.assertIn("load+=(--cluster)", cell)
         self.assertIn("forwarded_sends", cell)
         self.assertIn("::warning::$side $cell round $round: cluster mode forwarded", cell)
@@ -357,6 +357,21 @@ class Workflow(unittest.TestCase):
         self.assertEqual(gate_perf.topology(mixed), ["c head: cluster, forwarded sends 0 over 1 trials"])
         diff = {"c": {"baseline": [row(False, None)], "head": [row(True, 0)]}}
         self.assertTrue([l for l in gate_perf.topology(diff) if l.startswith("::warning::")])
+
+    def test_cluster_detection_ignores_the_exit_code_of_help(self):
+        root = pathlib.Path(__file__).parents[2]
+        script = root / "scripts/ci/loadgen-supports-cluster.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            for text, want in (("  --cluster  accepted", 0), ("  --direct  only", 1)):
+                fake = pathlib.Path(tmp) / "felix-loadgen"
+                # Like the real binary: usage on stderr, exit 2.
+                fake.write_text(f"#!/bin/sh\necho '{text}' >&2\nexit 2\n")
+                fake.chmod(0o755)
+                done = subprocess.run(["bash", "-c", f"set -euo pipefail; {script} {fake}"], capture_output=True)
+                self.assertEqual(done.returncode, want, text)
+        for path in ("scripts/ci/gate-perf-cell.sh", ".github/workflows/gate-perf.yml", ".github/workflows/perf-raft-pr.yml"):
+            self.assertIn("loadgen-supports-cluster.sh", (root / path).read_text(), path)
+            self.assertNotIn("--help 2>&1 | grep", (root / path).read_text(), path)
 
     def run_cell(self, **env):
         root = pathlib.Path(__file__).parents[2]

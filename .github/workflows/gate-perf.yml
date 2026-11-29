@@ -267,9 +267,10 @@ jobs:
           # different topologies.
           CLUSTER=on
           for side in baseline head; do
-            if ! /tmp/felix-gate/$side/felix-loadgen --help 2>&1 | grep -q -- '--cluster'; then
+            if ! scripts/ci/loadgen-supports-cluster.sh /tmp/felix-gate/$side/felix-loadgen; then
               CLUSTER=off
-              echo "$side's felix-loadgen has no --cluster; both sides run ingest through plain connections." | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "::warning::$side's felix-loadgen has no --cluster; both sides run ingest through plain connections"
+              echo "**WARNING: $side's felix-loadgen has no --cluster, so both sides run ingest through plain connections that a non-owner forwards.**" >> "$GITHUB_STEP_SUMMARY"
             fi
           done
           export CLUSTER

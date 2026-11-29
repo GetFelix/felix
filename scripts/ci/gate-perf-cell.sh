@@ -102,11 +102,12 @@ else
   # A loadgen from before the flag rejects it, so ask the binary instead of assuming.
   # Current builds list --cluster as a no-op because cluster mode is their default.
   supports=off
-  "$bin/felix-loadgen" --help 2>&1 | grep -q -- '--cluster' && supports=on
+  "$(dirname "$0")/loadgen-supports-cluster.sh" "$bin/felix-loadgen" && supports=on
   case "$cluster_mode:$supports" in
     on:off) echo "CLUSTER=on but $side's felix-loadgen has no --cluster" >&2; exit 2 ;;
     on:on|auto:on) load+=(--cluster); use_cluster=true ;;
   esac
+  [ "$supports" = on ] || echo "::warning::$side's felix-loadgen has no --cluster; $cell runs through plain connections"
   echo "loadgen mode: $side $cell round $round cluster=$use_cluster (CLUSTER=$cluster_mode, loadgen supports it: $supports)"
 fi
 echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat "$bin/loadgen.version" 2>/dev/null || echo unknown)"
