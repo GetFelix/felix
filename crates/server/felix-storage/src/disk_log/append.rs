@@ -110,6 +110,7 @@ impl DiskLog {
         let order = order.cloned();
         let clock = clock.cloned();
         let submitted = std::time::Instant::now();
+        crate::hops::mark(crate::hops::Stage::WriteHanded);
         let appended = inner
             .appender
             .run_then(
@@ -117,6 +118,7 @@ impl DiskLog {
                 // thread has not started on is then skipped.
                 move |gone| {
                     let began = std::time::Instant::now();
+                    crate::hops::mark(crate::hops::Stage::WriteStarted);
                     let kept = appender.append_now(
                         &records,
                         &digests,
@@ -125,6 +127,7 @@ impl DiskLog {
                         &writers,
                         gone,
                     );
+                    crate::hops::mark(crate::hops::Stage::WriteDone);
                     // Before the reply, so the caller reads its own job.
                     if let Some(clock) = &clock {
                         clock.add(began.saturating_duration_since(submitted), began.elapsed());

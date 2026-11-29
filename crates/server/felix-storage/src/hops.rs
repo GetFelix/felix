@@ -27,6 +27,12 @@ pub enum Stage {
     Proposed,
     /// The log's append began, on openraft's core.
     AppendBegin,
+    /// The write was handed to the log's append thread.
+    WriteHanded,
+    /// The append thread started the write.
+    WriteStarted,
+    /// The append thread finished the write.
+    WriteDone,
     /// The batch is written to the log (not yet fsynced).
     Written,
     /// The publisher's task saw the batch written.
@@ -39,12 +45,15 @@ pub enum Stage {
     AckSent,
 }
 
-const STAGES: usize = 9;
+const STAGES: usize = 12;
 const NAMES: [&str; STAGES] = [
     "handed",
     "dequeued",
     "proposed",
     "append_begin",
+    "write_handed",
+    "write_started",
+    "write_done",
     "written",
     "written_seen",
     "applied",
