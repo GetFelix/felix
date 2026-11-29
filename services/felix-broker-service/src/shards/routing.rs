@@ -678,7 +678,6 @@ impl IngressRouter {
     }
 }
 
-/// Whether `key`'s leader in `view` has been fenced for a move.
 /// What answered a write's dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AnsweredBy {
@@ -688,6 +687,7 @@ enum AnsweredBy {
     View { waited: bool },
 }
 
+/// Whether `key`'s leader in `view` has been fenced for a move.
 fn draining(view: &View, key: &ShardKey) -> bool {
     view.routes
         .table()
