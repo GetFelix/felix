@@ -107,6 +107,43 @@ pub(crate) async fn report_health(
         }
     }
 
+    // As the placement acknowledgement: only from the node's current
+    // process, and a failure costs this beat's copy only, as the next beat
+    // says it again.
+    if request.incarnation == node.status.incarnation {
+        let streams = request.stopped_streams.iter().map(|stopped| {
+            let key = crate::model::StreamKey {
+                tenant_id: stopped.tenant_id.clone(),
+                namespace: stopped.namespace.clone(),
+                stream: stopped.stream.clone(),
+            };
+            (crate::model::ShardKind::Stream, key, stopped.incarnation)
+        });
+        let caches = request.stopped_caches.iter().map(|stopped| {
+            let key = crate::model::StreamKey {
+                tenant_id: stopped.tenant_id.clone(),
+                namespace: stopped.namespace.clone(),
+                stream: stopped.cache.clone(),
+            };
+            (crate::model::ShardKind::Cache, key, stopped.incarnation)
+        });
+        for (kind, key, incarnation) in streams.chain(caches) {
+            if let Err(err) = state
+                .store
+                .record_stream_stopped(&node.node_id, kind, &key, incarnation)
+                .await
+            {
+                tracing::warn!(
+                    node_id = %node.node_id,
+                    name = %key.stream,
+                    incarnation,
+                    error = %err,
+                    "could not record that this broker stopped a deleted stream's or cache's members",
+                );
+            }
+        }
+    }
+
     let fleet_features = state
         .store
         .enabled_fleet_features()
@@ -147,6 +184,35 @@ pub(crate) async fn report_health(
         && request.incarnation > node.status.incarnation
         && node.status.lifecycle == crate::model::NodeLifecycle::Live;
 
+    // Missing them costs the delete one beat.
+    let fences = match state.store.stream_delete_fences().await {
+        Ok(fences) => fences
+            .into_iter()
+            .filter(|fence| fence.names(&node.node_id) && !fence.stopped.contains(&node.node_id))
+            .collect(),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read the deletes waiting on brokers");
+            Vec::new()
+        }
+    };
+    let (mut stream_fences, mut cache_fences) = (Vec::new(), Vec::new());
+    for fence in fences {
+        match fence.kind {
+            crate::model::ShardKind::Cache => cache_fences.push(crate::model::CacheTombstone {
+                tenant_id: fence.tenant_id,
+                namespace: fence.namespace,
+                cache: fence.stream,
+                incarnation: fence.incarnation,
+            }),
+            _ => stream_fences.push(crate::model::StreamTombstone {
+                tenant_id: fence.tenant_id,
+                namespace: fence.namespace,
+                stream: fence.stream,
+                incarnation: fence.incarnation,
+            }),
+        }
+    }
+
     Ok(Json(NodeHeartbeatResponse {
         node_id: node.node_id,
         lifecycle: node.status.lifecycle,
@@ -156,6 +222,8 @@ pub(crate) async fn report_health(
         assignment_seq,
         placement_incarnation,
         register_again,
+        stream_fences,
+        cache_fences,
     }))
 }
 

@@ -83,6 +83,11 @@ pub(crate) enum LeaderRequest {
     /// broker that must not take a lagging member's feed as current. A leader
     /// that predates it fails to read it, and the asker answers without one.
     ShardAssignmentHead,
+    /// The delete fences as the leader holds them, behind a read-index: a
+    /// follower that forwarded a delete may not have applied it yet, and
+    /// would read no fence. A leader that predates it fails to read it, and
+    /// the asker refuses to answer the delete.
+    DeleteFences,
     /// A re-form plan request. Plans are this leader's, for this term. A
     /// leader that predates it fails to read it, and the asker refuses.
     Reform {
@@ -318,6 +323,16 @@ impl SoftState {
                     .await
                     .map_err(|_| NotLeader)?;
                 Ok(Ok(MetaResponse::Level { level }))
+            }
+            LeaderRequest::DeleteFences => {
+                self.confirm_read().await?;
+                Ok(self
+                    .machine
+                    .store()
+                    .stream_delete_fences()
+                    .await
+                    .map(|fences| MetaResponse::DeleteFences { fences })
+                    .map_err(Into::into))
             }
             LeaderRequest::ShardAssignmentHead => {
                 self.confirm_read().await?;

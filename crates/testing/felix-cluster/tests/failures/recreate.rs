@@ -200,6 +200,19 @@ async fn a_recreated_quorum_stream_replicates_on_a_new_cluster() {
     every_copy_level(&cluster).await;
 
     delete(&cluster).await;
+    // Once the delete has answered, no member of the deleted group acks a
+    // write (#3433).
+    for node in cluster.node_ids() {
+        let acked = tokio::time::timeout(
+            Duration::from_secs(10),
+            cluster.publish_acked_via(&node, STREAM, b"after-delete".to_vec()),
+        )
+        .await;
+        assert!(
+            !matches!(acked, Ok(Ok(_))),
+            "{node} acked a write after the delete: {acked:?}"
+        );
+    }
     let second = create(&cluster).await;
     assert!(second > first, "{second} after {first}");
     acks.clear();
@@ -254,4 +267,114 @@ async fn a_recreated_quorum_stream_replicates_on_a_new_cluster() {
         );
     }
     cluster.shutdown().await;
+}
+
+/// **No write to a deleted stream is acknowledged once its delete answered
+/// success** (#3433). Two of the three brokers lose the control plane
+/// before the delete, so they never apply it and their members stay open:
+/// together they are a majority of the old group, which could otherwise
+/// elect a leader and commit once the third broker closes its member.
+/// Publishes through them race the delete. While they are cut off the
+/// delete cannot finish, and any ack it lets through comes before it
+/// answers. Once they reconnect and stop their members the delete answers,
+/// and nothing is acknowledged after.
+#[serial]
+#[tokio::test]
+async fn no_publish_is_acked_after_its_stream_delete_answered() {
+    use felix_cluster::{Endpoint, Fault};
+
+    let cluster = Cluster::start(ClusterConfig {
+        nodes: 3,
+        streams: Vec::new(),
+        proxy_links: true,
+        // Long enough that the cut-off brokers keep their leases, and keep
+        // serving, for the whole race.
+        node_expiry: Duration::from_secs(60),
+        inherit_output: std::env::var("FELIX_TEST_BROKER_OUTPUT").is_ok(),
+        ..Default::default()
+    })
+    .await
+    .expect("start cluster");
+    create(&cluster).await;
+    let mut acks = Acks::new();
+    publish(&cluster, &["before"], &mut acks).await;
+    every_copy_level(&cluster).await;
+
+    let nodes = cluster.node_ids();
+    let cut: Vec<Fault> = nodes[1..]
+        .iter()
+        .map(|node| Fault::Drop {
+            from: Endpoint::node(node.clone()),
+            to: Endpoint::ControlPlane,
+        })
+        .collect();
+    for fault in &cut {
+        cluster.inject(fault).await.expect("cut off");
+    }
+
+    let answered: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>> = Default::default();
+    let deleting = {
+        let (url, token, answered) = (
+            format!("{}/{STREAM}", streams_url(&cluster)),
+            cluster.admin_token(),
+            std::sync::Arc::clone(&answered),
+        );
+        tokio::spawn(async move {
+            let response = reqwest::Client::new()
+                .delete(url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .expect("delete");
+            if response.status().is_success() {
+                *answered.lock().expect("lock") = Some(std::time::Instant::now());
+            }
+            response.status()
+        })
+    };
+    // Publishes through the cut-off brokers while the delete runs.
+    let racing_until = std::time::Instant::now() + Duration::from_secs(5);
+    let mut n = 0;
+    while std::time::Instant::now() < racing_until {
+        for node in &nodes[1..] {
+            n += 1;
+            let sent = std::time::Instant::now();
+            let acked = tokio::time::timeout(
+                Duration::from_secs(2),
+                cluster.publish_acked_via(node, STREAM, format!("racing-{n}").into_bytes()),
+            )
+            .await;
+            if matches!(acked, Ok(Ok(_)))
+                && let Some(at) = *answered.lock().expect("lock")
+            {
+                assert!(
+                    sent < at,
+                    "{node} acked a write sent {:?} after the delete answered",
+                    sent - at
+                );
+            }
+        }
+    }
+
+    for fault in &cut {
+        cluster.heal(fault).await.expect("reconnect");
+    }
+    let first = deleting.await.expect("delete task");
+    if !first.is_success() {
+        // It could not fence while a majority was cut off; the retry waits
+        // on the same fence.
+        assert_eq!(first, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        delete(&cluster).await;
+    }
+    for node in cluster.node_ids() {
+        let acked = tokio::time::timeout(
+            Duration::from_secs(10),
+            cluster.publish_acked_via(&node, STREAM, b"after-delete".to_vec()),
+        )
+        .await;
+        assert!(
+            !matches!(acked, Ok(Ok(_))),
+            "{node} acked a write after the delete: {acked:?}"
+        );
+    }
 }
