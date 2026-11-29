@@ -224,6 +224,22 @@ fn start_group_threads(count: usize) -> Option<GroupThreads> {
         .ok()
 }
 
+/// The thread cache groups run on, whenever stream groups have threads of
+/// their own. A cache shard holds small coordination state such as leases,
+/// read and renewed on a deadline, and on a thread shared with hundreds of
+/// stream groups being opened at once its core waits its turn behind theirs
+/// (#3470). Cache shards are few, so one thread serves them.
+fn start_cache_threads(group_threads: usize) -> Option<GroupThreads> {
+    if group_threads == 0 {
+        return None;
+    }
+    GroupThreads::start_named(1, "felix-raft-group-cache")
+        .inspect_err(|err| {
+            tracing::warn!(error = %err, "could not start the Raft cache group thread, so cache groups share the stream groups' threads");
+        })
+        .ok()
+}
+
 fn wall_clock_micros() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     now.map_or(0, |now| now.as_micros() as u64)
@@ -647,9 +663,23 @@ struct Inner {
     stands_after: OnceLock<CancellationToken>,
     /// See [`RuntimeConfig::group_threads`].
     threads: Option<GroupThreads>,
+    /// See [`start_cache_threads`].
+    cache_threads: Option<GroupThreads>,
     /// The runtime this one was started on: the broker's. Work that must
     /// not hold up a group thread runs here, such as follower fanout.
     home: Option<tokio::runtime::Handle>,
+}
+
+impl Inner {
+    /// A place for a new group of `kind`: cache groups on their own thread,
+    /// stream groups on theirs. `None` runs it on the broker runtime.
+    fn place(&self, kind: ShardKind) -> Option<super::executor::Placed> {
+        let threads = match kind {
+            ShardKind::Cache => self.cache_threads.as_ref().or(self.threads.as_ref()),
+            ShardKind::Stream => self.threads.as_ref(),
+        };
+        threads.map(GroupThreads::place)
+    }
 }
 
 /// A copy an open found stopped, which rejoins once a leader is heard
@@ -732,6 +762,7 @@ impl GroupRuntime {
                 stands_after: OnceLock::new(),
                 placement: config.placement,
                 threads: start_group_threads(config.group_threads),
+                cache_threads: start_cache_threads(config.group_threads),
                 home: tokio::runtime::Handle::try_current().ok(),
             }),
         })
@@ -1054,7 +1085,7 @@ impl GroupRuntime {
             acked: Arc::clone(&inner.acked),
             cache_changes: inner.cache_changes.get().cloned(),
             stands_after: inner.stands_after.get().cloned(),
-            thread: inner.threads.as_ref().map(GroupThreads::place),
+            thread: inner.place(group.shard.kind),
         };
         let raft = match group.shard.kind {
             ShardKind::Stream => &inner.raft,
@@ -1517,7 +1548,7 @@ impl GroupRuntime {
         }
         // Not left to Drop: a broker's leading host holds this runtime, so
         // Inner may never drop.
-        if let Some(threads) = &inner.threads {
+        for threads in [&inner.threads, &inner.cache_threads].into_iter().flatten() {
             threads.stop();
         }
     }
@@ -1708,6 +1739,15 @@ impl GroupRuntime {
     pub(crate) fn group_thread_loads(&self) -> Vec<usize> {
         self.inner
             .threads
+            .as_ref()
+            .map_or_else(Vec::new, GroupThreads::placed)
+    }
+
+    /// How many groups run on the cache group thread. Empty without it.
+    #[cfg(test)]
+    pub(crate) fn cache_thread_loads(&self) -> Vec<usize> {
+        self.inner
+            .cache_threads
             .as_ref()
             .map_or_else(Vec::new, GroupThreads::placed)
     }

@@ -3206,17 +3206,17 @@ deadlines are timeouts, not sleeps, and are unchanged.
 
 ### Group threads
 
-A write wakes several tasks in turn: the publish task, openraft's core, its
-state machine worker, its IO forwarder and the replication streams. On the
-broker's multi-thread runtime each of those wakes can be a hop to another
-worker thread, which costs a scheduler pass and a kernel wake-up.
+A write wakes the publish task, openraft's core, its state machine worker,
+its IO forwarder and the replication streams in turn. On a multi-thread
+runtime each wake can hop threads: a scheduler pass and a kernel wake-up.
 
 So a broker runs every group's tasks on a few group threads instead
 (`raft/executor.rs`): one per four cores it may use, at most 8. Under four
 cores it runs none, because a group thread would take half the machine or
-more from the broker runtime. Operators have no setting for it. Each thread is a single-threaded tokio runtime, and a
-group is placed on the thread with the fewest groups when it opens. It
-stays there until it closes, since a task cannot move between runtimes.
+more from the broker runtime. Operators have no setting for it. Cache groups
+get a thread of their own, so a lease read never queues behind stream groups
+opening in bulk. Each thread is a single-threaded tokio runtime; a group goes
+to the emptiest thread of its kind and stays until it closes.
 openraft spawns its tasks on the runtime it is started from, so starting a
 group's `Raft` on its thread puts all of them there without changing
 openraft. A wake between them is then a push onto that thread's queue, and
@@ -3227,9 +3227,9 @@ one wake-up of the thread runs every ready task of every group on it.
 - Elsewhere: publishers, subscribers, the peer transport, the ticker and
   `follow_commits` stay on the broker runtime, and log IO on the log's own
   thread. `follow_commits` is kept off because one pass can fan a page of
-  records out to many subscribers without yielding. A write
-  still crosses threads where it enters a group (publisher to publish task,
-  peer to core) and where it leaves (answers, fanout, network sends).
+  records out to many subscribers without yielding. A write still crosses
+  threads entering a group (publisher to publish task, peer to core) and
+  leaving it (answers, fanout, network sends).
 - A group thread does not wait on disk in normal operation. Log work goes
   to the log thread or a blocking task and is awaited. A caller of the log
   thread on a group thread does not poll for its answer, since other
