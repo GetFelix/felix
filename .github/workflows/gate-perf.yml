@@ -262,6 +262,18 @@ jobs:
           set -euo pipefail
           results=/tmp/felix-gate/results.jsonl
           : > "$results"
+          # Real clients go straight to each shard's leader. Ingest uses that
+          # only when both loadgens support it, so the sides never compare
+          # different topologies.
+          CLUSTER=on
+          for side in baseline head; do
+            if ! /tmp/felix-gate/$side/felix-loadgen --help 2>&1 | grep -q -- '--cluster'; then
+              CLUSTER=off
+              echo "$side's felix-loadgen has no --cluster; both sides run ingest through plain connections." | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          export CLUSTER
+          echo "Ingest cluster mode: $CLUSTER" | tee -a "$GITHUB_STEP_SUMMARY"
           active=$CELL_SPECS
           done_rounds=0
           for target in $TARGETS; do

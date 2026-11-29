@@ -22,6 +22,12 @@
 #                          Never evaluated: each pair goes to `env` as one argument.
 #   IN_FLIGHT=N            ingest only: N acked batches outstanding in total (one publisher,
 #                          --in-flight N). Unset keeps the gate's 4 publishers x 8 in flight.
+#   CLUSTER=auto|on|off    ingest only: pass --cluster so publishers send straight to each shard's
+#                          leader, as real clients do, instead of through a forwarding broker.
+#                          auto (default) uses it when this side's own felix-loadgen lists the
+#                          flag in --help; on fails if it does not; off never. The gate sets
+#                          on or off so both sides of a cell run the same topology. pubsub has
+#                          no such flag and ignores it.
 #   FANOUT_TOTAL=N         runs felix-loadgen's pubsub scenario instead of ingest: one
 #                          publisher sends N records unacked in <batch>-record batches to
 #                          FANOUT subscribers (default 4) and <secs> is ignored. msg_s is
@@ -52,6 +58,8 @@ fi
 engine=${ENGINE:-}
 case "$engine" in ''|raft|hybrid) ;; *) echo "ENGINE must be raft or hybrid" >&2; exit 2 ;; esac
 [ -z "$engine" ] || export FELIX_SHARD_ENGINE=$engine
+cluster_mode=${CLUSTER:-auto}
+case "$cluster_mode" in auto|on|off) ;; *) echo "CLUSTER must be auto, on or off" >&2; exit 2 ;; esac
 cleanup() {
   if [ -n "${UP_LOG_DIR:-}" ] && [ -f "$work/up.log" ]; then
     mkdir -p "$UP_LOG_DIR" && gzip -c "$work/up.log" > "$UP_LOG_DIR/$side-$cell-r$round.up.log.gz" || true
@@ -86,10 +94,19 @@ session=$work/felix-cluster.json
 brokers=$(jq -r '[.nodes[].client_addr] | join(",")' "$session")
 # Let placement and the first leases settle before measuring.
 sleep 5
+use_cluster=false
 if [ -n "${FANOUT_TOTAL:-}" ]; then
   load=(--scenario pubsub --fanout "${FANOUT:-4}" --warmup 2000 --total "$FANOUT_TOTAL")
 else
   load=(--scenario ingest --in-flight "$in_flight" --concurrency "$publishers" --duration-secs "$secs")
+  # A loadgen from before the flag rejects it, so ask the binary instead of assuming.
+  supports=off
+  "$bin/felix-loadgen" --help 2>&1 | grep -q -- '--cluster' && supports=on
+  case "$cluster_mode:$supports" in
+    on:off) echo "CLUSTER=on but $side's felix-loadgen has no --cluster" >&2; exit 2 ;;
+    on:on|auto:on) load+=(--cluster); use_cluster=true ;;
+  esac
+  echo "loadgen mode: $side $cell round $round cluster=$use_cluster (CLUSTER=$cluster_mode, loadgen supports it: $supports)"
 fi
 echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat "$bin/loadgen.version" 2>/dev/null || echo unknown)"
 "$bin/felix-loadgen" --brokers "$brokers" \
@@ -118,7 +135,16 @@ if [ -n "${FANOUT_TOTAL:-}" ]; then
       received_per_sub: .healthy_received_per_sub, expected_per_sub: .expected_per_sub}' <<<"$line" >>"$results"
 else
   jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "$engine" \
-    '{side: $side, cell: $cell, round: $round, engine: $engine,
+    --argjson cluster "$use_cluster" \
+    '{side: $side, cell: $cell, round: $round, engine: $engine, cluster: $cluster,
+      forwarded_sends: .forwarded_sends, acked_sends: .acked_sends,
       msg_s: (.acked_throughput_msg_s // .throughput_msg_s),
       p50_us: .batch_ack_latency_us.p50, p99_us: .batch_ack_latency_us.p99, failed_sends: .failed_sends}' <<<"$line" >>"$results"
+fi
+# A client in cluster mode that still forwarded is a finding, not noise.
+if [ "$use_cluster" = true ]; then
+  fwd=$(jq -r '.forwarded_sends // 0' <<<"$line")
+  if [ "$fwd" -gt 0 ]; then
+    echo "::warning::$side $cell round $round: cluster mode forwarded $fwd of $(jq -r '.acked_sends // 0' <<<"$line") acked sends"
+  fi
 fi

@@ -190,6 +190,14 @@ The bridge candidate runs the release A/B twice: on Raft, which a new
 cluster gets, and on the hybrid, which an upgraded cluster keeps until its
 operator switches. Both must pass. The 0.8.0 candidate has one engine.
 
+**Where the load goes.** Ingest cells send each publish straight to the shard's leader
+(`felix-loadgen --cluster`), as a real client does, so no broker forwards it. Each side's
+own load generator is asked whether it has the flag. If either lacks it, both sides run
+ingest through plain connections and the job summary says so. The result table lists the
+mode and the forwarded sends per side, and a run in cluster mode that still forwarded
+raises a warning. The pubsub cells have no such flag: batches enter at the first broker,
+and single publishes already go to the owner.
+
 **The paired rule.** The sides alternate trial by trial on one runner and
 the side that goes first flips each round, so each round is a pair. Each
 round gives one ratio, candidate over baseline. The figure for a cell is the

@@ -335,6 +335,29 @@ class Workflow(unittest.TestCase):
         self.assertIsNone(re.search(r"\beval\b", cell))
         self.assertIsNone(re.search(r"\beval\b", text))
 
+    def test_cluster_mode_is_detected_per_side_and_reported(self):
+        root = pathlib.Path(__file__).parents[2]
+        cell = (root / "scripts/ci/gate-perf-cell.sh").read_text()
+        self.assertIn("grep -q -- '--cluster'", cell)
+        self.assertIn("load+=(--cluster)", cell)
+        self.assertIn("forwarded_sends", cell)
+        self.assertIn("::warning::$side $cell round $round: cluster mode forwarded", cell)
+        text = (root / ".github/workflows/gate-perf.yml").read_text()
+        self.assertIn("export CLUSTER", text)
+        self.assertIn("both sides run ingest through plain connections", text)
+        self.assertEqual(self.run_cell(CLUSTER="bogus").returncode, 2)
+
+    def test_topology_reports_modes_and_flags_a_mismatch(self):
+        row = lambda cluster, fwd: {"round": 1, "cluster": cluster, "forwarded_sends": fwd}
+        same = {"c": {"baseline": [row(True, 0)], "head": [row(True, 3)], "baseline_aa": [row(True, 0)]}}
+        lines = gate_perf.topology(same)
+        self.assertIn("c head: cluster, forwarded sends 3 over 1 trials", lines)
+        self.assertFalse([l for l in lines if l.startswith("::warning::")])
+        mixed = {"c": {"baseline": [{"round": 1}], "head": [row(True, 0)]}}
+        self.assertEqual(gate_perf.topology(mixed), ["c head: cluster, forwarded sends 0 over 1 trials"])
+        diff = {"c": {"baseline": [row(False, None)], "head": [row(True, 0)]}}
+        self.assertTrue([l for l in gate_perf.topology(diff) if l.startswith("::warning::")])
+
     def run_cell(self, **env):
         root = pathlib.Path(__file__).parents[2]
         with tempfile.TemporaryDirectory() as tmp:

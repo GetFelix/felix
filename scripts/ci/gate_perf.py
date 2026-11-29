@@ -241,6 +241,27 @@ def render(verdicts):
     return "\n".join(lines) + "\n"
 
 
+def topology(cells):
+    """One line per cell and side that reports its mode: cluster mode (publishes sent
+    to shard leaders) or plain, and the forwarded sends seen. A cell whose sides ran
+    different modes is flagged, since the two would not be comparable."""
+    lines = []
+    for cell, sides in sorted(cells.items()):
+        modes = {}
+        for side, rows in sorted(sides.items()):
+            seen = {r["cluster"] for r in rows if "cluster" in r}
+            if not seen:
+                continue
+            fwd = [r["forwarded_sends"] for r in rows if r.get("forwarded_sends") is not None]
+            text = "mixed" if len(seen) > 1 else "cluster" if True in seen else "plain"
+            modes[side.removesuffix("_aa")] = text
+            lines.append(f"{cell} {side}: {text}, forwarded sends "
+                         f"{sum(fwd) if fwd else 'not reported'} over {len(rows)} trials")
+        if len(set(modes.values())) > 1:
+            lines.append(f"::warning::{cell}: the sides ran different modes {modes}")
+    return lines
+
+
 UNITS = {"ns": 1e-6, "µs": 1e-3, "us": 1e-3, "ms": 1.0, "s": 1000.0}
 
 
@@ -309,6 +330,9 @@ def main(argv):
     undecided = any(v["status"] == "undecided" for v in verdicts)
     status = "fail" if failed else "undecided" if undecided else "pass"
     table = render(verdicts)
+    notes = topology(load(args.results))
+    if notes:
+        table += "\nPublisher mode per side:\n\n" + "\n".join(f"- {n}" if not n.startswith("::") else n for n in notes) + "\n"
     if args.md:
         with open(args.md, "w", encoding="utf-8") as out:
             out.write(table)
