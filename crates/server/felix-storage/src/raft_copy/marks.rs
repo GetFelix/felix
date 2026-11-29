@@ -847,7 +847,9 @@ impl MarkLog {
                 // Not held across the write: an append after the removal
                 // goes to the unlinked file and puts nothing back.
                 still_under(&root, id)
-                    .and_then(|()| crate::io::write_all(&file, &frame))
+                    .and_then(|()| {
+                        crate::io::write_all_at(crate::io::WriteSite::Mark, &file, &frame)
+                    })
                     .and_then(|()| crate::io::sync_data(&file))
             };
             if result.is_ok() {
