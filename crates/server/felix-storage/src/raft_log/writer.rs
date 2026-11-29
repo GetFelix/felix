@@ -17,6 +17,7 @@ use openraft::vote::{RaftLeaderId, RaftVote};
 
 use super::codec::record_from_entry;
 use super::purged::Purged;
+use super::slow::WriteTimes;
 use super::{
     EntryCodec, LogPoint, LogReader, LogTypes, RaftLog, VoteTimer, generation_of, invalid, log_id,
     term_at, term_of_generation,
@@ -149,7 +150,7 @@ where
     {
         crate::hops::mark(crate::hops::Stage::AppendBegin);
         let shared = &self.shared;
-        let _timed = shared.slow.time(shared.log.label(), "append");
+        let mut timed = shared.slow.time(shared.log.label(), "append");
         // A batched log mark that stopped moving would let the log run ahead
         // of it without bound: the append waits while the mark is too far
         // behind, and fails once a mark write failed. Exact marks fail each
@@ -311,6 +312,7 @@ where
         // Read before the write: see `TailCache`.
         let cuts = log.cuts();
         let mut pending = None;
+        let write_began = std::time::Instant::now();
         for mut batch in earlier.into_iter().chain([batch]) {
             let (appended, records) = write_until_taken(log, &shared.stopping, &mut batch)
                 .await?
@@ -325,6 +327,12 @@ where
             shared.tail.extend(cuts, batch.into_log_records());
             pending = Some(appended);
         }
+        let (queued, wrote) = log.last_append_times();
+        timed.write(WriteTimes {
+            waited: write_began.elapsed(),
+            queued,
+            wrote,
+        });
         // Written, not yet on disk: the signal an acknowledgement that does
         // not wait for the fsync goes by.
         shared.positions.send_modify(|at| at.written = last);

@@ -28,6 +28,7 @@ impl SlowCalls {
             label,
             call,
             began: Instant::now(),
+            write: None,
         }
     }
 }
@@ -37,6 +38,33 @@ pub(super) struct Timed<'a> {
     label: &'a str,
     call: &'static str,
     began: Instant,
+    write: Option<WriteTimes>,
+}
+
+/// Where an append's write went, for its warning.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WriteTimes {
+    /// From handing the write to the log's append thread to being polled
+    /// with its answer.
+    pub(super) waited: Duration,
+    /// In the append thread's queue.
+    pub(super) queued: Duration,
+    /// The write itself, on that thread.
+    pub(super) wrote: Duration,
+}
+
+impl WriteTimes {
+    /// What is left of `waited` once the queue and the write are taken out:
+    /// the answer was in and the caller's thread had not polled it yet.
+    pub(super) fn polled_late(&self) -> Duration {
+        self.waited.saturating_sub(self.queued + self.wrote)
+    }
+}
+
+impl Timed<'_> {
+    pub(super) fn write(&mut self, times: WriteTimes) {
+        self.write = Some(times);
+    }
 }
 
 impl Drop for Timed<'_> {
@@ -56,12 +84,27 @@ impl Drop for Timed<'_> {
         }
         *warned = Some(Instant::now());
         drop(warned);
-        tracing::warn!(
-            shard = %self.label,
-            call = self.call,
-            ?took,
-            ?threshold,
-            "a Raft log call held the Raft core for longer than a heartbeat"
-        );
+        match self.write {
+            // Split so a write the kernel held, a busy append thread and a
+            // group thread too busy to poll the answer read apart.
+            Some(write) => tracing::warn!(
+                shard = %self.label,
+                call = self.call,
+                ?took,
+                ?threshold,
+                write_waited = ?write.waited,
+                queued = ?write.queued,
+                wrote = ?write.wrote,
+                polled_late = ?write.polled_late(),
+                "a Raft log call held the Raft core for longer than a heartbeat"
+            ),
+            None => tracing::warn!(
+                shard = %self.label,
+                call = self.call,
+                ?took,
+                ?threshold,
+                "a Raft log call held the Raft core for longer than a heartbeat"
+            ),
+        }
     }
 }

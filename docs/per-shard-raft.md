@@ -3075,9 +3075,10 @@ waited on the disk there would stop the leader's heartbeats and writes
 right after a follower went away, long enough on a slow disk to lose the
 lease. So the purge only writes its purged id and returns, and the segments
 are unlinked behind it (`docs/durable-storage.md`, "Deleting below the
-floor"). Every call openraft makes into the log that outlasts a heartbeat is
-counted in `felix_storage_raft_log_slow_calls_total`, labelled by `call`,
-and logged as a warning at most every ten seconds.
+floor"). A log call that outlasts a heartbeat is counted in
+`felix_storage_raft_log_slow_calls_total` by `call` and warned of at most
+every ten seconds. A slow `append` names its write's `queued`, `wrote` and
+`polled_late` (the answer waiting for the group's thread).
 
 > `services/felix-broker-service/src/shards/raft/tests/retention.rs`,
 > `the_leader_trims_what_the_streams_retention_drops`,

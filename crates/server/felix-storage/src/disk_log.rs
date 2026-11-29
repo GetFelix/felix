@@ -1707,6 +1707,7 @@ impl DiskLog {
             pending_seal: Mutex::new(None),
             mark,
             appender: LogThread::spinning("felix-append", APPEND_SPIN),
+            last_write_us: std::sync::atomic::AtomicU64::new(0),
             flusher: LogThread::new("felix-flush"),
         });
 
@@ -1803,6 +1804,22 @@ impl DiskLog {
     #[cfg(feature = "raft")]
     pub(crate) fn poison(&self, reason: String) {
         self.inner.poison(reason);
+    }
+
+    /// How long the last append waited for this log's append thread, and
+    /// how long its write took there. A slow Raft log append reports them
+    /// so a blocked write, a busy thread and a caller polled late read
+    /// apart.
+    #[cfg(feature = "raft")]
+    pub(crate) fn last_append_times(&self) -> (std::time::Duration, std::time::Duration) {
+        let wrote = self
+            .inner
+            .last_write_us
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (
+            self.inner.appender.last_queued(),
+            std::time::Duration::from_micros(wrote),
+        )
     }
 
     /// The tail as it is now, without a future to poll.
@@ -2607,6 +2624,9 @@ struct LogInner {
     pending_seal: Mutex<Option<Arc<crate::fs::File>>>,
     /// Where this log's appends run.
     appender: LogThread,
+    /// Microseconds the last append's write took on `appender`, set before
+    /// its caller is answered.
+    last_write_us: std::sync::atomic::AtomicU64,
     /// Where this log's device flushes run.
     flusher: LogThread,
     /// How far the active segment is known to be synced, for recovery after

@@ -365,3 +365,28 @@ async fn run_behind_waits_only_for_pending_jobs() {
         "it ran before the job ahead of it"
     );
 }
+
+#[tokio::test]
+async fn a_job_behind_a_slow_one_reports_its_wait_in_the_queue() {
+    let thread = Arc::new(LogThread::new("test-append"));
+    let slow = {
+        let thread = Arc::clone(&thread);
+        tokio::spawn(async move {
+            thread
+                .run(|| {
+                    std::thread::sleep(Duration::from_millis(60));
+                    Ok(())
+                })
+                .await
+        })
+    };
+    // Queued while the slow job runs.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    thread.run(|| Ok(())).await.expect("run");
+    slow.await.expect("join").expect("slow job");
+    let queued = thread.last_queued();
+    assert!(
+        queued >= Duration::from_millis(30),
+        "the second job waited behind the first, but the thread reports {queued:?}"
+    );
+}

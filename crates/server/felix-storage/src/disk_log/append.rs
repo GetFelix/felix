@@ -106,6 +106,7 @@ impl DiskLog {
                 // `gone` turns true once this future is dropped: a batch the
                 // thread has not started on is then skipped.
                 move |gone| {
+                    let began = std::time::Instant::now();
                     let kept = appender.append_now(
                         &records,
                         &digests,
@@ -113,6 +114,10 @@ impl DiskLog {
                         order.as_ref(),
                         &writers,
                         gone,
+                    );
+                    appender.last_write_us.store(
+                        crate::io::log_thread::micros(began.elapsed()),
+                        Ordering::Relaxed,
                     );
                     let (reply, index) = match kept {
                         Ok(Ok(kept)) => (
