@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795908294369,
+  "lastUpdate": 1795914909159,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -75660,6 +75660,58 @@ window.BENCHMARK_DATA = {
             "range": "49225.49",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1208774.26\nmean: 1190430.53\nstdev: 49225.49\ncv: 4.14%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a510b2625ffd1b71615603f0d38fe40945bdac04",
+          "message": "spec(raft): batch skew and kept-copy re-form configs; a kept copy needs the earlier-epochs bound (#3423) (#3454)\n\n* tla: batch entries and an offset apart from the Raft index (#3359)\n\nStep 1 of docs/raft-batch-entries-design.md. FelixRaft entries carry a\nrecord count and a stamped base offset that every member derives, with\nthe follower's check and the snapshot's next offset; BatchWhole is new.\nFelixRaftReform gains blank entries, offsets beside indexes for the floor\nand raft-reserved, an epoch first offset from its own bounds, and the\nLossReported and ReservedCovers checks. FelixRaftRestoreRepeated gains\nbatch entries, the propose-time token bucket, relaxed-fsync power cuts\nand reservations in offsets.\n\nThe batch knobs are set by override, so existing configurations keep\ntheir state spaces. New configurations and their mutations are\nregistered in scripts/check_tla.sh.\n\n* tla: smaller batch restore and snapshot configs, weights from the first run (#3359)\n\nFelixRaftReformBatchTwoReforms ran past 140M states in 150 minutes and is\ndropped; the batch re-form is checked for a group of one.\n\n* docs(tla): the batch-entry configurations and what they check (#3359)\n\nWeights from the two dispatch runs (46060340605, 46077414152).\n\nSpec-Unaffected: docs and registration weights only; the models changed in the commits before\n\n* tla: leader changes, the restore check and more re-form scopes for batch entries (#3359)\n\nA new leader's bucket starts in debt by one maximum entry, and the batch\nrestore config now elects twice. An entry waits for a synced raise in a\nstep of its own, so ReservedCovers is no longer true by construction\n(IssueBeforeRaise breaks it). Apart models the per-restore check on\nfirst indexes; BatchSkew passes the design's bound and SkewShort and\nSkewStep break it. StartsEmpty pins the debt rule.\n\nBatch re-form configs for two power cuts, three brokers with kept\ncopies, and an abandon; a snapshot config with a crash. Without Batch a\nre-form record keeps no floor offset, so the existing configs keep their\nstate spaces.\n\n* design: the burst, the new leader's debt and the restore skew bound (#3359)\n\nThe gap cancels between restored epochs; the per-restore check absorbs\nthe burst while E > 2D + 2B/R, which lowers the skew tolerance by about\n512 ms plus 128 ms per relaxed re-form.\n\n* tla: a batch epoch starts above every earlier epoch's first offset (#3359)\n\nFelixRaftReformBatchAbandon found it: with blank entries taking no\noffset, a copy rotated back to its blank can start the group by itself\nwith a first offset at the floor, below a record epoch 1 served, and the\nnext write reuses it. raft_copy/vouch.rs already takes every earlier\nbase's first index; the model now does too with Batch, in both columns.\nEarlierNotBound pins it.\n\n* tla: one term per epoch in the two-cut batch re-form (#3359)\n\nTwo terms ran past 150M distinct states in two hours. The Small twin\n(two plans) is a sizing probe for the dispatch run, not registered.\n\n* docs(tla): batch-entry rows, counts and weights from the dispatch runs (#3359)\n\nRuns 46086615843, 46089680581 and 46100528417. FelixRaftReformTwoRotatedFull\nis back at 40,553,930 distinct states (47 min) and\nFelixRaftReformStaleMembershipTwoRotated at 12,409,174, as in #3351.\n\n* tla: a bucket of twice the largest entry, two kept re-forms with batch entries (#3359)\n\nFelixRaftRestoreRepeatedBatchSkewBucket gives the bucket a capacity of\nfour, twice MaxBatch, so epoch 0's full bucket is part of the burst, and\n...SkewBucketShort spaces restores for a bucket of one. BucketFloor holds\nthe bucket to at most one maximum entry in debt, and\n...IssueBeforeRaiseReused shows a count before its raise reuses an offset\nafter a power cut.\n\nFelixRaftReformBatchKeptTwoReforms and ...KeptOldKept are the two-re-form\nkept configurations with batch entries, each with and without the earlier\nepochs bound. Outcomes and weights come from the dispatch run.\n\n* tla: record the batch skew and kept re-form results (#3359)\n\nDispatch run 46104122614: SkewBucket passes (60.3M distinct, depth 43,\n7 min), SkewBucketShort and IssueBeforeRaiseReused violate\nOffsetNeverReused at depths 18 and 8, and Batch and Skew pass with\nBucketFloor. The four three-broker kept configurations with two re-forms\ndid not finish in three hours with no violation, so they are listed as\nunregistered until a longer run gives them an outcome.\n\nThe design pins the bucket's capacity at 2^21 offsets, which puts the\nburst at 3,774,873 offsets, under 2^22.\n\n* tla: does a kept copy need the earlier epochs bound, at a scope that ends (#3423)\n\nThe two NoEarlier kept configs cannot answer it. Under TwoReformsShape\nepoch 1's base is empty, so the bound adds nothing; under OldKeptShape\nevery copy that started epoch 1 is read at the second re-form, and its\nstart reservation already reaches epoch 1's first index and offset.\n\nStartAboveEarlier decides the question when the epoch is written, so\nEarlierShape stops there instead of running epoch 2. StartedReservesFirst\nis the lemma behind \"not needed\". KeptEarlierOneDeadNoEarlier asks it with\none copy that started epoch 1 still read; KeptEarlierAllDeadNoEarlier\ndeclares both dead and must violate, and KeptEarlierAllDead is its twin\nwith the bound. Weights are guesses until a dispatch run.\n\n* tla: the KeptEarlier configs at a scope that finishes (#3423)\n\nRun 46163929099: AllDeadNoEarlier violates StartAboveEarlier at depth 14\nin 2 minutes; AllDead and OneDeadNoEarlier reached depth 19 in 150\nminutes without finishing. All three now take one write, no power cut\n(the rotation still moves a reservation into a kept copy, or carries it\nover a replaced disk), declare epoch 0's dead broker before any election,\nand stop at depth 22 (EarlierDepth). The violating trace uses one write,\nno power cut, the epoch-0 death as its first step, and 14 steps, so it\nfits inside the new bound.\n\n* tla: the earlier epochs bound is needed for kept copies too (#3423)\n\nRun 46177863342: KeptEarlierAllDeadNoEarlier violates StartAboveEarlier in\n14 s, KeptEarlierOneDeadNoEarlier passes in 9 min and KeptEarlierAllDead\nin 14 min. Weights from those times; the design records the answer, the\ntrace and the scope.\n\nSpec-Unaffected: weights, README results and the design doc only",
+          "timestamp": "2026-11-29T01:08:06Z",
+          "tree_id": "6f1d354e83f0a109d7a6ca7d19d2886ed076208d",
+          "url": "https://github.com/GetFelix/felix/commit/a510b2625ffd1b71615603f0d38fe40945bdac04"
+        },
+        "date": 1795914908646,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 508106.37,
+            "range": "22977.79",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 508106.37\nmean: 503813.32\nstdev: 22977.79\ncv: 4.56%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 508106.37,
+            "range": "22977.79",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 508106.37\nmean: 503813.32\nstdev: 22977.79\ncv: 4.56%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 122037.66,
+            "range": "7950.11",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 122037.66\nmean: 118892.95\nstdev: 7950.11\ncv: 6.69%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1220376.57,
+            "range": "79501.16",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1220376.57\nmean: 1188929.45\nstdev: 79501.16\ncv: 6.69%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
