@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795933108384,
+  "lastUpdate": 1795939137428,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -76232,6 +76232,58 @@ window.BENCHMARK_DATA = {
             "range": "11070.18",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 814431.83\nmean: 810580.11\nstdev: 11070.18\ncv: 1.37%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5fd920a4c87473e6a8ef9c05a5c14da33912df2a",
+          "message": "ci(gate): the perf and failover gates compare against v0.7.3 by default (#3476)\n\nThe 0.7 line moved to v0.7.3, so that is the release the gates measure\nagainst.\n\nSpec-Unaffected: CI defaults and docs only",
+          "timestamp": "2026-11-29T07:51:54Z",
+          "tree_id": "1fad3273ed28ee2e0d9458f28ab4ab0ee232e17d",
+          "url": "https://github.com/GetFelix/felix/commit/5fd920a4c87473e6a8ef9c05a5c14da33912df2a"
+        },
+        "date": 1795939136677,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 500014.14,
+            "range": "21030.27",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 500014.14\nmean: 500988.32\nstdev: 21030.27\ncv: 4.20%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 500014.14,
+            "range": "21030.27",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 500014.14\nmean: 500988.32\nstdev: 21030.27\ncv: 4.20%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 122509.15,
+            "range": "566.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 122509.15\nmean: 122436.60\nstdev: 566.26\ncv: 0.46%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1225091.48,
+            "range": "5662.58",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1225091.48\nmean: 1224366.03\nstdev: 5662.58\ncv: 0.46%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
