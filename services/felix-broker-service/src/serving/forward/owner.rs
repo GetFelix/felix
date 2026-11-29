@@ -913,7 +913,7 @@ impl ForwardingHandler {
                     || err.is::<crate::serving::revocation::Revoked>()),
                 detail: format!("the publisher's credential was refused: {err}"),
             })?;
-        if ctx.tenant_id != tenant_id || !allowed(&ctx.matcher) {
+        if ctx.tenant_id() != tenant_id || !allowed(ctx.matcher()) {
             return Err(Denied::refused(format!(
                 "the publisher's credential does not allow {action:?} on {resource}"
             )));

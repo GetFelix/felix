@@ -15,11 +15,11 @@ async fn demo_auth_for_tenant_mints_and_verifies() -> Result<()> {
     let demo = demo_auth_for_tenant("t1")?;
     let ctx = demo.auth.authenticate(&demo.tenant_id, &demo.token).await?;
     assert!(
-        ctx.matcher
+        ctx.matcher()
             .allows(Action::StreamPublish, "stream:t1/default/orders")
     );
     assert!(
-        ctx.matcher
+        ctx.matcher()
             .allows(Action::CacheRead, "cache:t1/default/primary")
     );
     Ok(())

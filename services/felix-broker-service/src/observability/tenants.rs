@@ -69,15 +69,15 @@ pub(crate) fn record_published(tenant: &str, messages: u64, bytes: u64) {
 pub(crate) struct TenantPublished {
     messages: Counter,
     bytes: Counter,
-    /// Resolved to the overflow label, which counts every recording in
-    /// `felix_tenant_metrics_overflow_total`. Such a handle is not reused.
-    overflow: bool,
+    /// `felix_tenant_metrics_overflow_total`, for a handle resolved to the
+    /// overflow label: every recording through it counts there too.
+    overflow: Option<Counter>,
 }
 
 impl TenantPublished {
     fn resolve(labels: &TenantLabels, max: usize, tenant: &str) -> Self {
         let label = labels.label(tenant, max);
-        let overflow = &*label == OVERFLOW_LABEL;
+        let overflow = (&*label == OVERFLOW_LABEL).then(|| metrics::counter!(OVERFLOW_TOTAL));
         Self {
             messages: metrics::counter!(PUBLISHED_MESSAGES_TOTAL, "tenant" => label.clone()),
             bytes: metrics::counter!(PUBLISHED_BYTES_TOTAL, "tenant" => label),
@@ -128,16 +128,28 @@ impl PublishedCache {
             .iter()
             .find(|(cached, _)| &**cached == tenant)
         {
-            counters.record(messages, bytes);
-            return;
+            match &counters.overflow {
+                None => {
+                    counters.record(messages, bytes);
+                    return;
+                }
+                // Still past the cap, as `label` would answer now. A cap
+                // raised since may have room for it.
+                Some(overflow) if labels.overflows(tenant, max) => {
+                    overflow.increment(1);
+                    counters.record(messages, bytes);
+                    return;
+                }
+                Some(_) => {}
+            }
         }
         let counters = TenantPublished::resolve(labels, max, tenant);
         counters.record(messages, bytes);
-        if !counters.overflow {
-            let mut tenants = self.tenants.write();
-            if tenants.len() < CACHED_TENANTS && !tenants.iter().any(|(t, _)| &**t == tenant) {
-                tenants.push((Arc::from(tenant), counters));
-            }
+        let mut tenants = self.tenants.write();
+        if let Some((_, cached)) = tenants.iter_mut().find(|(t, _)| &**t == tenant) {
+            *cached = counters;
+        } else if tenants.len() < CACHED_TENANTS {
+            tenants.push((Arc::from(tenant), counters));
         }
     }
 }
@@ -191,8 +203,18 @@ impl TenantLabels {
     /// `tenant`'s label: its own id while fewer than `max` tenants hold one,
     /// [`OVERFLOW_LABEL`] after.
     pub(crate) fn label(&self, tenant: &str, max: usize) -> SharedString {
-        if let Some(known) = self.labelled.read().get(tenant) {
-            return SharedString::from(Arc::clone(known));
+        {
+            let labelled = self.labelled.read();
+            if let Some(known) = labelled.get(tenant) {
+                return SharedString::from(Arc::clone(known));
+            }
+            // Labels are never removed, so a full set stays full and the
+            // write lock is only for a tenant that may get one.
+            if labelled.len() >= max {
+                drop(labelled);
+                metrics::counter!(OVERFLOW_TOTAL).increment(1);
+                return SharedString::const_str(OVERFLOW_LABEL);
+            }
         }
         let mut labelled = self.labelled.write();
         if let Some(known) = labelled.get(tenant) {
@@ -206,6 +228,12 @@ impl TenantLabels {
         let label: Arc<str> = Arc::from(tenant);
         labelled.insert(Arc::clone(&label));
         SharedString::from(label)
+    }
+
+    /// Whether [`Self::label`] would give `tenant` the overflow label now.
+    fn overflows(&self, tenant: &str, max: usize) -> bool {
+        let labelled = self.labelled.read();
+        labelled.len() >= max && !labelled.contains(tenant)
     }
 }
 

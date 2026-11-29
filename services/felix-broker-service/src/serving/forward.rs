@@ -68,7 +68,8 @@ pub struct ForwardTarget {
 /// the certificate chain it presented to this broker, if it presented one.
 #[derive(Debug, Clone, Default)]
 pub struct ForwardCredential {
-    pub token: String,
+    /// Shared, so the per-publish copy a forward might need is a count.
+    pub token: Arc<str>,
     /// Leaf first. Sent only to an owner that offers `CLIENT_CERTS`; an owner
     /// that binds token subjects to certificates refuses a forward without it.
     pub client_chain: Option<Arc<[Bytes]>>,
@@ -77,7 +78,7 @@ pub struct ForwardCredential {
 impl From<&str> for ForwardCredential {
     fn from(token: &str) -> Self {
         Self {
-            token: token.to_string(),
+            token: Arc::from(token),
             client_chain: None,
         }
     }
@@ -223,7 +224,7 @@ pub async fn forward_publish(
             credential: if legacy {
                 String::new()
             } else {
-                credential.token.clone()
+                credential.token.to_string()
             },
             headers: headers.clone(),
             producer,
@@ -693,7 +694,7 @@ async fn forward_cache(
             credential: if legacy {
                 String::new()
             } else {
-                credential.token.clone()
+                credential.token.to_string()
             },
             condition,
         };
