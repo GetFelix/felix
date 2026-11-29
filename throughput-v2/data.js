@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795926636200,
+  "lastUpdate": 1795928556675,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -76024,6 +76024,58 @@ window.BENCHMARK_DATA = {
             "range": "17079.92",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1173385.58\nmean: 1175381.85\nstdev: 17079.92\ncv: 1.45%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "802563ded9fe75a90df9ef3b2c4b932d1b8f7603",
+          "message": "ci(ipm): refresh the instructions-per-message baseline for mimalloc (#3471)\n\nmimalloc (#3461) cut broker instructions per message beyond the gate's\ntolerance, so the compare step fails on the improvement. Medians of five\nruns at 567724fbc, whose broker code matches main after the squash:\nx86_64 b1 259223 -> 251138, b64 11068 -> 10872; aarch64 b1 479200 ->\n437864, b64 10410 -> 9949.\n\nSpec-Unaffected: CI baseline only",
+          "timestamp": "2026-11-28T20:58:16-08:00",
+          "tree_id": "44e8ee910f8ce969b9a1c8c12621c496da729309",
+          "url": "https://github.com/GetFelix/felix/commit/802563ded9fe75a90df9ef3b2c4b932d1b8f7603"
+        },
+        "date": 1795928556127,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 662482.51,
+            "range": "36764.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 662482.51\nmean: 662073.25\nstdev: 36764.08\ncv: 5.55%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 662482.51,
+            "range": "36764.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 662482.51\nmean: 662073.25\nstdev: 36764.08\ncv: 5.55%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 164206.78,
+            "range": "3207.74",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 164206.78\nmean: 162587.93\nstdev: 3207.74\ncv: 1.97%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1642067.82,
+            "range": "32077.39",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1642067.82\nmean: 1625879.27\nstdev: 32077.39\ncv: 1.97%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
