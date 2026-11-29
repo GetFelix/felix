@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795914909159,
+  "lastUpdate": 1795916165680,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -75712,6 +75712,58 @@ window.BENCHMARK_DATA = {
             "range": "79501.16",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1220376.57\nmean: 1188929.45\nstdev: 79501.16\ncv: 6.69%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "75a100a578adddcbdc79017e1649c000328b063f",
+          "message": "ci(gate): the perf gate takes a cell list, a fixed round count and a Raft baseline engine (#3459)\n\n* ci(gate): the perf gate takes a cell list and a fixed round count for quick A/Bs\n\nSpec-Unaffected: CI workflow inputs only\n\n* ci(gate): the perf gate rejects a malformed cell list\n\nSpec-Unaffected: CI workflow inputs only\n\n* ci(gate): the perf gate names the engine the baseline's brokers run\n\nSpec-Unaffected: CI workflow inputs only\n\n* ci(gate): the perf gate tests cover the quick-run inputs\n\nSpec-Unaffected: CI workflow inputs only",
+          "timestamp": "2026-11-29T01:24:00Z",
+          "tree_id": "fe3248ba236795ca58f98f120f11447e8f509441",
+          "url": "https://github.com/GetFelix/felix/commit/75a100a578adddcbdc79017e1649c000328b063f"
+        },
+        "date": 1795916164925,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 513136.93,
+            "range": "37658.84",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 513136.93\nmean: 520092.96\nstdev: 37658.84\ncv: 7.24%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 513136.93,
+            "range": "37658.84",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 513136.93\nmean: 520092.96\nstdev: 37658.84\ncv: 7.24%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 120473.7,
+            "range": "7641.17",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 120473.70\nmean: 117549.96\nstdev: 7641.17\ncv: 6.50%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1204737.04,
+            "range": "76411.74",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1204737.04\nmean: 1175499.60\nstdev: 76411.74\ncv: 6.50%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
