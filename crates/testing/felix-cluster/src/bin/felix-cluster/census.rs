@@ -2,12 +2,14 @@
 //!
 //! Every few seconds each broker is asked for its own view of every shard
 //! (`shard_inspect`), one task per broker. A shard is available when some
-//! broker serves it, and led as placed when that broker is the one its own
-//! assignment names. Both read the same wire answer on every release, so the
-//! no-regression gate times a v0.7 broker and a Raft broker the same way.
+//! broker serves it, and led as placed when that broker is the one the control
+//! plane's assignment names, which is where clients are sent. Both read the
+//! same answers on every release, so the no-regression gate times a v0.7 broker
+//! and a Raft broker the same way.
 //! Lines are `census elapsed=S total=T serving=A placed=P sweep_ms=M`, then
 //! `census done balanced` or `census done bound`.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use felix_cluster::{Cluster, StreamSpec};
@@ -24,17 +26,10 @@ pub(crate) enum Serving {
     Nobody,
 }
 
-pub(crate) fn classify(views: &[ShardInspection]) -> Serving {
+pub(crate) fn classify(placed: Option<&str>, views: &[ShardInspection]) -> Serving {
     match views.iter().find(|view| view.serving) {
         None => Serving::Nobody,
-        Some(view)
-            if view
-                .assignment
-                .as_ref()
-                .is_some_and(|a| a.leader == view.node_id) =>
-        {
-            Serving::Placed
-        }
+        Some(view) if Some(view.node_id.as_str()) == placed => Serving::Placed,
         Some(_) => Serving::Elsewhere,
     }
 }
@@ -48,7 +43,12 @@ pub(crate) struct Tally {
 }
 
 /// `answers[b][s]` is broker `b`'s view of shard `s`, or `None` when it did not answer.
-pub(crate) fn tally(answers: &[Vec<Option<ShardInspection>>], shards: usize) -> Tally {
+/// `owners[s]` is the broker placement names for shard `s`.
+pub(crate) fn tally(
+    owners: &HashMap<u32, String>,
+    answers: &[Vec<Option<ShardInspection>>],
+    shards: usize,
+) -> Tally {
     let mut tally = Tally {
         total: shards,
         ..Tally::default()
@@ -58,7 +58,7 @@ pub(crate) fn tally(answers: &[Vec<Option<ShardInspection>>], shards: usize) -> 
             .iter()
             .filter_map(|broker| broker.get(shard).cloned().flatten())
             .collect();
-        match classify(&views) {
+        match classify(owners.get(&(shard as u32)).map(String::as_str), &views) {
             Serving::Placed => {
                 tally.serving += 1;
                 tally.placed += 1;
@@ -136,7 +136,12 @@ async fn sweep_once(cluster: &Cluster, spec: &StreamSpec) -> Tally {
             answers[index] = views;
         }
     }
-    tally(&answers, spec.shards as usize)
+    // A failed read of the assignments counts nothing as placed rather than guessing.
+    let owners = cluster
+        .shard_owners_for(&spec.name)
+        .await
+        .unwrap_or_default();
+    tally(&owners, &answers, spec.shards as usize)
 }
 
 #[cfg(test)]
