@@ -5,6 +5,9 @@ name: Gate - groups per broker
 # release and this commit run the same shards one after the other on one runner.
 # Resident memory and CPU come from /proc per broker, after the groups settle:
 #
+# Two times are recorded: every group has some leader, and every group is led by its placed
+# leader (a hand-over the hybrid has no need of).
+#
 # - small size (1,500): memory at most 250 MB over v0.7 per broker, idle CPU under 2%.
 # - large size (5,000): idle CPU under 5%, total memory reported, and with one broker
 #   killed under load the survivors' peak memory adds under 1 GB over v0.7's idle.

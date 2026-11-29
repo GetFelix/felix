@@ -38,7 +38,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$bin/felix-cluster" up --nodes 3 --stream groups --shards "$shards" --replication-factor 3 >"$work/up.log" 2>&1 &
+# The Raft side counts leaders itself (`up --census`): it has a hand-over to the placed leader
+# after the first election that the hybrid does not, so "has a leader" and "led as placed" are
+# two numbers. The census bound is also the harness's own wait for the shard's first writes.
+census_secs=${CENSUS_SECS:-600}
+census=()
+[ "$engine" != raft ] || census=(--census "$census_secs")
+"$bin/felix-cluster" up --nodes 3 --stream groups --shards "$shards" --replication-factor 3 ${census[@]+"${census[@]}"} >"$work/up.log" 2>&1 &
 cluster_pid=$!
 started=$SECONDS
 # `up` returns once every group has the leader placement names, within the harness's budgets
@@ -59,6 +65,31 @@ for _ in $(seq 1 "${UP_WAIT_SECS:-2400}"); do
 done
 grep -q '^cluster up\.' "$work/up.log" || up_failed "cluster did not come up"
 up_secs=$((SECONDS - started))
+
+# Availability (some leader) and balance (the placed leader), from the census lines. The hybrid
+# elects no one but placement's broker, so for the baseline both are the start-up time.
+avail_secs=$up_secs; balanced_secs=$up_secs; census_last='null'
+if [ "$engine" = raft ]; then
+  for _ in $(seq 1 $((census_secs + 900))); do
+    grep -q '^census done' "$work/up.log" && break
+    kill -0 "$cluster_pid" 2>/dev/null || up_failed "cluster exited during the census"
+    sleep 1
+  done
+  grep -q '^census done' "$work/up.log" || up_failed "the census did not finish"
+  lines=$(grep '^census elapsed=' "$work/up.log" || true)
+  [ -n "$lines" ] || up_failed "the census printed nothing"
+  field() { sed -E "s/.*$1=([0-9]+).*/\1/" <<<"$2"; }
+  last=$(tail -1 <<<"$lines")
+  t=$(field total "$last"); l=$(field led "$last"); pl=$(field placed "$last")
+  census_last=$(jq -cn --argjson t "$t" --argjson l "$l" --argjson p "$pl" '{total: $t, led: $l, placed: $p}')
+  first_led=$(awk -F'[ =]' '{ for (i = 1; i < NF; i++) { if ($i == "elapsed") e = $(i + 1); if ($i == "total") t = $(i + 1); if ($i == "led") l = $(i + 1) } if (l == t) { print e; exit } }' <<<"$lines")
+  first_placed=$(awk -F'[ =]' '{ for (i = 1; i < NF; i++) { if ($i == "elapsed") e = $(i + 1); if ($i == "total") t = $(i + 1); if ($i == "placed") p = $(i + 1) } if (p == t) { print e; exit } }' <<<"$lines")
+  echo "census: total=$t led=$l placed=$pl at the end; every group led after ${first_led:-never} s, every group led as placed after ${first_placed:-never} s"
+  if [ -z "$first_led" ]; then
+    up_failed "$l of $t groups had a leader after $(field elapsed "$last") s ($pl led as placed)"
+  fi
+  avail_secs=$first_led; balanced_secs=${first_placed:-null}
+fi
 
 pids=($(pgrep -P "$cluster_pid" -x felix-broker | sort -n))
 [ "${#pids[@]}" -eq 3 ] || { echo "expected 3 felix-broker children, found ${#pids[@]}" >&2; exit 1; }
@@ -137,11 +168,12 @@ if [ "$kill_one" = 1 ]; then
 fi
 
 jq -cn --arg side "$side" --arg engine "${engine:-default}" --argjson shards "$shards" \
-  --argjson up "$up_secs" --argjson settle "$settle_secs" --argjson settled "$settled" --argjson window "$window" \
+  --argjson up "$up_secs" --argjson avail "$avail_secs" --argjson balanced "$balanced_secs" --argjson census "$census_last" --argjson settle "$settle_secs" --argjson settled "$settled" --argjson window "$window" \
   --argjson r0 "$(printf '%s\n' "${rss0[@]}" | jq -cs .)" \
   --argjson r1 "$(printf '%s\n' "${rss1[@]}" | jq -cs .)" \
   --argjson cpu "$(printf '%s\n' "${cpu[@]}" | jq -cs .)" \
   --argjson killed "$killed" \
-  '{side: $side, engine: $engine, shards: $shards, replication_factor: 3, nodes: 3, up_secs: $up,
+  '{side: $side, engine: $engine, shards: $shards, replication_factor: 3, nodes: 3, up_secs: $up, avail_secs: $avail,
+    balanced_secs: $balanced, census: $census,
     settle_secs: $settle, settled: $settled, window_secs: $window, rss_kb_start: $r0, rss_kb: $r1,
     cpu_percent: $cpu, killed: $killed}' > "$out"

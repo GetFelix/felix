@@ -32,25 +32,36 @@ def check(name, status, detail):
 
 
 def formed(cell, shards, side):
-    """A check for the time every group took to get a leader; a trial that never did fails."""
+    """Availability: the time until every group has some leader. A trial that never got there fails."""
     name = f"{shards}: every group has a leader ({side})"
+    bad = "fail" if side == "head" else "unavailable"
     if cell is None:
-        return check(name, "fail" if side == "head" else "unavailable", "the trial produced no result")
+        return check(name, bad, "the trial produced no result")
     if cell.get("failed"):
-        return check(name, "fail" if side == "head" else "unavailable",
-                     f"no after {cell['up_secs']} s: {cell.get('reason', '')}")
-    return check(name, "reported", f"yes after {cell['up_secs']} s; settled after {cell['settle_secs']} s"
+        return check(name, bad, f"no, after {cell['up_secs']} s: {cell.get('reason', '')}")
+    return check(name, "reported", f"yes after {cell['avail_secs']} s; settled after {cell['settle_secs']} s"
                  + ("" if cell.get("settled", True) else " (cap reached, CPU still moving)"))
 
 
+def balanced(cell, shards):
+    """Balance: the time until every group is led by the broker placement names (head only)."""
+    name = f"{shards}: every group led by its placed leader"
+    secs = cell.get("balanced_secs")
+    if secs is not None:
+        return check(name, "pass", f"after {secs} s (every group had a leader after {cell['avail_secs']} s)")
+    c = cell.get("census") or {}
+    return check(name, "fail", f"{c.get('total', 0) - c.get('placed', 0)} of {c.get('total', '?')} groups "
+                 f"not led by the placed leader at the bound ({c.get('led', '?')} had some leader)")
+
+
 def slower(head, base, shards):
-    """Head's time to every leader against v0.7's in the same job: worse than 2x is a fail."""
-    name = f"{shards}: time to every leader at most 2x v0.7's"
+    """Head's time until every group has a leader against v0.7's in the same job: over 2x fails."""
+    name = f"{shards}: time until every group has a leader at most 2x v0.7's"
     if base is None or base.get("failed"):
         return check(name, "unavailable", "the v0.7 baseline did not form, so there is nothing to compare")
-    ratio = head["up_secs"] / max(base["up_secs"], 1)
+    ratio = head["avail_secs"] / max(base["avail_secs"], 1)
     return check(name, "pass" if ratio <= 2 else "fail",
-                 f"head {head['up_secs']} s, v0.7 {base['up_secs']} s ({ratio:.2f}x)")
+                 f"head {head['avail_secs']} s, v0.7 {base['avail_secs']} s ({ratio:.2f}x)")
 
 
 def cpu_check(head, base, shards, cpu_limit):
@@ -77,7 +88,7 @@ def small_checks(head, base, shards, cpu_limit, over_mb):
     lead = [formed(head, shards, "head"), formed(base, shards, "baseline")]
     if head is None or head.get("failed"):
         return lead
-    lead.append(slower(head, base, shards))
+    lead += [slower(head, base, shards), balanced(head, shards)]
     if base is not None and base.get("failed"):
         base = None
     return lead + _small(head, base, shards, cpu_limit, over_mb)
@@ -107,7 +118,7 @@ def large_checks(head, base, shards, cpu_limit, kill_mb):
     lead = [formed(head, shards, "head"), formed(base, shards, "baseline")]
     if head is None or head.get("failed"):
         return lead
-    lead.append(slower(head, base, shards))
+    lead += [slower(head, base, shards), balanced(head, shards)]
     if base is not None and base.get("failed"):
         base = None
     return lead + _large(head, base, shards, cpu_limit, kill_mb)

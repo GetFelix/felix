@@ -304,18 +304,25 @@ of memory swing.
 
 `gate-groups.yml` measures it: the v0.7 release and the candidate each start
 three brokers with one RF 3 stream of N shards, one after the other in the
-same job. Each waits (at most ten minutes) until every group has its placed
-leader, and the time that took is recorded. The job then settles until the
-busiest broker's CPU holds within 10% across two 30 s windows (ten minutes
-at most) and reads every broker's resident memory and CPU from `/proc` over
-a 60 s idle window. At 5,000 shards the candidate then takes ingest load,
-one broker is killed ten seconds in, and the survivors' peak memory minus
-v0.7's idle mean is the figure held under 1 GB. A candidate that does not
-get every group a leader in ten minutes fails, with that time.
+same job. The job records two times, counted from the start of the cluster.
+Availability is when every group has some leader. Balance is when every
+group is led by the broker placement names, which the Raft engine reaches by
+a hand-over after its first election and the hybrid never needs. The Raft
+side polls every broker's own report of every group (`felix-cluster up
+--census`) for at most ten minutes and keeps the count of groups still
+unbalanced. The job then settles until the busiest broker's CPU holds within
+10% across two 30 s windows (ten minutes at most) and reads every broker's
+resident memory and CPU from `/proc` over a 60 s idle window. At 5,000 shards
+the candidate then takes ingest load, one broker is killed ten seconds in,
+and the survivors' peak memory minus v0.7's idle mean is the figure held
+under 1 GB. If availability is reached and balance is not, the memory and CPU
+figures are still read, after the bound, and the part fails on balance. A
+candidate in which some group has no leader after ten minutes fails, with the
+count.
 
-The memory limits are absolute. Time to every leader and idle CPU are
+The memory limits are absolute. Availability time and idle CPU are
 judged against v0.7 measured in the same job, because a hosted runner is
-noisy: a candidate fails on time only when it is more than twice v0.7's, and
+noisy: a candidate fails on availability only when it is more than twice v0.7's, and
 on idle CPU only when it is over the bound and more than twice v0.7's. The
 absolute numbers are always reported. The hosted run screens for gross
 failures. The deciding numbers come from a dedicated runner, where

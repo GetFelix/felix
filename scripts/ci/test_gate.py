@@ -697,7 +697,7 @@ class GroupsPart(unittest.TestCase):
 
     def cell(self, rss_mb, cpu=0.5, killed=None):
         return {"rss_kb": [m * 1024 for m in rss_mb], "cpu_percent": [cpu] * 3, "killed": killed,
-                "up_secs": 40, "settle_secs": 90, "settled": True}
+                "up_secs": 40, "avail_secs": 40, "balanced_secs": 40, "settle_secs": 90, "settled": True}
 
     def judge(self, small_head, small_base, large_head, large_base):
         checks = gate_groups.small_checks(small_head, small_base, 1500, 2, 250)
@@ -754,8 +754,15 @@ class GroupsPart(unittest.TestCase):
 
     def test_twice_the_time_to_leaders_fails(self):
         a, b, c, d = self.full()
-        slow = dict(a, up_secs=100)
+        slow = dict(a, avail_secs=100)
         self.assertEqual(self.judge(slow, b, c, d), "fail")
+
+    def test_a_head_that_leads_but_never_balances_fails_with_the_count(self):
+        a, b, c, d = self.full()
+        lopsided = dict(a, balanced_secs=None, census={"total": 1500, "led": 1500, "placed": 1200})
+        checks = gate_groups.small_checks(lopsided, b, 1500, 2, 250)
+        self.assertEqual(gate_groups.verdict(checks), "fail")
+        self.assertIn("300 of 1500", [c["detail"] for c in checks if "placed leader" in c["name"]][0])
 
     def test_baseline_that_never_formed_is_unavailable(self):
         a, b, c, d = self.full()

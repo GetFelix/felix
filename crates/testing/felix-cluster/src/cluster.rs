@@ -19,6 +19,7 @@ mod streams;
 
 pub(crate) use kept_logs::capture_control_plane;
 pub(crate) use metrics::HaltedReplica;
+pub use metrics::LeadershipCensus;
 pub use ownership::Assignment;
 pub(crate) use placement::ShardStatus;
 
