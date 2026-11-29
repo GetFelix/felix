@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795939137428,
+  "lastUpdate": 1795957051406,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -76284,6 +76284,58 @@ window.BENCHMARK_DATA = {
             "range": "5662.58",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1225091.48\nmean: 1224366.03\nstdev: 5662.58\ncv: 0.46%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0a3174fc44251fe2a60f63c0bd3f6fc6ded90277",
+          "message": "perf(storage,raft): cap spinning process-wide and place group threads by load (#3448) (#3472)\n\n* perf(storage,raft): cap spinning process-wide and place group threads by load (#3448)\n\nAppend threads polled for their next job with no cap on the thread side,\nand a caller alone in the queue polled for its result on a runtime worker.\nOn a small machine busy logs left more runnable threads than cores.\n\n- A process-wide SpinBudget, one slot per eight cores rounded up and none\n  under four cores, gates the append thread's poll. Past it the thread\n  parks, which costs one wake-up.\n- The caller never polls; it awaits the oneshot.\n- Raft group threads start at eight cores, not four, and a new group goes\n  to the least busy thread (busy share sampled at most once a second),\n  then the one with the fewest groups.\n\nDurability and ordering are unchanged: only whether a thread polls or\nparks, and which thread a new group starts on.\n\nSpec-Unaffected: thread scheduling only; no change to append order, acks, fsync or Raft state\n\n* perf(storage,raft): spread group opens in a burst, keep large hosts' polling (#3448)\n\nGroups placed since the last busy sample count toward their thread's\nshare, and shares less than a step apart count as equal, so a burst of\nopens spreads. The spin cap is one per core from sixteen cores up, as\nmany as could poll before the cap. CI runs the raft:: suite with the\ngroup thread count the workspace run does not get.\n\nSpec-Unaffected: thread placement and polling limits, no protocol or replication state change\n\n* perf(storage,raft): one poller per core from eight cores, set shares in the burst test (#3448)\n\nFrom eight cores the spin cap is the core count, as many as could poll\nbefore there was a cap, so 8 to 15 core hosts do not lose polling. The\nburst placement test sets the busy shares instead of timing a sample.\n\nSpec-Unaffected: polling limit and a test hook, no protocol or replication state change\n\n* docs(raft): the group-thread notes fit the page ceiling\n\nSpec-Unaffected: docs only\n\n* docs(storage): the spin comment keeps its two lines, so main's disk_log.rs citations hold",
+          "timestamp": "2026-11-29T12:50:20Z",
+          "tree_id": "915bf12d55f40400e9ed3c5d229926004c0835e8",
+          "url": "https://github.com/GetFelix/felix/commit/0a3174fc44251fe2a60f63c0bd3f6fc6ded90277"
+        },
+        "date": 1795957050637,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 541499.62,
+            "range": "25953.21",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 541499.62\nmean: 551608.37\nstdev: 25953.21\ncv: 4.71%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 541499.62,
+            "range": "25953.21",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 541499.62\nmean: 551608.37\nstdev: 25953.21\ncv: 4.71%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 126489.05,
+            "range": "998.85",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 126489.05\nmean: 126504.28\nstdev: 998.85\ncv: 0.79%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1264890.53,
+            "range": "9988.52",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1264890.53\nmean: 1265042.83\nstdev: 9988.52\ncv: 0.79%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
