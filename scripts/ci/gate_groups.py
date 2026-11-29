@@ -31,9 +31,28 @@ def check(name, status, detail):
     return {"name": name, "status": status, "detail": detail}
 
 
+def formed(cell, shards, side):
+    """A check for the time every group took to get a leader; a trial that never did fails."""
+    name = f"{shards}: every group has a leader ({side})"
+    if cell is None:
+        return check(name, "fail" if side == "head" else "unavailable", "the trial produced no result")
+    if cell.get("failed"):
+        return check(name, "fail" if side == "head" else "unavailable",
+                     f"no after {cell['up_secs']} s: {cell.get('reason', '')}")
+    return check(name, "reported", f"yes after {cell['up_secs']} s; settled after {cell['settle_secs']} s"
+                 + ("" if cell.get("settled", True) else " (cap reached, CPU still moving)"))
+
+
 def small_checks(head, base, shards, cpu_limit, over_mb):
-    if head is None:
-        return [check(f"{shards}: head ran", "fail", "the head trial produced no result")]
+    lead = [formed(head, shards, "head"), formed(base, shards, "baseline")]
+    if head is None or head.get("failed"):
+        return lead
+    if base is not None and base.get("failed"):
+        base = None
+    return lead + _small(head, base, shards, cpu_limit, over_mb)
+
+
+def _small(head, base, shards, cpu_limit, over_mb):
     top = max(head["cpu_percent"])
     out = [check(
         f"{shards}: idle CPU per broker under {cpu_limit}% of one core",
@@ -59,8 +78,15 @@ def small_checks(head, base, shards, cpu_limit, over_mb):
 
 
 def large_checks(head, base, shards, cpu_limit, kill_mb):
-    if head is None:
-        return [check(f"{shards}: head ran", "fail", "the head trial produced no result")]
+    lead = [formed(head, shards, "head"), formed(base, shards, "baseline")]
+    if head is None or head.get("failed"):
+        return lead
+    if base is not None and base.get("failed"):
+        base = None
+    return lead + _large(head, base, shards, cpu_limit, kill_mb)
+
+
+def _large(head, base, shards, cpu_limit, kill_mb):
     out = [check(
         f"{shards}: idle CPU per broker under {cpu_limit}% of one core",
         "pass" if max(head["cpu_percent"]) < cpu_limit else "fail",

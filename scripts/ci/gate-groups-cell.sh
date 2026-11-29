@@ -3,13 +3,14 @@
 # three brokers with one RF 3 stream of N shards, let them settle, then read each broker's
 # resident memory and CPU from /proc over an idle window. Writes one JSON object.
 #
-#   gate-groups-cell.sh <bin dir> <side> <shards> <settle secs> <window secs> <kill 0|1> <out.json>
+#   gate-groups-cell.sh <bin dir> <side> <shards> <settle cap secs> <window secs> <kill 0|1> <out.json>
 #
 # <bin dir> holds the side's felix-cluster, felix-broker and felix-loadgen (see gate-perf.yml).
 #   ENGINE=raft   sets FELIX_SHARD_ENGINE and checks the shard directories carry the Raft marker.
 #                 Without it the side must carry none (the v0.7 baseline).
 #   kill=1        after the idle window, drive ingest and SIGKILL one broker ten seconds in. The
 #                 survivors' resident memory is sampled every two seconds until the load ends.
+#   The settle runs until per-broker CPU stops falling, capped at <settle cap secs>.
 #   UP_LOG_DIR=<dir>  keeps the cluster's up.log there, gzipped, win or lose.
 set -euo pipefail
 
@@ -40,13 +41,23 @@ trap cleanup EXIT
 "$bin/felix-cluster" up --nodes 3 --stream groups --shards "$shards" --replication-factor 3 >"$work/up.log" 2>&1 &
 cluster_pid=$!
 started=$SECONDS
-# Placement of thousands of shards takes a while; a broker that dies ends the wait early.
-for _ in $(seq 1 1800); do
+# `up` returns once every group has the leader placement names, within the harness's budgets
+# (FELIX_TEST_TIMEOUT_SCALE). Failing to get there is a result with its time, not a skipped trial.
+up_failed() {
+  local reason
+  reason=$(sed 's/\x1b\[[0-9;]*m//g' "$work/up.log" | grep -m1 '^Error:' | cut -c1-300 || true)
+  tail -20 "$work/up.log" | cut -c1-300
+  jq -cn --arg side "$side" --argjson shards "$shards" --argjson secs "$((SECONDS - started))" --arg why "${reason:-$1}" \
+    '{side: $side, shards: $shards, replication_factor: 3, nodes: 3, failed: "up", up_secs: $secs, reason: $why}' > "$out"
+  echo "$side did not get every group a leader at $shards shards after $((SECONDS - started)) s: ${reason:-$1}" >&2
+  exit 1
+}
+for _ in $(seq 1 "${UP_WAIT_SECS:-2400}"); do
   grep -q '^cluster up\.' "$work/up.log" && break
-  kill -0 "$cluster_pid" 2>/dev/null || { tail -40 "$work/up.log"; echo "cluster exited" >&2; exit 1; }
+  kill -0 "$cluster_pid" 2>/dev/null || up_failed "cluster exited"
   sleep 1
 done
-grep -q '^cluster up\.' "$work/up.log" || { tail -40 "$work/up.log"; echo "cluster did not come up" >&2; exit 1; }
+grep -q '^cluster up\.' "$work/up.log" || up_failed "cluster did not come up"
 up_secs=$((SECONDS - started))
 
 pids=($(pgrep -P "$cluster_pid" -x felix-broker | sort -n))
@@ -64,16 +75,36 @@ rss_kb() { awk '/^VmRSS:/ {print $2}' "/proc/$1/status"; }
 ticks() { sed 's/.*) //' "/proc/$1/stat" | awk '{print $12 + $13}'; }
 hz=$(getconf CLK_TCK)
 
-sleep "$settle"
-rss0=(); t0=()
-for p in "${pids[@]}"; do rss0+=("$(rss_kb "$p")"); t0+=("$(ticks "$p")"); done
-sleep "$window"
-rss1=(); cpu=()
-for i in 0 1 2; do
-  p=${pids[$i]}
-  rss1+=("$(rss_kb "$p")")
-  cpu+=("$(awk -v a="${t0[$i]}" -v b="$(ticks "$p")" -v hz="$hz" -v w="$window" 'BEGIN {printf "%.3f", (b - a) / hz / w * 100}')")
+# CPU of every broker over `$1` seconds, percent of one core, into the array `cpu`.
+sample_cpu() {
+  local before=() i
+  for p in "${pids[@]}"; do before+=("$(ticks "$p")"); done
+  sleep "$1"
+  cpu=()
+  for i in 0 1 2; do
+    cpu+=("$(awk -v a="${before[$i]}" -v b="$(ticks "${pids[$i]}")" -v hz="$hz" -v w="$1" 'BEGIN {printf "%.3f", (b - a) / hz / w * 100}')")
+  done
+}
+# Settled when two 30 s windows in a row agree within 10% (or both sit under 0.5% of a core),
+# for the busiest broker. Capped at `settle` seconds, and `settled` says whether it was reached.
+settle_started=$SECONDS
+settled=false
+prev=
+while [ $((SECONDS - settle_started)) -lt "$settle" ]; do
+  sample_cpu 30
+  now=$(printf '%s\n' "${cpu[@]}" | sort -g | tail -1)
+  echo "settling $side shards=$shards: busiest broker ${now}% of a core after $((SECONDS - settle_started)) s"
+  if [ -n "$prev" ] && awk -v a="$prev" -v b="$now" 'BEGIN {d = a - b; if (d < 0) d = -d; exit !((a < 0.5 && b < 0.5) || d <= 0.1 * a)}'; then
+    settled=true; break
+  fi
+  prev=$now
 done
+settle_secs=$((SECONDS - settle_started))
+rss0=()
+for p in "${pids[@]}"; do rss0+=("$(rss_kb "$p")"); done
+sample_cpu "$window"
+rss1=()
+for p in "${pids[@]}"; do rss1+=("$(rss_kb "$p")"); done
 echo "idle $side shards=$shards: rss_kb start=${rss0[*]} end=${rss1[*]} cpu_percent=${cpu[*]}"
 
 killed=null
@@ -106,11 +137,11 @@ if [ "$kill_one" = 1 ]; then
 fi
 
 jq -cn --arg side "$side" --arg engine "${engine:-default}" --argjson shards "$shards" \
-  --argjson up "$up_secs" --argjson settle "$settle" --argjson window "$window" \
+  --argjson up "$up_secs" --argjson settle "$settle_secs" --argjson settled "$settled" --argjson window "$window" \
   --argjson r0 "$(printf '%s\n' "${rss0[@]}" | jq -cs .)" \
   --argjson r1 "$(printf '%s\n' "${rss1[@]}" | jq -cs .)" \
   --argjson cpu "$(printf '%s\n' "${cpu[@]}" | jq -cs .)" \
   --argjson killed "$killed" \
   '{side: $side, engine: $engine, shards: $shards, replication_factor: 3, nodes: 3, up_secs: $up,
-    settle_secs: $settle, window_secs: $window, rss_kb_start: $r0, rss_kb: $r1,
+    settle_secs: $settle, settled: $settled, window_secs: $window, rss_kb_start: $r0, rss_kb: $r1,
     cpu_percent: $cpu, killed: $killed}' > "$out"

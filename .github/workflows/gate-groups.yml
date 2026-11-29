@@ -49,9 +49,9 @@ on:
         type: string
         default: "250"
       settle_secs:
-        description: "Seconds after the cluster is up before sampling"
+        description: "Cap on the settle: seconds after the cluster is up, until per-broker CPU stops falling, before the idle window"
         type: string
-        default: "60"
+        default: "600"
       window_secs:
         description: "Seconds of idle CPU sampling"
         type: string
@@ -66,7 +66,7 @@ on:
       max_small_idle_cpu_percent: { type: string, default: "2" }
       max_raft_rss_mb: { type: string, default: "1024" }
       max_small_rss_over_baseline_mb: { type: string, default: "250" }
-      settle_secs: { type: string, default: "60" }
+      settle_secs: { type: string, default: "600" }
       window_secs: { type: string, default: "60" }
 
 permissions:
@@ -80,7 +80,7 @@ env:
 jobs:
   measure:
     runs-on: ${{ vars.FELIX_LARGE_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 150
+    timeout-minutes: 300
     steps:
       - name: Check the inputs
         env:
@@ -165,9 +165,10 @@ jobs:
           # hosted default hard limit is 65,536. Raised for this shell and its children.
           sudo prlimit --pid $$ --nofile=1048576:1048576
           ulimit -n 1048576
-          # Placing thousands of shards takes the harness far past its 60 s and 30 s
-          # start-up budgets, which this scales (felix-cluster's wait module).
-          export FELIX_TEST_TIMEOUT_SCALE=40
+          # The harness waits 60 s for every group to have its placed leader and 30 s for the
+          # first publish. Thousands of groups take longer, so these are scaled to 10 minutes
+          # and 5. Past that the trial fails and its time is the result (felix-cluster's wait module).
+          export FELIX_TEST_TIMEOUT_SCALE=10
           echo "open files limit: $(ulimit -n); memory: $(awk '/MemTotal/ {print $2 / 1024 " MB"}' /proc/meminfo); cpus: $(nproc)"
           mkdir -p cells
           # One trial at a time: three brokers of 5,000 members use most of the runner.

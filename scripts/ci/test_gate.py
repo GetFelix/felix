@@ -696,7 +696,8 @@ class GroupsPart(unittest.TestCase):
     """Cell 10: an unmeasured check is unavailable, never a pass."""
 
     def cell(self, rss_mb, cpu=0.5, killed=None):
-        return {"rss_kb": [m * 1024 for m in rss_mb], "cpu_percent": [cpu] * 3, "killed": killed}
+        return {"rss_kb": [m * 1024 for m in rss_mb], "cpu_percent": [cpu] * 3, "killed": killed,
+                "up_secs": 40, "settle_secs": 90, "settled": True}
 
     def judge(self, small_head, small_base, large_head, large_base):
         checks = gate_groups.small_checks(small_head, small_base, 1500, 2, 250)
@@ -733,6 +734,19 @@ class GroupsPart(unittest.TestCase):
         a, b, c, d = self.full()
         self.assertEqual(self.judge(None, b, c, d), "fail")
         self.assertEqual(self.judge(a, b, None, d), "fail")
+
+    def test_head_that_never_got_every_leader_fails_with_its_time(self):
+        a, b, c, d = self.full()
+        lost = {"failed": "up", "up_secs": 612, "reason": "Error: not every Raft shard was led"}
+        checks = gate_groups.small_checks(lost, b, 1500, 2, 250)
+        self.assertEqual(gate_groups.verdict(checks), "fail")
+        self.assertIn("612 s", checks[0]["detail"])
+        self.assertEqual(self.judge(a, b, lost, d), "fail")
+
+    def test_baseline_that_never_formed_is_unavailable(self):
+        a, b, c, d = self.full()
+        lost = {"failed": "up", "up_secs": 300, "reason": "Too many open files"}
+        self.assertEqual(self.judge(a, lost, c, d), "unavailable")
 
     def test_kill_under_load_over_a_gigabyte_fails(self):
         a, b, c, d = self.full()
