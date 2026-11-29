@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795957046987,
+  "lastUpdate": 1795957579278,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -96954,6 +96954,72 @@ window.BENCHMARK_DATA = {
             "range": "233.11",
             "unit": "us",
             "extra": "trials: 5\nmedian: 554.00\nmean: 526.40\nstdev: 233.11\ncv: 44.28%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d91ff9c9286ed26632acaf78e880e3c18e9ac1a6",
+          "message": "perf(broker): hot-path quick fixes from the 0.8 audit (#3439) (#3473)\n\n* perf(broker): subscriber and control frames go to quinn as chunks, not copies\n\nwrite_all copies the slice into quinn, so a shared subscriber frame was\ncopied once per subscriber and a control frame's payload once per write.\nwrite_chunk and write_all_chunks hand quinn the Bytes itself.\n\nSpec-Unaffected: wire bytes and write order are unchanged; only the copy goes\n\n* perf(broker): the unacked binary publish span is trace level\n\nAt the default info filter, the per-batch info_span was built and entered\nfor every unacknowledged binary publish. The sibling publish paths already\nuse trace_span.\n\nSpec-Unaffected: tracing level only\n\n* ci(perf): latency-demo is measured with release features, not --all-features\n\n--all-features turned on perf_debug, telemetry and fault injection, so the\nPR perf gate and the env A/B measured a broker no release ships. Build and\nrun it with the default features plus demo, which the binary requires. The\nmatrix runner changes too: it is what actually runs the binary, through\ncargo run.\n\nSpec-Unaffected: benchmark build flags only\n\n* perf(replication): a Raft append is encoded into one sized buffer and sent uncopied\n\nencode_request grew its buffer from empty, so a 1 MiB append reallocated\nits way up; it now reserves the entries' byte sum. The internal frame then\ncopied that body behind its header, and write_all copied it again into\nquinn. InternalMessage::encode_frame returns the header and the Raft body\nas separate chunks, and the peer writers send them with write_all_chunks.\n\nWire bytes are unchanged: a digest over every request, reply and heartbeats\nbody matches the old encoder, and encode_frame's chunks concatenate to\nencode's bytes.\n\nSpec-Unaffected: same frames on the wire; buffer sizing and copies only\n\n* perf(broker): a publish is dispatched once, with no per-publish key or metrics clone\n\nresolve_route called dispatch_write and then engine_dispatch again only to\nlearn whether another engine ran the shard. dispatch_write_engine answers\nboth from the one dispatch; after a wait out of a move it still asks the\nengine again, as the second call did.\n\nThe shard key is kept in the per-connection stream cache, so a cached\nstream builds no strings for routing, and an expired entry is refreshed in\nplace instead of reinserted under a cloned key.\n\nA forwarded publish read its leader through runtime.status, which clones\nthe member's whole RaftMetrics. runtime.leader_hint reads the hint and the\nterm from one borrow, the same snapshot status took them from.\n\nSpec-Unaffected: same dispatch, fence and forward decisions; fewer lookups and copies\n\n* perf(broker): a tenant past the label cap costs no write lock per publish\n\nlabel() took the global write lock on every call for a tenant without a\nlabel once the cap was reached, which is every publish of every tenant\npast it. Labels are never removed, so a full set is now refused under the\nread lock. The per-identity publish cache keeps an overflow tenant's\ncounters too, checked against the labels on each use so a raised cap still\ngives it a label, and still counts every recording in the overflow total.\n\nSpec-Unaffected: metrics only\n\n* perf(broker): a consumer-group poll checks its shard is normalized without cloning its name\n\nensure_normalized built three Strings on every poll and ack to look the\nshard up. The set is now asked with the borrowed group key.\n\nSpec-Unaffected: same set membership; lookup only\n\n* perf(broker): publish grants are remembered per credential, and the token is shared\n\nEvery publish formatted its stream resource and scanned the token's grants.\nAuthContext::allows_stream remembers the last few streams its matcher\nallowed for publishing. The matcher is fixed for a context's life, so the\nmemo is exact; revocation and expiry end the session through revocable as\nbefore, a new token is a new context, and a cloned context starts empty.\n\nThe token is an Arc<str>, so forward_credential and publishing_as no longer\ncopy it on every publish; it is copied into a frame only when forwarding.\n\nSpec-Unaffected: same authorization answers; no protocol change\n\n* docs(changelog): the hot-path perf fixes\n\nSpec-Unaffected: changelog only\n\n* refactor(broker): an auth context's tenant and matcher are private to its scope\n\nThe publish-grant memo was exact only by convention: matcher and tenant_id\nwere pub, so a struct update with a narrower matcher could move a filled\nmemo into a context whose matcher denies what it remembers. The tenant,\nmatcher and memo now live in one Scope with private fields, read through\ngetters. A narrower matcher needs a new Scope, which starts empty, and a\ndoctest checks that AuthContext { matcher, ..ctx } no longer compiles.\n\nSpec-Unaffected: same authorization answers; construction only\n\n* docs(perf): published perf history steps where the gate stopped using --all-features\n\nSpec-Unaffected: docs only\n\n* test(cluster): drop the replica-election helpers main left unused\n\norigin/main (#3438) removed their last callers, so workspace clippy fails\non dead code and the push hook refuses the branch.\n\nSpec-Unaffected: test helpers only\n\n* docs(broker): the draining doc sits on draining again\n\nSpec-Unaffected: doc comment only\n\n* docs: citations follow the lines this change moves",
+          "timestamp": "2026-11-29T13:00:40Z",
+          "tree_id": "c37fe97558df8c9e156c7678198a552365edff60",
+          "url": "https://github.com/GetFelix/felix/commit/d91ff9c9286ed26632acaf78e880e3c18e9ac1a6"
+        },
+        "date": 1795957553167,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 70,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 70.00\nmean: 70.60\nstdev: 0.89\ncv: 1.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 122,
+            "range": "5.13",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 122.00\nmean: 122.40\nstdev: 5.13\ncv: 4.19%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 151,
+            "range": "582.65",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 151.00\nmean: 407.80\nstdev: 582.65\ncv: 142.88%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 86,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 86.00\nmean: 85.60\nstdev: 1.14\ncv: 1.33%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 179,
+            "range": "8.85",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 179.00\nmean: 181.60\nstdev: 8.85\ncv: 4.87%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 273,
+            "range": "259.12",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 273.00\nmean: 426.60\nstdev: 259.12\ncv: 60.74%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
