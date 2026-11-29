@@ -312,6 +312,25 @@ impl ForwardingHandler {
         publish: ForwardPublish,
         publisher: Option<bytes::Bytes>,
     ) -> InternalMessage {
+        use felix_storage::hops;
+        let ledger = publish.payloads.first().map_or(0, hops::key);
+        hops::start_served(ledger);
+        let answer = self
+            .propose_forwarded(key, handle, publish, publisher)
+            .await;
+        hops::mark(hops::Stage::Answered, ledger);
+        hops::finish(ledger);
+        answer
+    }
+
+    /// [`Self::apply_on_raft`], past the latency ledger.
+    async fn propose_forwarded(
+        &self,
+        key: &ShardKey,
+        handle: &felix_broker::StreamHandle,
+        publish: ForwardPublish,
+        publisher: Option<bytes::Bytes>,
+    ) -> InternalMessage {
         let correlation_id = publish.correlation_id;
         let attribution = felix_broker::Attribution {
             publisher,

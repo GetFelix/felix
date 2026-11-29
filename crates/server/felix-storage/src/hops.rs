@@ -17,6 +17,10 @@
 //!
 //! Stages a publish never reaches, or reaches after its ack (the commit of a
 //! `Leader` write), are not counted for it.
+//!
+//! A publish this broker forwards to the shard's owner is counted apart
+//! (`forwarded`), and so is a forwarded batch this broker serves as the
+//! owner (`served`): their stages are not a local publish's.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -46,6 +50,18 @@ pub enum Stage {
     Proposed,
     /// The log's append began, on openraft's core.
     AppendBegin,
+    /// The batched log mark has caught up enough for the append to go on.
+    CaughtUp,
+    /// The log's reservation covers the batch.
+    Reserved,
+    /// The batch was handed to the log's append thread.
+    Submitted,
+    /// The append thread started on the batch.
+    AppendStarted,
+    /// The append thread's write of the batch returned.
+    Pwritten,
+    /// The appending task has the append thread's answer.
+    Resumed,
     /// The batch is written to the log (not yet fsynced).
     Written,
     /// openraft was told the entries are flushed (`IOFlushed`). Under a
@@ -72,13 +88,15 @@ pub enum Stage {
     Released,
     /// The broker's `ProposedPublish` has its answer.
     AnswerReady,
+    /// The shard's owner answered a forwarded publish.
+    ForwardAnswered,
     /// The handler settled the job (`settle`).
     Answered,
     /// The ack frame was written to the client's stream.
     AckSent,
 }
 
-const STAGES: usize = 21;
+const STAGES: usize = 28;
 const NAMES: [&str; STAGES] = [
     "enqueued",
     "laned",
@@ -87,6 +105,12 @@ const NAMES: [&str; STAGES] = [
     "renewed",
     "proposed",
     "append_begin",
+    "caught_up",
+    "reserved",
+    "submitted",
+    "append_started",
+    "pwritten",
+    "resumed",
     "written",
     "log_acked",
     "written_seen",
@@ -99,6 +123,7 @@ const NAMES: [&str; STAGES] = [
     "turn",
     "released",
     "answer_ready",
+    "forward_answered",
     "answered",
     "ack_sent",
 ];
@@ -129,28 +154,24 @@ pub fn key(payload: &Bytes) -> usize {
 
 /// Start following the publish whose first payload is at `key`.
 pub fn start(key: usize) {
-    if !on() || key == 0 {
-        return;
+    if on() && key != 0 {
+        with(|ledger| ledger.start(key, Kind::Direct));
     }
-    let Some(ledger) = ledger() else { return };
-    let now = ledger.now();
-    let busy = ledger.live.fetch_add(1, Ordering::Relaxed) > 0;
-    let (task, thread) = whereabouts();
-    let mut trace = Trace {
-        born: now,
-        at: [0; STAGES],
-        hop_into: 0,
-        task,
-        thread,
-        task_hops: 0,
-        thread_hops: 0,
-        busy,
-    };
-    trace.at[Stage::Enqueued as usize] = 1;
-    if ledger.shard(key).lock().insert(key, trace).is_some() {
-        // Its bytes were freed and reused: that publish was never finished.
-        ledger.live.fetch_sub(1, Ordering::Relaxed);
-        ledger.abandoned.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Start following a forwarded batch, at `key`, that this broker serves as
+/// the shard's owner.
+pub fn start_served(key: usize) {
+    if on() && key != 0 {
+        with(|ledger| ledger.start(key, Kind::Served));
+    }
+}
+
+/// The publish at `key` goes to the shard's owner instead of being written
+/// here.
+pub fn forwarding(key: usize) {
+    if on() && key != 0 {
+        with(|ledger| ledger.forwarding(key));
     }
 }
 
@@ -158,67 +179,76 @@ pub fn start(key: usize) {
 #[inline]
 pub fn mark(stage: Stage, key: usize) {
     if on() && key != 0 {
-        mark_slow(stage, key);
+        with(|ledger| ledger.mark(stage, key, ledger.now()));
     }
 }
 
 /// [`mark`] for each key.
 pub fn mark_all(stage: Stage, keys: &[usize]) {
     if on() {
-        for &key in keys {
-            if key != 0 {
-                mark_slow(stage, key);
-            }
-        }
+        with(|ledger| ledger.mark_all(stage, keys, ledger.now()));
     }
 }
 
-fn mark_slow(stage: Stage, key: usize) {
-    let Some(ledger) = ledger() else { return };
-    let now = ledger.now();
-    let (task, thread) = whereabouts();
-    if let Some(trace) = ledger.shard(key).lock().get_mut(&key) {
-        trace.reach(stage, now, task, thread);
+/// Now on the ledger's clock, for [`mark_all_at`]; 0 when it is off.
+#[inline]
+pub fn clock() -> u64 {
+    match on() {
+        // Never 0, which means off.
+        true => ledger().map_or(0, |ledger| ledger.now().max(1)),
+        false => 0,
+    }
+}
+
+/// [`mark_all`], as of `at` from [`clock`]: for a stage passed before the
+/// keys were known.
+pub fn mark_all_at(stage: Stage, keys: &[usize], at: u64) {
+    if on() && at != 0 {
+        with(|ledger| ledger.mark_all(stage, keys, at));
+    }
+}
+
+/// [`mark`] for the publish each record may start. A record's payload is
+/// the publish's own bytes all the way into the log.
+#[inline]
+pub fn mark_records(stage: Stage, records: &[crate::log::AppendRecord]) {
+    if on() {
+        with(|ledger| {
+            let now = ledger.now();
+            for record in records {
+                ledger.mark(stage, key(&record.payload), now);
+            }
+        });
     }
 }
 
 /// The publish at `key` was answered and its ack, for `request_id` at
 /// `offset`, is on its way to the stream writer, which calls [`ack_sent`].
 pub fn expect_ack(key: usize, request_id: u64, offset: u64) {
-    if !on() || key == 0 {
-        return;
+    if on() && key != 0 {
+        with(|ledger| ledger.expect_ack(key, request_id, offset));
     }
-    let Some(ledger) = ledger() else { return };
-    let Some(trace) = ledger.shard(key).lock().remove(&key) else {
-        return;
-    };
-    let ack = ack_key(request_id, offset);
-    ledger.acks[ack % SHARDS].lock().insert(ack, trace);
 }
 
 /// The ack for `request_id` at `offset` was written: finish its publish.
 pub fn ack_sent(request_id: u64, offset: u64) {
-    if !on() {
-        return;
+    if on() {
+        with(|ledger| ledger.ack_sent(request_id, offset));
     }
-    let Some(ledger) = ledger() else { return };
-    let ack = ack_key(request_id, offset);
-    let Some(mut trace) = ledger.acks[ack % SHARDS].lock().remove(&ack) else {
-        return;
-    };
-    let (task, thread) = whereabouts();
-    trace.reach(Stage::AckSent, ledger.now(), task, thread);
-    ledger.finish(trace);
 }
 
 /// Finish the publish at `key` where it is: it gets no ack.
 pub fn finish(key: usize) {
-    if !on() || key == 0 {
-        return;
+    if on() && key != 0 {
+        with(|ledger| ledger.finish_at(key));
     }
-    let Some(ledger) = ledger() else { return };
-    if let Some(trace) = ledger.shard(key).lock().remove(&key) {
-        ledger.finish(trace);
+}
+
+/// Stop following the publish at `key` without counting its stages: it was
+/// refused or dropped before it was queued.
+pub fn discard(key: usize) {
+    if on() && key != 0 {
+        with(|ledger| ledger.discard(key));
     }
 }
 
@@ -252,6 +282,18 @@ struct Trace {
     task_hops: u32,
     thread_hops: u32,
     busy: bool,
+    kind: Kind,
+}
+
+/// What kind of publish a trace follows, which picks its histograms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Written here, from a client of this broker.
+    Direct,
+    /// Sent on to the shard's owner.
+    Forwarded,
+    /// Forwarded here by another broker.
+    Served,
 }
 
 impl Trace {
@@ -456,13 +498,109 @@ struct Ledger {
     /// Publishes started and not yet finished or given up on.
     live: AtomicUsize,
     abandoned: AtomicU64,
+    /// Refused or dropped before they were queued.
+    discarded: AtomicU64,
     idle: Load,
     busy: Load,
+    forwarded: Load,
+    served: Load,
 }
 
 impl Ledger {
+    fn new(out: Option<String>) -> Self {
+        Self {
+            epoch: Instant::now(),
+            out,
+            traces: (0..SHARDS).map(|_| Mutex::default()).collect(),
+            acks: (0..SHARDS).map(|_| Mutex::default()).collect(),
+            live: AtomicUsize::new(0),
+            abandoned: AtomicU64::new(0),
+            discarded: AtomicU64::new(0),
+            idle: Load::new(),
+            busy: Load::new(),
+            forwarded: Load::new(),
+            served: Load::new(),
+        }
+    }
+
     fn now(&self) -> u64 {
         self.epoch.elapsed().as_nanos() as u64
+    }
+
+    fn start(&self, key: usize, kind: Kind) {
+        let now = self.now();
+        let busy = self.live.fetch_add(1, Ordering::Relaxed) > 0;
+        let (task, thread) = whereabouts();
+        let mut trace = Trace {
+            born: now,
+            at: [0; STAGES],
+            hop_into: 0,
+            task,
+            thread,
+            task_hops: 0,
+            thread_hops: 0,
+            busy,
+            kind,
+        };
+        trace.at[Stage::Enqueued as usize] = 1;
+        if self.shard(key).lock().insert(key, trace).is_some() {
+            // Its bytes were freed and reused: that publish was never finished.
+            self.live.fetch_sub(1, Ordering::Relaxed);
+            self.abandoned.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn forwarding(&self, key: usize) {
+        if let Some(trace) = self.shard(key).lock().get_mut(&key) {
+            trace.kind = Kind::Forwarded;
+        }
+    }
+
+    fn mark(&self, stage: Stage, key: usize, at: u64) {
+        if key == 0 {
+            return;
+        }
+        let (task, thread) = whereabouts();
+        if let Some(trace) = self.shard(key).lock().get_mut(&key) {
+            trace.reach(stage, at, task, thread);
+        }
+    }
+
+    fn mark_all(&self, stage: Stage, keys: &[usize], at: u64) {
+        for &key in keys {
+            self.mark(stage, key, at);
+        }
+    }
+
+    fn expect_ack(&self, key: usize, request_id: u64, offset: u64) {
+        let Some(trace) = self.shard(key).lock().remove(&key) else {
+            return;
+        };
+        let ack = ack_key(request_id, offset);
+        self.acks[ack % SHARDS].lock().insert(ack, trace);
+    }
+
+    fn ack_sent(&self, request_id: u64, offset: u64) {
+        let ack = ack_key(request_id, offset);
+        let Some(mut trace) = self.acks[ack % SHARDS].lock().remove(&ack) else {
+            return;
+        };
+        let (task, thread) = whereabouts();
+        trace.reach(Stage::AckSent, self.now(), task, thread);
+        self.finish(trace);
+    }
+
+    fn finish_at(&self, key: usize) {
+        if let Some(trace) = self.shard(key).lock().remove(&key) {
+            self.finish(trace);
+        }
+    }
+
+    fn discard(&self, key: usize) {
+        if self.shard(key).lock().remove(&key).is_some() {
+            self.live.fetch_sub(1, Ordering::Relaxed);
+            self.discarded.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn shard(&self, key: usize) -> &Mutex<HashMap<usize, Trace>> {
@@ -471,9 +609,11 @@ impl Ledger {
 
     fn finish(&self, trace: Trace) {
         self.live.fetch_sub(1, Ordering::Relaxed);
-        match trace.busy {
-            false => self.idle.record(&trace),
-            true => self.busy.record(&trace),
+        match (trace.kind, trace.busy) {
+            (Kind::Direct, false) => self.idle.record(&trace),
+            (Kind::Direct, true) => self.busy.record(&trace),
+            (Kind::Forwarded, _) => self.forwarded.record(&trace),
+            (Kind::Served, _) => self.served.record(&trace),
         }
     }
 
@@ -498,11 +638,20 @@ impl Ledger {
             "uptime_s": self.epoch.elapsed().as_secs_f64(),
             "in_flight": self.live.load(Ordering::Relaxed),
             "abandoned": self.abandoned.load(Ordering::Relaxed),
+            "discarded": self.discarded.load(Ordering::Relaxed),
             "stage_order": NAMES,
             "idle": self.idle.json(),
             "busy": self.busy.json(),
+            "forwarded": self.forwarded.json(),
+            "served": self.served.json(),
         })
         .to_string()
+    }
+}
+
+fn with(f: impl FnOnce(&Ledger)) {
+    if let Some(ledger) = ledger() {
+        f(ledger);
     }
 }
 
@@ -519,16 +668,7 @@ fn ledger() -> Option<&'static Ledger> {
                 if out.is_some() {
                     std::thread::spawn(write_every_two_seconds);
                 }
-                Ledger {
-                    epoch: Instant::now(),
-                    out,
-                    traces: (0..SHARDS).map(|_| Mutex::default()).collect(),
-                    acks: (0..SHARDS).map(|_| Mutex::default()).collect(),
-                    live: AtomicUsize::new(0),
-                    abandoned: AtomicU64::new(0),
-                    idle: Load::new(),
-                    busy: Load::new(),
-                }
+                Ledger::new(out)
             })
         })
         .as_ref();

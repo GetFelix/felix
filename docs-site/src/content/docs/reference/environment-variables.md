@@ -2246,7 +2246,9 @@ provisioning makes them counter-productive.
 reaches each stage, from the frame arriving to its ack being written, and how
 many tokio tasks it passes through. Stage times go into histograms, split by
 whether the publish was the only one in flight when it started (`idle`) or not
-(`busy`). For debugging latency.
+(`busy`). A publish this broker forwards to the shard's owner is counted under
+`forwarded`, and a forwarded batch it serves as the owner under `served`. For
+debugging latency.
 
 **Type**: Boolean (`1` to enable)
 

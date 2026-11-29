@@ -252,12 +252,8 @@ struct LaneWork {
 
 impl LaneWork {
     async fn run(self: &Arc<Self>, mut job: PublishJob, lane: LaneGuard) {
-        if let Some(first) = job.payloads.first() {
-            felix_storage::hops::mark(
-                felix_storage::hops::Stage::Laned,
-                felix_storage::hops::key(first),
-            );
-        }
+        let ledger = ledger_key(&job.payloads);
+        felix_storage::hops::mark(felix_storage::hops::Stage::Laned, ledger);
         let held = job.fenced.take();
         if let PublishTarget::Resolved {
             shard: Some(shard), ..
@@ -305,10 +301,15 @@ impl LaneWork {
                 Some(pool) => {
                     let pool = Arc::clone(pool);
                     let budget = self.forward_budget;
+                    felix_storage::hops::forwarding(ledger);
                     self.work.spawn(async move {
                         let result = forward(&pool, &job, budget).await;
+                        felix_storage::hops::mark(
+                            felix_storage::hops::Stage::ForwardAnswered,
+                            ledger,
+                        );
                         drop(lane);
-                        settle(job.response, job.acked_on_enqueue, None, result);
+                        settle(ledger, job.response, job.acked_on_enqueue, None, result);
                     });
                 }
                 // The route said forward and there is nothing to forward
@@ -321,6 +322,7 @@ impl LaneWork {
                     .with_retry(felix_wire::RetryClass::Retry);
                     drop(lane);
                     settle(
+                        ledger,
                         job.response,
                         job.acked_on_enqueue,
                         None,
@@ -345,7 +347,7 @@ impl LaneWork {
                     .map(|_| None)
                     .map_err(Into::into);
                 drop(lane);
-                settle(job.response, job.acked_on_enqueue, None, result);
+                settle(ledger, job.response, job.acked_on_enqueue, None, result);
             }
         }
     }
@@ -397,6 +399,7 @@ impl LaneWork {
             Err(refused) => {
                 drop(lane);
                 settle(
+                    ledger_key(&payloads),
                     response,
                     acked_on_enqueue,
                     shard.as_ref(),
@@ -521,6 +524,7 @@ impl LaneWork {
                     payloads.append(&mut next.payloads);
                 }
                 Err(refused) => settle(
+                    ledger_key(&next.payloads),
                     next.response,
                     next.acked_on_enqueue,
                     shard.as_ref(),
@@ -792,6 +796,7 @@ impl LaneWork {
             unreachable!("only idempotent publishes with a shard wait for a turn")
         };
         let term = *generation;
+        let ledger = ledger_key(&job.payloads);
         let proposed = self
             .engine
             .publish_idempotent_on_raft(
@@ -820,6 +825,7 @@ impl LaneWork {
                     let result = proposed.complete().await;
                     let result = result.map(|offsets| offsets.map(|(first, _)| first));
                     settle(
+                        ledger,
                         job.response,
                         job.acked_on_enqueue,
                         Some(&shard),
@@ -827,7 +833,13 @@ impl LaneWork {
                     );
                 });
             }
-            Err(err) => settle(job.response, job.acked_on_enqueue, Some(&shard), Err(err)),
+            Err(err) => settle(
+                ledger,
+                job.response,
+                job.acked_on_enqueue,
+                Some(&shard),
+                Err(err),
+            ),
         }
     }
 
@@ -870,6 +882,7 @@ impl LaneWork {
         else {
             unreachable!("only local publishes are written here")
         };
+        let ledger = ledger_key(&job.payloads);
         // The commit fence, and the authoritative lease check. Everything
         // between admission and here can take arbitrarily long -- a full
         // queue, a slow fsync, a suspended process -- so a lease that was
@@ -892,7 +905,7 @@ impl LaneWork {
                     let result = published
                         .map(|outcome| first_offset(&outcome))
                         .map_err(Into::into);
-                    settle(response, acked_on_enqueue, shard.as_ref(), result);
+                    settle(ledger, response, acked_on_enqueue, shard.as_ref(), result);
                 };
                 match self
                     .broker
@@ -948,16 +961,29 @@ impl LaneWork {
                         )
                         .await
                         .map(|()| first_offset(&outcome));
-                    settle(job.response, job.acked_on_enqueue, shard.as_ref(), result);
+                    settle(
+                        ledger,
+                        job.response,
+                        job.acked_on_enqueue,
+                        shard.as_ref(),
+                        result,
+                    );
                 });
             }
             Ok(outcome) => settle(
+                ledger,
                 job.response,
                 job.acked_on_enqueue,
                 shard.as_ref(),
                 Ok(first_offset(&outcome)),
             ),
-            Err(err) => settle(job.response, job.acked_on_enqueue, shard.as_ref(), Err(err)),
+            Err(err) => settle(
+                ledger,
+                job.response,
+                job.acked_on_enqueue,
+                shard.as_ref(),
+                Err(err),
+            ),
         }
     }
 
@@ -1033,7 +1059,14 @@ impl LaneWork {
                 .map(|()| first_offset(&idempotent.outcome)),
             Err(err) => Err(err),
         };
-        settle(job.response, job.acked_on_enqueue, shard.as_ref(), result);
+        let ledger = ledger_key(&job.payloads);
+        settle(
+            ledger,
+            job.response,
+            job.acked_on_enqueue,
+            shard.as_ref(),
+            result,
+        );
     }
 
     /// The flush slots of the shard with this handle id.
@@ -1119,21 +1152,23 @@ fn mark_members(stage: felix_storage::hops::Stage, members: &[GroupMember]) {
     }
 }
 
-/// Note a member's answer, and hand its trace to the stream writer when an
-/// ack for `offset` will go out.
-fn answered(member: &GroupMember, offset: Option<u64>) {
+/// The latency ledger's key of a job's first record.
+fn ledger_key(payloads: &[Bytes]) -> usize {
+    payloads.first().map_or(0, felix_storage::hops::key)
+}
+
+/// Note a publish's answer, and hand its trace to the stream writer when an
+/// ack will go out for it.
+fn answered(ledger: usize, response: Option<&super::PublishReply>, result: &super::PublishResult) {
     use felix_storage::hops;
-    if !hops::on() || member.ledger == 0 {
+    if !hops::on() || ledger == 0 {
         return;
     }
-    hops::mark(hops::Stage::Answered, member.ledger);
-    let request_id = member
-        .response
-        .as_ref()
-        .and_then(super::PublishReply::request_id);
-    match (request_id, offset) {
-        (Some(request_id), Some(offset)) => hops::expect_ack(member.ledger, request_id, offset),
-        _ => hops::finish(member.ledger),
+    hops::mark(hops::Stage::Answered, ledger);
+    let request_id = response.and_then(super::PublishReply::request_id);
+    match (request_id, result) {
+        (Some(request_id), Ok(Some(offset))) => hops::expect_ack(ledger, request_id, *offset),
+        _ => hops::finish(ledger),
     }
 }
 
@@ -1147,8 +1182,13 @@ fn settle_group(members: Vec<GroupMember>, shard: Option<&ShardKey>, result: sup
             let mut next = first;
             for member in members {
                 let records = member.records as u64;
-                answered(&member, next);
-                settle(member.response, member.acked_on_enqueue, shard, Ok(next));
+                settle(
+                    member.ledger,
+                    member.response,
+                    member.acked_on_enqueue,
+                    shard,
+                    Ok(next),
+                );
                 next = next.map(|offset| offset + records);
             }
         }
@@ -1156,14 +1196,19 @@ fn settle_group(members: Vec<GroupMember>, shard: Option<&ShardKey>, result: sup
         // answered exactly as before claims were grouped.
         Err(err) if members.len() == 1 => {
             let member = members.into_iter().next().expect("one member");
-            answered(&member, None);
-            settle(member.response, member.acked_on_enqueue, shard, Err(err));
+            settle(
+                member.ledger,
+                member.response,
+                member.acked_on_enqueue,
+                shard,
+                Err(err),
+            );
         }
         Err(err) => {
             let shared = ClientError::from_anyhow(&err);
             for member in members {
-                answered(&member, None);
                 settle(
+                    member.ledger,
                     member.response,
                     member.acked_on_enqueue,
                     shard,
@@ -1345,11 +1390,13 @@ const PUBLISH_WORKER_RESTARTS_TOTAL: &str = "felix_broker_publish_worker_restart
 /// the client holds an ack for a record that was not written. This is the only
 /// place that is visible, so it is counted and logged rather than dropped.
 fn settle(
+    ledger: usize,
     response: Option<super::PublishReply>,
     acked_on_enqueue: bool,
     shard: Option<&ShardKey>,
     result: super::PublishResult,
 ) {
+    answered(ledger, response.as_ref(), &result);
     match (response, result) {
         (Some(response), result) => {
             response.send(result);

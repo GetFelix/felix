@@ -100,12 +100,14 @@ impl DiskLog {
 
         let appender = Arc::clone(&inner);
         let order = order.cloned();
+        crate::hops::mark_records(crate::hops::Stage::Submitted, &records);
         let appended = inner
             .appender
             .run_then(
                 // `gone` turns true once this future is dropped: a batch the
                 // thread has not started on is then skipped.
                 move |gone| {
+                    crate::hops::mark_records(crate::hops::Stage::AppendStarted, &records);
                     let kept = appender.append_now(
                         &records,
                         &digests,
@@ -424,6 +426,7 @@ impl LogInner {
 
         self.hold_append_at(HoldAt::Write);
         let wrote = staged.write();
+        crate::hops::mark_records(crate::hops::Stage::Pwritten, records);
 
         // Kept even if the caller has gone by now, as when the write ran in
         // its poll: cutting the batch back would free the preallocated blocks

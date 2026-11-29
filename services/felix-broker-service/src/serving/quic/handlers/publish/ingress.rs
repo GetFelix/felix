@@ -133,15 +133,32 @@ pub(crate) enum Enqueued {
 async fn enqueue(
     publish_ctx: &PublishContext,
     tenant: &str,
+    job: PublishJob,
+    policy: EnqueuePolicy,
+    cancel: Option<watch::Receiver<bool>>,
+    record: bool,
+    pending: &mut Option<PendingAck>,
+) -> Result<Enqueued> {
+    let ledger = job.payloads.first().map_or(0, felix_storage::hops::key);
+    felix_storage::hops::start(ledger);
+    let enqueued = admit(publish_ctx, tenant, job, policy, cancel, record, pending).await;
+    // Refused or shed here, the job never reaches a lane to be answered.
+    if !matches!(enqueued, Ok(Enqueued::Queued | Enqueued::Parked)) {
+        felix_storage::hops::discard(ledger);
+    }
+    enqueued
+}
+
+/// [`enqueue`], past the latency ledger.
+async fn admit(
+    publish_ctx: &PublishContext,
+    tenant: &str,
     mut job: PublishJob,
     policy: EnqueuePolicy,
     mut cancel: Option<watch::Receiver<bool>>,
     record: bool,
     pending: &mut Option<PendingAck>,
 ) -> Result<Enqueued> {
-    if let Some(first) = job.payloads.first() {
-        felix_storage::hops::start(felix_storage::hops::key(first));
-    }
     // Byte-based admission gate, independent of the item-count queue depth: bounds total bytes
     // queued-or-processing so a handful of large payloads/batches can't blow past the intended
     // ingress memory budget. Three gates, narrowest first: the publishing identity's share of
