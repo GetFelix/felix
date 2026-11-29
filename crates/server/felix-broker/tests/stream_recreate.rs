@@ -1225,3 +1225,48 @@ async fn a_tombstone_floor_outlives_its_markers() {
         );
     }
 }
+
+/// **A delete is recorded on disk before the broker says its members
+/// stopped**: `stream_deleted_through` names the deleted incarnation after the
+/// delete and after a restart, and a registration at it is refused (#3433).
+#[tokio::test]
+async fn a_recorded_delete_outlives_a_restart_and_refuses_the_incarnation() {
+    let dir = tempdir().expect("dir");
+    {
+        let (broker, _storage) = broker(&dir).await;
+        broker
+            .register_stream("t1", "default", "orders", incarnation(1, 2))
+            .await
+            .expect("register");
+        assert_eq!(
+            broker
+                .stream_deleted_through("t1", "default", "orders")
+                .await
+                .expect("read"),
+            None
+        );
+        broker
+            .delete_stream_through("t1", "default", "orders", 2)
+            .await
+            .expect("delete");
+        assert_eq!(
+            broker
+                .stream_deleted_through("t1", "default", "orders")
+                .await
+                .expect("read"),
+            Some(2)
+        );
+    }
+    let (broker, _storage) = broker(&dir).await;
+    assert_eq!(
+        broker
+            .stream_deleted_through("t1", "default", "orders")
+            .await
+            .expect("read"),
+        Some(2)
+    );
+    let _ = broker
+        .register_stream("t1", "default", "orders", incarnation(1, 2))
+        .await;
+    assert_eq!(broker.stream_incarnation("t1", "default", "orders"), None);
+}

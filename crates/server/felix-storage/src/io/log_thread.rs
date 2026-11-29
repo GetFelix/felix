@@ -45,8 +45,8 @@ pub(crate) struct LogThread {
     /// How long the thread polls for its next job before parking. See
     /// [`Self::spinning`].
     spin: Duration,
-    /// Shared by every log thread in the process, so polling threads stay a
-    /// small share of the cores however many logs are busy.
+    /// Shared by every log thread in the process, so polling threads never
+    /// outnumber what the host has room for however many logs are busy.
     budget: &'static SpinBudget,
     /// Jobs submitted and not yet finished.
     pending: Arc<AtomicUsize>,
@@ -273,10 +273,17 @@ impl SpinBudget {
     }
 }
 
-/// One spinner per eight cores, rounded up, and none under four cores, where
-/// even one would take a quarter of the machine or more from the runtime.
+/// None under four cores, one under eight, and one per core from eight up.
+///
+/// On a small host a poller preempts a runtime worker, so few may poll. From
+/// eight cores, one per core is as many as could ever poll at once before
+/// the cap existed, so those hosts poll as much as they used to.
 pub(crate) fn spin_cap(cores: usize) -> usize {
-    if cores < 4 { 0 } else { cores.div_ceil(8) }
+    match cores {
+        0..4 => 0,
+        4..8 => 1,
+        _ => cores,
+    }
 }
 
 /// A slot in a [`SpinBudget`], given back when dropped.

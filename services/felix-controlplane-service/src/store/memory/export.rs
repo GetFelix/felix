@@ -131,6 +131,28 @@ impl InMemoryStore {
             cache_tombstones: super::caches::cache_tombstones(self).await,
             deleted_stream_names: super::streams::deleted_stream_names(self).await,
             deleted_cache_names: super::caches::deleted_cache_names(self).await,
+            stream_fences: super::delete_fences::all(self).await,
+            issued_targets: {
+                let mut issued: Vec<_> =
+                    self.shards.read().await.issued.values().cloned().collect();
+                issued.sort_by(|a, b| {
+                    (
+                        a.key.kind == crate::model::ShardKind::Cache,
+                        &a.key.tenant_id,
+                        &a.key.namespace,
+                        &a.key.stream,
+                        a.key.shard,
+                    )
+                        .cmp(&(
+                            b.key.kind == crate::model::ShardKind::Cache,
+                            &b.key.tenant_id,
+                            &b.key.namespace,
+                            &b.key.stream,
+                            b.key.shard,
+                        ))
+                });
+                issued
+            },
             cluster_identity: self.identity.read().await.clone(),
             unplaced,
             root_sequences: self
@@ -189,6 +211,11 @@ impl InMemoryStore {
         *self.caches.write().await = state.caches.into_iter().collect();
         *self.deleted_stream_names.write().await = state.deleted_stream_names.into_iter().collect();
         *self.deleted_cache_names.write().await = state.deleted_cache_names.into_iter().collect();
+        *self.stream_fences.write().await = state
+            .stream_fences
+            .into_iter()
+            .map(|fence| ((fence.kind, fence.key()), fence))
+            .collect();
         *self.cache_tombstones.write().await = state
             .cache_tombstones
             .into_iter()
@@ -220,6 +247,12 @@ impl InMemoryStore {
                 expires_at_millis: 0,
             },
             written: Arc::clone(&shards.written),
+            records_targets: shards.records_targets,
+            issued: state
+                .issued_targets
+                .into_iter()
+                .map(|issued| (issued.key.clone(), issued))
+                .collect(),
         };
         shards.wake();
         // Under the shard lock, so a reader that sees the restored records

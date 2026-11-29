@@ -3,6 +3,7 @@
 pub mod api_ui;
 pub mod bootstrap;
 pub mod caches;
+pub(crate) mod delete_fence;
 pub mod error;
 pub mod identity;
 pub mod namespaces;

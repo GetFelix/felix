@@ -382,17 +382,22 @@ async fn a_caller_yields_its_worker_instead_of_polling() {
     other.await.expect("join");
 }
 
+/// Small hosts keep a small cap; from eight cores the cap is the core
+/// count, which is as many threads as could poll at once with no cap.
 #[test]
-fn the_spin_cap_is_a_small_share_of_the_cores() {
+fn the_spin_cap_is_small_on_small_hosts_and_never_below_the_cores_on_large_ones() {
     for (cores, cap) in [
         (1, 0),
         (2, 0),
         (3, 0),
         (4, 1),
-        (8, 1),
-        (9, 2),
-        (16, 2),
-        (64, 8),
+        (7, 1),
+        (8, 8),
+        (9, 9),
+        (15, 15),
+        (16, 16),
+        (32, 32),
+        (64, 64),
     ] {
         assert_eq!(spin_cap(cores), cap, "{cores} cores");
     }

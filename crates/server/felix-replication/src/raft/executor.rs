@@ -21,9 +21,12 @@ mod tests;
 /// it. Shorter would let one wake-up in a burst of opens skew placement.
 const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 
-/// Busy shares within one step of each other count as equally busy, and
-/// placement falls back to the group count.
-const SHARE_STEPS: u64 = 8;
+/// Busy shares are kept in thousandths of the thread's time.
+const SHARE_SCALE: u64 = 1000;
+
+/// A thread less than one step busier than the least busy counts as equally
+/// busy, and placement falls back to the group count.
+const SHARE_STEP: u64 = SHARE_SCALE / 8;
 
 /// A fixed set of group threads. Stops them when dropped.
 pub(crate) struct GroupThreads {
@@ -49,12 +52,15 @@ struct Busy {
     since: AtomicU64,
 }
 
-/// Each thread's busy share over the last sample, in steps of
-/// `1 / SHARE_STEPS`.
+/// Each thread's busy share over the last sample, out of `SHARE_SCALE`.
 struct Sample {
     at: Instant,
     nanos: Vec<u64>,
-    steps: Vec<u64>,
+    share: Vec<u64>,
+    /// Groups placed on each thread since the sample. Each counts as one
+    /// step of share until the next sample measures it, so a burst of opens
+    /// inside one window spreads instead of all landing on one thread.
+    since: Vec<u64>,
 }
 
 /// A group's place on a thread. Dropping it frees the place.
@@ -80,7 +86,8 @@ impl GroupThreads {
             sample: parking_lot::Mutex::new(Sample {
                 at: base,
                 nanos: vec![0; count],
-                steps: vec![0; count],
+                share: vec![0; count],
+                since: vec![0; count],
             }),
         };
         for at in 0..count {
@@ -112,10 +119,10 @@ impl GroupThreads {
         Ok(pool)
     }
 
-    /// A place on the least busy thread, and of those the one with the
-    /// fewest groups. Groups never move, since tasks cannot, so placing new
-    /// ones is the only balancing: a thread a hot group keeps busy takes no
-    /// more groups while a quieter one has room.
+    /// A place on the least busy thread, and of those within a step of it
+    /// the one with the fewest groups. Groups never move, since tasks
+    /// cannot, so placing new ones is the only balancing: a thread a hot
+    /// group keeps busy takes no more groups while a quieter one has room.
     pub(crate) fn place(&self) -> Placed {
         let mut sample = self.sample.lock();
         let now = Instant::now();
@@ -125,17 +132,17 @@ impl GroupThreads {
             for (at, thread) in self.threads.iter().enumerate() {
                 let nanos = thread.busy.nanos.load(Ordering::Relaxed);
                 let ran = nanos.saturating_sub(sample.nanos[at]);
-                sample.steps[at] = ran.saturating_mul(SHARE_STEPS) / window;
+                sample.share[at] = ran.saturating_mul(SHARE_SCALE) / window;
                 sample.nanos[at] = nanos;
+                sample.since[at] = 0;
             }
             sample.at = now;
         }
-        let (_, thread) = self
-            .threads
-            .iter()
-            .enumerate()
-            .min_by_key(|(at, thread)| (sample.steps[*at], thread.placed.load(Ordering::Acquire)))
-            .expect("at least one group thread");
+        let at = least_busy(&sample, |at| {
+            self.threads[at].placed.load(Ordering::Acquire)
+        });
+        sample.since[at] += 1;
+        let thread = &self.threads[at];
         thread.placed.fetch_add(1, Ordering::AcqRel);
         Placed {
             handle: thread.handle.clone(),
@@ -148,6 +155,16 @@ impl GroupThreads {
         self.stop.cancel();
     }
 
+    /// Takes a sample now with the given shares, as if measured, so a test
+    /// does not depend on how long the threads ran.
+    #[cfg(test)]
+    fn set_shares(&self, share: &[u64]) {
+        let mut sample = self.sample.lock();
+        sample.share = share.to_vec();
+        sample.since = vec![0; share.len()];
+        sample.at = Instant::now();
+    }
+
     /// Groups placed on each thread.
     #[cfg(test)]
     pub(crate) fn placed(&self) -> Vec<usize> {
@@ -156,6 +173,27 @@ impl GroupThreads {
             .map(|thread| thread.placed.load(Ordering::Acquire))
             .collect()
     }
+}
+
+/// The thread to place on: of those less than a step busier than the least
+/// busy, counting groups placed since the sample, the one with the fewest
+/// groups. Recent groups count no more than the thread holds, so ones that
+/// closed again are not counted.
+fn least_busy(sample: &Sample, placed: impl Fn(usize) -> usize) -> usize {
+    let busy = |at: usize| {
+        let recent = sample.since[at].min(placed(at) as u64);
+        sample.share[at] + recent * SHARE_STEP
+    };
+    let threads = 0..sample.share.len();
+    let least = threads
+        .clone()
+        .map(busy)
+        .min()
+        .expect("at least one group thread");
+    threads
+        .filter(|&at| busy(at) < least + SHARE_STEP)
+        .min_by_key(|&at| placed(at))
+        .expect("the least busy thread qualifies")
 }
 
 fn nanos_since(base: Instant) -> u64 {

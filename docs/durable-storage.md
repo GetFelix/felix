@@ -290,10 +290,11 @@ submission order, which is offset order. The publisher awaits the result
 without polling, since it runs on a runtime worker. The thread polls for its
 next append for 20 µs before it parks, so back-to-back appends do not pay its
 wake-up. It polls only while appends keep arriving within that window, so a
-quiet log parks straight away, and only while the process has a spin slot free:
-one per eight cores, rounded up, and none under four cores. Past that the thread
-parks, so polling threads stay a small share of the cores however many logs are
-busy. The caller hears its result before the thread writes any index entries,
+quiet log parks straight away, and only while the process has a spin slot free.
+There are none under four cores, one under eight, and one per core from eight
+up. On a small host a poller takes a core from a runtime worker, so few may
+poll. From eight cores, one per core is as many as could poll at once before
+there was a cap. Past that the thread parks. The caller hears its result before the thread writes any index entries,
 and frees its batch itself.
 
 The batch is encoded and given its place under the segment lock, written with
@@ -1143,6 +1144,60 @@ operator. A control plane that no broker registers with (brokers without
 ("Deleted names" in `docs/control-plane.md`). It starts at offset 0 with
 no records, no idempotent producer state, no consumer-group positions and no
 dead letters, on every broker, including one that was down for the delete.
+
+**A delete answers once the old groups cannot commit.** Each broker closes
+its Raft member of a deleted stream only when it applies the delete, and until
+a majority of a group has, the group keeps leading and acknowledging writes,
+which then go with the deleted data. So `DELETE` on a durable stream or a
+cache (or the namespace or tenant holding one) records a fence: for each
+shard, every voter set its group could be running. Those are the placed
+brokers, the voters a leader last reported committed, and every target the
+control plane stored for the shard at that incarnation, including ones it
+replaced before the group reached them. A leader changes voters only to a
+stored target, one step at a time, through a joint configuration, so every
+configuration a group can commit under is one of these. The history starts
+at the first applied entry that needs metadata level 57, which the leader
+proposes once every member is there, so every control-plane member keeps the
+same one. That entry seeds each shard's history with its current target and
+the voters a leader last reported committed. A target stored and replaced
+before the control plane reached level 57 is not in it. A new control plane
+of this release reaches the level within seconds of forming, so in practice
+the gap is only on a group upgraded from an earlier preview build. Nothing is dropped from it
+within an incarnation, since a stale leader or a lagging member may still run
+an older target, so it grows by one entry per distinct target the shard had. Each broker's heartbeat answer lists
+the fences naming it; the broker reports one stopped on its next beat once its
+marker records the deleted incarnation and no member of it is open. Both
+outlive a restart: the marker refuses a registration of the incarnation, and a
+member opens only for a registered one. A shard is fenced once a majority of
+each of its sets has reported, since Raft commits only with a majority of its
+configuration, and of both halves of a joint one. A broker whose data
+directory an operator declared dead (`POST /v1/nodes/{node_id}/declare-dead`)
+counts as stopped, which lets a delete finish without it. Declaring dead a
+node that is only marked down, because it lost the control plane, while it
+may still be running, is the operator's word that it will not vote again:
+the same assertion as abandoning a lost group. Deleting a node
+record does not, since it stops nothing on the broker, so `DELETE
+/v1/nodes/{node_id}` answers `409` for a node a fence still waits on until
+it is declared dead. A node whose record went before the fence named it can
+be registered again with `POST /v1/nodes` and then declared dead. The delete
+reads the fence from the control-plane leader, so one answered by a member
+that has not applied the delete yet still waits. Only then does the delete
+answer `204`, so no write to the deleted incarnation is acknowledged after
+it, at any ack level or fsync mode. A minority member still open cannot win an
+election or commit, as both need votes or acknowledgements from the stopped
+majority.
+
+If the fence is not complete within 20 seconds the delete answers `503`
+`deleting`. The stream is deleted, but its name is held: a create of it
+answers `503` `deleting` too, and a retried delete waits on the same fence
+instead of answering `404`. The fence is replicated control-plane state, so a
+control-plane leader change mid-delete keeps it. A stream in memory runs no
+group and has no fence, and neither does a shard whose group never formed: a
+broker forms a group only on a target the control plane stored, so a shard
+with no target now or in its history, no reported voters and no epoch record
+has no member that could commit. A cache is held the same way, under its own
+name. Below metadata level 57 a delete records none, as
+before.
 
 **Each creation has its own directories.** After the finalize the control
 plane gives every stream it creates an incarnation, higher than any earlier
