@@ -53,16 +53,29 @@ pub(crate) async fn one_shard_cluster() -> (
     Arc<crate::store::memory::InMemoryStore>,
     crate::auth::felix_token::TenantSigningKeys,
 ) {
+    one_shard_cluster_on("hybrid").await
+}
+
+/// [`one_shard_cluster`] on a store whose shards start on `shard_engine`.
+pub(crate) async fn one_shard_cluster_on(
+    shard_engine: &str,
+) -> (
+    Arc<crate::store::memory::InMemoryStore>,
+    crate::auth::felix_token::TenantSigningKeys,
+) {
     use crate::model::{
         ConsistencyLevel, DeliveryGuarantee, Namespace, Node, NodeCapacity, NodeLifecycle,
         NodeSpec, NodeStatus, RetentionPolicy, Stream, StreamKind, Tenant,
     };
     use crate::store::{AuthStore, ControlPlaneStore, StoreConfig};
 
-    let store = Arc::new(crate::store::memory::InMemoryStore::new(StoreConfig {
-        changes_limit: 1000,
-        change_retention_max_rows: Some(1000),
-    }));
+    let store = Arc::new(
+        crate::store::memory::InMemoryStore::new(StoreConfig {
+            changes_limit: 1000,
+            change_retention_max_rows: Some(1000),
+        })
+        .with_shard_engine(shard_engine),
+    );
     store
         .create_tenant(Tenant {
             tenant_id: "t1".to_string(),
