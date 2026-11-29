@@ -255,8 +255,10 @@ def topology(cells):
             fwd = [r["forwarded_sends"] for r in rows if r.get("forwarded_sends") is not None]
             text = "mixed" if len(seen) > 1 else "cluster" if True in seen else "plain"
             modes[side.removesuffix("_aa")] = text
+            acked = sum(r.get("acked_sends") or 0 for r in rows)
+            share = f" of {acked} acked ({sum(fwd) * 100 / acked:.2f}%)" if fwd and acked else ""
             lines.append(f"{cell} {side}: {text}, forwarded sends "
-                         f"{sum(fwd) if fwd else 'not reported'} over {len(rows)} trials")
+                         f"{sum(fwd) if fwd else 'not reported'}{share} over {len(rows)} trials")
         if len(set(modes.values())) > 1:
             lines.append(f"::warning::{cell}: the sides ran different modes {modes}")
     return lines

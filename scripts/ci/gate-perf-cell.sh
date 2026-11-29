@@ -25,7 +25,7 @@
 #   CLUSTER=on|off         ingest only, default on: publishers send straight to each shard's
 #                          leader, as real clients do. on fails the trial if this side's
 #                          felix-loadgen cannot (no --cluster in its --help) or if the client
-#                          still forwarded more than one send per publisher; off uses plain
+#                          still forwarded over 1% of its acked sends (fewer only warn, #3474); off uses plain
 #                          connections that a non-owner forwards. The gate passes the same
 #                          value to both sides. pubsub has no such flag and ignores it.
 #   FANOUT_TOTAL=N         runs felix-loadgen's pubsub scenario instead of ingest: one
@@ -129,12 +129,18 @@ esac
 line=$(grep '^LOADGEN_JSON ' "$work/loadgen.out" | head -1 | cut -d' ' -f2-)
 [ -n "$line" ] || { echo "no LOADGEN_JSON line" >&2; exit 1; }
 # In cluster mode a client sends to the owner, so a forwarded send means it did not.
-# One per publisher is allowed: a publisher's first send can go out before the owner is learned.
+# A few forwards are a finding (#3474): keep the row and warn. Over 1% of acked sends the
+# trial no longer measures direct publishing, so it fails. Acked 0 with any forward fails.
 if [ "$use_cluster" = true ]; then
   fwd=$(jq -r '.forwarded_sends // 0' <<<"$line")
-  if [ "$fwd" -gt "$publishers" ]; then
-    echo "::error::$side $cell round $round: cluster mode forwarded $fwd of $(jq -r '.acked_sends // 0' <<<"$line") acked sends (allowed: $publishers)" >&2
-    exit 1
+  acked=$(jq -r '.acked_sends // 0' <<<"$line")
+  if [ "$fwd" -gt 0 ]; then
+    share=$(awk -v f="$fwd" -v a="$acked" 'BEGIN { if (a > 0) printf "%.2f", f * 100 / a; else print "n/a" }')
+    if [ "$acked" -le 0 ] || [ $((fwd * 100)) -gt "$acked" ]; then
+      echo "::error::$side $cell round $round: cluster mode forwarded $fwd of $acked acked sends (${share}%, allowed: 1%)" >&2
+      exit 1
+    fi
+    echo "::warning::$side $cell round $round: cluster mode forwarded $fwd of $acked acked sends (${share}%), see #3474" >&2
   fi
 fi
 if [ -n "${FANOUT_TOTAL:-}" ]; then
