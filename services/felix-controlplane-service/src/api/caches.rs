@@ -88,7 +88,7 @@ pub(crate) async fn list_caches(
         (status = 200, description = "Cache already exists with this configuration; nothing changed", body = Cache),
         (status = 404, description = "Tenant or namespace not found", body = crate::api::types::ErrorResponse),
         (status = 409, description = "Cache already exists with a different configuration, or a cache of this name was deleted before the fleet finalized `cache_incarnations`", body = crate::api::types::ErrorResponse),
-        (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry; or `not_ready`: the Raft group has not recorded its identity yet, retry", body = crate::api::types::ErrorResponse)
+        (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry; `not_ready`: the Raft group has not recorded its identity yet, retry; or `deleting`: a cache of this name is deleted but its Raft groups have not all stopped, so retry its delete, then the create", body = crate::api::types::ErrorResponse)
     )
 )]
 pub(crate) async fn create_cache(
@@ -105,6 +105,9 @@ pub(crate) async fn create_cache(
         Ok(created) => Ok((StatusCode::CREATED, Json(created))),
         Err(ref err) if let Some(refusal) = crate::store::reused_name_refusal(err) => {
             Err(api_conflict("conflict", refusal))
+        }
+        Err(ref err) if let Some(refusal) = crate::store::still_deleting_refusal(err) => {
+            Err(crate::api::delete_fence::deleting(refusal))
         }
         Err(StoreError::Conflict(_)) => match state.store.get_cache(&cache_key(&cache)).await {
             Ok(existing) if same_cache(&existing, &cache) => Ok((StatusCode::OK, Json(existing))),
@@ -262,9 +265,9 @@ pub(crate) async fn patch_cache(
         ("cache" = String, Path, description = "Cache identifier")
     ),
     responses(
-        (status = 204, description = "Cache deleted"),
+        (status = 204, description = "Cache deleted, and its Raft groups can no longer acknowledge a write: a majority of every voter set its groups could run stopped their members (a target replaced before the control plane reached metadata level 57 is not counted)"),
         (status = 404, description = "Cache or namespace not found", body = crate::api::types::ErrorResponse),
-        (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry", body = crate::api::types::ErrorResponse)
+        (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry; or `deleting`: the cache is deleted but its Raft groups have not all stopped yet, so retry the delete, which waits on the same fence", body = crate::api::types::ErrorResponse)
     )
 )]
 pub(crate) async fn delete_cache(
@@ -279,11 +282,22 @@ pub(crate) async fn delete_cache(
         namespace,
         cache,
     };
+    let of_key = |fence: &crate::model::StreamDeleteFence| {
+        fence.kind == crate::model::ShardKind::Cache
+            && fence.tenant_id == key.tenant_id
+            && fence.namespace == key.namespace
+            && fence.stream == key.cache
+    };
     match state.store.delete_cache(&key).await {
-        Ok(_) => Ok(StatusCode::NO_CONTENT),
-        Err(StoreError::NotFound(_)) => Err(api_not_found("cache not found")),
-        Err(err) => Err(api_internal("failed to delete cache", &err)),
+        Ok(_) => {}
+        // A retry of a delete that answered `deleting` waits on its fence.
+        Err(StoreError::NotFound(_))
+            if crate::api::delete_fence::pending(&state, of_key).await? => {}
+        Err(StoreError::NotFound(_)) => return Err(api_not_found("cache not found")),
+        Err(err) => return Err(api_internal("failed to delete cache", &err)),
     }
+    crate::api::delete_fence::await_fences(&state, of_key).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) fn cache_object(tenant_id: &str, namespace: &str, cache: &str) -> ParsedObject {
