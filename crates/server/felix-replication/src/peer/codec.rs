@@ -12,12 +12,12 @@ use quinn::{RecvStream, SendStream};
 
 /// Write one complete frame.
 ///
-/// A single write per frame is what lets several requests share a stream:
+/// A single `write_all` per frame is what lets several requests share a stream:
 /// the caller holds the only handle to this `SendStream`, so frames cannot
-/// interleave. Written as chunks, so a Raft answer's body is not copied.
+/// interleave.
 pub(crate) async fn write_frame(send: &mut SendStream, message: &InternalMessage) -> Result<()> {
-    let frame = message.encode_frame().context("encode internal frame")?;
-    send.write_all_chunks(&mut frame.into_chunks())
+    let frame = message.encode().context("encode internal frame")?;
+    send.write_all(&frame)
         .await
         .context("write internal frame")?;
     Ok(())

@@ -23,7 +23,6 @@ mod raft;
 mod replicate;
 mod seal;
 
-pub use codec::EncodedFrame;
 pub use election::{
     FenceElection, MAX_EARLIER_SETS, MAX_SET_MEMBERS, MAX_SET_NODE_BYTES, PreVote, PreVoteAnswer,
     PreVoteRefusal, ReplicaSetView, SetMember,

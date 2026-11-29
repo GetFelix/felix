@@ -42,70 +42,7 @@ fn put_envelope(mut buf: &mut [u8], correlation_id: u64, value: u64, kind: Kind)
     buf.put_u16(kind as u16);
 }
 
-/// A frame in two pieces, the bytes in front of its body and then the body,
-/// so a large body can be written without copying it into the frame.
-/// Concatenated they are exactly [`InternalMessage::encode`]'s bytes.
-#[derive(Debug, Clone)]
-pub struct EncodedFrame {
-    head: Bytes,
-    body: Bytes,
-}
-
-impl EncodedFrame {
-    /// The frame's length on the wire.
-    pub fn len(&self) -> usize {
-        self.head.len() + self.body.len()
-    }
-
-    /// Whether the frame has no bytes; never true for an encoded frame.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// The pieces in wire order. The second is empty for a frame with no
-    /// borrowed body.
-    pub fn into_chunks(self) -> [Bytes; 2] {
-        [self.head, self.body]
-    }
-}
-
 impl InternalMessage {
-    /// [`Self::encode`], except that a Raft body is referenced rather than
-    /// copied in behind the header.
-    pub fn encode_frame(&self) -> Result<EncodedFrame> {
-        if let Self::Raft(RaftCall {
-            correlation_id,
-            body,
-        })
-        | Self::RaftAnswer(RaftAnswer {
-            correlation_id,
-            body,
-        }) = self
-        {
-            // The layout `encode` writes for these kinds: no envelope, the
-            // correlation id, then the body.
-            let length = 8 + body.len();
-            if length > body_limit(false) {
-                return Err(Error::FrameTooLarge);
-            }
-            let mut head = BytesMut::with_capacity(InternalHeader::LEN + 8);
-            InternalHeader {
-                kind: self.kind(),
-                length: length as u32,
-            }
-            .encode(&mut head);
-            head.put_u64(*correlation_id);
-            return Ok(EncodedFrame {
-                head: head.freeze(),
-                body: body.clone(),
-            });
-        }
-        Ok(EncodedFrame {
-            head: self.encode()?,
-            body: Bytes::new(),
-        })
-    }
-
     /// Encode a complete frame: header then body.
     pub fn encode(&self) -> Result<Bytes> {
         if let Self::FromCopy(m) = self {
