@@ -72,10 +72,15 @@ pub(crate) struct Placed {
 impl GroupThreads {
     /// Start `count` threads. `count` must be at least one.
     pub(crate) fn start(count: usize) -> std::io::Result<Self> {
-        Self::start_sampling(count, SAMPLE_EVERY)
+        Self::start_named(count, "felix-raft-group")
     }
 
-    fn start_sampling(count: usize, sample_every: Duration) -> std::io::Result<Self> {
+    /// [`Self::start`], with threads named `{name}-{n}`.
+    pub(crate) fn start_named(count: usize, name: &str) -> std::io::Result<Self> {
+        Self::start_sampling(count, name, SAMPLE_EVERY)
+    }
+
+    fn start_sampling(count: usize, name: &str, sample_every: Duration) -> std::io::Result<Self> {
         let base = Instant::now();
         // Built up in place, so a thread that fails to start drops the
         // pool and stops the ones already started.
@@ -106,7 +111,7 @@ impl GroupThreads {
             let handle = runtime.handle().clone();
             let stopped = pool.stop.clone();
             std::thread::Builder::new()
-                .name(format!("felix-raft-group-{at}"))
+                .name(format!("{name}-{at}"))
                 // The runtime is dropped here, off any async context, once
                 // the stop comes. Tasks still on it are dropped with it.
                 .spawn(move || runtime.block_on(stopped.cancelled()))?;

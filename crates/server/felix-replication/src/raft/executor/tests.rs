@@ -23,7 +23,8 @@ fn groups_go_to_the_thread_with_the_fewest_and_free_their_place() {
 /// though both hold as many groups.
 #[test]
 fn a_new_group_goes_to_the_less_busy_thread() {
-    let threads = GroupThreads::start_sampling(2, Duration::from_millis(50)).expect("threads");
+    let threads = GroupThreads::start_sampling(2, "felix-raft-group", Duration::from_millis(50))
+        .expect("threads");
     let (hot, cold) = (threads.place(), threads.place());
     assert_eq!(threads.placed(), vec![1, 1]);
     // Blocks its thread outright, as a long apply would.
@@ -49,7 +50,8 @@ fn a_new_group_goes_to_the_less_busy_thread() {
 #[test]
 fn a_burst_of_opens_inside_one_sample_spreads() {
     const BURST: usize = 16;
-    let threads = GroupThreads::start_sampling(2, Duration::from_secs(3600)).expect("threads");
+    let threads = GroupThreads::start_sampling(2, "felix-raft-group", Duration::from_secs(3600))
+        .expect("threads");
     let hot = threads.place();
     threads.set_shares(&[700, 0]);
     let burst: Vec<_> = (0..BURST).map(|_| threads.place()).collect();

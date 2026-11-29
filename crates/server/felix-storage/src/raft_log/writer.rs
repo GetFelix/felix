@@ -17,11 +17,12 @@ use openraft::vote::{RaftLeaderId, RaftVote};
 
 use super::codec::record_from_entry;
 use super::purged::Purged;
+use super::slow::WriteTimes;
 use super::{
     EntryCodec, LogPoint, LogReader, LogTypes, RaftLog, VoteTimer, generation_of, invalid, log_id,
     term_at, term_of_generation,
 };
-use crate::disk_log::{PendingAppend, WriterAt};
+use crate::disk_log::{PendingAppend, WriteClock, WriterAt};
 use crate::log::{
     AppendOnlyLog, AppendRecord, Epoch, LogRecord, Offset, RecordMark, UNKNOWN_WRITER, WrittenBy,
 };
@@ -149,7 +150,7 @@ where
     {
         crate::hops::mark(crate::hops::Stage::AppendBegin);
         let shared = &self.shared;
-        let _timed = shared.slow.time(shared.log.label(), "append");
+        let mut timed = shared.slow.time(shared.log.label(), "append");
         // A batched log mark that stopped moving would let the log run ahead
         // of it without bound: the append waits while the mark is too far
         // behind, and fails once a mark write failed. Exact marks fail each
@@ -311,20 +312,30 @@ where
         // Read before the write: see `TailCache`.
         let cuts = log.cuts();
         let mut pending = None;
+        let write_began = std::time::Instant::now();
+        let clock = Arc::new(WriteClock::default());
+        let mut backed_off = Duration::ZERO;
         for mut batch in earlier.into_iter().chain([batch]) {
-            let (appended, records) = write_until_taken(log, &shared.stopping, &mut batch)
-                .await?
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "{}: an append at index {} does not continue the log, which ended at {tail}",
-                        log.label(),
-                        batch.first
-                    ))
-                })?;
+            let (appended, records) = write_until_taken(
+                log,
+                &shared.stopping,
+                &mut batch,
+                &clock,
+                &mut backed_off,
+            )
+            .await?
+            .ok_or_else(|| {
+                invalid(format!(
+                    "{}: an append at index {} does not continue the log, which ended at {tail}",
+                    log.label(),
+                    batch.first
+                ))
+            })?;
             batch.records = records;
             shared.tail.extend(cuts, batch.into_log_records());
             pending = Some(appended);
         }
+        timed.write(WriteTimes::of(write_began.elapsed(), &clock, backed_off));
         // Written, not yet on disk: the signal an acknowledgement that does
         // not wait for the fsync goes by.
         shared.positions.send_modify(|at| at.written = last);
@@ -694,20 +705,26 @@ const REFUSED_WRITE_RETRY: Duration = Duration::from_secs(60);
 /// counts toward no majority. Once the disk takes it, it is an entry like
 /// any other. A member being stopped gets the disk's error at once, since
 /// its stop waits for this append.
+///
+/// Each try's time on the append thread is added to `clock`, and each
+/// backoff to `backed_off`, so a slow append's warning says which it was.
 async fn write_until_taken(
     log: &DiskLog,
     stopping: &tokio::sync::watch::Sender<bool>,
     batch: &mut Batch,
+    clock: &Arc<WriteClock>,
+    backed_off: &mut Duration,
 ) -> io::Result<Option<(PendingAppend, Vec<AppendRecord>)>> {
     let give_up = tokio::time::Instant::now() + REFUSED_WRITE_RETRY;
     let mut backoff = Duration::from_millis(10);
     let mut stop = stopping.subscribe();
     loop {
         let refused = match log
-            .append_pending_at_keeping(
+            .append_pending_at_timed(
                 batch.first,
                 std::mem::take(&mut batch.records),
                 WrittenBy::Writers(batch.writers.clone()),
+                Some(clock),
             )
             .await
         {
@@ -728,10 +745,12 @@ async fn write_until_taken(
             error = %refused.error,
             "a Raft log write was refused; retrying"
         );
+        let slept = tokio::time::Instant::now();
         tokio::select! {
             () = tokio::time::sleep(backoff) => {}
             _ = stop.wait_for(|stopping| *stopping) => return Err(io_error(refused.error)),
         }
+        *backed_off += slept.elapsed();
         backoff = (backoff * 2).min(Duration::from_secs(1));
     }
 }
@@ -758,3 +777,6 @@ fn now_micros() -> u64 {
         .map(|since| since.as_micros().min(u128::from(u64::MAX)) as u64)
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests;
