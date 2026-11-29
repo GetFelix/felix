@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795925882339,
+  "lastUpdate": 1795926631719,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -96492,6 +96492,72 @@ window.BENCHMARK_DATA = {
             "range": "360.97",
             "unit": "us",
             "extra": "trials: 5\nmedian: 751.00\nmean: 793.60\nstdev: 360.97\ncv: 45.48%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6bb8e5069c57f3b3fa019065f66c47835efdf62b",
+          "message": "perf(queue): a consumer-group ack on a current tracker takes no read-index round (#3451) (#3455)\n\n* perf(queues): a consumer-group ack takes no read index on a current tracker (#3451)\n\nAn ack on a tracker hydrated in the term this member still serves skips\nthe read-index round. Its entries are proposed bound to that term and\nanswered only once applied, so a deposed leader's ack cannot commit, and\na committed one sits in every later leader's log ahead of anything it\ndecides. A new term or a forgotten tracker still confirms by a read\nindex and hydrates.\n\nA settle's entries (finish, ack above a gap, advance) now go out as one\nproposal, appended at consecutive indexes in order or not at all, so the\nack waits for one local write instead of up to three in a row.\n\nSpec-Unaffected: FelixRaftGroups.tla abstracts elections and has no read index on Ack; its Propose already allows any order, and one proposal of a settle's entries is a refinement of that.\n\n* fix(queues): a no-op ack confirms its term, and an unsettled ack is retryable (#3451)\n\nAn ack that writes nothing answers from the applied cursor, with no entry\nof the term to prove the term still stands, so it takes the read index\nbefore answering. The settle path's inherit_below skips the round on a\ncurrent tracker too: its answer only steers the ack that follows.\n\nAn ack whose entries may still commit is answered with the codes a failed\nread index gave (shard_unavailable, retryable) instead of outcome unknown:\nacking a record again is harmless.\n\nSpec-Unaffected: FelixRaftGroups.tla has no read index on Ack and no client error classes; both changes are outside the model.\n\n* test(queues): a deposed leader's ack fails, writing or not (#3451)\n\nCovers a deposed leader whose tracker still looks current: an ack that\nwrites is refused at its old term, and a no-op ack after the successor\nseeks back is refused by the read index. Rewraps the per-shard-raft.md\nsentences on acks.\n\nSpec-Unaffected: tests and doc wording only.",
+          "timestamp": "2026-11-29T04:24:55Z",
+          "tree_id": "c5d8214ddd7ce0fdb853f729f8cc0ffa28764605",
+          "url": "https://github.com/GetFelix/felix/commit/6bb8e5069c57f3b3fa019065f66c47835efdf62b"
+        },
+        "date": 1795926610159,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 96,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 96.00\nmean: 96.40\nstdev: 0.55\ncv: 0.57%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 131,
+            "range": "2.17",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 131.00\nmean: 130.20\nstdev: 2.17\ncv: 1.67%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 176,
+            "range": "43.43",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 176.00\nmean: 192.00\nstdev: 43.43\ncv: 22.62%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 134,
+            "range": "2.88",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 134.00\nmean: 134.40\nstdev: 2.88\ncv: 2.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 261,
+            "range": "76.85",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 261.00\nmean: 295.00\nstdev: 76.85\ncv: 26.05%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 603,
+            "range": "444.35",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 603.00\nmean: 785.80\nstdev: 444.35\ncv: 56.55%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
