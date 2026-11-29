@@ -344,7 +344,7 @@ term lasts**. Every place on `main` that drops a tracker or forgets it:
 | `delete`, `queue/raft.rs:692` `written` | always, even when the write failed | Unsafe on failure. Forget only once the delete applied; on a refusal or an unsettled write, keep the tracker as for a seek. |
 | `locked`, `queue/raft.rs:932` `locked` | new term, or the registry names another tracker | Safe only with the fold change below: today it compares the registry alone (`queue/raft.rs:451` `tracker`), and an applied seek or delete leaves the registry as it was. |
 | `ShardGroups::apply`, `queue/table.rs:480` `apply` | a dropped entry carried our token | Safe: the fold-dropped case, seen through `locked`. |
-| `ShardGroups::reset`, `raft/machine.rs:141` `reset`, `:1243` `reset` | open, snapshot install | A leader must not reset its live table mid-term. Open precedes leading; a stream member refuses installs today. Assert it. |
+| `ShardGroups::reset`, `raft/machine.rs:141` `reset`, `:1253` `reset` | open, snapshot install | A leader must not reset its live table mid-term. Open precedes leading; a stream member refuses installs today. Assert it. |
 | `ShardGroups::end_term`, `queue/table.rs:509` `end_term` | no caller outside tests | Keep it that way or call it only from `deposed`. |
 | `step_down` from `deposed`, `shards/raft.rs:2675` `step_down` | term over | Safe. |
 | `saw_term`, `queue/raft.rs:1116` `saw_term` | trackers of an older term | Safe. |
