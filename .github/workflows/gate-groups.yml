@@ -201,7 +201,13 @@ jobs:
         if: always()
         with:
           name: gate-result-groups-${{ inputs.engine }}
-          path: |
-            gate-groups
-            /tmp/felix-gate/up-logs
+          path: gate-groups
           retention-days: 30
+
+      - uses: actions/upload-artifact@v7
+        if: always() && inputs.engine == 'raft'
+        with:
+          name: gate-groups-up-logs
+          path: /tmp/felix-gate/up-logs
+          if-no-files-found: ignore
+          retention-days: 7
