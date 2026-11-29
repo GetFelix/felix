@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795925559467,
+  "lastUpdate": 1795925886585,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -75920,6 +75920,58 @@ window.BENCHMARK_DATA = {
             "range": "53891.26",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 808701.10\nmean: 787039.92\nstdev: 53891.26\ncv: 6.85%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "30482a506760e9eacd2216714b94d9c7fd5e0610",
+          "message": "test(failures): a one-off segment write fault no longer lands on the Raft mark file (#3464) (#3467)\n\n`write=eio_once` failed the next write through the storage seam, segment\nappend or Raft mark write, whichever came first. When the batched mark\nwrite took it, the mark log stopped every member on the broker by design,\nand the test's next publish was refused as a stopped copy before the\nmember reopened.\n\nThe storage fault file now takes `write_to=segments` or `write_to=marks`,\nand the harness has `WriteFault::SegmentIoOnce` and `MarkIoOnce`.\n`a_single_failed_write_does_not_stop_the_log` aims at segment appends. A\nnew cluster test fails one mark write and checks the member stops once,\nreopens on its own and acknowledges a publish within 20 s, losing nothing\nacknowledged.\n\nSpec-Unaffected: test-only fault facility and tests",
+          "timestamp": "2026-11-29T04:10:30Z",
+          "tree_id": "c6d8a23b63efd83b68bf96076c0bdcb1aa460410",
+          "url": "https://github.com/GetFelix/felix/commit/30482a506760e9eacd2216714b94d9c7fd5e0610"
+        },
+        "date": 1795925885809,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 602985.85,
+            "range": "34343.34",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 602985.85\nmean: 607529.98\nstdev: 34343.34\ncv: 5.65%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 602985.85,
+            "range": "34343.34",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 602985.85\nmean: 607529.98\nstdev: 34343.34\ncv: 5.65%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 147090.67,
+            "range": "12606.16",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 147090.67\nmean: 142041.08\nstdev: 12606.16\ncv: 8.88%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1470906.74,
+            "range": "126061.66",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1470906.74\nmean: 1420410.85\nstdev: 126061.66\ncv: 8.88%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
