@@ -592,6 +592,8 @@ expectations=(
   "FelixRaftReformBatchAloneIndexOne pass"
   "FelixRaftReformBatchAloneTwoCuts pass"
   "FelixRaftReformBatchKept pass"
+  "FelixRaftReformBatchKeptEarlierOneDeadNoEarlier pass"
+  "FelixRaftReformBatchKeptEarlierAllDead pass"
   "FelixRaftReformBatchAbandon pass"
   "FelixRaftReformOneReplicaLearner pass"
   "FelixRaftReformDead pass"
@@ -633,6 +635,7 @@ expectations=(
   "FelixRaftReformBatchAloneIndexReuse violates OffsetNeverReused"
   "FelixRaftReformBatchAloneLostNotReported violates LossReported"
   "FelixRaftReformBatchAbandonNoEarlier violates OffsetNeverReused"
+  "FelixRaftReformBatchKeptEarlierAllDeadNoEarlier violates StartAboveEarlier"
   "FelixRaftReformTwoRotatedOneVoter violates NeverOneVoterCommits"
   "FelixRaftReformTwoRotatedOffsetsPads violates NeverPads"
   "FelixRaftReformRejoinHappens violates NeverRetiredRejoins"
@@ -666,9 +669,12 @@ expectations=(
   "FelixRaftRestoreRepeatedBatchStartsFull violates OffsetNeverReused"
   "FelixRaftRestoreRepeatedBatchStartsEmpty violates OffsetNeverReused"
   "FelixRaftRestoreRepeatedBatchIssueBeforeRaise violates ReservedCovers"
+  "FelixRaftRestoreRepeatedBatchIssueBeforeRaiseReused violates OffsetNeverReused"
   "FelixRaftRestoreRepeatedBatchSkew pass"
   "FelixRaftRestoreRepeatedBatchSkewShort violates OffsetNeverReused"
   "FelixRaftRestoreRepeatedBatchSkewStep violates OffsetNeverReused"
+  "FelixRaftRestoreRepeatedBatchSkewBucket pass"
+  "FelixRaftRestoreRepeatedBatchSkewBucketShort violates OffsetNeverReused"
   "FelixRaftRestoreRepeatedBatchRaiseFromNext violates ReservedCovers"
   "FelixRaftSwitchGenZeroFull pass"
   "FelixRaftMembershipTerms pass"
@@ -923,6 +929,15 @@ fi
 # FelixHeadTrim is not registered: its dispatch (run 43870273108) passed 29 of
 # 30 shards and shard 0 hit the six hour limit at depth 34 with no violation
 # (1.75B states, 244M distinct).
+# FelixRaftReformBatchKept{TwoReforms,OldKept} and their NoEarlier twins are
+# not registered: none finished in three hours on a CI runner (run
+# 46104122614), with no violation at 196M, 165M, 123M and 185M distinct
+# states and queues of 52M to 90M left. Each is registered once a run gives
+# it an outcome.
+# FelixRaftReformBatchKeptEarlier* answer the same question at a scope that
+# ends (#3423). In run 46177863342 AllDeadNoEarlier violates in 14 s,
+# OneDeadNoEarlier passes in 9 min (5.1M distinct) and AllDead in 14 min
+# (11.9M distinct).
 
 # Minutes each of the longer configurations takes on a four-core CI runner,
 # from the `Finished in` lines of a CI run (a new one is a guess until it has
@@ -961,9 +976,13 @@ weights=(
   "FelixRaftReformBatchAlone 7"
   "FelixRaftReformBatchAloneTwoCuts 7"
   "FelixRaftReformBatchKept 48"
+  "FelixRaftReformBatchKeptEarlierOneDeadNoEarlier 10"
+  "FelixRaftReformBatchKeptEarlierAllDead 15"
+  "FelixRaftReformBatchKeptEarlierAllDeadNoEarlier 2"
   "FelixRaftReformBatchAbandon 43"
   "FelixRaftEntriesSnapshotCrash 25"
   "FelixRaftRestoreRepeatedBatch 11"
+  "FelixRaftRestoreRepeatedBatchSkewBucket 7"
   "FelixRaftFourTerms 110"
   "FelixRaftTermsFull 59"
   "FelixRaftOffsetsFull 20"
