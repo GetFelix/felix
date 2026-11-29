@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use super::GroupThreads;
+use super::{GroupThreads, SHARE_STEP, Sample, least_busy};
 
 #[test]
 fn groups_go_to_the_thread_with_the_fewest_and_free_their_place() {
@@ -40,6 +40,58 @@ fn a_new_group_goes_to_the_less_busy_thread() {
         "the new group went to the busy thread"
     );
     drop((hot, cold, placed));
+}
+
+/// A burst of opens inside one sample window, as a failover moving many
+/// shards onto a broker makes, spreads over the threads instead of all
+/// landing on the one that was least busy when the window opened.
+#[test]
+fn a_burst_of_opens_inside_one_sample_spreads() {
+    const BURST: usize = 16;
+    let threads = GroupThreads::start_sampling(2, Duration::from_millis(50)).expect("threads");
+    let hot = threads.place();
+    let busy = hot
+        .handle()
+        .spawn(async { std::thread::sleep(Duration::from_millis(300)) });
+    futures::executor::block_on(busy).expect("the busy task");
+    std::thread::sleep(Duration::from_millis(60));
+    // The first open takes the sample; the rest come well inside the window.
+    let burst: Vec<_> = (0..BURST).map(|_| threads.place()).collect();
+    let placed = threads.placed();
+    let (on_hot, on_cold) = (placed[0] - 1, placed[1]);
+    assert_eq!(on_hot + on_cold, BURST);
+    assert!(
+        on_hot > 0,
+        "every group in the burst went to one thread: {placed:?}"
+    );
+    assert!(
+        on_cold > on_hot,
+        "the busy thread took as many of the burst: {placed:?}"
+    );
+    drop((hot, burst));
+}
+
+/// Shares less than a step apart count as equal, wherever they fall
+/// against the step boundaries, and the group count decides.
+#[test]
+fn shares_within_a_step_are_equal() {
+    let sample = |share: Vec<u64>| Sample {
+        at: Instant::now(),
+        nanos: vec![0; share.len()],
+        since: vec![0; share.len()],
+        share,
+    };
+    let fewer_on_second = |at: usize| [5, 1][at];
+    assert_eq!(least_busy(&sample(vec![124, 126]), fewer_on_second), 1);
+    assert_eq!(
+        least_busy(&sample(vec![124, 124 + SHARE_STEP - 1]), fewer_on_second),
+        1
+    );
+    assert_eq!(
+        least_busy(&sample(vec![124, 124 + SHARE_STEP]), fewer_on_second),
+        0,
+        "a full step busier is busier"
+    );
 }
 
 #[test]

@@ -428,9 +428,11 @@ jobs:
           FELIX_TEST_REQUIRE_IO_URING: "1"
         run: cargo test -p felix-storage --lib -- uring
 
-      - name: Raft groups without group threads
+      # The suite above runs groups on as many group threads as this runner's
+      # cores give, none under eight; this runs the other way.
+      - name: Raft groups with the other group thread count
         if: needs.changes.outputs.test_packages == '' || contains(needs.changes.outputs.test_packages, 'felix-replication')
-        run: task test:raft-no-group-threads
+        run: task test:raft-other-group-threads
 
       # Failed 74 times in 640 under load, and never alone, before cache puts
       # staged on a task of their own.

@@ -290,10 +290,11 @@ submission order, which is offset order. The publisher awaits the result
 without polling, since it runs on a runtime worker. The thread polls for its
 next append for 20 µs before it parks, so back-to-back appends do not pay its
 wake-up. It polls only while appends keep arriving within that window, so a
-quiet log parks straight away, and only while the process has a spin slot free:
-one per eight cores, rounded up, and none under four cores. Past that the thread
-parks, so polling threads stay a small share of the cores however many logs are
-busy. The caller hears its result before the thread writes any index entries,
+quiet log parks straight away, and only while the process has a spin slot free.
+There are none under four cores, one per eight cores rounded up under sixteen,
+and one per core from sixteen up. On a small host a poller takes a core from a
+runtime worker, so few may poll. On a large one, one per core is as many as
+could poll at once before there was a cap. Past that the thread parks. The caller hears its result before the thread writes any index entries,
 and frees its batch itself.
 
 The batch is encoded and given its place under the segment lock, written with

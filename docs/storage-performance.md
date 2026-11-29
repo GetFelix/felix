@@ -204,11 +204,13 @@ while the last append was sent within those 20 µs of the one before it
 finishing. On a quiet log, where the next append comes a full fsync later, it
 parks at once instead of burning the window after every append.
 
-Polling is capped across the process: at most one thread per eight cores,
-rounded up, polls at a time, and none under four cores. Each busy log polling
-on top of the runtime's worker per core would leave more runnable threads than
-cores, and on a small machine they preempt each other and the workers. A
-thread past the cap parks. The caller never polls for its result: it is on a
+Polling is capped across the process. Under four cores no thread polls,
+under sixteen one per eight cores rounded up may poll at a time, and from
+sixteen up one per core. Each busy log polling on top of the runtime's worker
+per core would leave more runnable threads than cores, and on a small machine
+they preempt each other and the workers. On a large host the cap is the core
+count, which is as many threads as could poll at once with no cap, so it
+polls as much as before. A thread past the cap parks. The caller never polls for its result: it is on a
 runtime worker, and polling there holds up every other task on that worker. A flush with
 no append queued takes its bound on the caller instead of handing it to the
 thread, which saves the hand-off and the thread's poll after it.

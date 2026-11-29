@@ -298,7 +298,9 @@ thread instead of the shared runtime. A write wakes those tasks one after
 another, and on one thread each wake is a queue push rather than a kernel
 wake-up of another worker. A broker runs one group thread per four cores,
 at most 8, and none under eight cores. A new group goes to the least busy
-thread, then to the one with the fewest groups. Publishers,
+thread, then to the one with the fewest groups, and a group placed since
+the thread was last measured counts toward its load, so a burst of opens
+spreads. Publishers,
 subscribers and the peer transport stay on the shared runtime. On the perf
 hosts this cut Raft's CPU per message by 12-33%. The details are in
 `docs/per-shard-raft.md`, "Group threads".
