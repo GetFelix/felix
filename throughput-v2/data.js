@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795925166082,
+  "lastUpdate": 1795925559467,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -75868,6 +75868,58 @@ window.BENCHMARK_DATA = {
             "range": "85529.55",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1241101.61\nmean: 1205575.74\nstdev: 85529.55\ncv: 7.09%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "162f9fb5ae65f886c7c1a4de0092048702fde7a8",
+          "message": "test(storage): wait for an aborted log's last reference before reopening (#3466) (#3468)\n\nThe test parked a reservation extension, aborted the task holding the\nonly handle and reopened at once. The hook that parks the extension\nupgrades its weak reference to take the receiver, and the test read the\ntake as \"parked\" while that strong reference was still alive, so the\nreopen could find the directory locked. A dropped log lets go once the\nfile work it started has finished, as documented, so the test now waits\nfor the log's last reference to go, bounded, before it reopens. A parked\nextension holding the log strongly still fails it.\n\nSpec-Unaffected: test-only change; no product code or modelled behaviour changes.",
+          "timestamp": "2026-11-29T04:01:19Z",
+          "tree_id": "966a0a869edaeb0cafe84d084e2b2308ee74d47c",
+          "url": "https://github.com/GetFelix/felix/commit/162f9fb5ae65f886c7c1a4de0092048702fde7a8"
+        },
+        "date": 1795925558741,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 346158.42,
+            "range": "11033.43",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 346158.42\nmean: 353275.84\nstdev: 11033.43\ncv: 3.12%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 346158.42,
+            "range": "11033.43",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 346158.42\nmean: 353275.84\nstdev: 11033.43\ncv: 3.12%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 80870.11,
+            "range": "5389.13",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 80870.11\nmean: 78703.99\nstdev: 5389.13\ncv: 6.85%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 808701.1,
+            "range": "53891.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 808701.10\nmean: 787039.92\nstdev: 53891.26\ncv: 6.85%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
