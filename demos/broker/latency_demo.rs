@@ -649,7 +649,7 @@ fn print_usage() {
     println!("  --matrix --payloads <csv> --fanouts <csv> --all --binary");
     println!();
     println!(
-        "Throughput starvation repro:\n  cargo run --release -p felix-broker-service --bin latency-demo --all-features -- --warmup 200 --total 5000 --payload 256 --fanout 1 --batch 64 --pub-conns 4 --pub-streams-per-conn 2 --pub-stream-count 1"
+        "Throughput starvation repro:\n  cargo run --release -p felix-broker-service --bin latency-demo --features demo -- --warmup 200 --total 5000 --payload 256 --fanout 1 --batch 64 --pub-conns 4 --pub-streams-per-conn 2 --pub-stream-count 1"
     );
     println!("Fairness A/B:\n  ... --pub-yield-every-batches 1\n  ... --sub-dedicated-thread");
 }

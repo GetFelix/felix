@@ -19,6 +19,9 @@
 // compiled in when asked for.
 #[cfg(feature = "demo")]
 pub mod demo;
+mod scope;
+
+pub(crate) use scope::Scope;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,8 +31,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use dashmap::DashMap;
 use felix_authz::{
-    AuthzError, AuthzResult, FelixTokenVerifier, Jwks, PermissionMatcher, TenantId, TenantKeyCache,
-    TenantKeyStore, TenantVerificationKey,
+    Action, AuthzError, AuthzResult, FelixTokenVerifier, Jwks, PermissionMatcher, TenantId,
+    TenantKeyCache, TenantKeyStore, TenantVerificationKey,
 };
 use felix_broker::Broker;
 use jsonwebtoken::Algorithm;
@@ -383,9 +386,8 @@ impl BrokerAuth {
             return Err(anyhow::Error::new(Revoked));
         }
         Ok(AuthContext {
-            tenant_id: tenant_id.to_string(),
-            matcher,
-            token: token.to_string(),
+            scope: Scope::new(tenant_id.to_string(), matcher),
+            token: Arc::from(token),
             publisher: publisher_of(&claims.sub),
             subject: claims.sub,
             actor,
@@ -425,13 +427,26 @@ fn client_chains(roots: Option<Arc<rustls::RootCertStore>>) -> felix_common::tls
 }
 
 /// Tenant scope plus the permission matcher from a verified token.
+///
+/// The tenant and matcher are behind [`Self::tenant_id`] and
+/// [`Self::matcher`], so a context cannot be given a narrower matcher while
+/// keeping the publish grants its old one allowed:
+///
+/// ```compile_fail
+/// use felix_broker_service::serving::auth::AuthContext;
+/// fn narrow(ctx: AuthContext, matcher: felix_authz::PermissionMatcher) -> AuthContext {
+///     AuthContext { matcher, ..ctx }
+/// }
+/// ```
 #[derive(Clone)]
 pub struct AuthContext {
-    pub tenant_id: String,
-    pub matcher: PermissionMatcher,
+    /// The tenant and grants, read through [`Self::tenant_id`] and
+    /// [`Self::matcher`]; private to [`Scope`] so the publish grants it
+    /// remembers always belong to its matcher.
+    pub(crate) scope: Scope,
     /// The token itself, kept so a request this broker forwards carries it
     /// and the owner can verify it again. Never logged.
-    pub token: String,
+    pub token: Arc<str>,
     /// The principal the token was issued to (`sub`).
     pub subject: String,
     /// Who may present the token for `subject` (`act.sub`), when the control
@@ -453,6 +468,19 @@ pub struct AuthContext {
 }
 
 impl AuthContext {
+    pub fn tenant_id(&self) -> &str {
+        self.scope.tenant_id()
+    }
+
+    pub fn matcher(&self) -> &PermissionMatcher {
+        self.scope.matcher()
+    }
+
+    /// [`Scope::allows_stream`].
+    pub(crate) fn allows_stream(&self, action: Action, namespace: &str, stream: &str) -> bool {
+        self.scope.allows_stream(action, namespace, stream)
+    }
+
     /// This connection as a publisher.
     pub(crate) fn publishing_as(&self) -> crate::serving::quic::handlers::publish::PublishAs {
         crate::serving::quic::handlers::publish::PublishAs {
