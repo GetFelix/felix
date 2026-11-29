@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795916165680,
+  "lastUpdate": 1795920019495,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -75764,6 +75764,58 @@ window.BENCHMARK_DATA = {
             "range": "76411.74",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1204737.04\nmean: 1175499.60\nstdev: 76411.74\ncv: 6.50%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e077e8e0d7a4b583db8a93fec7e9f350bf264074",
+          "message": "ci: drop the SonarCloud config, the app is uninstalled (#3469)\n\nSonarCloud gated no merge and failed main on findings that were false\npositives or inherent to the repo. Clippy, the fuzzers, the models and\nthe cluster suites cover the code.\n\nSpec-Unaffected: CI config only",
+          "timestamp": "2026-11-28T18:32:54-08:00",
+          "tree_id": "156746129b6419ded9b630e19957300063c76a9d",
+          "url": "https://github.com/GetFelix/felix/commit/e077e8e0d7a4b583db8a93fec7e9f350bf264074"
+        },
+        "date": 1795920019116,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 523324.98,
+            "range": "24677.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 523324.98\nmean: 531523.65\nstdev: 24677.26\ncv: 4.64%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 523324.98,
+            "range": "24677.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 523324.98\nmean: 531523.65\nstdev: 24677.26\ncv: 4.64%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 124149.6,
+            "range": "593.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 124149.60\nmean: 124190.76\nstdev: 593.08\ncv: 0.48%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1241496.04,
+            "range": "5930.78",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1241496.04\nmean: 1241907.60\nstdev: 5930.78\ncv: 0.48%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
