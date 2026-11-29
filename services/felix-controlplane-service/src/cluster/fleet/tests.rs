@@ -569,6 +569,7 @@ async fn a_store_that_placed_a_shard_on_a_broker_since_gone_is_not_new() {
         })
         .await
         .expect("delete stream");
+    crate::store::contract::shards::stop_deleted_groups(shared.as_ref()).await;
     shared
         .set_node_lifecycle("broker-old", NodeLifecycle::Down)
         .await

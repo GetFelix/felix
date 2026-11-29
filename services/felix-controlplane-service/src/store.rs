@@ -90,6 +90,26 @@ pub trait ControlPlaneStore: Send + Sync {
     /// read apart from the snapshot it is served with.
     async fn stream_tombstones(&self) -> StoreResult<Vec<crate::model::StreamTombstone>>;
     async fn stream_changes(&self, since: u64) -> StoreResult<ChangeSet<StreamChange>>;
+    /// Every stream delete whose deleted incarnation's Raft groups may still
+    /// commit, ordered by name. Its name is refused to a create meanwhile.
+    async fn stream_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>>;
+    /// [`Self::stream_delete_fences`] as of every write committed before the
+    /// call, including one this instance forwarded and has not applied. A
+    /// delete reads this before it answers.
+    async fn confirmed_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
+        self.stream_delete_fences().await
+    }
+    /// Record that `node_id` holds no member of `incarnation` of `key`, a
+    /// stream or cache of `kind` (a cache's name as `stream`), and opens none
+    /// again. Returns whether that incarnation's delete has no
+    /// fence left.
+    async fn record_stream_stopped(
+        &self,
+        node_id: &str,
+        kind: crate::model::ShardKind,
+        key: &StreamKey,
+        incarnation: u64,
+    ) -> StoreResult<bool>;
 
     async fn list_caches(&self, tenant_id: &str, namespace: &str) -> StoreResult<Vec<Cache>>;
     /// A namespace's caches in name order, one page at a time.
@@ -1221,6 +1241,25 @@ pub(crate) fn reused_name(
 pub(crate) fn reused_name_refusal(err: &StoreError) -> Option<&str> {
     match err {
         StoreError::Conflict(message) if message.contains("was deleted on this cluster") => {
+            Some(message)
+        }
+        _ => None,
+    }
+}
+
+/// A create of a name whose deleted incarnation's groups may still commit.
+pub(crate) fn still_deleting(kind: &str, name: &str) -> StoreError {
+    StoreError::Conflict(format!(
+        "the {kind} {name} is still being deleted: its old Raft groups have not stopped yet; \
+         retry the delete, then the create"
+    ))
+}
+
+/// Whether `err` is [`still_deleting`]'s refusal, and its words if so: one to
+/// retry, unlike a name in use.
+pub(crate) fn still_deleting_refusal(err: &StoreError) -> Option<&str> {
+    match err {
+        StoreError::Conflict(message) if message.contains("is still being deleted") => {
             Some(message)
         }
         _ => None,

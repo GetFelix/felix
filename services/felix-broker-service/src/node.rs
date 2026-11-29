@@ -580,6 +580,7 @@ where
             sync_shutdown.clone(),
             run.writers(),
         );
+        cluster::answer_stream_fences(&raft_shards, &root_sequence);
         cluster::answer_reform_surveys(
             &raft_shards,
             link.clone(),

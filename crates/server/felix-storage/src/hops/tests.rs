@@ -32,6 +32,7 @@ fn trace() -> Trace {
         task_hops: 0,
         thread_hops: 0,
         busy: false,
+        kind: Kind::Direct,
     };
     trace.at[Stage::Enqueued as usize] = 1;
     trace
@@ -87,6 +88,67 @@ fn the_gap_from_the_log_ack_to_the_answer_is_a_share_of_the_whole() {
     assert_eq!(json["stages"][Stage::Answered as usize]["hop_into"], 1);
 }
 
+fn completed(load: &Load) -> u64 {
+    load.completed.load(Ordering::Relaxed)
+}
+
+#[test]
+fn a_forwarded_publish_finishes_apart_from_local_ones() {
+    let ledger = Ledger::new(None);
+    ledger.start(0x1000, Kind::Direct);
+    ledger.start(0x2000, Kind::Direct);
+    ledger.forwarding(0x1000);
+    ledger.mark(Stage::ForwardAnswered, 0x1000, ledger.now());
+    ledger.expect_ack(0x1000, 7, 40);
+    ledger.ack_sent(7, 40);
+    ledger.expect_ack(0x2000, 8, 41);
+    ledger.ack_sent(8, 41);
+    assert_eq!(completed(&ledger.forwarded), 1);
+    // The local publish started second, with the forward in flight.
+    assert_eq!(completed(&ledger.busy), 1);
+    assert_eq!(completed(&ledger.idle), 0);
+    assert_eq!(ledger.live.load(Ordering::Relaxed), 0);
+    let json: serde_json::Value = serde_json::from_str(&ledger.json()).unwrap();
+    assert_eq!(json["forwarded"]["completed"], 1);
+    assert_eq!(json["abandoned"], 0);
+}
+
+#[test]
+fn a_served_forward_is_counted_as_served() {
+    let ledger = Ledger::new(None);
+    ledger.start(0x1000, Kind::Served);
+    ledger.mark(Stage::Proposed, 0x1000, ledger.now());
+    ledger.finish_at(0x1000);
+    assert_eq!(completed(&ledger.served), 1);
+    assert_eq!(completed(&ledger.idle) + completed(&ledger.busy), 0);
+    assert_eq!(ledger.live.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_publish_refused_at_admission_is_discarded_not_abandoned() {
+    let ledger = Ledger::new(None);
+    ledger.start(0x1000, Kind::Direct);
+    ledger.discard(0x1000);
+    assert_eq!(ledger.live.load(Ordering::Relaxed), 0);
+    assert_eq!(ledger.discarded.load(Ordering::Relaxed), 1);
+    assert_eq!(ledger.abandoned.load(Ordering::Relaxed), 0);
+    assert_eq!(completed(&ledger.idle) + completed(&ledger.busy), 0);
+}
+
+#[test]
+fn a_stage_marked_after_the_fact_keeps_its_own_time() {
+    let ledger = Ledger::new(None);
+    ledger.start(0x1000, Kind::Direct);
+    let began = ledger.now();
+    std::thread::sleep(Duration::from_millis(2));
+    ledger.mark(Stage::Reserved, 0x1000, ledger.now());
+    ledger.mark_all(Stage::AppendBegin, &[0x1000], began);
+    let traces = ledger.shard(0x1000).lock();
+    let at = traces[&0x1000].at;
+    assert!(at[Stage::AppendBegin as usize] < at[Stage::Reserved as usize]);
+    assert!(at[Stage::Reserved as usize] - at[Stage::AppendBegin as usize] >= 2_000_000);
+}
+
 #[test]
 fn off_is_the_default() {
     // The test process does not set FELIX_LATENCY_LEDGER.
@@ -94,6 +156,7 @@ fn off_is_the_default() {
         start(0x1000);
         mark(Stage::Laned, 0x1000);
         assert!(!on());
+        assert_eq!(clock(), 0);
         assert_eq!(STATE.load(Ordering::Relaxed), 1);
     }
 }

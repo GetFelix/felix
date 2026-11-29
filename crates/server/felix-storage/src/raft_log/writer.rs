@@ -147,8 +147,9 @@ where
         I: IntoIterator<Item = C::Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        let ledger = crate::hops::on();
-        // The latency ledger's keys of the entries, when it is on.
+        // The latency ledger's start of the append and keys of the entries,
+        // when it is on. The keys are known only once the entries are read.
+        let began = crate::hops::clock();
         let mut ledger_keys = Vec::new();
         let shared = &self.shared;
         let _timed = shared.slow.time(shared.log.label(), "append");
@@ -159,6 +160,7 @@ where
         if let Some(marking) = shared.marking.get().filter(|marking| !marking.exact) {
             marking.marks.mark_log().caught_up().await?;
         }
+        let caught_up = crate::hops::clock();
         let log = &shared.log;
         let now = now_micros();
         // The log writes a batch into one segment whole, so the entries go
@@ -188,10 +190,8 @@ where
             };
             last = Some(point);
             if let EntryPayload::Normal(data) = &entry.payload {
-                if ledger {
-                    let key = shared.codec.ledger_key(data);
-                    crate::hops::mark(crate::hops::Stage::AppendBegin, key);
-                    ledger_keys.push(key);
+                if began != 0 {
+                    ledger_keys.push(shared.codec.ledger_key(data));
                 }
                 if let Some(token) = shared.codec.written_token(data) {
                     tokens.push((token, point));
@@ -234,6 +234,8 @@ where
             callback.io_completed(Ok(()));
             return Ok(());
         }
+        crate::hops::mark_all_at(crate::hops::Stage::AppendBegin, &ledger_keys, began);
+        crate::hops::mark_all_at(crate::hops::Stage::CaughtUp, &ledger_keys, caught_up);
         let first = earlier.first().map_or(batch.first, |batch| batch.first);
         // openraft is shown no entry until the gap snapshot installs, and
         // the install's purge runs before any later append.
@@ -299,6 +301,7 @@ where
         if let Some(last) = last {
             shared.reserve_through(last.index).await?;
         }
+        crate::hops::mark_all(crate::hops::Stage::Reserved, &ledger_keys);
         if earlier
             .iter()
             .chain([&batch])
@@ -328,6 +331,7 @@ where
                         batch.first
                     ))
                 })?;
+            crate::hops::mark_records(crate::hops::Stage::Resumed, &records);
             batch.records = records;
             shared.tail.extend(cuts, batch.into_log_records());
             pending = Some(appended);
