@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795928553898,
+  "lastUpdate": 1795928888937,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -96624,6 +96624,72 @@ window.BENCHMARK_DATA = {
             "range": "941.51",
             "unit": "us",
             "extra": "trials: 5\nmedian: 279.00\nmean: 699.00\nstdev: 941.51\ncv: 134.69%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7d311e6ffbd9f9c3f16020b097134e541dee3be0",
+          "message": "ci(gate)!: perf runs publish straight to shard leaders through the cluster client (#3462)\n\n* ci(gate): the perf gate takes a cell list and a fixed round count for quick A/Bs\n\nSpec-Unaffected: CI workflow inputs only\n\n* ci(gate): the perf gate rejects a malformed cell list\n\nSpec-Unaffected: CI workflow inputs only\n\n* ci(gate): the perf gate names the engine the baseline's brokers run\n\nSpec-Unaffected: CI workflow inputs only\n\n* ci(gate): the perf gate tests cover the quick-run inputs\n\nSpec-Unaffected: CI workflow inputs only\n\n* ci(gate): head_env, in_flight and parallel inputs for perf experiments\n\nSpec-Unaffected: CI workflow and scripts only, no modelled behaviour\n\n* ci(gate): ingest cells publish straight to shard leaders when both loadgens can\n\nSpec-Unaffected: CI script and docs only, no protocol or engine change\n\n* perf: multi-broker ingest runs use the cluster client\n\nSpec-Unaffected: perf scripts and CI only, no protocol or engine change\n\n* feat(loadgen)!: ingest uses the shared cluster client by default; --no-cluster opts out\n\nSpec-Unaffected: load generator only, no protocol or engine change\n\n* fix(loadgen): the ingest opt-out is --no-cluster, --direct is the subscribe flag\n\nSpec-Unaffected: load generator only, no protocol or engine change\n\n* fix(ci): cluster-mode detection reads the help text, not the exit code of --help\n\nSpec-Unaffected: CI script only, no protocol or engine change\n\n* ci(gate): cluster input; no quiet fallback, a forwarded trial fails\n\nSpec-Unaffected: CI script and docs only, no protocol or engine change\n\n* ci(gate): quote the cluster input's on and off so YAML keeps them strings\n\nSpec-Unaffected: CI workflow only, no protocol or engine change\n\n* ci(gate): pass the baseline ref to the run step; test the workflow steps with stub binaries\n\nSpec-Unaffected: CI workflow and its tests only, no protocol or engine change",
+          "timestamp": "2026-11-28T20:59:17-08:00",
+          "tree_id": "d34c0518466393cda3c36a2d8dbefd413f8fcacf",
+          "url": "https://github.com/GetFelix/felix/commit/7d311e6ffbd9f9c3f16020b097134e541dee3be0"
+        },
+        "date": 1795928859900,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 99,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 99.00\nmean: 98.80\nstdev: 0.45\ncv: 0.45%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 134,
+            "range": "4.27",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 134.00\nmean: 134.20\nstdev: 4.27\ncv: 3.18%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 216,
+            "range": "298.33",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 216.00\nmean: 338.60\nstdev: 298.33\ncv: 88.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 135,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 135.00\nmean: 135.40\nstdev: 0.55\ncv: 0.40%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 260,
+            "range": "4.87",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 260.00\nmean: 261.20\nstdev: 4.87\ncv: 1.86%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 380,
+            "range": "23.81",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 380.00\nmean: 369.40\nstdev: 23.81\ncv: 6.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
