@@ -186,13 +186,13 @@ filler that restates what was just said.
     run shares the runner.
   - What each cell can see, in instructions per message. `b1` publishes one
     message at a time, so it measures the cost of a lone publish plus the
-    broker's per-second work at that pace: 487,638 on aarch64 and 262,977 on
-    x86_64. It turns red at +3%, which is +14.6k per message on aarch64 and
-    +7.9k on x86_64; a smaller change to the per-message path cannot move it
+    broker's per-second work at that pace: 437,380 on aarch64 and 247,981 on
+    x86_64. It turns red at +3%, which is +13.1k per message on aarch64 and
+    +7.4k on x86_64; a smaller change to the per-message path cannot move it
     past the tolerance. `b1` is the cell for a cost added to a lone publish (a
     timer, a wake, a syscall, an extra task hop). `b64` publishes batches,
-    costs 10,477 (aarch64) and 11,108 (x86_64) per message, and turns red at
-    +314 and +333 per message. It is the cell for a cost added per message
+    costs 10,756 (aarch64) and 11,100 (x86_64) per message, and turns red at
+    +323 and +333 per message. It is the cell for a cost added per message
     inside a batch. A cost added per batch or per publish call shows in `b1`
     first. `b64_mqtt_idle` repeats `b64` on a broker whose MQTT listener is on
     and idle, and is held to `b64` from the same run; it has no baseline value
