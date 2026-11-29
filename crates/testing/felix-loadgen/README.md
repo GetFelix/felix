@@ -73,7 +73,10 @@ delivered. A run only exits non-zero when nothing succeeds for 30 s in total.
 send as forwarded when its ack names another broker as the shard's owner
 (`felix_client::publishes_forwarded`), and the share is out of `acked_sends`.
 They are `null` when fire-and-forget (`--in-flight 0`), where no ack comes back;
-read the brokers' forward counters for that. `--keys` should be set (and spread
+read the brokers' forward counters for that.
+Before timing starts, an acked cluster run sends acked publishes per shard until the
+client has learned each owner, so `forwarded_sends` counts steady-state forwards only.
+The warm-up's own forwards are reported as `warmup_forwarded_sends`. `--keys` should be set (and spread
 across the shards), since unkeyed records all go to shard 0.
 
 Run `felix-loadgen --help` for every flag. Each run prints human-readable
