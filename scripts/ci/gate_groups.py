@@ -27,6 +27,10 @@ def mean(values):
     return sum(values) / len(values)
 
 
+# Idle CPU on a shared runner moves by a few percent between runs, so head must exceed v0.7 by more.
+CPU_NOISE_FACTOR = 1.25
+
+
 def check(name, status, detail):
     return {"name": name, "status": status, "detail": detail}
 
@@ -81,7 +85,7 @@ def slower(head, base, shards):
 
 def cpu_check(head, base, shards, cpu_limit):
     """Idle CPU passes under the absolute bound. Over it, it fails only when v0.7 in the same job is
-    quieter; otherwise the runner was not idle and a dedicated runner decides."""
+    quieter by more than CPU_NOISE_FACTOR; otherwise the runner was not idle and a dedicated runner decides."""
     top = max(head["cpu_percent"])
     shown = "head " + ", ".join(f"{c:.2f}%" for c in head["cpu_percent"])
     name = f"{shards}: idle CPU per broker under {cpu_limit}% of one core"
@@ -95,8 +99,8 @@ def cpu_check(head, base, shards, cpu_limit):
     if base is None or base.get("failed"):
         return check(name, "unavailable", f"{shown}; over the bound and no v0.7 run to compare; decided on a dedicated runner")
     floor = max(base["cpu_percent"])
-    if top > floor:
-        return check(name, "fail", f"{shown}; over the bound and above v0.7's busiest")
+    if top > floor * CPU_NOISE_FACTOR:
+        return check(name, "fail", f"{shown}; over the bound and more than {CPU_NOISE_FACTOR}x v0.7's busiest")
     return check(name, "unavailable", f"{shown}; runner not idle, v0.7 at {floor:.1f}%; decided on a dedicated runner")
 
 

@@ -1,4 +1,4 @@
-use felix_wire::{InspectedAssignment, ShardInspection};
+use felix_wire::{InspectedAssignment, InspectedRaft, ShardInspection};
 
 use std::collections::HashMap;
 
@@ -31,6 +31,55 @@ fn view(node: &str, serving: bool, leader: &str) -> ShardInspection {
     }
 }
 
+fn raft_view(node: &str, role: &str, term: u64, leader: Option<&str>) -> ShardInspection {
+    let mut v = view(node, role == "leader", node);
+    v.raft = Some(InspectedRaft {
+        role: role.to_string(),
+        term,
+        leader: leader.map(str::to_string),
+        last_index: None,
+        committed: None,
+        voters: Vec::new(),
+        stopped: None,
+    });
+    v
+}
+
+#[test]
+fn a_deposed_leader_at_a_lower_term_does_not_count() {
+    // a still says leader at term 3; b leads at term 4 and is the placed broker.
+    let views = [
+        raft_view("a", "leader", 3, Some("a")),
+        raft_view("b", "leader", 4, Some("b")),
+    ];
+    assert_eq!(classify(Some("b"), &views), Serving::Placed);
+    // The stale one is not the placed broker and must not make b read as elsewhere.
+    assert_eq!(classify(Some("a"), &views), Serving::Elsewhere);
+}
+
+#[test]
+fn a_term_whose_leader_has_not_named_itself_serves_nobody() {
+    // c has moved on to term 5 and follows nobody yet; a's term-3 leadership is stale.
+    let views = [
+        raft_view("a", "leader", 3, Some("a")),
+        raft_view("c", "follower", 5, None),
+    ];
+    assert_eq!(classify(Some("a"), &views), Serving::Nobody);
+    // A leader view that names someone else is not self-naming.
+    let views = [raft_view("a", "leader", 3, Some("b"))];
+    assert_eq!(classify(Some("a"), &views), Serving::Nobody);
+}
+
+#[test]
+fn the_placed_leader_counts_wherever_it_sits_in_broker_order() {
+    let views = [
+        raft_view("a", "follower", 4, Some("c")),
+        raft_view("b", "follower", 4, Some("c")),
+        raft_view("c", "leader", 4, Some("c")),
+    ];
+    assert_eq!(classify(Some("c"), &views), Serving::Placed);
+}
+
 #[test]
 fn a_shard_served_by_its_assigned_leader_is_placed() {
     let views = [view("a", false, "b"), view("b", true, "b")];
@@ -52,19 +101,23 @@ fn a_shard_nobody_serves_is_not_available() {
 }
 
 #[test]
-fn a_tally_counts_the_shards_it_was_asked_about_even_when_no_broker_answered() {
-    // Three shards, one broker that answered nothing: nothing is serving, and the total
-    // stays three so a sweep of zero cannot read as "all of them".
-    let answers = vec![vec![None; 3]];
+fn a_tally_counts_only_the_shards_a_broker_answered_for() {
+    // A census that reached no broker has a total of 0, which the gate fails.
+    assert_eq!(
+        tally(&HashMap::new(), &[vec![None; 3]], 3),
+        Tally::default()
+    );
+    assert_eq!(tally(&HashMap::new(), &[], 3), Tally::default());
+    // One broker answered for shard 1 only.
+    let answers = vec![vec![None, Some(view("a", false, "a")), None]];
     assert_eq!(
         tally(&HashMap::new(), &answers, 3),
         Tally {
-            total: 3,
+            total: 1,
             serving: 0,
             placed: 0
         }
     );
-    assert_eq!(tally(&HashMap::new(), &[], 3).total, 3);
 }
 
 #[test]
@@ -85,11 +138,11 @@ fn a_tally_separates_available_from_placed() {
         Some(view("b", true, "a")),
         None,
     ];
-    // Shard 0 is served by a, placed on b. Shard 1 is served by b, placed on a. Shard 2 by nobody.
+    // Shard 0 is served by a, placed on b. Shard 1 is served by b, placed on a. Shard 2 was not answered.
     assert_eq!(
         tally(&owners, &[a, b], 3),
         Tally {
-            total: 3,
+            total: 2,
             serving: 2,
             placed: 0
         }
@@ -100,7 +153,7 @@ fn a_tally_separates_available_from_placed() {
     assert_eq!(
         tally(&owners, &[a, b], 3),
         Tally {
-            total: 3,
+            total: 1,
             serving: 1,
             placed: 1
         }

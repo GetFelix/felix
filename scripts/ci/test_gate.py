@@ -758,6 +758,16 @@ class GroupsPart(unittest.TestCase):
         self.assertIn("dedicated runner", cpu["detail"])
         self.assertEqual(self.judge(noisy, busy_base, c, d), "unavailable")
 
+    def test_cpu_noise_within_a_quarter_of_v07_is_not_a_fail(self):
+        a, b, c, d = self.full()
+
+        def cpu_status(head_cpu):
+            checks = gate_groups.small_checks(self.cell([400] * 3, cpu=head_cpu), self.cell([200] * 3, cpu=40.0), 1500, 2, 250)
+            return [x for x in checks if "idle CPU" in x["name"]][0]["status"]
+
+        self.assertEqual(cpu_status(40.0 * 1.25), "unavailable")
+        self.assertEqual(cpu_status(40.0 * 1.25 + 0.1), "fail")
+
     def test_a_census_that_saw_no_groups_fails(self):
         a, b, c, d = self.full()
         for seen in (0, 1499):

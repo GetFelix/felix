@@ -311,7 +311,10 @@ by some broker. Balance is when every group is served by the broker its
 assignment names, which the Raft engine reaches by a hand-over after its
 first election and the hybrid never needs. The census polls for at most ten
 minutes, runs one task per broker, and records how long its slowest sweep
-took. A census that saw fewer groups than were created fails. The job then
+took. A group counts as led only by the leader at the highest Raft term any broker
+reports, and only if that broker names itself leader. The census total is the
+groups at least one broker answered for; fewer than were created, including a
+census that reached no broker, fails. The job then
 settles until the busiest broker's CPU holds within 10% across two 30 s
 windows (ten minutes at most) and reads every broker's resident memory and CPU
 from `/proc` over a 60 s idle window. A side that did not settle in time
@@ -325,8 +328,8 @@ candidate in which some group is served by nobody after ten minutes fails.
 The memory limits are absolute. Availability is judged against v0.7 measured
 in the same job: the candidate fails when it is more than twice v0.7's.
 Idle CPU passes only under the bound (2% at 1,500, 5% at 5,000). Over it, the
-check fails when v0.7 in the same job was quieter than the candidate. When it
-was not, the runner was not idle (v0.7 itself sat at 55 to 111% of a core on
+check fails when the candidate's busiest broker is more than 1.25 times v0.7's
+in the same job. When it is not, the runner was not idle (v0.7 itself sat at 55 to 111% of a core on
 a hosted runner) and the check is `unavailable`, to be decided on a dedicated
 runner. The absolute numbers are always reported. The hosted run screens for
 gross failures. The deciding numbers come from a dedicated runner, where
