@@ -1751,6 +1751,12 @@ impl GroupRuntime {
         self.inner.registry.lookups.load(Ordering::Relaxed)
     }
 
+    /// Record bytes the tail caches of this broker's logs hold.
+    #[cfg(test)]
+    pub(crate) fn tail_cache_bytes(&self) -> u64 {
+        self.inner.registry.tail_budget.held()
+    }
+
     /// The shards the ticker visits, in its order.
     #[cfg(test)]
     pub(crate) fn ticked_shards(&self) -> Vec<ShardKey> {

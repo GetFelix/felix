@@ -351,13 +351,13 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.run_cell(CLUSTER="bogus").returncode, 2)
 
     def test_topology_reports_modes_and_flags_a_mismatch(self):
-        row = lambda cluster, fwd: {"round": 1, "cluster": cluster, "forwarded_sends": fwd}
+        row = lambda cluster, fwd: {"round": 1, "cluster": cluster, "forwarded_sends": fwd, "acked_sends": 100}
         same = {"c": {"baseline": [row(True, 0)], "head": [row(True, 3)], "baseline_aa": [row(True, 0)]}}
         lines = gate_perf.topology(same)
-        self.assertIn("c head: cluster, forwarded sends 3 over 1 trials", lines)
+        self.assertIn("c head: cluster, forwarded sends 3 of 100 acked (3.00%) over 1 trials", lines)
         self.assertFalse([l for l in lines if l.startswith("::warning::")])
         mixed = {"c": {"baseline": [{"round": 1}], "head": [row(True, 0)]}}
-        self.assertEqual(gate_perf.topology(mixed), ["c head: cluster, forwarded sends 0 over 1 trials"])
+        self.assertEqual(gate_perf.topology(mixed), ["c head: cluster, forwarded sends 0 of 100 acked (0.00%) over 1 trials"])
         diff = {"c": {"baseline": [row(False, None)], "head": [row(True, 0)]}}
         self.assertTrue([l for l in gate_perf.topology(diff) if l.startswith("::warning::")])
 
@@ -492,7 +492,7 @@ class Workflow(unittest.TestCase):
             done = self.run_workflow_step("gate-perf.yml", "Write the result", tmp, values, {})
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
-    def fake_side(self, tmp, help_text, forwarded=0):
+    def fake_side(self, tmp, help_text, forwarded=0, acked=100):
         """A bin dir whose felix-cluster and felix-loadgen are shell stubs."""
         b = pathlib.Path(tmp) / "bin"
         b.mkdir()
@@ -504,7 +504,7 @@ class Workflow(unittest.TestCase):
             '#!/bin/sh\ncase "$1" in --help) echo "%s" >&2; exit 2;; esac\n'
             'echo "$@" > "%s/args"\n'
             'echo \'LOADGEN_JSON {"acked_throughput_msg_s":1,"batch_ack_latency_us":{"p50":1,"p99":2},'
-            '"failed_sends":0,"acked_sends":100,"forwarded_sends":%d}\'\n' % (help_text, tmp, forwarded))
+            '"failed_sends":0,"acked_sends":%d,"forwarded_sends":%d}\'\n' % (help_text, tmp, acked, forwarded))
         for f in b.iterdir():
             f.chmod(0o755)
         return b
@@ -534,19 +534,32 @@ class Workflow(unittest.TestCase):
             self.assertIn("cluster=false (CLUSTER=off)", done.stdout)
             self.assertFalse(json.loads(pathlib.Path(tmp, "r").read_text())["cluster"])
 
-    def test_forwarding_in_cluster_mode_fails_the_trial(self):
+    def test_forwarding_over_one_percent_fails_the_trial(self):
         with tempfile.TemporaryDirectory() as tmp:
-            # 4 publishers by default: up to 4 first sends may precede the owner lookup.
-            done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok", forwarded=4))
-            self.assertEqual(done.returncode, 0, done.stderr)
-        with tempfile.TemporaryDirectory() as tmp:
-            done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok", forwarded=5))
+            done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok", forwarded=2))
             self.assertEqual(done.returncode, 1)
-            self.assertIn("::error::head c round 1: cluster mode forwarded 5", done.stderr)
+            self.assertIn("::error::head c round 1: cluster mode forwarded 2 of 100", done.stderr)
             self.assertFalse(pathlib.Path(tmp, "r").exists())
         with tempfile.TemporaryDirectory() as tmp:
             done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok", forwarded=50), CLUSTER="off")
             self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_forwarding_under_one_percent_keeps_the_row_and_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok", forwarded=1))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("::warning::head c round 1: cluster mode forwarded 1 of 100 acked sends (1.00%)", done.stderr)
+            self.assertEqual(json.loads(pathlib.Path(tmp, "r").read_text())["forwarded_sends"], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok", forwarded=0))
+            self.assertNotIn("::warning::", done.stderr)
+
+    def test_forwarding_with_no_acked_sends_fails_the_trial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok", forwarded=1, acked=0))
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("forwarded 1 of 0 acked", done.stderr)
+            self.assertFalse(pathlib.Path(tmp, "r").exists())
 
     def run_cell(self, **env):
         root = pathlib.Path(__file__).parents[2]
