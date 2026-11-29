@@ -476,6 +476,88 @@ impl RaftShards {
     }
 
     /// The consumer groups of this broker's Raft stream shards.
+    /// Which of `fences` hold on this broker: no member of the incarnation
+    /// is open, and the broker either recorded the delete on disk, so it
+    /// never registers or opens the incarnation again, or keeps no logs of
+    /// that kind, so it never opens a member of one. The control plane counts
+    /// these toward a delete's fence (`docs/durable-storage.md`, "Deleting a
+    /// stream").
+    pub(crate) async fn stopped(
+        &self,
+        fences: Vec<crate::cluster::membership::Fence>,
+    ) -> Vec<crate::cluster::membership::Fence> {
+        // Held across the checks: a feed pass opens members under it, and a
+        // member closes under it.
+        let open = self.open.lock().await;
+        self.stopped_under(&open, fences).await
+    }
+
+    /// [`Self::stopped`], with the open members held.
+    async fn stopped_under(
+        &self,
+        open: &HashMap<ShardKey, Member>,
+        fences: Vec<crate::cluster::membership::Fence>,
+    ) -> Vec<crate::cluster::membership::Fence> {
+        use crate::cluster::membership::Fence;
+        let mut stopped = Vec::new();
+        for fence in fences {
+            let (kind, tenant, namespace, name, incarnation) = match &fence {
+                Fence::Stream(f) => (
+                    ShardKind::Stream,
+                    &f.tenant_id,
+                    &f.namespace,
+                    &f.stream,
+                    f.incarnation,
+                ),
+                Fence::Cache(f) => (
+                    ShardKind::Cache,
+                    &f.tenant_id,
+                    &f.namespace,
+                    &f.cache,
+                    f.incarnation,
+                ),
+            };
+            let held = open.iter().any(|(key, member)| {
+                key.kind == kind
+                    && &key.tenant_id == tenant
+                    && &key.namespace == namespace
+                    && &key.stream == name
+                    && member.incarnation <= incarnation
+            });
+            if held {
+                continue;
+            }
+            let recorded = match kind {
+                ShardKind::Cache if self.broker.cache().as_log_cache().is_none() => {
+                    stopped.push(fence);
+                    continue;
+                }
+                ShardKind::Cache => {
+                    self.broker
+                        .cache_deleted_through(tenant, namespace, name)
+                        .await
+                }
+                _ if self.broker.durable_storage().is_none() => {
+                    stopped.push(fence);
+                    continue;
+                }
+                _ => {
+                    self.broker
+                        .stream_deleted_through(tenant, namespace, name)
+                        .await
+                }
+            };
+            match recorded {
+                Ok(Some(through)) if through >= incarnation => stopped.push(fence),
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::debug!(name = %name, error = %err, "could not read whether this broker recorded a delete");
+                }
+            }
+        }
+        stopped
+    }
+
     pub(crate) fn groups(&self) -> &Arc<groups::Groups> {
         &self.leading.groups
     }

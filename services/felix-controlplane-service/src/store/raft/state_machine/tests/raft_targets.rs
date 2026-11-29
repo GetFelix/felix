@@ -386,3 +386,63 @@ async fn the_seed_is_kept_only_from_the_level_that_knows_it() {
         .await;
     }
 }
+
+/// **Every member keeps the same target history for delete fences**
+/// (#3433). One member applies the log; the other restores a snapshot
+/// taken before level 57 by a build that kept no history, then applies the
+/// rest. Nothing is recorded before the first level-57 entry on either, so
+/// they hold the same state at every step.
+#[tokio::test]
+async fn a_member_restored_from_before_level_57_keeps_the_same_history() {
+    let applied = machine();
+    let store: &dyn ControlPlaneStore = applied.store().as_ref();
+    on_streams_of_its_own(store, async {
+        let shard = switched(store).await;
+        for (node, id) in [("broker-x", 1), ("broker-y", 2)] {
+            let command = copy_id(&applied, &shard.key, node, id).await;
+            crate::raft::AppStateMachine::apply(&applied, &encode_command(&command)).await;
+        }
+        assert!(applied.levels_used() < crate::store::raft::STREAM_FENCE_LEVEL);
+        // As an older build wrote it: no history.
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&applied.snapshot().await).expect("snapshot");
+        old["state"]
+            .as_object_mut()
+            .expect("state")
+            .remove("issued_targets");
+        let restored = machine();
+        restored
+            .restore(&serde_json::to_vec(&old).expect("encode"))
+            .await;
+        assert_eq!(applied.snapshot().await, restored.snapshot().await);
+
+        let mark = MetaCommand::RecordStreamStopped {
+            node_id: String::new(),
+            kind: crate::model::ShardKind::Stream,
+            key: crate::model::StreamKey {
+                tenant_id: String::new(),
+                namespace: String::new(),
+                stream: String::new(),
+            },
+            incarnation: 0,
+        };
+        for machine in [&applied, &restored] {
+            crate::raft::AppStateMachine::apply(machine, &encode_command(&mark)).await;
+            let command = copy_id(machine, &shard.key, "broker-y", 3).await;
+            crate::raft::AppStateMachine::apply(machine, &encode_command(&command)).await;
+        }
+        assert_eq!(
+            applied.snapshot().await,
+            restored.snapshot().await,
+            "the members diverged on the target history"
+        );
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&applied.snapshot().await)
+                .expect("snapshot")["state"]["issued_targets"]
+                .as_array()
+                .is_some_and(|issued| !issued.is_empty()),
+            "history starts at the first level-57 entry"
+        );
+    })
+    .await;
+}
