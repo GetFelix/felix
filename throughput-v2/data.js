@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795928556675,
+  "lastUpdate": 1795928892826,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -76076,6 +76076,58 @@ window.BENCHMARK_DATA = {
             "range": "32077.39",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1642067.82\nmean: 1625879.27\nstdev: 32077.39\ncv: 1.97%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7d311e6ffbd9f9c3f16020b097134e541dee3be0",
+          "message": "ci(gate)!: perf runs publish straight to shard leaders through the cluster client (#3462)\n\n* ci(gate): the perf gate takes a cell list and a fixed round count for quick A/Bs\n\nSpec-Unaffected: CI workflow inputs only\n\n* ci(gate): the perf gate rejects a malformed cell list\n\nSpec-Unaffected: CI workflow inputs only\n\n* ci(gate): the perf gate names the engine the baseline's brokers run\n\nSpec-Unaffected: CI workflow inputs only\n\n* ci(gate): the perf gate tests cover the quick-run inputs\n\nSpec-Unaffected: CI workflow inputs only\n\n* ci(gate): head_env, in_flight and parallel inputs for perf experiments\n\nSpec-Unaffected: CI workflow and scripts only, no modelled behaviour\n\n* ci(gate): ingest cells publish straight to shard leaders when both loadgens can\n\nSpec-Unaffected: CI script and docs only, no protocol or engine change\n\n* perf: multi-broker ingest runs use the cluster client\n\nSpec-Unaffected: perf scripts and CI only, no protocol or engine change\n\n* feat(loadgen)!: ingest uses the shared cluster client by default; --no-cluster opts out\n\nSpec-Unaffected: load generator only, no protocol or engine change\n\n* fix(loadgen): the ingest opt-out is --no-cluster, --direct is the subscribe flag\n\nSpec-Unaffected: load generator only, no protocol or engine change\n\n* fix(ci): cluster-mode detection reads the help text, not the exit code of --help\n\nSpec-Unaffected: CI script only, no protocol or engine change\n\n* ci(gate): cluster input; no quiet fallback, a forwarded trial fails\n\nSpec-Unaffected: CI script and docs only, no protocol or engine change\n\n* ci(gate): quote the cluster input's on and off so YAML keeps them strings\n\nSpec-Unaffected: CI workflow only, no protocol or engine change\n\n* ci(gate): pass the baseline ref to the run step; test the workflow steps with stub binaries\n\nSpec-Unaffected: CI workflow and its tests only, no protocol or engine change",
+          "timestamp": "2026-11-28T20:59:17-08:00",
+          "tree_id": "d34c0518466393cda3c36a2d8dbefd413f8fcacf",
+          "url": "https://github.com/GetFelix/felix/commit/7d311e6ffbd9f9c3f16020b097134e541dee3be0"
+        },
+        "date": 1795928892228,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 495234.91,
+            "range": "45599.69",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 495234.91\nmean: 517403.45\nstdev: 45599.69\ncv: 8.81%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 495234.91,
+            "range": "45599.69",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 495234.91\nmean: 517403.45\nstdev: 45599.69\ncv: 8.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 120885.11,
+            "range": "499.16",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 120885.11\nmean: 120693.83\nstdev: 499.16\ncv: 0.41%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1208851.06,
+            "range": "4991.55",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1208851.06\nmean: 1206938.29\nstdev: 4991.55\ncv: 0.41%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
