@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795925555395,
+  "lastUpdate": 1795925882339,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -96426,6 +96426,72 @@ window.BENCHMARK_DATA = {
             "range": "101.08",
             "unit": "us",
             "extra": "trials: 5\nmedian: 626.00\nmean: 649.20\nstdev: 101.08\ncv: 15.57%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "30482a506760e9eacd2216714b94d9c7fd5e0610",
+          "message": "test(failures): a one-off segment write fault no longer lands on the Raft mark file (#3464) (#3467)\n\n`write=eio_once` failed the next write through the storage seam, segment\nappend or Raft mark write, whichever came first. When the batched mark\nwrite took it, the mark log stopped every member on the broker by design,\nand the test's next publish was refused as a stopped copy before the\nmember reopened.\n\nThe storage fault file now takes `write_to=segments` or `write_to=marks`,\nand the harness has `WriteFault::SegmentIoOnce` and `MarkIoOnce`.\n`a_single_failed_write_does_not_stop_the_log` aims at segment appends. A\nnew cluster test fails one mark write and checks the member stops once,\nreopens on its own and acknowledges a publish within 20 s, losing nothing\nacknowledged.\n\nSpec-Unaffected: test-only fault facility and tests",
+          "timestamp": "2026-11-29T04:10:30Z",
+          "tree_id": "c6d8a23b63efd83b68bf96076c0bdcb1aa460410",
+          "url": "https://github.com/GetFelix/felix/commit/30482a506760e9eacd2216714b94d9c7fd5e0610"
+        },
+        "date": 1795925868163,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 70,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 70.00\nmean: 70.60\nstdev: 0.89\ncv: 1.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 101,
+            "range": "20.32",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 101.00\nmean: 110.20\nstdev: 20.32\ncv: 18.43%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 153,
+            "range": "500.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 153.00\nmean: 464.40\nstdev: 500.45\ncv: 107.76%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 91,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 91.00\nmean: 91.00\nstdev: 0.71\ncv: 0.78%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 221,
+            "range": "18.61",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 221.00\nmean: 220.60\nstdev: 18.61\ncv: 8.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 751,
+            "range": "360.97",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 751.00\nmean: 793.60\nstdev: 360.97\ncv: 45.48%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
