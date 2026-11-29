@@ -11,28 +11,28 @@
 tolerance_pct = 3.0
 
 [x86_64]
-commit = "567724fbcb8c900f5d43a2ed7521a5192323ebed"
+commit = "494b440bfa66b552dec554383b9860af219859be"
 toolchain = "rustc 1.100.0 (0ef1bc386 2026-11-09)"
 runs = 5
 reps = 5
-run_ids = [46220456242, 46220463921, 46220471902, 46220481000, 46220489681]
-cpus = ["AMD EPYC 9V45 96-Core Processor", "AMD EPYC 9V74 80-Core Processor", "Intel(R) Xeon(R) 6975P-C"]
-b1 = 251138
-b64 = 10872
+run_ids = [46313428924, 46313443426, 46313456286, 46313469315, 46313480528]
+cpus = ["AMD EPYC 7763 64-Core Processor", "AMD EPYC 9V74 80-Core Processor", "Intel(R) Xeon(R) 6975P-C"]
+b1 = 247981
+b64 = 11100
 
 [x86_64.pace]
 b1 = 100
 b64 = 4000
 
 [aarch64]
-commit = "567724fbcb8c900f5d43a2ed7521a5192323ebed"
+commit = "494b440bfa66b552dec554383b9860af219859be"
 toolchain = "rustc 1.100.0 (0ef1bc386 2026-11-09)"
 runs = 5
 reps = 5
-run_ids = [46220456242, 46220463921, 46220471902, 46220481000, 46220489681]
+run_ids = [46313428924, 46313443426, 46313456286, 46313469315, 46313480528]
 cpus = ["0x41 0xd49"]
-b1 = 437864
-b64 = 9949
+b1 = 437380
+b64 = 10756
 
 [aarch64.pace]
 b1 = 20
