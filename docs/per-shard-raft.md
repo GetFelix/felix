@@ -3075,9 +3075,10 @@ waited on the disk there would stop the leader's heartbeats and writes
 right after a follower went away, long enough on a slow disk to lose the
 lease. So the purge only writes its purged id and returns, and the segments
 are unlinked behind it (`docs/durable-storage.md`, "Deleting below the
-floor"). Every call openraft makes into the log that outlasts a heartbeat is
-counted in `felix_storage_raft_log_slow_calls_total`, labelled by `call`,
-and logged as a warning at most every ten seconds.
+floor"). A log call that outlasts a heartbeat is counted in
+`felix_storage_raft_log_slow_calls_total` by `call` and warned of at most
+every ten seconds. A slow `append` names its own `started_after`, `wrote`,
+`backed_off` and `polled_late` (the answer waiting for the group's thread).
 
 > `services/felix-broker-service/src/shards/raft/tests/retention.rs`,
 > `the_leader_trims_what_the_streams_retention_drops`,
@@ -3205,18 +3206,17 @@ deadlines are timeouts, not sleeps, and are unchanged.
 
 ### Group threads
 
-A write wakes several tasks in turn: the publish task, openraft's core, its
-state machine worker, its IO forwarder and the replication streams. On the
-broker's multi-thread runtime each of those wakes can be a hop to another
-worker thread, which costs a scheduler pass and a kernel wake-up.
+A write wakes the publish task, openraft's core, its state machine worker,
+its IO forwarder and the replication streams in turn. On a multi-thread
+runtime each wake can hop threads: a scheduler pass and a kernel wake-up.
 
 So a broker runs every group's tasks on a few group threads instead
 (`raft/executor.rs`): one per four cores, at most 8, and none under eight
 cores, where the runtime already has a worker per core. Operators have no
-setting for it. Each is a single-threaded tokio runtime. A group opens on
-the least busy thread by sampled time share, near ties going to the one with
-fewer groups, and opens since the last sample count, so a burst spreads. It
-stays there until it closes, since a task cannot move between runtimes.
+setting for it. Cache groups get as many again (none when there are none),
+so a lease read never queues behind stream groups opening in bulk. A group
+opens and stays on the single-threaded runtime of its kind least busy by
+sampled time share (ties to fewer groups; opens since a sample count).
 openraft spawns its tasks on the runtime it is started from, so starting a
 group's `Raft` on its thread puts all of them there without changing
 openraft. A wake between them is then a push onto that thread's queue, and
@@ -3227,9 +3227,9 @@ one wake-up of the thread runs every ready task of every group on it.
 - Elsewhere: publishers, subscribers, the peer transport, the ticker and
   `follow_commits` stay on the broker runtime, and log IO on the log's own
   thread. `follow_commits` is kept off because one pass can fan a page of
-  records out to many subscribers without yielding. A write
-  still crosses threads where it enters a group (publisher to publish task,
-  peer to core) and where it leaves (answers, fanout, network sends).
+  records out to many subscribers without yielding. A write still crosses
+  threads entering a group (publisher to publish task, peer to core) and
+  leaving it (answers, fanout, network sends).
 - A group thread does not wait on disk in normal operation. Log work goes
   to the log thread or a blocking task and is awaited. No caller of the log
   thread polls for its answer, since other tasks wait behind it. A flush capture that runs inline
@@ -8419,14 +8419,14 @@ before `save_vote` returns in every mode.
 | Change | Where | Test |
 |---|---|---|
 | Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:347` `rotates_on_crash`, `run_state.rs:189` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
-| Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:145` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
+| Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:146` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
 | Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:162` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:480` `mark_batched` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | new `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:13` `store`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |
 | Open the shard's Raft log with the broker's own fsync mode instead of `OnCommit` | `felix-broker-service/src/shards/raft.rs:250` `raft_fsync_mode` | a relaxed broker's shard commits before any fsync |
 | The written report: every leader asks; a strict follower reports at the write, after its marker sync; a relaxed follower's answer at the write is its report, counted by the leader | Built: `Ask` and `Router::call` in `felix-replication/src/raft/network.rs`, `Reports::ask` and `Reports::answered` in `raft/written.rs`, `Group::answer` in `raft/group.rs` | `raft/tests/written.rs`: `a_relaxed_leader_acknowledges_on_relaxed_followers_reports`, `relaxed_followers_answer_with_their_written_position`, `a_relaxed_leader_counts_only_reports_of_its_term`, `a_relaxed_leader_acknowledges_on_strict_followers_reports` |
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:253` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |
-| A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:94` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`); the re-form that calls it is not built | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
+| A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:95` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`); the re-form that calls it is not built | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
 | Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:771` `sync` | a snapshot never covers an entry above `flushed` |
 | The periodic flusher's failure poisons a Raft log and rotates the copy | `felix-storage/src/disk_log/sync.rs:278` `PeriodicSyncer` | a failed tick rotates, as a failed commit flush does |
 | The re-form reads every reservation and pads above the highest (with the re-form command) | `raft_copy/vouch.rs` (`ReformPlan::first_index`); the re-form command is not built | `FelixRaftWrittenCommitsReform.cfg` as a cluster test |
