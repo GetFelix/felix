@@ -123,7 +123,7 @@ generation start (`felix-replication/src/quorum.rs` `counted_offset`), and publi
 - QUIC publish: `serving/quic/handlers/publish/worker.rs:932` `await_commit` and `:1015` `await_commit`,
   `serving/quic/handlers/publish/direct.rs:227` `await_commit`
 - MQTT: `serving/mqtt/writes.rs:459` `await_commit`
-- Kafka: `serving/kafka.rs:325` `await_commit`
+- Kafka: `serving/kafka.rs:327` `await_commit`
 - Atomic commits: `serving/commit_ops.rs:439` `await_commit`
 - Forwarded writes: `serving/forward/owner.rs:256` `await_commit`
 
@@ -170,7 +170,7 @@ broker's `ReadBounds` trait
 `Engine::committed_bound`. A reader confirms the broker still leads either by
 its control-plane lease or by a read round (`felix-replication/src/leadership.rs` `ReadIndex`,
 chosen by `FELIX_QUORUM_READS`). `confirm_state_read` (`felix-replication/src/quorum.rs`) and
-`read_skips_lease` (`felix-replication/src/quorum.rs`) are the entry points. Callers: `serving/kafka.rs:346` `read_bound`,
+`read_skips_lease` (`felix-replication/src/quorum.rs`) are the entry points. Callers: `serving/kafka.rs:348` `read_bound`,
 `serving/group_ops.rs:274` `confirm_read_leader` and `:433` `confirm_read_leader`, `serving/commit_ops.rs:491` `confirm_read_leader`,
 `serving/quic/handlers/cache_watch.rs:703` `confirm_read`.
 
@@ -1383,7 +1383,7 @@ path takes its bound from it:
 
 - QUIC subscribe fanout and cursor replay, through the broker's commit hold
   (`crates/server/felix-broker/src/stream/committed.rs`).
-- Kafka fetch and list-offsets (`services/felix-broker-service/src/serving/kafka.rs:346` `read_bound`).
+- Kafka fetch and list-offsets (`services/felix-broker-service/src/serving/kafka.rs:348` `read_bound`).
 - Cache watch (`services/felix-broker-service/src/serving/quic/handlers/cache_watch.rs:703` `confirm_read`).
 - Group reads and atomic-commit state reads, which already use it for `Quorum`
   (`serving/group_ops.rs:274` `confirm_read_leader` and `:433` `confirm_read_leader`, `serving/commit_ops.rs:491` `confirm_read_leader`).

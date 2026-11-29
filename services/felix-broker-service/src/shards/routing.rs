@@ -475,12 +475,38 @@ impl IngressRouter {
     /// closes before the write claims its offsets still counts it and the move
     /// waits for it.
     pub(crate) async fn dispatch_write(&self, key: &ShardKey) -> (Dispatch, Option<FenceGuard>) {
+        let (dispatch, fenced, _) = self.dispatch_write_by(key).await;
+        (dispatch, fenced)
+    }
+
+    /// [`Self::dispatch_write`], and whether another engine runs `key` here:
+    /// what [`Self::engine_dispatch`]`.is_some()` would answer right after,
+    /// without a second dispatch when the first already asked the engine.
+    pub(crate) async fn dispatch_write_engine(
+        &self,
+        key: &ShardKey,
+    ) -> (Dispatch, Option<FenceGuard>, bool) {
+        let (dispatch, fenced, by) = self.dispatch_write_by(key).await;
+        let other_engine = match by {
+            AnsweredBy::Engine => true,
+            AnsweredBy::View { waited: false } => false,
+            // The engine may have taken the shard during the wait.
+            AnsweredBy::View { waited: true } => self.engine_dispatch(key).is_some(),
+        };
+        (dispatch, fenced, other_engine)
+    }
+
+    async fn dispatch_write_by(
+        &self,
+        key: &ShardKey,
+    ) -> (Dispatch, Option<FenceGuard>, AnsweredBy) {
         // Not held through an election: the group answers who leads next,
         // and the client's retry finds it.
         if let Some(dispatch) = self.engine_dispatch(key) {
-            return (dispatch, None);
+            return (dispatch, None, AnsweredBy::Engine);
         }
         let mut held = None;
+        let mut waited = false;
         loop {
             let changed = self.fence.changed().notified();
             tokio::pin!(changed);
@@ -491,10 +517,18 @@ impl IngressRouter {
             let dispatch = self.dispatch_in(&view, key);
             let moving = match &dispatch {
                 Dispatch::Local { generation } => match self.fence.admit(key, *generation) {
-                    Ok(fenced) => return (settled(held, dispatch), Some(fenced)),
+                    Ok(fenced) => {
+                        return (
+                            settled(held, dispatch),
+                            Some(fenced),
+                            AnsweredBy::View { waited },
+                        );
+                    }
                     // No move to wait out: the write goes on without a place
                     // in the fence and is refused when it tries to enter it.
-                    Err(Fenced::LeaseLapsed) => return (settled(held, dispatch), None),
+                    Err(Fenced::LeaseLapsed) => {
+                        return (settled(held, dispatch), None, AnsweredBy::View { waited });
+                    }
                     // The lifecycle closed the fence and the view that says
                     // why is a moment behind it.
                     Err(Fenced::NotServing) => true,
@@ -508,20 +542,21 @@ impl IngressRouter {
                 _ => draining(&view, key),
             };
             if !moving {
-                return (settled(held, dispatch), None);
+                return (settled(held, dispatch), None, AnsweredBy::View { waited });
             }
             if held.is_none() {
                 match self.hold.begin() {
                     Ok(hold) => held = Some(hold),
-                    Err(_) => return (gave_up(dispatch), None),
+                    Err(_) => return (gave_up(dispatch), None, AnsweredBy::View { waited }),
                 }
             }
             let deadline = held.as_ref().map(hold::Held::deadline).expect("held");
+            waited = true;
             if tokio::time::timeout_at(deadline, changed).await.is_err() {
                 if let Some(hold) = held.take() {
                     hold.timed_out();
                 }
-                return (gave_up(dispatch), None);
+                return (gave_up(dispatch), None, AnsweredBy::View { waited });
             }
         }
     }
@@ -641,6 +676,15 @@ impl IngressRouter {
         self.view.store(Arc::new(view));
         self.fence.changed().notify_waiters();
     }
+}
+
+/// What answered a write's dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnsweredBy {
+    /// Another engine that runs the shard here.
+    Engine,
+    /// The routes and the fence, after waiting out a move or not.
+    View { waited: bool },
 }
 
 /// Whether `key`'s leader in `view` has been fenced for a move.

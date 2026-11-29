@@ -253,9 +253,9 @@ impl LeaseMint {
             return Err(refused(LeaseRefusal::Delegated));
         }
         let perms = caller
-            .matcher
+            .matcher()
             .lease_grants(
-                &TenantId::new(&caller.tenant_id),
+                &TenantId::new(caller.tenant_id()),
                 &Namespace::new(namespace),
                 &CacheScope::new(cache),
                 key,
@@ -266,7 +266,7 @@ impl LeaseMint {
         }
         Ok(Self {
             tokens: Arc::clone(tokens),
-            tenant_id: caller.tenant_id.clone(),
+            tenant_id: caller.tenant_id().to_string(),
             subject: caller.subject.clone(),
             issued_at: caller.issued_at,
             caller_expires_at: caller.expires_at,
