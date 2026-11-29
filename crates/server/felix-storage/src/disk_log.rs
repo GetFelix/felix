@@ -2634,7 +2634,8 @@ struct LogInner {
     #[cfg(test)]
     hold_next_seal: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     /// Stops the next reservation extension before it reserves anything,
-    /// until the sender is used or dropped.
+    /// until the sender is used or dropped. The extension holds the log
+    /// briefly to take it, so seeing it taken does not mean the log is free.
     #[cfg(test)]
     hold_next_extension: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     /// Stops the next reservation extension once it holds the log, just

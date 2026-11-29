@@ -1400,6 +1400,21 @@ ReservedCovers ==
             \A b \in {l} \cup {f \in Brokers \ {l} : match[l][f] >= commit'[l]} :
                 \E r \in ReservedBy(b)' : r.o >= NextOffOf(SubSeq(log[l], 1, commit'[l]))]_vars
 
+\* An epoch starts above every offset an acknowledged record of an earlier
+\* epoch holds, unless its base holds that record. OffsetNeverReused fails
+\* only after the epoch writes and commits there; this fails when the epoch
+\* is written, so a config can stop at the last re-form (EarlierShape).
+StartAboveEarlier ==
+    \A f \in forms : \A x \in acked :
+        (x.e < f.e /\ HoldsOffsets(x) /\ ~Has(f.base, x)) => x.o + x.ent.n <= f.first
+
+\* With Kept, a copy that started an epoch reserved through its first index
+\* and first offset, and a rotation carries that on. A re-form that reads
+\* such a copy starts above every earlier epoch without the earlier bound.
+StartedReservesFirst ==
+    Kept => \A f \in forms : \A b \in Brokers :
+        ep[b] = f.e => \E r \in ReservedBy(b) : r.i >= Len(f.base) /\ r.o >= f.first
+
 NothingLost == lost = {}
 
 ElectedGroupLeftAlone ==
@@ -1545,4 +1560,23 @@ OldKeptShape ==
     /\ dead' \ dead # {} => cpEpoch = 0
     /\ returns' # returns => cpEpoch = 1
     /\ elected' # elected => cpEpoch = 0
+
+\* The shape of the KeptEarlier configs (#3423). Epoch 0 writes and elects;
+\* epoch 1 elects nobody, so all it serves is its base. Epoch 0 declares at
+\* most one broker dead, before anyone is elected: two dead there can be
+\* every copy that counted a record, the documented residual of a trailing
+\* floor. Faults that move a reservation (a power cut, a rotation, a
+\* return) wait for epoch 1, and nothing runs once the last epoch is
+\* written: StartAboveEarlier is decided at that write.
+EarlierShape ==
+    /\ cpEpoch < MaxEpoch
+    /\ writes' # writes => cpEpoch = 0
+    /\ elected' # elected => cpEpoch = 0
+    /\ (cpEpoch = 0 /\ dead' # dead) => dead = {} /\ elected = {}
+    /\ <<cuts', rotations', returns'>> # <<cuts, rotations, returns>> => cpEpoch = 1
+
+\* The KeptEarlier configs stop at depth 22 (CONSTRAINT). Every trace that
+\* reaches the second re-form with one write, one return, one rotation and
+\* the dead declarations fits in it; the AllDeadNoEarlier violation is at 14.
+EarlierDepth == TLCGet("level") <= 22
 ================================================================================

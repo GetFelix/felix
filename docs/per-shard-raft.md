@@ -5242,8 +5242,9 @@ operation on one is refused as `invalid_request`, since an older member
 refuses the entry. Only the shard's leader serves its groups. Every
 operation, read or write, first confirms the leader's term by a read index
 and waits for this member to apply it, so it sees every group write
-committed before it. A write is proposed at that term, refused by openraft
-if the member no longer leads it, and answered only once applied. If the
+committed before it. An ack on a tracker of the term still served skips
+it (`docs/group-claims-design.md`). A write is proposed at that term, refused
+by openraft if the member no longer leads it, and answered once applied. If the
 append's outcome is unknown, the leader closes the term before answering, so
 only a later term's read index can see the entry. A write is retryable
 only when it provably was not appended: refused before the proposer took
@@ -5251,7 +5252,7 @@ it, or by openraft on a lapsed lease. Any other error, while proposing or
 while waiting for the apply, is outcome unknown (`quorum_timeout` when the
 wait ran out, otherwise `leadership_lost`), as a stream write is: the entry
 may commit under the next leader, and a retry there would redrive, delete
-or claim a second time. Claims are group entries
+or claim a second time (an ack is answered retryable). Claims are group entries
 too: a poll that hands records out, and an extension, writes a claim and
 answers once it applied. A poll waits for the read index first and then
 hands out only what this member has applied, so a poll sent after a
