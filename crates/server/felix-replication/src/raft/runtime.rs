@@ -227,7 +227,9 @@ fn start_group_threads(count: usize) -> Option<GroupThreads> {
 /// Cache groups' own threads, as many as the stream groups have. Tenants
 /// size caches themselves, so they are not assumed few; separate pools keep
 /// a cache's core from queueing behind stream groups opened in bulk, which
-/// left lease reads waiting seconds (#3470).
+/// left lease reads waiting seconds (#3470). None when stream groups have
+/// none: every group then shares the work-stealing broker runtime, and a
+/// cache thread there would take back the cores the broker needs.
 fn start_cache_threads(group_threads: usize) -> Option<GroupThreads> {
     if group_threads == 0 {
         return None;

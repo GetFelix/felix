@@ -3214,9 +3214,9 @@ So a broker runs every group's tasks on a few group threads instead
 (`raft/executor.rs`): one per four cores it may use, at most 8. Under four
 cores it runs none, because a group thread would take half the machine or
 more from the broker runtime. Operators have no setting for it. Cache groups
-get as many threads again, apart, so a lease read never queues behind stream
-groups opening in bulk. Each is a single-threaded tokio runtime; a group goes
-to the emptiest thread of its kind and stays until it closes.
+get as many threads again (none when there are none), so a lease read never
+queues behind stream groups opening in bulk. Each is a single-threaded tokio
+runtime; a group goes to the emptiest of its kind and stays until it closes.
 openraft spawns its tasks on the runtime it is started from, so starting a
 group's `Raft` on its thread puts all of them there without changing
 openraft. A wake between them is then a push onto that thread's queue, and
