@@ -7883,14 +7883,13 @@ resident memory, and the test counts allocated bytes. Resident memory on
 real brokers, against the hybrid, is still to be measured (#2314).
 
 Each member's log also keeps its newest records in memory, so replication
-and apply read fresh entries without the segments. A log keeps at most 4 MiB
-of applied records, and up to 64 MiB while apply is behind, and the
-shard groups' logs of a broker share one budget, 256 MiB by default
-(`RuntimeConfig::tail_cache_bytes`). Under the budget every log keeps what
-it may hold. A log lets applied records go only at its next append, so one
-idle after a burst keeps up to 64 MiB until an eviction pass empties it. When the total goes over, one append runs an eviction
-pass that walks the logs from the one appended to least recently until the
-total is down to seven eighths of the budget. A log that has not appended
+and apply read fresh entries without the segments: up to 4 MiB of applied
+records, and up to 64 MiB while apply is behind. The shard groups' logs of a
+broker share one budget, 256 MiB by default (`RuntimeConfig::tail_cache_bytes`).
+A log lets applied records go only at its next append, so one idle after a
+burst keeps up to 64 MiB until an eviction pass empties it. When the total
+goes over, one append runs an eviction pass that walks the logs from the
+least recently appended until the total is down to seven eighths of it. A log that has not appended
 since the previous pass is emptied. A log that has is trimmed from its oldest
 records to half of what it holds, and never below its newest record, so the
 entries replication is about to read stay in memory. Idle groups give up
