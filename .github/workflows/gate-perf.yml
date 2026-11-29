@@ -63,8 +63,8 @@ on:
       cluster:
         description: "on: ingest publishes straight to shard leaders, and a side whose loadgen cannot fails the run. off: plain connections, forwarded through non-owners"
         type: choice
-        options: [on, off]
-        default: on
+        options: ["on", "off"]
+        default: "on"
   workflow_call:
     inputs:
       engine: { type: string, default: raft }

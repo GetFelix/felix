@@ -376,6 +376,16 @@ class Workflow(unittest.TestCase):
             self.assertIn("loadgen-supports-cluster.sh", (root / path).read_text(), path)
             self.assertNotIn("--help 2>&1 | grep", (root / path).read_text(), path)
 
+    def test_cluster_input_values_are_strings_not_yaml_booleans(self):
+        import yaml
+        root = pathlib.Path(__file__).parents[2]
+        doc = yaml.safe_load((root / ".github/workflows/gate-perf.yml").read_text())
+        trigger = doc.get("on", doc.get(True))
+        dispatch = trigger["workflow_dispatch"]["inputs"]["cluster"]
+        self.assertEqual(dispatch["options"], ["on", "off"])
+        self.assertEqual(dispatch["default"], "on")
+        self.assertEqual(trigger["workflow_call"]["inputs"]["cluster"]["default"], "on")
+
     def fake_side(self, tmp, help_text, forwarded=0):
         """A bin dir whose felix-cluster and felix-loadgen are shell stubs."""
         b = pathlib.Path(tmp) / "bin"
