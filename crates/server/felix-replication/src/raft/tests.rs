@@ -2267,7 +2267,7 @@ async fn closing_one_group_leaves_the_others() {
     cluster.stop().await;
 }
 
-/// `holds` and `hears_leader` answer as the status would, for a member that
+/// `holds`, `hears_leader` and `leader_hint` answer as the status would, for a member that
 /// is missing, running, stopped in place, or closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn holds_and_hears_leader_agree_with_status() {
@@ -2279,7 +2279,10 @@ async fn holds_and_hears_leader_agree_with_status() {
     let agrees = |n| {
         let status = runtime.status(&shard(n));
         runtime.holds(&shard(n)) == status.is_some()
-            && runtime.hears_leader(&shard(n)) == status.map(|status| status.leader.is_some())
+            && runtime.hears_leader(&shard(n))
+                == status.as_ref().map(|status| status.leader.is_some())
+            && runtime.leader_hint(&shard(n))
+                == status.map(|status| (status.leader_hint, status.term))
     };
 
     assert!(!runtime.holds(&shard(7)));

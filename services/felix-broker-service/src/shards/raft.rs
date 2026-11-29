@@ -1303,15 +1303,15 @@ impl RaftShards {
         if self.placed_elsewhere(key) {
             return Followed::ByPlacement;
         }
-        // Only a forward needs the status, so a local publish never builds it.
-        let Some(status) = self.runtime.status(key) else {
+        // Read without cloning the member's metrics: a forwarded publish
+        // asks this every time.
+        let Some((leader_hint, term)) = self.runtime.leader_hint(key) else {
             return Followed::ByPlacement;
         };
         // The hint, not the heard leader: a restarted follower forwards at
         // once, and a forward to a leader that is gone fails and is retried.
-        let heard = status.leader_hint.is_some();
-        let leader = status
-            .leader_hint
+        let heard = leader_hint.is_some();
+        let leader = leader_hint
             .filter(|leader| *leader.broker != *self.local)
             .map(|leader| leader.broker.to_string());
         match leader {
@@ -1328,10 +1328,7 @@ impl RaftShards {
             }
             // Electing, or elected here and still moving to the tail.
             None => Followed::Electing,
-            Some(broker) => Followed::Leader {
-                broker,
-                term: status.term,
-            },
+            Some(broker) => Followed::Leader { broker, term },
         }
     }
 

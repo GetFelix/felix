@@ -95,7 +95,7 @@ async fn broker_auth_accepts_valid_token() -> Result<()> {
     let token = mint_valid_token("t1", &key_material);
     let ctx = auth.authenticate("t1", &token).await?;
     assert!(
-        ctx.matcher
+        ctx.matcher()
             .allows(Action::StreamPublish, "stream:t1/default/orders")
     );
     Ok(())

@@ -330,7 +330,8 @@ def main():
                 "--release",
                 "--bin",
                 "latency-demo",
-                "--all-features",
+                "--features",
+                "demo",
                 "--",
             ]
             if item["binary"]:
@@ -401,7 +402,8 @@ def main():
                 "--release",
                 "--bin",
                 "latency-demo",
-                "--all-features",
+                "--features",
+                "demo",
                 "--",
             ]
             if item["binary"]:
