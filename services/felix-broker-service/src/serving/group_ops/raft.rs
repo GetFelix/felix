@@ -230,7 +230,11 @@ impl OnRaft {
         let claimed = self.inherit(offset, deadline).await?;
         super::refuse_non_record(Some(&self.log), offset, claimed).await?;
         let settled = match action {
-            Settle::Ack => self.groups.ack(&self.key, offset, deadline).await,
+            Settle::Ack => self
+                .groups
+                .ack(&self.key, offset, deadline)
+                .await
+                .map_err(retryable_ack),
             Settle::Nack { delay, attempts } => {
                 self.groups
                     .nack_after(&self.key, offset, attempts, delay, Instant::now(), deadline)
@@ -391,6 +395,24 @@ pub(super) fn moved(err: &BrokerError) -> bool {
         err,
         BrokerError::StateNotReadable(felix_broker::NotReadable::Refused)
     )
+}
+
+/// An ack whose entries may still commit, answered as retryable rather than
+/// outcome unknown: acking a record again is harmless (it writes nothing new,
+/// or an ack the table already holds), so the client resends it. The codes
+/// are the ones a read-index failure before the write gives.
+pub(super) fn retryable_ack(err: BrokerError) -> BrokerError {
+    match err {
+        BrokerError::WriteUnsettled {
+            timed_out: true, ..
+        } => BrokerError::ProposalsStalled {
+            waited: Duration::ZERO,
+        },
+        BrokerError::WriteUnsettled { .. } => {
+            BrokerError::StateNotReadable(felix_broker::NotReadable::Refused)
+        }
+        other => other,
+    }
 }
 
 fn broker(err: BrokerError) -> ClientError {
