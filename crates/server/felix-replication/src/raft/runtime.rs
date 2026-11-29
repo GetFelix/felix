@@ -123,7 +123,7 @@ pub struct RuntimeConfig {
     /// How many group threads run the groups' openraft tasks, a few groups
     /// to each, so wakes inside a group stay on one thread. `0` runs them
     /// on the runtime each group is opened on. Defaults to
-    /// one per four cores, at most 8, and none under four cores. See
+    /// one per four cores, at most 8, and none under eight cores. See
     /// docs/per-shard-raft.md, "Group threads".
     pub group_threads: usize,
     /// How long a leader holds an append that carries only a new commit
@@ -200,15 +200,16 @@ pub(super) const SNAPSHOT_PIECE_MILLIS: u64 = 10_000;
 
 /// One group thread per four cores the process may use, at most 8.
 ///
-/// Under four cores there are none: a group thread would take half the
-/// machine or more from the broker runtime, which already has only one or
-/// two workers for the wakes to cross.
+/// Under eight cores there are none. The broker runtime already runs a
+/// worker per core, so a group thread there is one more runnable thread
+/// than the machine has cores, and with so few workers there are few
+/// cross-worker wakes for it to save.
 pub(crate) fn default_group_threads() -> usize {
     group_threads_for(std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
 }
 
 pub(crate) fn group_threads_for(cores: usize) -> usize {
-    (cores / 4).min(8)
+    if cores < 8 { 0 } else { (cores / 4).min(8) }
 }
 
 /// `count` group threads, or none. A broker that cannot start them runs its

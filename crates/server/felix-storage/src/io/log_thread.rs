@@ -14,7 +14,8 @@
 //! a broker holding many quiet shards does not hold threads for them. A
 //! spinning thread polls for its next job only while jobs keep arriving
 //! within the spin window, so a quiet log parks instead of burning the window
-//! after every job. See `docs/storage-performance.md` for the measurements.
+//! after every job, and only while the process-wide [`SpinBudget`] has room.
+//! See `docs/storage-performance.md` for the measurements.
 
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,9 +42,12 @@ type Sent = (Instant, Job);
 pub(crate) struct LogThread {
     name: String,
     idle: Duration,
-    /// How long the thread, and a caller alone in the queue, poll before
-    /// parking. See [`Self::spinning`].
+    /// How long the thread polls for its next job before parking. See
+    /// [`Self::spinning`].
     spin: Duration,
+    /// Shared by every log thread in the process, so polling threads never
+    /// outnumber what the host has room for however many logs are busy.
+    budget: &'static SpinBudget,
     /// Jobs submitted and not yet finished.
     pending: Arc<AtomicUsize>,
     /// The running thread's queue, if there is a thread. Jobs are only sent
@@ -62,9 +66,10 @@ impl LogThread {
 
     /// A thread for jobs shorter than a wake-up: after a job it polls for the
     /// next for up to `spin` before parking, as long as the job before came
-    /// within `spin` too, and a caller whose job is the only one queued polls
-    /// for its result as long before yielding. Back-to-back jobs then pay
-    /// neither wake-up, and jobs spaced wider than `spin` pay no polling.
+    /// within `spin` too and the process's [`SpinBudget`] has a slot free.
+    /// Back-to-back jobs then pay no wake-up of the thread, and jobs spaced
+    /// wider than `spin` pay no polling. The caller always awaits its result:
+    /// it is on a runtime worker, which must not spin.
     pub(crate) fn spinning(name: impl Into<String>, spin: Duration) -> Self {
         Self {
             spin,
@@ -72,11 +77,19 @@ impl LogThread {
         }
     }
 
+    /// The same thread, polling under `budget` instead of the process's.
+    #[cfg(test)]
+    fn with_budget(mut self, budget: &'static SpinBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
     fn with_idle(name: impl Into<String>, idle: Duration) -> Self {
         Self {
             name: name.into(),
             idle,
             spin: Duration::ZERO,
+            budget: SpinBudget::process(),
             pending: Arc::new(AtomicUsize::new(0)),
             queue: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -133,10 +146,8 @@ impl LogThread {
         work: impl FnOnce(&dyn Fn() -> bool) -> (io::Result<T>, A) + Send + 'static,
         then: impl FnOnce(A) + Send + 'static,
     ) -> io::Result<T> {
-        let (reply, mut answer) = oneshot::channel();
-        // Behind other jobs a caller would poll for nothing, on a worker with
-        // better things to do.
-        let alone = self.pending.fetch_add(1, Ordering::AcqRel) == 0;
+        let (reply, answer) = oneshot::channel();
+        self.pending.fetch_add(1, Ordering::AcqRel);
         let job: Job = Box::new(move |pending: &AtomicUsize| {
             let (result, after) = work(&|| reply.is_closed());
             pending.fetch_sub(1, Ordering::AcqRel);
@@ -158,21 +169,6 @@ impl LogThread {
             felix_common::blocking::spawn(move || job(&pending))
                 .await
                 .map_err(io::Error::other)?;
-        }
-        // A current-thread runtime (a Raft group thread) has other groups'
-        // tasks to run, and polling here would hold them up.
-        if alone
-            && !self.spin.is_zero()
-            && !on_current_thread_runtime()
-            && let Some(_spinning) = Spinning::enter()
-        {
-            let started = Instant::now();
-            while started.elapsed() < self.spin {
-                if let Ok(result) = answer.try_recv() {
-                    return result;
-                }
-                std::hint::spin_loop();
-            }
         }
         // The reply is dropped unsent only if the work panicked.
         answer
@@ -196,6 +192,7 @@ impl LogThread {
         let pending = Arc::clone(&self.pending);
         let spin = Spin {
             window: self.spin,
+            budget: self.budget,
             #[cfg(test)]
             polls: Arc::clone(&self.polls),
         };
@@ -229,46 +226,79 @@ impl std::fmt::Debug for LogThread {
     }
 }
 
-fn on_current_thread_runtime() -> bool {
-    tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
-        runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
-    })
+/// The process-wide cap on log threads polling for their next job at once.
+///
+/// A poll keeps a core busy for the whole window. Uncapped, every busy log
+/// would poll on top of the runtime's one worker per core, and on a small
+/// machine they would preempt each other and the workers. Past the cap a
+/// thread parks and pays the wake-up instead.
+pub(crate) struct SpinBudget {
+    cap: usize,
+    spinning: AtomicUsize,
 }
 
-/// Callers polling for a result right now, across every log.
-static SPINNING: AtomicUsize = AtomicUsize::new(0);
+impl SpinBudget {
+    pub(crate) const fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            spinning: AtomicUsize::new(0),
+        }
+    }
 
-/// A caller's turn to poll for its result instead of parking.
-///
-/// Capped at a quarter of the cores, so hundreds of logs each with one
-/// append in flight cannot keep every runtime worker polling. Past the cap a
-/// caller parks and pays the wake-up.
-struct Spinning;
+    /// The budget every log thread in the process shares, sized from the
+    /// cores the process may use.
+    fn process() -> &'static Self {
+        static BUDGET: std::sync::OnceLock<SpinBudget> = std::sync::OnceLock::new();
+        BUDGET.get_or_init(|| {
+            Self::new(spin_cap(
+                std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+            ))
+        })
+    }
 
-impl Spinning {
-    fn enter() -> Option<Self> {
-        static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let cap = *CAP.get_or_init(|| {
-            std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 4).max(1))
-        });
-        SPINNING
+    /// A slot to poll in, or `None` if the cap is reached.
+    pub(crate) fn enter(&self) -> Option<Spinning<'_>> {
+        self.spinning
             .try_update(Ordering::AcqRel, Ordering::Acquire, |now| {
-                (now < cap).then_some(now + 1)
+                (now < self.cap).then_some(now + 1)
             })
             .ok()
-            .map(|_| Self)
+            .map(|_| Spinning(self))
+    }
+
+    /// Threads polling right now.
+    #[cfg(test)]
+    pub(crate) fn spinning(&self) -> usize {
+        self.spinning.load(Ordering::Acquire)
     }
 }
 
-impl Drop for Spinning {
+/// None under four cores, one under eight, and one per core from eight up.
+///
+/// On a small host a poller preempts a runtime worker, so few may poll. From
+/// eight cores, one per core is as many as could ever poll at once before
+/// the cap existed, so those hosts poll as much as they used to.
+pub(crate) fn spin_cap(cores: usize) -> usize {
+    match cores {
+        0..4 => 0,
+        4..8 => 1,
+        _ => cores,
+    }
+}
+
+/// A slot in a [`SpinBudget`], given back when dropped.
+pub(crate) struct Spinning<'a>(&'a SpinBudget);
+
+impl Drop for Spinning<'_> {
     fn drop(&mut self) {
-        SPINNING.fetch_sub(1, Ordering::AcqRel);
+        self.0.spinning.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 /// How long the thread polls for its next job before parking.
 struct Spin {
     window: Duration,
+    budget: &'static SpinBudget,
     #[cfg(test)]
     polls: Arc<PollCounts>,
 }
@@ -280,6 +310,8 @@ struct PollCounts {
     caught: std::sync::atomic::AtomicU64,
     /// Polls that ran out the window and parked.
     wasted: std::sync::atomic::AtomicU64,
+    /// Polls skipped because the budget was full.
+    refused: std::sync::atomic::AtomicU64,
 }
 
 /// The thread body. Returns when the log is dropped, or after `IDLE` with
@@ -326,8 +358,14 @@ fn serve(
     }
 }
 
-/// The next job, if one arrives within the spin window.
+/// The next job, if one arrives within the spin window. With the budget
+/// full it does not poll at all, and the thread parks.
 fn poll(queue: &mpsc::Receiver<Sent>, spin: &Spin) -> Option<Sent> {
+    let Some(_slot) = spin.budget.enter() else {
+        #[cfg(test)]
+        spin.polls.refused.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
     let started = Instant::now();
     loop {
         match queue.try_recv() {
