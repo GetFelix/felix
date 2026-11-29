@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795957582964,
+  "lastUpdate": 1795966901528,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -76388,6 +76388,58 @@ window.BENCHMARK_DATA = {
             "range": "50249.71",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1276926.43\nmean: 1256032.55\nstdev: 50249.71\ncv: 4.00%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "aa5331b7242d0e9ce8d33d2d562474fe9bc1e8b4",
+          "message": "fix(raft): cache groups get their own group threads, so a busy stream group cannot starve lease reads (#3470) (#3481)\n\n* feat(storage): a slow Raft log append says where its write waited (#3470)\n\nThe lease canary's slow reads under bulk create line up with follower\ncores held 200 to 550 ms in the lease cache's own log `append`, with\nperiodic fsync, so no fsync is on that path. The warning now splits the\nwrite into time queued on the log's append thread, the write call itself,\nand the time the answer waited for the group thread to poll it, so the\nnext failing run says whether the kernel held the write or the group\nthread was starved.\n\nSpec-Unaffected: diagnostics only; no change to what is written, acked or served.\n\n* fix(raft): cache groups get a group thread of their own (#3470)\n\nThe diagnostics from the previous commit caught a failing canary run\n(46227692055, 3.3 s reads). Every slow lease-cache append on the three\nbrokers spent its time waiting for the group thread to poll its answer:\ntook 209-419 ms, queued under 2.3 ms, wrote 62-107 us, polled_late\n208-416 ms. Across all 1011 slow appends no write took over 5 ms. So the\nkernel was not holding writes; the one group thread a 4-core broker runs\nwas busy with hundreds of stream groups opening at once, and the lease\ngroup's core, which answers the read's heartbeats, waited its turn.\n\nCache groups now run on one thread of their own whenever stream groups\nhave group threads. Below four cores nothing changes: every group still\nruns on the broker runtime.\n\nSpec-Unaffected: changes which thread runs a cache group's tasks; no change to what is written, acked or served.\n\n* fix(raft): cache group threads scale with the stream pool; slow-append times are the append's own\n\nCache groups get as many threads as stream groups, apart from them,\nplaced on the emptiest. Tenants size their caches, so one thread for every\ncache shard would pile bulk-created caches together and shrink a large\nhost's cache parallelism.\n\nA slow append's warning now reports, for that append alone and summed\nover its batches and tries: started_after (waiting for the append thread\nor a blocking-pool thread), wrote, backed_off (sleeps between refused\ntries) and what is left as polled_late. The times are measured inside the\nappend's own job, so another job on the same log no longer overwrites\nthem and a refused write's backoff no longer reads as a starved thread.\n\nSpec-Unaffected: thread placement and diagnostics only; no change to what is written, acked or served.\n\n* docs(raft): cache group threads follow the stream pool down to none (#3470)\n\nSpec-Unaffected: comment and docs only.",
+          "timestamp": "2026-11-29T15:33:02Z",
+          "tree_id": "bdc7a7d3985f566881285baacbce84718545813c",
+          "url": "https://github.com/GetFelix/felix/commit/aa5331b7242d0e9ce8d33d2d562474fe9bc1e8b4"
+        },
+        "date": 1795966900699,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 360146.27,
+            "range": "11471.38",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 360146.27\nmean: 360899.24\nstdev: 11471.38\ncv: 3.18%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 360146.27,
+            "range": "11471.38",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 360146.27\nmean: 360899.24\nstdev: 11471.38\ncv: 3.18%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 85226.3,
+            "range": "6051.79",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 85226.30\nmean: 82219.53\nstdev: 6051.79\ncv: 7.36%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 852263.03,
+            "range": "60517.88",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 852263.03\nmean: 822195.27\nstdev: 60517.88\ncv: 7.36%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
