@@ -15,8 +15,11 @@ use super::{EntryCodec, LogTypes, Shared, invalid, term_of_generation};
 use crate::log::{AppendOnlyLog, Offset, ReadRange};
 
 /// Payload bytes one read of the log asks for. A range larger than this is
-/// read in pages.
-const PAGE_BYTES: usize = 4 << 20;
+/// read in pages, and a read that is not of the whole range returns one
+/// page, from memory or the segments. Replication sends what that returns
+/// as one message, which must stay under the wire's frame limit. Small
+/// under test, so the tail cache can hold more than a page.
+pub(super) const PAGE_BYTES: usize = if cfg!(test) { 8 << 10 } else { 4 << 20 };
 
 /// Reads entries and the vote. Made by [`super::RaftLog::reader`].
 pub struct LogReader<C, K> {
@@ -46,6 +49,15 @@ where
         }
     }
 
+    /// The state machine has applied every entry below `next`. Entries from
+    /// `next` up stay in memory past the tail cache's capacity, up to a
+    /// bound, so apply reads them without a read of the segments. Only
+    /// moves up. Until a state machine reports, the cache keeps only its
+    /// capacity.
+    pub fn applied_below(&self, next: Offset) {
+        self.shared.tail.applied_below(next);
+    }
+
     /// The first page of entries in `start..end`, below the purged id too.
     /// A re-formed voter's purged id sits at the gap's end with the base
     /// still on disk below it, which it serves to a learner that pulls it.
@@ -59,8 +71,9 @@ where
     /// `below_purged`, the range may start below the purged id.
     ///
     /// The newest entries come from memory when the range starts among
-    /// them, and the rest from the segments. Memory holds no more than a
-    /// page.
+    /// them, and the rest from the segments. Memory can hold more than a
+    /// page of entries still to apply, so a read from it is held to a page
+    /// too unless it is `whole`.
     async fn entries(
         &self,
         start: Offset,
@@ -85,7 +98,8 @@ where
             let cached = if log.is_closed() {
                 None
             } else {
-                self.shared.tail.range(cuts, next, end)
+                let max_bytes = if whole { u64::MAX } else { PAGE_BYTES as u64 };
+                self.shared.tail.range(cuts, next, end, max_bytes)
             };
             if let Some(records) = cached {
                 #[cfg(test)]

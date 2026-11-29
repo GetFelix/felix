@@ -1460,3 +1460,36 @@ fn a_later_poll_failure_is_swallowed_only_for_a_leadership_move() {
         .is_err()
     );
 }
+
+/// **An ack the broker cannot say committed is retryable**, with the codes a
+/// failed read index before it gives: acking again is harmless. Other group
+/// writes stay outcome unknown.
+#[cfg(feature = "raft")]
+#[test]
+fn an_unsettled_ack_is_retryable() {
+    use felix_broker::BrokerError;
+    use felix_wire::{ErrorCode, RetryClass};
+    for (timed_out, stalled) in [
+        (
+            true,
+            BrokerError::ProposalsStalled {
+                waited: std::time::Duration::ZERO,
+            },
+        ),
+        (
+            false,
+            BrokerError::StateNotReadable(felix_broker::NotReadable::Refused),
+        ),
+    ] {
+        let unsettled = BrokerError::WriteUnsettled {
+            timed_out,
+            detail: "cut".into(),
+        };
+        let raw = ClientError::from_broker(&unsettled, "raw");
+        assert_eq!(raw.retry(), RetryClass::OutcomeUnknown);
+        let acked = ClientError::from_broker(&super::raft::retryable_ack(unsettled), "m");
+        assert_eq!(acked.code(), &ErrorCode::ShardUnavailable);
+        assert_eq!(acked.retry(), RetryClass::Retry, "timed out: {timed_out}");
+        assert_eq!(acked, ClientError::from_broker(&stalled, "m"));
+    }
+}

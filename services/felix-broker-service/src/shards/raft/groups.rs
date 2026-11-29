@@ -58,17 +58,24 @@ impl GroupConsensus for OnRaft {
         Ok(FreshGroups { term, groups })
     }
 
+    fn leading(&self, key: &GroupKey) -> Option<FreshGroups> {
+        let shard = shard_of(key);
+        let term = self.serving(&shard).ok()?;
+        let groups = self.engine.groups(&shard)?;
+        Some(FreshGroups { term, groups })
+    }
+
     async fn propose(
         &self,
         key: &GroupKey,
         term: u64,
-        entry: &GroupEntry,
+        entries: &[GroupEntry],
     ) -> felix_broker::Result<Proposed> {
         // Refused by openraft unless this member leads `term`; an append
         // that may have happened closes the term before the error returns.
         let written = self
             .engine
-            .propose_group(&shard_of(key), term, now_micros(), entry)
+            .propose_groups(&shard_of(key), term, now_micros(), entries)
             .await
             .map_err(proposal_error)?;
         Ok(Proposed {

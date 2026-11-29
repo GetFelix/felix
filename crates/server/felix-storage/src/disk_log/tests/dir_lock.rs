@@ -187,6 +187,11 @@ async fn a_stream_log_reopens_after_a_shutdown_with_clones_alive() {
 /// A task holding the only handle is aborted while a reservation extension
 /// it started is still parked: the extension must not keep the directory,
 /// so the next open finds it free.
+///
+/// A dropped log lets go once the file work it started has finished, and
+/// the hook that parks the extension holds the log for a moment after its
+/// take is visible. So this waits for the last reference to go, which a
+/// parked extension holding the log would stop, and then reopens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_aborted_task_with_an_extension_in_flight_lets_go_of_the_directory() {
     let dir = tempdir().expect("tempdir");
@@ -197,6 +202,7 @@ async fn an_aborted_task_with_an_extension_in_flight_lets_go_of_the_directory() 
     let log = DiskLog::open(dir.path(), "t/ns/orders/0", config.clone()).expect("open");
     let (release, held) = std::sync::mpsc::channel();
     *log.inner.hold_next_extension.lock() = Some(held);
+    let inner = std::sync::Arc::downgrade(&log.inner);
     let (parked_tx, parked) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let payload = "x".repeat(64 * 1024);
@@ -212,6 +218,14 @@ async fn an_aborted_task_with_an_extension_in_flight_lets_go_of_the_directory() 
     parked.await.expect("an extension parked");
     task.abort();
     assert!(task.await.expect_err("aborted").is_cancelled());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while inner.strong_count() > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the parked extension still holds the log"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
     let reopened = DiskLog::open(dir.path(), "t/ns/orders/0", config);
     drop(release);
     let reopened = reopened.expect("reopen after the task was aborted");

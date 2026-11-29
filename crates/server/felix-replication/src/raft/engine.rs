@@ -338,9 +338,26 @@ impl RaftEngine {
         timestamp_micros: u64,
         entry: &felix_broker::GroupEntry,
     ) -> impl Future<Output = Result<Written, GroupWriteError>> + Send + use<> {
+        self.propose_groups(shard, term, timestamp_micros, std::slice::from_ref(entry))
+    }
+
+    /// [`Self::propose_group`] for several writes as one: appended at
+    /// consecutive indexes in log order, all of them or none, and applied
+    /// in that order. The answer is the last one's place. Empty is refused.
+    pub fn propose_groups(
+        &self,
+        shard: &ShardKey,
+        term: u64,
+        timestamp_micros: u64,
+        entries: &[felix_broker::GroupEntry],
+    ) -> impl Future<Output = Result<Written, GroupWriteError>> + Send + use<> {
         let group = self.runtime.group(shard);
+        let encoded = entries
+            .iter()
+            .map(felix_broker::GroupEntry::encode)
+            .collect();
         let sent = match &group {
-            Some(group) => group.propose_group(entry.encode(), timestamp_micros, term),
+            Some(group) => group.propose_group(encoded, timestamp_micros, term),
             None => Err(propose::lost(NO_GROUP)),
         };
         async move {

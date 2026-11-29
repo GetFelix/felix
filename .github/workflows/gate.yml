@@ -18,7 +18,7 @@ on:
       baseline_ref:
         description: "Baseline tag or commit for the perf and failover A/B"
         type: string
-        default: "v0.7.1"
+        default: "v0.7.3"
       seeds:
         description: "Simulator seeds per mode (2000 for the gate)"
         type: string
