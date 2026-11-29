@@ -104,9 +104,8 @@ use crate::log::{
 use crate::segment::{ReadBudget, TrimRecords};
 use crate::{CommitSequencer, CommitTurn, Result, StorageError, metrics_names};
 
-/// How long an append thread polls for the next append before parking, while
-/// the process's spin budget allows. A wake-up costs more than the `write`
-/// being handed over.
+/// How long an append thread polls before parking, within the process's spin
+/// budget. A wake-up costs more than the `write` being handed over.
 const APPEND_SPIN: std::time::Duration = std::time::Duration::from_micros(20);
 
 /// How often an advancing commit offset is written behind when the log is not
