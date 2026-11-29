@@ -386,6 +386,112 @@ class Workflow(unittest.TestCase):
         self.assertEqual(dispatch["default"], "on")
         self.assertEqual(trigger["workflow_call"]["inputs"]["cluster"]["default"], "on")
 
+    def stub_bins(self, directory, help_text="--cluster ok"):
+        """felix-cluster and felix-loadgen stubs; the loadgen logs its arguments to <dir>/args."""
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "felix-cluster").write_text(
+            '#!/bin/sh\necho "cluster up."\n'
+            '[ "${FELIX_SHARD_ENGINE:-}" != raft ] || { mkdir -p "$TMPDIR/s"; echo raft > "$TMPDIR/s/engine"; }\n'
+            'echo \'{"tenant_id":"t","namespace":"n","client_token":"x","nodes":[{"client_addr":"127.0.0.1:1"}]}\''
+            ' > "$TMPDIR/felix-cluster.json"\nexec sleep 60\n')
+        (directory / "felix-loadgen").write_text(
+            '#!/bin/sh\ncase "$1" in --help) echo "%s" >&2; exit 2;; esac\n'
+            'echo "$@" >> "%s/args"\n'
+            'echo \'LOADGEN_JSON {"acked_throughput_msg_s":1,"batch_ack_latency_us":{"p50":1,"p99":2},'
+            '"failed_sends":0,"acked_sends":100,"forwarded_sends":0}\'\n' % (help_text, directory))
+        for f in directory.iterdir():
+            f.chmod(0o755)
+
+    def run_workflow_step(self, workflow, name, tmp, values, paths):
+        """Run one `run:` step of a workflow the way Actions would: its env block with the
+        ${{ }} expressions filled from `values`, under `bash -e`, from the repo root. The
+        fixed /tmp paths in `paths` are moved under tmp."""
+        import yaml
+        root = pathlib.Path(__file__).parents[2]
+        doc = yaml.safe_load((root / ".github/workflows" / workflow).read_text())
+        step = next(st for job in doc["jobs"].values() for st in job["steps"] if st.get("name") == name)
+
+        def fill(text):
+            def one(match):
+                for part in match.group(1).split("||"):
+                    part = part.strip()
+                    if part.startswith("'"):
+                        return part.strip("'")
+                    if values[part] != "":
+                        return str(values[part])
+                return ""
+            return re.sub(r"\$\{\{\s*(.*?)\s*\}\}", one, text)
+
+        env = dict(os.environ, GITHUB_STEP_SUMMARY=str(pathlib.Path(tmp) / "summary"), GITHUB_OUTPUT=str(pathlib.Path(tmp) / "out"))
+        env.update({k: fill(str(v)) for k, v in step.get("env", {}).items()})
+        script = step["run"]
+        for old, new in paths.items():
+            script = script.replace(old, new)
+            env = {k: v.replace(old, new) for k, v in env.items()}
+        return subprocess.run(["bash", "-e", "-c", script], cwd=root, env=env, capture_output=True, text=True)
+
+    def test_the_run_step_drives_both_sides_in_cluster_mode(self):
+        values = {"inputs.seconds": "1", "inputs.baseline_ref": "v0.7.3", "inputs.baseline_engine": "",
+                  "inputs.in_flight": "", "inputs.cluster": "on", "inputs.engine": "raft",
+                  "inputs.rounds": "1", "inputs.parallel": "false",
+                  "matrix.specs": "c:3:1024:64", "needs.plan.outputs.targets": "1",
+                  "needs.plan.outputs.head_env": ""}
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = pathlib.Path(tmp) / "g"
+            for side in ("baseline", "head"):
+                self.stub_bins(gate / side)
+            done = self.run_workflow_step("gate-perf.yml", "Run the cells, alternating sides", tmp, values,
+                                          {"/tmp/felix-gate": str(gate)})
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            for side in ("baseline", "head"):
+                calls = (gate / side / "args").read_text().splitlines()
+                self.assertTrue(calls and all("--cluster" in c for c in calls), (side, calls))
+            values["inputs.cluster"] = "off"
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = pathlib.Path(tmp) / "g"
+            self.stub_bins(gate / "baseline", "--direct only")
+            self.stub_bins(gate / "head")
+            done = self.run_workflow_step("gate-perf.yml", "Run the cells, alternating sides", tmp, values,
+                                          {"/tmp/felix-gate": str(gate)})
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertNotIn("--cluster", (gate / "baseline" / "args").read_text())
+            self.assertIn("forwarded through non-owners", (pathlib.Path(tmp) / "summary").read_text())
+            values["inputs.cluster"] = "on"
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = pathlib.Path(tmp) / "g"
+            self.stub_bins(gate / "baseline", "--direct only")
+            self.stub_bins(gate / "head")
+            done = self.run_workflow_step("gate-perf.yml", "Run the cells, alternating sides", tmp, values,
+                                          {"/tmp/felix-gate": str(gate)})
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("::error::the baseline felix-loadgen (v0.7.3) has no --cluster", done.stdout)
+
+    def test_the_raft_pr_run_step_drives_both_sides_in_cluster_mode(self):
+        values = {"inputs.seconds": "", "inputs.rounds": "1"}
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp) / "r"
+            for side in ("baseline", "head"):
+                self.stub_bins(base / side)
+            done = self.run_workflow_step("perf-raft-pr.yml", "Run the cells, alternating sides", tmp, values,
+                                          {"/tmp/felix-raft-pr": str(base)})
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            for side in ("baseline", "head"):
+                calls = (base / side / "args").read_text().splitlines()
+                self.assertTrue(calls and all("--cluster" in c for c in calls), (side, calls))
+
+    def test_the_plan_and_result_steps_run_with_cluster_on(self):
+        values = {"inputs.engine": "raft", "inputs.baseline_ref": "v0.7.3", "inputs.seconds": "1",
+                  "inputs.cells": "", "inputs.rounds": "ladder", "inputs.baseline_engine": "",
+                  "inputs.head_env": "", "inputs.in_flight": "", "inputs.parallel": "false",
+                  "inputs.cluster": "on", "needs.plan.outputs.run": "true",
+                  "needs.plan.outputs.cells": "rf3-1k", "needs.plan.outputs.head_env": ""}
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.run_workflow_step("gate-perf.yml", "Plan", tmp, values, {})
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.run_workflow_step("gate-perf.yml", "Write the result", tmp, values, {})
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
     def fake_side(self, tmp, help_text, forwarded=0):
         """A bin dir whose felix-cluster and felix-loadgen are shell stubs."""
         b = pathlib.Path(tmp) / "bin"

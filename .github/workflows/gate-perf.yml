@@ -256,6 +256,7 @@ jobs:
       - name: Run the cells, alternating sides
         id: run
         env:
+          BASELINE: ${{ inputs.baseline_ref }}
           SECONDS_PER_TRIAL: ${{ inputs.seconds }}
           CELL_SPECS: ${{ matrix.specs }}
           TARGETS: ${{ needs.plan.outputs.targets }}
