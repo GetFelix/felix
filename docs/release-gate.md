@@ -197,7 +197,8 @@ fails the run and names the side and ref. A trial that still forwarded sends is 
 (#3474), not a reason to drop it: when forwarded sends are over 1% of acked sends the trial
 fails and leaves no row, otherwise it keeps its row and the cell prints a warning with the
 side, round, forwarded and acked counts and the share. Forwarded sends with no acked sends
-fail. (A publisher's first send can go out before it has learned the owner.)
+fail. The load generator learns every shard's owner before timing starts, and reports those
+warm-up forwards as `warmup_forwarded_sends`, outside the 1% rule.
 `cluster=off` runs both sides through plain connections that a non-owner forwards, and the
 summary and result section say so. The result table lists the mode, the forwarded sends and the forwarded share
 per side. The pubsub cells have no such flag: batches enter at the first broker, and single
