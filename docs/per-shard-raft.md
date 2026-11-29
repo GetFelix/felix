@@ -3211,16 +3211,11 @@ broker's multi-thread runtime each of those wakes can be a hop to another
 worker thread, which costs a scheduler pass and a kernel wake-up.
 
 So a broker runs every group's tasks on a few group threads instead
-(`raft/executor.rs`): one per four cores it may use, at most 8. Under eight
-cores it runs none: the runtime already has a worker per core, and a group
-thread would be one runnable thread more than there are cores. Operators have
-no setting for it. Each thread is a single-threaded tokio runtime. A group
-opens on the least busy thread (share of time running tasks, sampled at
-most once a second), and among threads within an eighth of that share, on
-the one with the fewest groups. A group placed since the last sample counts
-as an eighth more share on its thread, so a burst of opens inside one
-sample, such as a failover moving many shards onto the broker, spreads
-instead of all landing on one thread. It
+(`raft/executor.rs`): one per four cores, at most 8, and none under eight
+cores, where the runtime already has a worker per core. Operators have no
+setting for it. Each is a single-threaded tokio runtime. A group opens on
+the least busy thread by sampled time share, near ties going to the one with
+fewer groups, and opens since the last sample count, so a burst spreads. It
 stays there until it closes, since a task cannot move between runtimes.
 openraft spawns its tasks on the runtime it is started from, so starting a
 group's `Raft` on its thread puts all of them there without changing
@@ -3259,10 +3254,8 @@ running without them.
 The simulator never uses group threads: it runs every broker on one
 simulated runtime. `FELIX_TEST_RAFT_GROUP_THREADS=<n>` overrides the count
 for tests and A/B runs, on a broker or for the `raft::` unit tests. It is
-not supported in production. `0` runs
-the groups without group threads. CI runs the `raft::` suite twice, once
-with the runner's own count and once with the other (`task
-test:raft-other-group-threads`), so both paths stay tested.
+not supported in production. `0` runs the groups without group threads, and
+CI runs the `raft::` suite with both counts (`task test:raft-other-group-threads`).
 
 `FELIX_TEST_RAFT_ELECTION_MAX_MS=<ms>` sets the longest election timeout, which
 is also how long a leader with no answer from a majority keeps accepting
