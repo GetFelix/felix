@@ -44,18 +44,14 @@ fn a_new_group_goes_to_the_less_busy_thread() {
 
 /// A burst of opens inside one sample window, as a failover moving many
 /// shards onto a broker makes, spreads over the threads instead of all
-/// landing on the one that was least busy when the window opened.
+/// landing on the one that was least busy when the window opened. The
+/// shares are set and the window never ends, so no timing is involved.
 #[test]
 fn a_burst_of_opens_inside_one_sample_spreads() {
     const BURST: usize = 16;
-    let threads = GroupThreads::start_sampling(2, Duration::from_millis(50)).expect("threads");
+    let threads = GroupThreads::start_sampling(2, Duration::from_secs(3600)).expect("threads");
     let hot = threads.place();
-    let busy = hot
-        .handle()
-        .spawn(async { std::thread::sleep(Duration::from_millis(300)) });
-    futures::executor::block_on(busy).expect("the busy task");
-    std::thread::sleep(Duration::from_millis(60));
-    // The first open takes the sample; the rest come well inside the window.
+    threads.set_shares(&[700, 0]);
     let burst: Vec<_> = (0..BURST).map(|_| threads.place()).collect();
     let placed = threads.placed();
     let (on_hot, on_cold) = (placed[0] - 1, placed[1]);

@@ -155,6 +155,16 @@ impl GroupThreads {
         self.stop.cancel();
     }
 
+    /// Takes a sample now with the given shares, as if measured, so a test
+    /// does not depend on how long the threads ran.
+    #[cfg(test)]
+    fn set_shares(&self, share: &[u64]) {
+        let mut sample = self.sample.lock();
+        sample.share = share.to_vec();
+        sample.since = vec![0; share.len()];
+        sample.at = Instant::now();
+    }
+
     /// Groups placed on each thread.
     #[cfg(test)]
     pub(crate) fn placed(&self) -> Vec<usize> {

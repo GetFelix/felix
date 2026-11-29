@@ -273,16 +273,15 @@ impl SpinBudget {
     }
 }
 
-/// None under four cores, one per eight cores rounded up under sixteen, and
-/// one per core from sixteen up.
+/// None under four cores, one under eight, and one per core from eight up.
 ///
-/// On a small host a poller preempts a runtime worker, so few may poll. With
-/// sixteen or more, one per core is as many as could ever poll at once
-/// before the cap existed, so a large host polls as much as it used to.
+/// On a small host a poller preempts a runtime worker, so few may poll. From
+/// eight cores, one per core is as many as could ever poll at once before
+/// the cap existed, so those hosts poll as much as they used to.
 pub(crate) fn spin_cap(cores: usize) -> usize {
     match cores {
         0..4 => 0,
-        4..16 => cores.div_ceil(8),
+        4..8 => 1,
         _ => cores,
     }
 }

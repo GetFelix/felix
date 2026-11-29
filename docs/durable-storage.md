@@ -291,10 +291,10 @@ without polling, since it runs on a runtime worker. The thread polls for its
 next append for 20 µs before it parks, so back-to-back appends do not pay its
 wake-up. It polls only while appends keep arriving within that window, so a
 quiet log parks straight away, and only while the process has a spin slot free.
-There are none under four cores, one per eight cores rounded up under sixteen,
-and one per core from sixteen up. On a small host a poller takes a core from a
-runtime worker, so few may poll. On a large one, one per core is as many as
-could poll at once before there was a cap. Past that the thread parks. The caller hears its result before the thread writes any index entries,
+There are none under four cores, one under eight, and one per core from eight
+up. On a small host a poller takes a core from a runtime worker, so few may
+poll. From eight cores, one per core is as many as could poll at once before
+there was a cap. Past that the thread parks. The caller hears its result before the thread writes any index entries,
 and frees its batch itself.
 
 The batch is encoded and given its place under the segment lock, written with
