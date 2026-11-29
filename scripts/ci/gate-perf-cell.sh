@@ -100,6 +100,7 @@ if [ -n "${FANOUT_TOTAL:-}" ]; then
 else
   load=(--scenario ingest --in-flight "$in_flight" --concurrency "$publishers" --duration-secs "$secs")
   # A loadgen from before the flag rejects it, so ask the binary instead of assuming.
+  # Current builds list --cluster as a no-op because cluster mode is their default.
   supports=off
   "$bin/felix-loadgen" --help 2>&1 | grep -q -- '--cluster' && supports=on
   case "$cluster_mode:$supports" in

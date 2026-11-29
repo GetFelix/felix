@@ -30,11 +30,12 @@ pub(crate) fn usage() -> ! {
                               to cover every shard (default: ask the broker)
   --in-flight <n>             ingest: acked batches each publisher keeps outstanding
                               (default 0, fire-and-forget)
-  --cluster                   ingest: one shared cluster client per generator that sends
-                              each shard's records straight to the shard's leader, instead
-                              of a plain connection per publisher whose batches a non-leader
-                              forwards. Works at any --batch; fire-and-forget too. Use it
-                              with --keys so records spread over the shards
+  --direct                    ingest: plain connections spread over the brokers; a
+                              non-owner forwards each batch. Without it, ingest shares one
+                              cluster client per generator that sends each shard's records
+                              straight to the shard's leader, at any --batch, fire-and-forget
+                              too. Set --keys so records spread over the shards
+  --cluster                   accepted and ignored: cluster mode is the default
   --kill-file <path>          failover: file the harness writes the leader's kill
                               time (unix seconds) to before the run ends; needs
                               --start-at and --duration-secs
@@ -199,7 +200,9 @@ pub(crate) fn parse_args() -> Result<Args> {
             }
             "--rate" => ingest.rate = Some(value("--rate")?.parse().context("--rate")?),
             "--stamp-send-time" => ingest.stamp_send_time = true,
-            "--cluster" => ingest.cluster = true,
+            // Cluster mode is the default; the flag stays so old scripts and the gate keep working.
+            "--cluster" => {}
+            "--direct" => ingest.direct = true,
             "--concurrency" => {
                 concurrency = value("--concurrency")?.parse().context("--concurrency")?
             }

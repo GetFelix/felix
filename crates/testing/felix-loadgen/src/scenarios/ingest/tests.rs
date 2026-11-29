@@ -205,3 +205,8 @@ fn retries_are_tallied_by_reason() {
     assert_eq!(one.retry_reasons.get("a"), Some(&3));
     assert_eq!(one.retry_reasons.get("b"), Some(&1));
 }
+
+#[test]
+fn ingest_is_a_cluster_client_unless_asked_for_direct() {
+    assert!(!super::IngestOptions::default().direct);
+}

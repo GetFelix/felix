@@ -191,7 +191,7 @@ cluster gets, and on the hybrid, which an upgraded cluster keeps until its
 operator switches. Both must pass. The 0.8.0 candidate has one engine.
 
 **Where the load goes.** Ingest cells send each publish straight to the shard's leader
-(`felix-loadgen --cluster`), as a real client does, so no broker forwards it. Each side's
+(the load generator's default, `--cluster` on older builds), as a real client does, so no broker forwards it. Each side's
 own load generator is asked whether it has the flag. If either lacks it, both sides run
 ingest through plain connections and the job summary says so. The result table lists the
 mode and the forwarded sends per side, and a run in cluster mode that still forwarded
