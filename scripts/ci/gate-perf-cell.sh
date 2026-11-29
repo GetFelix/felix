@@ -39,7 +39,7 @@ bin=${1:?bin dir}; side=${2:?side}; cell=${3:?cell}; rf=${4:?replication factor}
 payload=${5:?payload bytes}; batch=${6:?batch}; secs=${7:?seconds}; round=${8:?round}
 results=${9:?results file}
 
-work=$(mktemp -d)
+work=$(mktemp -d ${DIAG_TMP:+-p "$DIAG_TMP"})
 export TMPDIR=$work
 # Brokers would otherwise reserve full segments up front.
 export FELIX_DURABLE_PREALLOCATE=false
@@ -76,6 +76,8 @@ cleanup() {
     kill "$cluster_pid" 2>/dev/null || true
     wait "$cluster_pid" 2>/dev/null || true
   fi
+  [ -z "${sampler_pid:-}" ] || kill "$sampler_pid" 2>/dev/null || true
+  [ -z "${iostat_pid:-}" ] || kill "$iostat_pid" 2>/dev/null || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -109,6 +111,11 @@ else
   [ "$use_cluster" = true ] && load+=(--cluster)
   echo "loadgen mode: $side $cell round $round cluster=$use_cluster (CLUSTER=$cluster_mode)"
 fi
+# diag: sample the host while the loadgen runs.
+dd_dir=/tmp/felix-gate/diag/$side-$cell-r$round; mkdir -p "$dd_dir"
+diag_dev=$(findmnt -n -o SOURCE -T "$work" 2>/dev/null | sed 's#.*/##' || true)
+iostat -dx 1 >"$dd_dir/iostat.txt" 2>/dev/null & iostat_pid=$!
+"$(dirname "$0")/diag-sampler.sh" "$dd_dir" & sampler_pid=$!
 echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat "$bin/loadgen.version" 2>/dev/null || echo unknown)"
 "$bin/felix-loadgen" --brokers "$brokers" \
   --tenant "$(jq -r .tenant_id "$session")" --namespace "$(jq -r .namespace "$session")" \
@@ -116,6 +123,14 @@ echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat 
   --stream perf --payload-bytes "$payload" --batch "$batch" "${load[@]}" \
   --environment "gate-$side-$cell" >"$work/loadgen.out" 2>"$work/loadgen.err" \
   || { tail -20 "$work/loadgen.err"; echo "loadgen failed" >&2; exit 1; }
+
+# diag: stop sampling, scrape each broker's metrics.
+kill "$sampler_pid" "$iostat_pid" 2>/dev/null || true; wait "$sampler_pid" "$iostat_pid" 2>/dev/null || true
+: > "$dd_dir/metrics.txt"
+for a in $(jq -r '.nodes[].metrics_addr' "$session"); do curl -s -m 5 "http://$a/metrics" >>"$dd_dir/metrics.txt" || true; done
+diag_json=$(python3 "$(dirname "$0")/diag-summarize.py" "$dd_dir" "$diag_dev" 2>/dev/null || echo '{}')
+echo "diag: $side $cell r$round dev=$diag_dev $diag_json"
+sampler_pid=; iostat_pid=
 
 markers=$(find "$work" -type f -name engine -exec grep -lx raft {} + 2>/dev/null | wc -l | tr -d ' ')
 echo "engine check: $side $cell round $round asked for ${engine:-the release default}, $markers shard directories carry the raft marker"
@@ -151,8 +166,8 @@ if [ -n "${FANOUT_TOTAL:-}" ]; then
       received_per_sub: .healthy_received_per_sub, expected_per_sub: .expected_per_sub}' <<<"$line" >>"$results"
 else
   jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "$engine" \
-    --argjson cluster "$use_cluster" \
-    '{side: $side, cell: $cell, round: $round, engine: $engine, cluster: $cluster,
+    --argjson cluster "$use_cluster" --argjson diag "$diag_json" \
+    '{diag: $diag, side: $side, cell: $cell, round: $round, engine: $engine, cluster: $cluster,
       forwarded_sends: .forwarded_sends, acked_sends: .acked_sends,
       msg_s: (.acked_throughput_msg_s // .throughput_msg_s),
       p50_us: .batch_ack_latency_us.p50, p99_us: .batch_ack_latency_us.p99, failed_sends: .failed_sends}' <<<"$line" >>"$results"
