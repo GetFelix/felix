@@ -25,7 +25,9 @@ run_case() {
   run_on_str "$(loadgen_vm)" "set -eu
 export FELIX_MTU_UPPER_BOUND=4096
 ulimit -n 1048576 || true
-felix-loadgen --brokers '${broker_addrs}' --tenant perf --token-file '${TOKEN_FILE}' --environment 'azure-nvme' $* > /tmp/c.out 2>/tmp/c.err || { echo '!! case failed'; tail -20 /tmp/c.err; exit 1; }
+# Ingest goes straight to each shard's leader when this build can; older builds run plain.
+cl=; case " $* " in *" --scenario ingest "*) felix-loadgen --help 2>&1 | grep -q -- --cluster && cl=--cluster;; esac
+felix-loadgen --brokers '${broker_addrs}' --tenant perf --token-file '${TOKEN_FILE}' --environment 'azure-nvme' $* \${cl} > /tmp/c.out 2>/tmp/c.err || { echo '!! case failed'; tail -20 /tmp/c.err; exit 1; }
 cat /tmp/c.out
 echo __RUNOK__" | tee "${out}/${label}.out" | grep -E 'ingest:|LOADGEN_JSON' || true
 }
