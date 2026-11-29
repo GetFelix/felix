@@ -376,8 +376,8 @@ upgrade test (#2257) and the groups-per-broker run (#2243).
 | `gate.yml` | The report. It calls the four parts with `engine: raft`, the only engine, and each part runs | Matrix 16 to 18 and 21. The stall comparison between engines |
 
 `gate-perf.yml` and `gate-failover.yml` measure the head commit, which runs
-Raft, against the baseline tag (`v0.7.1` by default, the hybrid's last
-release). The hybrid was removed from the head, so the baseline is the only
+Raft, against the baseline tag (`v0.7.3` by default, the latest release of
+the 0.7 line, which runs the hybrid). The hybrid was removed from the head, so the baseline is the only
 build that still runs it.
 
 Changes the workflows need, in the order the gate needs them:
