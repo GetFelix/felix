@@ -193,10 +193,13 @@ operator switches. Both must pass. The 0.8.0 candidate has one engine.
 **Where the load goes.** Ingest cells send each publish straight to the shard's leader
 (the load generator's default, `--cluster` on older builds), as a real client does. The
 `cluster` input is `on` by default. With it on, a side whose load generator cannot do this
-fails the run and names the side and ref, and a trial that still forwarded more than one send
-per publisher fails (a publisher's first send can go out before it has learned the owner).
+fails the run and names the side and ref. A trial that still forwarded sends is a finding
+(#3474), not a reason to drop it: when forwarded sends are over 1% of acked sends the trial
+fails and leaves no row, otherwise it keeps its row and the cell prints a warning with the
+side, round, forwarded and acked counts and the share. Forwarded sends with no acked sends
+fail. (A publisher's first send can go out before it has learned the owner.)
 `cluster=off` runs both sides through plain connections that a non-owner forwards, and the
-summary and result section say so. The result table lists the mode and the forwarded sends
+summary and result section say so. The result table lists the mode, the forwarded sends and the forwarded share
 per side. The pubsub cells have no such flag: batches enter at the first broker, and single
 publishes already go to the owner.
 
