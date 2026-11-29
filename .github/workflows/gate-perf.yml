@@ -60,6 +60,11 @@ on:
         description: "Run each selected cell in its own job (own runner, own paired rounds and A/A)"
         type: boolean
         default: false
+      cluster:
+        description: "on: ingest publishes straight to shard leaders, and a side whose loadgen cannot fails the run. off: plain connections, forwarded through non-owners"
+        type: choice
+        options: [on, off]
+        default: on
   workflow_call:
     inputs:
       engine: { type: string, default: raft }
@@ -71,6 +76,7 @@ on:
       head_env: { type: string, default: "" }
       in_flight: { type: string, default: "" }
       parallel: { type: boolean, default: false }
+      cluster: { type: string, default: "on" }
 
 permissions:
   contents: read
@@ -104,8 +110,10 @@ jobs:
           HEAD_ENV: ${{ inputs.head_env }}
           IN_FLIGHT: ${{ inputs.in_flight }}
           PARALLEL: ${{ inputs.parallel }}
+          CLUSTER: ${{ inputs.cluster }}
         run: |
           set -euo pipefail
+          case "$CLUSTER" in on|off) ;; *) echo "::error::cluster must be on or off"; exit 1 ;; esac
           case "$BASELINE_ENGINE" in
             ""|raft) ;;
             *) echo "baseline_engine must be empty or raft"; exit 1 ;;
@@ -174,7 +182,8 @@ jobs:
             echo "head_env=$head_env"
           } >> "$GITHUB_OUTPUT"
           {
-            echo "Experiment inputs: head_env: ${head_env:-none}; in_flight: ${IN_FLIGHT:-default}; parallel: ${PARALLEL:-false}."
+            echo "Experiment inputs: head_env: ${head_env:-none}; in_flight: ${IN_FLIGHT:-default}; parallel: ${PARALLEL:-false}; cluster: $CLUSTER."
+            [ "$CLUSTER" = on ] || echo "**Cluster mode is off: ingest runs through plain connections and is forwarded through non-owners.**"
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
   ab:
@@ -253,6 +262,7 @@ jobs:
           BASELINE_ENGINE: ${{ inputs.baseline_engine }}
           HEAD_ENV: ${{ needs.plan.outputs.head_env }}
           IN_FLIGHT: ${{ inputs.in_flight }}
+          CLUSTER: ${{ inputs.cluster }}
           # The shipped defaults, named so both sides run the same policy; both
           # releases read these exact variables.
           FELIX_DURABLE_FSYNC_MODE: periodic
@@ -262,19 +272,20 @@ jobs:
           set -euo pipefail
           results=/tmp/felix-gate/results.jsonl
           : > "$results"
-          # Real clients go straight to each shard's leader. Ingest uses that
-          # only when both loadgens support it, so the sides never compare
-          # different topologies.
-          CLUSTER=on
-          for side in baseline head; do
-            if ! scripts/ci/loadgen-supports-cluster.sh /tmp/felix-gate/$side/felix-loadgen; then
-              CLUSTER=off
-              echo "::warning::$side's felix-loadgen has no --cluster; both sides run ingest through plain connections"
-              echo "**WARNING: $side's felix-loadgen has no --cluster, so both sides run ingest through plain connections that a non-owner forwards.**" >> "$GITHUB_STEP_SUMMARY"
-            fi
-          done
+          # Real clients go straight to each shard's leader. With cluster on, a
+          # side whose loadgen cannot do that fails the run: no quiet fallback to
+          # plain connections, which would measure forwarding instead.
+          if [ "$CLUSTER" = on ]; then
+            for side in baseline head; do
+              ref=head; [ "$side" = baseline ] && ref=$BASELINE
+              scripts/ci/loadgen-supports-cluster.sh /tmp/felix-gate/$side/felix-loadgen \
+                || { echo "::error::the $side felix-loadgen ($ref) has no --cluster, so ingest cannot go to shard leaders. Dispatch with cluster=off to compare through plain connections."; exit 1; }
+            done
+            echo "Ingest cluster mode: on, publishes go straight to each shard's leader." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "**Ingest cluster mode: off. Publishes go through plain connections and are forwarded through non-owners.**" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
           export CLUSTER
-          echo "Ingest cluster mode: $CLUSTER" | tee -a "$GITHUB_STEP_SUMMARY"
           active=$CELL_SPECS
           done_rounds=0
           for target in $TARGETS; do
@@ -408,6 +419,7 @@ jobs:
           HEAD_ENV: ${{ needs.plan.outputs.head_env }}
           IN_FLIGHT: ${{ inputs.in_flight }}
           PARALLEL: ${{ inputs.parallel }}
+          CLUSTER: ${{ inputs.cluster }}
         run: |
           set -euo pipefail
           out=gate-perf
@@ -426,6 +438,8 @@ jobs:
             echo "### 2, 3. Throughput and p99 ($ENGINE against $BASELINE)"
             echo
             echo "Each side runs its own load generator and cluster harness: the 0.8 client refuses a broker that does not advertise the 0.8 wire baseline, so it cannot drive the baseline release."
+            echo
+            if [ "$CLUSTER" = on ]; then echo "Ingest publishes straight to each shard's leader, as a real client does."; else echo "**Cluster mode is off: ingest runs through plain connections and is forwarded through non-owners.**"; fi
             echo
             if [ "$ROUNDS" = ladder ]; then rounds_text="6 rounds and more where a cell is undecided"; else rounds_text="$ROUNDS rounds, no escalation"; fi
             echo "RF 1 on one broker and RF 3 on three, 1 KiB and 64 KiB, batch 64 for throughput and batch 1 for p50 and p99. Cells run: ${CELLS//,/, }. $SECONDS_PER_TRIAL s per trial, $rounds_text, baseline engine: ${BASELINE_ENGINE:-release default}. Head broker env: ${HEAD_ENV:-none}. Loadgen in flight: ${IN_FLIGHT:-default (4 publishers, 8 batches each)}${IN_FLIGHT:+ in total}. Each cell in its own job: ${PARALLEL:-false}. Paired rule: the median of the per-round candidate/baseline ratios with its exact interval. Throughput passes when the lower end is above 0.97, p99 when the upper end is under 1.10, p50 turned over like throughput at 0.97. A cell with a void A/A check fails."

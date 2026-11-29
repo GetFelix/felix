@@ -288,7 +288,7 @@ class Workflow(unittest.TestCase):
             out = pathlib.Path(tmp) / "out"
             base = dict(os.environ, ENGINE="raft", BASELINE="v0.7.1", SECONDS_PER_TRIAL="30",
                         CELLS="rf3-1k,rf1-1k-b1", ROUNDS="ladder", BASELINE_ENGINE="", HEAD_ENV="",
-                        IN_FLIGHT="", PARALLEL="false", GITHUB_OUTPUT=str(out),
+                        IN_FLIGHT="", PARALLEL="false", CLUSTER="on", GITHUB_OUTPUT=str(out),
                         GITHUB_STEP_SUMMARY=str(pathlib.Path(tmp) / "summary"))
             base.update(env)
             done = subprocess.run(["bash", "-c", script], env=base, capture_output=True, text=True)
@@ -341,10 +341,13 @@ class Workflow(unittest.TestCase):
         self.assertIn("loadgen-supports-cluster.sh", cell)
         self.assertIn("load+=(--cluster)", cell)
         self.assertIn("forwarded_sends", cell)
-        self.assertIn("::warning::$side $cell round $round: cluster mode forwarded", cell)
+        self.assertIn("cluster mode forwarded", cell)
         text = (root / ".github/workflows/gate-perf.yml").read_text()
         self.assertIn("export CLUSTER", text)
-        self.assertIn("both sides run ingest through plain connections", text)
+        self.assertIn("forwarded through non-owners", text)
+        self.assertIn("cluster: { type: string, default: \"on\" }", text)
+        self.assertNotIn("CLUSTER=off\n", text)  # no quiet fallback
+        self.assertEqual(self.run_cell(CLUSTER="auto").returncode, 2)
         self.assertEqual(self.run_cell(CLUSTER="bogus").returncode, 2)
 
     def test_topology_reports_modes_and_flags_a_mismatch(self):
@@ -372,6 +375,62 @@ class Workflow(unittest.TestCase):
         for path in ("scripts/ci/gate-perf-cell.sh", ".github/workflows/gate-perf.yml", ".github/workflows/perf-raft-pr.yml"):
             self.assertIn("loadgen-supports-cluster.sh", (root / path).read_text(), path)
             self.assertNotIn("--help 2>&1 | grep", (root / path).read_text(), path)
+
+    def fake_side(self, tmp, help_text, forwarded=0):
+        """A bin dir whose felix-cluster and felix-loadgen are shell stubs."""
+        b = pathlib.Path(tmp) / "bin"
+        b.mkdir()
+        (b / "felix-cluster").write_text(
+            '#!/bin/sh\necho "cluster up."\n'
+            'echo \'{"tenant_id":"t","namespace":"n","client_token":"x","nodes":[{"client_addr":"127.0.0.1:1"}]}\''
+            ' > "$TMPDIR/felix-cluster.json"\nexec sleep 60\n')
+        (b / "felix-loadgen").write_text(
+            '#!/bin/sh\ncase "$1" in --help) echo "%s" >&2; exit 2;; esac\n'
+            'echo "$@" > "%s/args"\n'
+            'echo \'LOADGEN_JSON {"acked_throughput_msg_s":1,"batch_ack_latency_us":{"p50":1,"p99":2},'
+            '"failed_sends":0,"acked_sends":100,"forwarded_sends":%d}\'\n' % (help_text, tmp, forwarded))
+        for f in b.iterdir():
+            f.chmod(0o755)
+        return b
+
+    def cell_on(self, tmp, bin_dir, **env):
+        root = pathlib.Path(__file__).parents[2]
+        args = [str(root / "scripts/ci/gate-perf-cell.sh"), str(bin_dir), "head", "c", "3", "1024", "64", "1", "1", tmp + "/r"]
+        return subprocess.run(args, env=dict(os.environ, **env), capture_output=True, text=True)
+
+    def test_cluster_on_with_an_unsupported_side_fails_before_starting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_side(tmp, "--direct only"))
+            self.assertEqual(done.returncode, 2)
+            self.assertIn("::error::head's felix-loadgen has no --cluster", done.stderr)
+            self.assertFalse(pathlib.Path(tmp, "r").exists())
+
+    def test_cluster_on_passes_the_flag_and_off_runs_plain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok"))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("--cluster", pathlib.Path(tmp, "args").read_text())
+            self.assertTrue(json.loads(pathlib.Path(tmp, "r").read_text())["cluster"])
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_side(tmp, "--direct only"), CLUSTER="off")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("--cluster", pathlib.Path(tmp, "args").read_text())
+            self.assertIn("cluster=false (CLUSTER=off)", done.stdout)
+            self.assertFalse(json.loads(pathlib.Path(tmp, "r").read_text())["cluster"])
+
+    def test_forwarding_in_cluster_mode_fails_the_trial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 4 publishers by default: up to 4 first sends may precede the owner lookup.
+            done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok", forwarded=4))
+            self.assertEqual(done.returncode, 0, done.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok", forwarded=5))
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("::error::head c round 1: cluster mode forwarded 5", done.stderr)
+            self.assertFalse(pathlib.Path(tmp, "r").exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok", forwarded=50), CLUSTER="off")
+            self.assertEqual(done.returncode, 0, done.stderr)
 
     def run_cell(self, **env):
         root = pathlib.Path(__file__).parents[2]
