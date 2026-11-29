@@ -52,7 +52,7 @@ felix-loadgen --brokers 10.0.0.4:5000,10.0.0.5:5000 \
 Like every Felix client, `ingest` is a cluster client by default: the generator
 shares one `Client`, which sends each shard's records straight to its leader
 (`publish_keyed` at `--batch 1`, `publish_batch_keyed` above it), fire-and-forget
-or acked. `--direct` gives each publisher a plain connection to one broker
+or acked. `--no-cluster` gives each publisher a plain connection to one broker
 instead, so most batches reach a broker that does not lead the shard and are
 forwarded. `--cluster` is still accepted and does nothing.
 

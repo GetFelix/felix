@@ -30,7 +30,7 @@ pub(crate) fn usage() -> ! {
                               to cover every shard (default: ask the broker)
   --in-flight <n>             ingest: acked batches each publisher keeps outstanding
                               (default 0, fire-and-forget)
-  --direct                    ingest: plain connections spread over the brokers; a
+  --no-cluster                ingest: plain connections spread over the brokers; a
                               non-owner forwards each batch. Without it, ingest shares one
                               cluster client per generator that sends each shard's records
                               straight to the shard's leader, at any --batch, fire-and-forget
@@ -202,7 +202,7 @@ pub(crate) fn parse_args() -> Result<Args> {
             "--stamp-send-time" => ingest.stamp_send_time = true,
             // Cluster mode is the default; the flag stays so old scripts and the gate keep working.
             "--cluster" => {}
-            "--direct" => ingest.direct = true,
+            "--no-cluster" => ingest.direct = true,
             "--concurrency" => {
                 concurrency = value("--concurrency")?.parse().context("--concurrency")?
             }
