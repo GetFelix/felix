@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795916161544,
+  "lastUpdate": 1795920016837,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -96228,6 +96228,72 @@ window.BENCHMARK_DATA = {
             "range": "124.19",
             "unit": "us",
             "extra": "trials: 5\nmedian: 534.00\nmean: 472.00\nstdev: 124.19\ncv: 26.31%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e077e8e0d7a4b583db8a93fec7e9f350bf264074",
+          "message": "ci: drop the SonarCloud config, the app is uninstalled (#3469)\n\nSonarCloud gated no merge and failed main on findings that were false\npositives or inherent to the repo. Clippy, the fuzzers, the models and\nthe cluster suites cover the code.\n\nSpec-Unaffected: CI config only",
+          "timestamp": "2026-11-28T18:32:54-08:00",
+          "tree_id": "156746129b6419ded9b630e19957300063c76a9d",
+          "url": "https://github.com/GetFelix/felix/commit/e077e8e0d7a4b583db8a93fec7e9f350bf264074"
+        },
+        "date": 1795919991896,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 72,
+            "range": "1.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 72.00\nmean: 71.20\nstdev: 1.10\ncv: 1.54%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 123,
+            "range": "2.28",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 123.00\nmean: 122.20\nstdev: 2.28\ncv: 1.87%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 146,
+            "range": "4.32",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 146.00\nmean: 148.20\nstdev: 4.32\ncv: 2.92%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 88,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 88.00\nmean: 88.00\nstdev: 0.71\ncv: 0.80%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 189,
+            "range": "6.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 189.00\nmean: 189.80\nstdev: 6.30\ncv: 3.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 383,
+            "range": "395.09",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 383.00\nmean: 545.40\nstdev: 395.09\ncv: 72.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
