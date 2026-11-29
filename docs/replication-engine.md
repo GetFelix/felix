@@ -430,6 +430,13 @@ could answer the write (#3428).
 
 > `raft_log/tests/tail.rs`, `entries_still_to_apply_are_read_from_memory`.
 
+A replication read (`limited_get_log_entries`) returns at most one 4 MiB
+page, from memory as from the segments, since openraft sends what it returns
+as one `AppendEntries`. Handing back all 64 MiB could pass the wire's 64 MiB
+frame limit, and the receiver would drop every such frame.
+
+> `raft_log/tests/tail.rs`, `a_limited_read_from_memory_is_one_page`.
+
 > `raft/tests/apply_read.rs`, `entries_still_to_apply_stay_in_memory`.
 
 The cache must never return an entry the log no longer holds. `DiskLog`

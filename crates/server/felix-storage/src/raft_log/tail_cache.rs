@@ -29,10 +29,11 @@ const UNAPPLIED_BYTES: u64 = if cfg!(test) { 16 << 10 } else { 64 << 20 };
 /// A byte budget for the tail caches of every Raft log that shares it.
 ///
 /// An append adds to one atomic total and nothing else while the total is
-/// under the limit, and every log keeps the full per-log capacity however
-/// many logs there are. Only when the total goes over the limit does an
-/// append run an eviction pass, one at a time, so one pass serves many
-/// appends. The pass walks logs from the least recently appended until the
+/// under the limit, and every log keeps what it may hold however many logs
+/// there are. A log sheds applied records only when it appends, so one idle
+/// after a burst holds up to 64 MiB until it appends again or a pass
+/// empties it. Only when the total goes over the limit does an append run
+/// an eviction pass, one at a time, so one pass serves many appends. The pass walks logs from the least recently appended until the
 /// total is at the low-water mark (seven eighths of the limit). A log that
 /// has not appended since the previous pass is emptied. One that has is
 /// trimmed from its oldest records to half of what it holds, keeping at
@@ -61,8 +62,8 @@ pub struct TailBudget {
 }
 
 impl TailBudget {
-    /// The limit of [`Self::process`]. 64 logs can hold a full cache of
-    /// 4 MiB. A broker with 2,000 groups holds 256 MiB at most, a quarter
+    /// The limit of [`Self::process`]. 64 logs can each hold 4 MiB of
+    /// applied records, or 4 logs 64 MiB still to apply. A broker with 2,000 groups holds 256 MiB at most, a quarter
     /// of the 1 GB memory target for the Raft groups of a broker.
     pub const DEFAULT_LIMIT_BYTES: u64 = 256 << 20;
 
@@ -236,8 +237,15 @@ impl Tail {
         self.budget.moved(before, cache.bytes);
     }
 
-    pub(super) fn range(&self, cuts: u64, start: Offset, end: Offset) -> Option<Vec<LogRecord>> {
-        self.cache.lock().range(cuts, start, end)
+    /// See [`TailCache::range`].
+    pub(super) fn range(
+        &self,
+        cuts: u64,
+        start: Offset,
+        end: Offset,
+        max_bytes: u64,
+    ) -> Option<Vec<LogRecord>> {
+        self.cache.lock().range(cuts, start, end, max_bytes)
     }
 }
 
@@ -327,9 +335,16 @@ impl TailCache {
     }
 
     /// The records from `start` up to `end`, or as many of them as are
-    /// held. `None` unless the one at `start` is held and the log's count
-    /// of cuts is still `cuts`.
-    fn range(&self, cuts: u64, start: Offset, end: Offset) -> Option<Vec<LogRecord>> {
+    /// held and fit in `max_bytes`, though always the first. `None` unless
+    /// the one at `start` is held and the log's count of cuts is still
+    /// `cuts`.
+    fn range(
+        &self,
+        cuts: u64,
+        start: Offset,
+        end: Offset,
+        max_bytes: u64,
+    ) -> Option<Vec<LogRecord>> {
         if self.cuts != cuts {
             return None;
         }
@@ -339,7 +354,16 @@ impl TailCache {
             return None;
         }
         let take = usize::try_from(end.saturating_sub(start)).unwrap_or(usize::MAX);
-        Some(self.records.iter().skip(skip).take(take).cloned().collect())
+        let mut records = Vec::new();
+        let mut bytes = 0;
+        for record in self.records.iter().skip(skip).take(take) {
+            bytes += size_of_record(record);
+            if !records.is_empty() && bytes > max_bytes {
+                break;
+            }
+            records.push(record.clone());
+        }
+        Some(records)
     }
 }
 
