@@ -3,6 +3,10 @@
 //! Replication reads an entry right after it is appended. Serving it from
 //! here hands back the appender's own bytes with no read of the segment.
 //!
+//! Apply reads every committed entry back too. Entries the state machine
+//! has not applied yet stay past the per-log capacity, up to a hard bound,
+//! so a commit far ahead of apply is not read back from the segments.
+//!
 //! Every log of a broker draws on one [`TailBudget`], so thousands of
 //! groups cannot each hold a full cache. A dropped cache is always safe: a
 //! read that finds nothing goes to the segments.
@@ -18,13 +22,18 @@ use crate::metrics_names::RAFT_TAIL_CACHE_BYTES;
 /// Small under test, so the adapter's tests read from both.
 const CAPACITY_BYTES: u64 = if cfg!(test) { 2 << 10 } else { 4 << 20 };
 
+/// Record bytes kept per log while they are still to be applied. A commit
+/// can run this far ahead of apply before apply reads from the segments.
+const UNAPPLIED_BYTES: u64 = if cfg!(test) { 16 << 10 } else { 64 << 20 };
+
 /// A byte budget for the tail caches of every Raft log that shares it.
 ///
 /// An append adds to one atomic total and nothing else while the total is
-/// under the limit, and every log keeps the full per-log capacity however
-/// many logs there are. Only when the total goes over the limit does an
-/// append run an eviction pass, one at a time, so one pass serves many
-/// appends. The pass walks logs from the least recently appended until the
+/// under the limit, and every log keeps what it may hold however many logs
+/// there are. A log sheds applied records only when it appends, so one idle
+/// after a burst holds up to 64 MiB until it appends again or a pass
+/// empties it. Only when the total goes over the limit does an append run
+/// an eviction pass, one at a time, so one pass serves many appends. The pass walks logs from the least recently appended until the
 /// total is at the low-water mark (seven eighths of the limit). A log that
 /// has not appended since the previous pass is emptied. One that has is
 /// trimmed from its oldest records to half of what it holds, keeping at
@@ -53,8 +62,8 @@ pub struct TailBudget {
 }
 
 impl TailBudget {
-    /// The limit of [`Self::process`]. 64 logs can hold a full cache of
-    /// 4 MiB. A broker with 2,000 groups holds 256 MiB at most, a quarter
+    /// The limit of [`Self::process`]. 64 logs can each hold 4 MiB of
+    /// applied records, or 4 logs 64 MiB still to apply. A broker with 2,000 groups holds 256 MiB at most, a quarter
     /// of the 1 GB memory target for the Raft groups of a broker.
     pub const DEFAULT_LIMIT_BYTES: u64 = 256 << 20;
 
@@ -151,6 +160,10 @@ pub(super) struct Tail {
     bytes: AtomicU64,
     /// The budget's clock at this log's latest append; 0 if it has none.
     last_append: AtomicU64,
+    /// The first entry the state machine has still to apply. Records from
+    /// here up are kept past [`CAPACITY_BYTES`]. `Offset::MAX` until a
+    /// state machine reports.
+    unapplied: AtomicU64,
 }
 
 impl Tail {
@@ -160,6 +173,7 @@ impl Tail {
             cache: parking_lot::Mutex::default(),
             bytes: AtomicU64::new(0),
             last_append: AtomicU64::new(0),
+            unapplied: AtomicU64::new(Offset::MAX),
         });
         let mut logs = tail.budget.logs.lock();
         if logs.len() == logs.capacity() {
@@ -179,7 +193,7 @@ impl Tail {
         {
             let mut cache = self.cache.lock();
             let before = cache.bytes;
-            cache.extend(cuts, records);
+            cache.extend(cuts, records, self.unapplied.load(Ordering::Relaxed));
             self.bytes.store(cache.bytes, Ordering::Relaxed);
             self.budget.moved(before, cache.bytes);
         }
@@ -189,6 +203,16 @@ impl Tail {
         if self.budget.held() > self.budget.limit {
             self.budget.evict(self);
         }
+    }
+
+    /// The state machine has applied every entry below `next`. Only moves
+    /// up, as apply does. What this frees goes at the next append.
+    pub(super) fn applied_below(&self, next: Offset) {
+        let _ = self
+            .unapplied
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |at| {
+                (at == Offset::MAX || next > at).then_some(next)
+            });
     }
 
     pub(super) fn clear(&self) {
@@ -213,8 +237,15 @@ impl Tail {
         self.budget.moved(before, cache.bytes);
     }
 
-    pub(super) fn range(&self, cuts: u64, start: Offset, end: Offset) -> Option<Vec<LogRecord>> {
-        self.cache.lock().range(cuts, start, end)
+    /// See [`TailCache::range`].
+    pub(super) fn range(
+        &self,
+        cuts: u64,
+        start: Offset,
+        end: Offset,
+        max_bytes: u64,
+    ) -> Option<Vec<LogRecord>> {
+        self.cache.lock().range(cuts, start, end, max_bytes)
     }
 }
 
@@ -236,10 +267,16 @@ pub(super) struct TailCache {
 }
 
 impl TailCache {
-    /// Take records just written, keeping at most [`CAPACITY_BYTES`].
+    /// Take records just written, keeping at most [`CAPACITY_BYTES`] of
+    /// those below `unapplied` and at most [`UNAPPLIED_BYTES`] in all.
     /// `cuts` is the log's count from before the write. Anything held from
     /// before a cut, or not directly below these, is dropped.
-    fn extend(&mut self, cuts: u64, records: impl IntoIterator<Item = LogRecord>) {
+    fn extend(
+        &mut self,
+        cuts: u64,
+        records: impl IntoIterator<Item = LogRecord>,
+        unapplied: Offset,
+    ) {
         for record in records {
             let follows = self
                 .records
@@ -253,19 +290,42 @@ impl TailCache {
             self.bytes += size;
             self.records.push_back(record);
         }
-        self.trim_to(CAPACITY_BYTES);
+        self.shed(unapplied);
+    }
+
+    /// Drop the oldest records past the capacity, unless they are still to
+    /// be applied and the cache is under [`UNAPPLIED_BYTES`]. A newest
+    /// record that alone is over what it may keep goes too.
+    fn shed(&mut self, unapplied: Offset) {
+        let over = |cache: &Self, offset: Offset| {
+            cache.bytes > UNAPPLIED_BYTES || (cache.bytes > CAPACITY_BYTES && offset < unapplied)
+        };
+        while self.records.len() > 1 {
+            match self.records.front() {
+                Some(oldest) if over(self, oldest.offset) => self.pop_oldest(),
+                _ => break,
+            }
+        }
+        if self
+            .records
+            .back()
+            .is_some_and(|newest| over(self, newest.offset))
+        {
+            self.clear();
+        }
     }
 
     /// Drop the oldest records until at most `bytes` are held, though never
-    /// the newest one unless it alone exceeds the capacity.
+    /// the newest one.
     fn trim_to(&mut self, bytes: u64) {
         while self.bytes > bytes && self.records.len() > 1 {
-            if let Some(oldest) = self.records.pop_front() {
-                self.bytes -= size_of_record(&oldest);
-            }
+            self.pop_oldest();
         }
-        if self.bytes > CAPACITY_BYTES {
-            self.clear();
+    }
+
+    fn pop_oldest(&mut self) {
+        if let Some(oldest) = self.records.pop_front() {
+            self.bytes -= size_of_record(&oldest);
         }
     }
 
@@ -275,9 +335,16 @@ impl TailCache {
     }
 
     /// The records from `start` up to `end`, or as many of them as are
-    /// held. `None` unless the one at `start` is held and the log's count
-    /// of cuts is still `cuts`.
-    fn range(&self, cuts: u64, start: Offset, end: Offset) -> Option<Vec<LogRecord>> {
+    /// held and fit in `max_bytes`, though always the first. `None` unless
+    /// the one at `start` is held and the log's count of cuts is still
+    /// `cuts`.
+    fn range(
+        &self,
+        cuts: u64,
+        start: Offset,
+        end: Offset,
+        max_bytes: u64,
+    ) -> Option<Vec<LogRecord>> {
         if self.cuts != cuts {
             return None;
         }
@@ -287,7 +354,16 @@ impl TailCache {
             return None;
         }
         let take = usize::try_from(end.saturating_sub(start)).unwrap_or(usize::MAX);
-        Some(self.records.iter().skip(skip).take(take).cloned().collect())
+        let mut records = Vec::new();
+        let mut bytes = 0;
+        for record in self.records.iter().skip(skip).take(take) {
+            bytes += size_of_record(record);
+            if !records.is_empty() && bytes > max_bytes {
+                break;
+            }
+            records.push(record.clone());
+        }
+        Some(records)
     }
 }
 
