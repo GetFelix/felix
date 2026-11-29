@@ -603,23 +603,39 @@ fn before_sync_dir(path: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Write all of `buf` at the file's cursor, for a segment append.
+/// What a write through [`write_all_at`] is for, so a test fault can fail
+/// one kind and leave the rest alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteSite {
+    Segment,
+    Mark,
+    Other,
+}
+
+/// [`write_all_at`] for a write that is neither a segment append nor a mark.
+pub(crate) fn write_all(file: &File, buf: &[u8]) -> io::Result<()> {
+    write_all_at(WriteSite::Other, file, buf)
+}
+
+/// Write all of `buf` at the file's cursor.
 ///
 /// Passes the write fault from `crate::fault` first, which in a release build
 /// without `fault-injection` is compiled out. An injected failure writes half
 /// of `buf` before it reports, like a disk that fills mid-batch.
-pub(crate) fn write_all(mut file: &File, buf: &[u8]) -> io::Result<()> {
+pub(crate) fn write_all_at(site: WriteSite, mut file: &File, buf: &[u8]) -> io::Result<()> {
     #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
     {
         crate::fault::refresh();
         if let Some(delay) = crate::fault::write_delay() {
             std::thread::sleep(delay);
         }
-        if let Some(err) = crate::fault::injected_write_failure() {
+        if let Some(err) = crate::fault::injected_write_failure(site) {
             file.write_all(&buf[..buf.len() / 2])?;
             return Err(err);
         }
     }
+    #[cfg(not(any(debug_assertions, test, feature = "fault-injection")))]
+    let _ = site;
     file.write_all(buf)
 }
 

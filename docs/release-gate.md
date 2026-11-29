@@ -190,6 +190,19 @@ The bridge candidate runs the release A/B twice: on Raft, which a new
 cluster gets, and on the hybrid, which an upgraded cluster keeps until its
 operator switches. Both must pass. The 0.8.0 candidate has one engine.
 
+**Where the load goes.** Ingest cells send each publish straight to the shard's leader
+(the load generator's default, `--cluster` on older builds), as a real client does. The
+`cluster` input is `on` by default. With it on, a side whose load generator cannot do this
+fails the run and names the side and ref. A trial that still forwarded sends is a finding
+(#3474), not a reason to drop it: when forwarded sends are over 1% of acked sends the trial
+fails and leaves no row, otherwise it keeps its row and the cell prints a warning with the
+side, round, forwarded and acked counts and the share. Forwarded sends with no acked sends
+fail. (A publisher's first send can go out before it has learned the owner.)
+`cluster=off` runs both sides through plain connections that a non-owner forwards, and the
+summary and result section say so. The result table lists the mode, the forwarded sends and the forwarded share
+per side. The pubsub cells have no such flag: batches enter at the first broker, and single
+publishes already go to the owner.
+
 **The paired rule.** The sides alternate trial by trial on one runner and
 the side that goes first flips each round, so each round is a pair. Each
 round gives one ratio, candidate over baseline. The figure for a cell is the
@@ -363,8 +376,8 @@ upgrade test (#2257) and the groups-per-broker run (#2243).
 | `gate.yml` | The report. It calls the four parts with `engine: raft`, the only engine, and each part runs | Matrix 16 to 18 and 21. The stall comparison between engines |
 
 `gate-perf.yml` and `gate-failover.yml` measure the head commit, which runs
-Raft, against the baseline tag (`v0.7.1` by default, the hybrid's last
-release). The hybrid was removed from the head, so the baseline is the only
+Raft, against the baseline tag (`v0.7.3` by default, the latest release of
+the 0.7 line, which runs the hybrid). The hybrid was removed from the head, so the baseline is the only
 build that still runs it.
 
 Changes the workflows need, in the order the gate needs them:

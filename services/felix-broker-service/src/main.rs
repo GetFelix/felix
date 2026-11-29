@@ -6,6 +6,12 @@ use felix_broker_service::config;
 use felix_broker_service::node::run_with_shutdown;
 use felix_common::lifecycle;
 
+// Frame and packet buffers are freed on threads other than the one that
+// allocated them, which a per-thread allocator handles better than glibc.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> Result<()> {
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

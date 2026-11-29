@@ -647,15 +647,17 @@ impl Cluster {
             Some(FsyncFault::FailOnce) => "fail_once",
             _ => "ok",
         };
-        let write = match disk.write {
-            Some(WriteFault::NoSpace) => "enospc",
-            Some(WriteFault::Io) => "eio",
-            Some(WriteFault::IoOnce) => "eio_once",
-            None => "ok",
+        let (write, write_to) = match disk.write {
+            Some(WriteFault::NoSpace) => ("enospc", "any"),
+            Some(WriteFault::Io) => ("eio", "any"),
+            Some(WriteFault::IoOnce) => ("eio_once", "any"),
+            Some(WriteFault::SegmentIoOnce) => ("eio_once", "segments"),
+            Some(WriteFault::MarkIoOnce) => ("eio_once", "marks"),
+            None => ("ok", "any"),
         };
         let body = format!(
             "fsync_delay_ms={}\nfsync={failure}\ngeneration={}\n\
-             write={write}\nwrite_generation={}\n",
+             write={write}\nwrite_to={write_to}\nwrite_generation={}\n",
             disk.delay.as_millis(),
             disk.generation,
             disk.write_generation,

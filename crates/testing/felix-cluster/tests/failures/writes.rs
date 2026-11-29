@@ -240,11 +240,12 @@ async fn a_single_failed_write_does_not_stop_the_log() {
 
     let fault = Fault::Write {
         node: owner.clone(),
-        fault: WriteFault::IoOnce,
+        fault: WriteFault::SegmentIoOnce,
     };
     cluster.inject(&fault).await.expect("inject");
     // The only log on `owner` taking writes is this one, so the failure is
-    // this publish's. On Raft the held append is retried and lands, so the
+    // this publish's. Aimed at segment appends: a mark write taking it
+    // instead stops the member, which the next test covers. On Raft the held append is retried and lands, so the
     // publish may be acknowledged, and is then in the log like any other.
     let mut acked = vec!["before"];
     if felix_cluster::suite_runs_on_raft() {
@@ -281,6 +282,109 @@ async fn a_single_failed_write_does_not_stop_the_log() {
     };
     acked.push("after");
     assert_holds(&replay(&cluster, &owner).await, &acked, refused);
+    cluster.shutdown().await;
+}
+
+/// **A one-off failed mark write stops the member only until it reopens.**
+/// After a failed mark write nothing on disk is trusted, so every member on
+/// the root stops. The next feed pass rewrites the mark file from the marks
+/// last synced and opens the member again from disk, with no heal, and
+/// publishes are acknowledged again within seconds, with nothing
+/// acknowledged lost.
+#[serial]
+#[tokio::test]
+async fn a_single_failed_mark_write_stops_the_member_until_it_reopens() {
+    if !felix_cluster::suite_runs_on_raft() {
+        return;
+    }
+    const STOPPED: &str = "a Raft member stopped on a storage error";
+    let cluster = Cluster::start(on_commit(vec![StreamSpec::new(STREAM, 1)]))
+        .await
+        .expect("start");
+    let owner = cluster
+        .serving_leader(STREAM, Duration::from_secs(30))
+        .await
+        .expect("serving leader");
+    cluster
+        .publish_via(&owner, STREAM, b"before".to_vec())
+        .await
+        .expect("publish on a healthy disk");
+    let log_path = cluster
+        .node(&owner)
+        .expect("owner")
+        .data_dir
+        .join("broker.log");
+    let stops = || {
+        std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .matches(STOPPED)
+            .count()
+    };
+    assert_eq!(stops(), 0, "a member stopped before the fault");
+
+    cluster
+        .inject(&Fault::Write {
+            node: owner.clone(),
+            fault: WriteFault::MarkIoOnce,
+        })
+        .await
+        .expect("inject");
+    // Each publish moves the log's position, which a later mark write
+    // records, and that write takes the failure.
+    let mut acked = vec!["before".to_string()];
+    let mut unsure = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    for n in 0.. {
+        if stops() > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no mark write failed"
+        );
+        let payload = format!("during-{n}");
+        match cluster
+            .publish_via(&owner, STREAM, payload.clone().into_bytes())
+            .await
+        {
+            Ok(()) => acked.push(payload),
+            Err(err) => {
+                let typed = scenarios::broker_error(&err).expect("the refusal had no code");
+                assert!(
+                    matches!(typed.retry, RetryClass::Retry | RetryClass::OutcomeUnknown),
+                    "{typed:?}"
+                );
+                unsure.push(payload);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let mut attempt = 0;
+    felix_cluster::wait::until(
+        Duration::from_secs(20),
+        "the member reopens and acknowledges a publish",
+        || {
+            attempt += 1;
+            let payload = format!("after-{attempt}");
+            let (cluster, owner) = (&cluster, &owner);
+            async move {
+                cluster
+                    .publish_via(owner, STREAM, payload.into_bytes())
+                    .await
+                    .is_ok()
+            }
+        },
+    )
+    .await
+    .expect("a member stopped by one failed mark write opens again and serves");
+    assert_eq!(stops(), 1, "the member stopped once");
+    // Every attempt before the last was refused, and may still land.
+    unsure.extend((1..attempt).map(|n| format!("after-{n}")));
+    acked.push(format!("after-{attempt}"));
+    let acked: Vec<&str> = acked.iter().map(String::as_str).collect();
+    let unsure: Vec<&str> = unsure.iter().map(String::as_str).collect();
+    assert_holds(&replay(&cluster, &owner).await, &acked, &unsure);
     cluster.shutdown().await;
 }
 

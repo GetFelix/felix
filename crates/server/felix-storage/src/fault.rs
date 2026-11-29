@@ -24,7 +24,9 @@
 //!
 //! - `write=enospc` or `write=eio` fails every segment write with that error
 //!   until the file changes, and `enospc` fails every preallocation too; `write=eio_once` fails the next one only. A new
-//!   `write_generation=<n>` arms `eio_once` again.
+//!   `write_generation=<n>` arms `eio_once` again. `write_to=segments` or
+//!   `write_to=marks` keeps the write failure to segment appends or to Raft
+//!   mark writes, so a one-off failure lands on the write a test means.
 //! - `rewind=fail` fails the rewind that cuts a failed segment write back
 //!   off, until the file changes.
 //! - `write_delay_ms=<u64>` delays every segment write, the way a write blocks
@@ -49,6 +51,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::io::WriteSite;
+
 /// Names the storage root a broker runs under the power-loss model.
 pub const POWER_LOSS_ROOT_VAR: &str = "FELIX_STORAGE_POWER_LOSS_ROOT";
 
@@ -64,6 +68,8 @@ static WRITE_DELAY_MICROS: AtomicU64 = AtomicU64::new(0);
 static FSYNC_FAILURE: AtomicU8 = AtomicU8::new(FsyncFailure::None as u8);
 /// A [`WriteFailure`], as its discriminant.
 static WRITE_FAILURE: AtomicU8 = AtomicU8::new(WriteFailure::None as u8);
+/// A [`WriteTarget`], as its discriminant.
+static WRITE_TARGET: AtomicU8 = AtomicU8::new(WriteTarget::Any as u8);
 /// The rewind after a failed segment write fails.
 static REWIND_FAILURE: AtomicBool = AtomicBool::new(false);
 
@@ -96,6 +102,28 @@ pub(crate) enum WriteFailure {
     Io = 2,
     /// The next write fails with `EIO` and later ones succeed.
     IoOnce = 3,
+}
+
+/// Which writes a [`WriteFailure`] fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum WriteTarget {
+    /// Every write through `io::write_all`, and segment preallocation.
+    Any = 0,
+    /// Segment appends and their preallocation.
+    Segments = 1,
+    /// Raft mark writes.
+    Marks = 2,
+}
+
+impl WriteTarget {
+    fn covers(self, site: WriteSite) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Segments => site == WriteSite::Segment,
+            Self::Marks => site == WriteSite::Mark,
+        }
+    }
 }
 
 /// When [`POWER_LOSS_ROOT_VAR`] is set, put that directory under the
@@ -234,6 +262,9 @@ pub(crate) fn refresh() {
     if rearms(follower.applied.as_ref(), &setting) {
         set_fsync_failure(setting.failure);
     }
+    // Before the failure, so a write between the two never takes a one-off
+    // failure meant for another kind of write.
+    WRITE_TARGET.store(setting.write_to as u8, Ordering::Release);
     if rearms_write(follower.applied.as_ref(), &setting) {
         set_write_failure(setting.write);
     }
@@ -259,13 +290,29 @@ pub(crate) fn injected_failure() -> Option<std::io::Error> {
     failing.then(eio)
 }
 
-/// The error the next segment write should report, if any. Consumes a
-/// [`WriteFailure::IoOnce`].
-pub(crate) fn injected_write_failure() -> Option<std::io::Error> {
-    match WRITE_FAILURE.load(Ordering::Acquire) {
+/// The error a write at `site` should report, if any. Consumes a
+/// [`WriteFailure::IoOnce`] only for a site the [`WriteTarget`] covers.
+pub(crate) fn injected_write_failure(site: WriteSite) -> Option<std::io::Error> {
+    take_write_failure(&WRITE_FAILURE, &WRITE_TARGET, site)
+}
+
+fn take_write_failure(
+    failure: &AtomicU8,
+    target: &AtomicU8,
+    site: WriteSite,
+) -> Option<std::io::Error> {
+    let target = match target.load(Ordering::Acquire) {
+        x if x == WriteTarget::Segments as u8 => WriteTarget::Segments,
+        x if x == WriteTarget::Marks as u8 => WriteTarget::Marks,
+        _ => WriteTarget::Any,
+    };
+    if !target.covers(site) {
+        return None;
+    }
+    match failure.load(Ordering::Acquire) {
         x if x == WriteFailure::NoSpace as u8 => Some(enospc()),
         x if x == WriteFailure::Io as u8 => Some(eio()),
-        x if x == WriteFailure::IoOnce as u8 => WRITE_FAILURE
+        x if x == WriteFailure::IoOnce as u8 => failure
             .compare_exchange(
                 WriteFailure::IoOnce as u8,
                 WriteFailure::None as u8,
@@ -285,7 +332,8 @@ pub(crate) fn injected_rewind_failure() -> Option<std::io::Error> {
 
 /// `ENOSPC` while a full disk is injected, for a reservation of blocks.
 pub(crate) fn injected_no_space() -> Option<std::io::Error> {
-    (WRITE_FAILURE.load(Ordering::Acquire) == WriteFailure::NoSpace as u8).then(enospc)
+    let segments = WRITE_TARGET.load(Ordering::Acquire) != WriteTarget::Marks as u8;
+    (segments && WRITE_FAILURE.load(Ordering::Acquire) == WriteFailure::NoSpace as u8).then(enospc)
 }
 
 /// Make taking a log directory's lock fail with `ENOLCK` for every directory
@@ -372,6 +420,7 @@ pub(crate) struct FileSetting {
     pub(crate) generation: u64,
     pub(crate) write: WriteFailure,
     pub(crate) write_generation: u64,
+    pub(crate) write_to: WriteTarget,
     pub(crate) write_delay: Duration,
     pub(crate) rewind_fails: bool,
 }
@@ -384,6 +433,7 @@ impl Default for FileSetting {
             generation: 0,
             write: WriteFailure::None,
             write_generation: 0,
+            write_to: WriteTarget::Any,
             write_delay: Duration::ZERO,
             rewind_fails: false,
         }
@@ -420,6 +470,13 @@ impl FileSetting {
                         "eio" => WriteFailure::Io,
                         "eio_once" => WriteFailure::IoOnce,
                         _ => WriteFailure::None,
+                    }
+                }
+                "write_to" => {
+                    setting.write_to = match value {
+                        "segments" => WriteTarget::Segments,
+                        "marks" => WriteTarget::Marks,
+                        _ => WriteTarget::Any,
                     }
                 }
                 "rewind" => setting.rewind_fails = value == "fail",

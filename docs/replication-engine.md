@@ -420,6 +420,25 @@ appended, as the `Bytes` the appender handed in, and a read that starts
 among them is served from there with no read of a segment
 (`raft_log/tail_cache.rs`). An older start is read from the segments.
 
+Apply reads every committed entry back the same way, and commit can run
+well ahead of apply: on a lone member a single append can commit more than
+4 MiB at once. So the state machine reports what it has applied
+(`LogReader::applied_below`), and records it has not applied yet stay past
+the 4 MiB, up to 64 MiB per log. Without that, a busy single-member group
+read every record back from its segments on the group thread before apply
+could answer the write (#3428).
+
+> `raft_log/tests/tail.rs`, `entries_still_to_apply_are_read_from_memory`.
+
+A replication read (`limited_get_log_entries`) returns at most one 4 MiB
+page, from memory as from the segments, since openraft sends what it returns
+as one `AppendEntries`. Handing back all 64 MiB could pass the wire's 64 MiB
+frame limit, and the receiver would drop every such frame.
+
+> `raft_log/tests/tail.rs`, `a_limited_read_from_memory_is_one_page`.
+
+> `raft/tests/apply_read.rs`, `entries_still_to_apply_stay_in_memory`.
+
 The cache must never return an entry the log no longer holds. `DiskLog`
 counts its cuts: a truncation, a removed head segment and a reset each
 add one. The cache remembers the count from before its oldest record was
@@ -1647,6 +1666,28 @@ Each part also runs alone with its own "Run workflow" button. Small sizes make
 a dry run: for example `seeds: 8`, `shards: 2`, `modes: off`,
 `nemeses: all`, `duration_secs: 60` for `gate-history.yml`, and `seconds: 5`
 for `gate-perf.yml` (it always starts with six rounds).
+
+For a quick A/B, `gate-perf.yml` also takes `cells` (a comma-separated list such as
+`rf3-1k,rf3-1k-b1`, empty for all eight) and `rounds` (`ladder` by default, or a
+fixed `6`, `12` or `24` with no escalation). A baseline built after the hybrid's removal
+needs `baseline_engine: raft`; leave it empty for a v0.7.x baseline.
+
+Three more inputs are for experiments and change nothing when left alone:
+
+- `head_env`: `KEY=VALUE` pairs, separated by spaces or newlines, exported for the
+  head's brokers only (not the load generator, not the baseline). Keys must match
+  `^[A-Z][A-Z0-9_]*$`, values use only letters, digits and `_.,:/+@%=-`, and names
+  such as `PATH`, `LD_*` and `FELIX_SHARD_ENGINE` are refused. Use it to A/B an
+  env knob without a branch, for example `FELIX_ACK_ELICITING_THRESHOLD=2`. The
+  applied pairs print in the step summary.
+- `in_flight`: how many acked batches the load generator keeps outstanding in
+  total, for both sides. It runs one publisher with that window, so `1` with a
+  batch 1 cell is one message in flight, an idle run. Empty keeps 4 publishers
+  with 8 batches each.
+- `parallel`: when true, each selected cell runs in its own job on its own runner,
+  with its own paired rounds and A/A check. A last job concatenates the per-cell
+  trials and gives one verdict and table. Ratios are never compared across jobs,
+  and the merge refuses a cell that two jobs both measured.
 
 The perf and failover parts build the baseline (default `v0.7.1`, the last
 v0.7.x release) and this commit, then alternate the two sides trial by trial
