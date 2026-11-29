@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795925886585,
+  "lastUpdate": 1795926636200,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -75972,6 +75972,58 @@ window.BENCHMARK_DATA = {
             "range": "126061.66",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1470906.74\nmean: 1420410.85\nstdev: 126061.66\ncv: 8.88%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6bb8e5069c57f3b3fa019065f66c47835efdf62b",
+          "message": "perf(queue): a consumer-group ack on a current tracker takes no read-index round (#3451) (#3455)\n\n* perf(queues): a consumer-group ack takes no read index on a current tracker (#3451)\n\nAn ack on a tracker hydrated in the term this member still serves skips\nthe read-index round. Its entries are proposed bound to that term and\nanswered only once applied, so a deposed leader's ack cannot commit, and\na committed one sits in every later leader's log ahead of anything it\ndecides. A new term or a forgotten tracker still confirms by a read\nindex and hydrates.\n\nA settle's entries (finish, ack above a gap, advance) now go out as one\nproposal, appended at consecutive indexes in order or not at all, so the\nack waits for one local write instead of up to three in a row.\n\nSpec-Unaffected: FelixRaftGroups.tla abstracts elections and has no read index on Ack; its Propose already allows any order, and one proposal of a settle's entries is a refinement of that.\n\n* fix(queues): a no-op ack confirms its term, and an unsettled ack is retryable (#3451)\n\nAn ack that writes nothing answers from the applied cursor, with no entry\nof the term to prove the term still stands, so it takes the read index\nbefore answering. The settle path's inherit_below skips the round on a\ncurrent tracker too: its answer only steers the ack that follows.\n\nAn ack whose entries may still commit is answered with the codes a failed\nread index gave (shard_unavailable, retryable) instead of outcome unknown:\nacking a record again is harmless.\n\nSpec-Unaffected: FelixRaftGroups.tla has no read index on Ack and no client error classes; both changes are outside the model.\n\n* test(queues): a deposed leader's ack fails, writing or not (#3451)\n\nCovers a deposed leader whose tracker still looks current: an ack that\nwrites is refused at its old term, and a no-op ack after the successor\nseeks back is refused by the read index. Rewraps the per-shard-raft.md\nsentences on acks.\n\nSpec-Unaffected: tests and doc wording only.",
+          "timestamp": "2026-11-29T04:24:55Z",
+          "tree_id": "c5d8214ddd7ce0fdb853f729f8cc0ffa28764605",
+          "url": "https://github.com/GetFelix/felix/commit/6bb8e5069c57f3b3fa019065f66c47835efdf62b"
+        },
+        "date": 1795926635444,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 537545.46,
+            "range": "25328.28",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 537545.46\nmean: 533376.96\nstdev: 25328.28\ncv: 4.75%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 537545.46,
+            "range": "25328.28",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 537545.46\nmean: 533376.96\nstdev: 25328.28\ncv: 4.75%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 117338.56,
+            "range": "1707.99",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 117338.56\nmean: 117538.18\nstdev: 1707.99\ncv: 1.45%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1173385.58,
+            "range": "17079.92",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1173385.58\nmean: 1175381.85\nstdev: 17079.92\ncv: 1.45%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
