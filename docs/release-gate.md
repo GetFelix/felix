@@ -302,6 +302,16 @@ limit for 2,000 members, under 2% of one core. A ratio would not work for
 either: v0.7's idle CPU is close to zero, and a small base makes a ratio
 of memory swing.
 
+`gate-groups.yml` measures it on one hosted runner: the v0.7 release and the
+candidate each start three brokers with one RF 3 stream of N shards, one after
+the other, and the job reads every broker's resident memory and CPU from
+`/proc` after a 60 s settle and a 60 s idle window. At 5,000 shards the
+candidate then takes ingest load, one broker is killed ten seconds in, and the
+survivors' peak memory minus v0.7's idle mean is the figure held under 1 GB.
+Anything the job could not run is `unavailable` in the report, never a pass.
+10,000 members are not run there: three brokers of them do not fit a hosted
+runner.
+
 The 0.95 of cells 7, 8 and 12 covers the failure-detection timer, which
 quantizes an outage. Cells 7 to 9 also follow the failover rule: a cost
 blocks the release when its cause can be isolated and fixed, and a cost
@@ -324,7 +334,7 @@ once per release for the write-up. They do not gate.
 | TLA+ | The registered configs | Walks | Every `FelixRaft` config and twin that the pull requests name, including #2244, #2266 and #2267 |
 | Perf | The fast subset, advisory. Cells 1 and 2 as an engine A/B on pull requests that touch replication or storage | Cells 1, 2 and 4 as a release A/B, six rounds. A fail opens an issue | Every cell of section 3, both comparisons |
 | Failover | Cluster tests | Scale run with a killed leader | Cells 7 and 8 |
-| Groups per broker | No | 2,000 members | 1,500 and 5,000 members. 10,000 reported |
+| Groups per broker | No | 2,000 members | 1,500 and 5,000 members. 10,000 is not run on a hosted runner |
 | Upgrade and rollback (rows 16 to 18, 21) | No | On main, with main as the candidate, every night. On the bridge branch, weekly | On each release candidate |
 
 The nightly upgrade run on main is what keeps the member start from a

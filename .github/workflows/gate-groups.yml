@@ -161,8 +161,13 @@ jobs:
           UP_LOG_DIR: /tmp/felix-gate/up-logs
         run: |
           set -uo pipefail
-          # Every member holds open files, and three brokers share this limit.
-          ulimit -n "$(ulimit -Hn)" || true
+          # A member holds six open files and the hybrid five, per broker, and the
+          # hosted default hard limit is 65,536. Raised for this shell and its children.
+          sudo prlimit --pid $$ --nofile=1048576:1048576
+          ulimit -n 1048576
+          # Placing thousands of shards takes the harness far past its 60 s and 30 s
+          # start-up budgets, which this scales (felix-cluster's wait module).
+          export FELIX_TEST_TIMEOUT_SCALE=40
           echo "open files limit: $(ulimit -n); memory: $(awk '/MemTotal/ {print $2 / 1024 " MB"}' /proc/meminfo); cpus: $(nproc)"
           mkdir -p cells
           # One trial at a time: three brokers of 5,000 members use most of the runner.
