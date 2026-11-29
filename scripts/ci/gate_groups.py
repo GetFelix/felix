@@ -39,8 +39,23 @@ def formed(cell, shards, side):
         return check(name, bad, "the trial produced no result")
     if cell.get("failed"):
         return check(name, bad, f"no, after {cell['up_secs']} s: {cell.get('reason', '')}")
-    return check(name, "reported", f"yes after {cell['avail_secs']} s; settled after {cell['settle_secs']} s"
-                 + ("" if cell.get("settled", True) else " (cap reached, CPU still moving)"))
+    seen = (cell.get("census") or {}).get("total", 0)
+    if seen < shards:
+        return check(name, bad, f"census saw {seen} of {shards} groups")
+    return check(name, "reported", f"yes after {cell['avail_secs']} s (census of {seen} groups, slowest sweep "
+                 f"{cell['census'].get('sweep_ms_max', '?')} ms); settle took {cell['settle_secs']} s"
+                 + ("" if cell.get("settled") else ", cap reached"))
+
+
+def unsettled(cell):
+    """Why this side's idle sample cannot be used, or None. A sample taken while CPU was still moving decides nothing."""
+    if cell is None or cell.get("failed"):
+        return None
+    if not cell.get("settled"):
+        return f"{cell.get('side', 'trial')} not settled in {cell['settle_secs']} s"
+    if not cell.get("rss_kb"):
+        return f"{cell.get('side', 'trial')} gave no resident-memory reading"
+    return None
 
 
 def balanced(cell, shards):
@@ -51,7 +66,7 @@ def balanced(cell, shards):
         return check(name, "pass", f"after {secs} s (every group had a leader after {cell['avail_secs']} s)")
     c = cell.get("census") or {}
     return check(name, "fail", f"{c.get('total', 0) - c.get('placed', 0)} of {c.get('total', '?')} groups "
-                 f"not led by the placed leader at the bound ({c.get('led', '?')} had some leader)")
+                 f"not led by the placed leader at the bound ({c.get('serving', '?')} were served)")
 
 
 def slower(head, base, shards):
@@ -65,23 +80,24 @@ def slower(head, base, shards):
 
 
 def cpu_check(head, base, shards, cpu_limit):
-    """Idle CPU: met when under the criterion's bound, or when no worse than 2x v0.7 on this runner.
-
-    A hosted runner is noisy, so a figure over the bound only fails when v0.7 measured in the
-    same job is also less than half of it. The absolute numbers are always shown."""
+    """Idle CPU passes under the absolute bound. Over it, it fails only when v0.7 in the same job is
+    quieter; otherwise the runner was not idle and a dedicated runner decides."""
     top = max(head["cpu_percent"])
     shown = "head " + ", ".join(f"{c:.2f}%" for c in head["cpu_percent"])
-    name = f"{shards}: idle CPU per broker under {cpu_limit}% of one core, or within 2x v0.7's"
+    name = f"{shards}: idle CPU per broker under {cpu_limit}% of one core"
+    if base is not None and not base.get("failed"):
+        shown += "; v0.7 " + ", ".join(f"{c:.2f}%" for c in base["cpu_percent"])
+    why = unsettled(head) or (unsettled(base) if base is not None and top >= cpu_limit else None)
+    if why:
+        return check(name, "unavailable", f"{why}; {shown}")
     if top < cpu_limit:
-        if base is not None and not base.get("failed"):
-            shown += "; v0.7 " + ", ".join(f"{c:.2f}%" for c in base["cpu_percent"])
         return check(name, "pass", shown)
     if base is None or base.get("failed"):
-        return check(name, "fail", shown + f"; over the {cpu_limit}% bound and no v0.7 run to excuse it")
+        return check(name, "unavailable", f"{shown}; over the bound and no v0.7 run to compare; decided on a dedicated runner")
     floor = max(base["cpu_percent"])
-    shown += "; v0.7 " + ", ".join(f"{c:.2f}%" for c in base["cpu_percent"])
-    return check(name, "pass" if top <= 2 * floor else "fail",
-                 shown + f"; over the bound, {top / max(floor, 0.01):.2f}x v0.7's busiest")
+    if top > floor:
+        return check(name, "fail", f"{shown}; over the bound and above v0.7's busiest")
+    return check(name, "unavailable", f"{shown}; runner not idle, v0.7 at {floor:.1f}%; decided on a dedicated runner")
 
 
 def small_checks(head, base, shards, cpu_limit, over_mb):
@@ -101,6 +117,10 @@ def _small(head, base, shards, cpu_limit, over_mb):
             f"{shards}: resident memory per broker at most {over_mb} MB over v0.7",
             "unavailable", "the v0.7 baseline trial did not run",
         ))
+        return out
+    why = unsettled(head) or unsettled(base)
+    if why:
+        out.append(check(f"{shards}: resident memory per broker at most {over_mb} MB over v0.7", "unavailable", why))
         return out
     floor = mean(base["rss_kb"])
     adds = [mb(r - floor) for r in head["rss_kb"]]
@@ -126,14 +146,17 @@ def large_checks(head, base, shards, cpu_limit, kill_mb):
 
 def _large(head, base, shards, cpu_limit, kill_mb):
     out = [cpu_check(head, base, shards, cpu_limit)]
-    total = f"head total {mb(sum(head['rss_kb'])):.0f} MB idle"
+    total = f"head total {mb(sum(head.get('rss_kb') or [0])):.0f} MB idle"
     if base is not None:
         total += f"; v0.7 total {mb(sum(base['rss_kb'])):.0f} MB idle"
     out.append(check(f"{shards}: total memory (reported)", "reported", total))
     name = f"{shards}: Raft adds under {kill_mb} MB per broker with one broker killed under load"
     killed = head.get("killed")
+    why = unsettled(head) or unsettled(base)
     if base is None:
         out.append(check(name, "unavailable", "the v0.7 baseline trial did not run"))
+    elif why:
+        out.append(check(name, "unavailable", why))
     elif not killed:
         out.append(check(name, "unavailable", "the kill-under-load phase did not run"))
     else:

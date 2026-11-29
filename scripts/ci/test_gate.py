@@ -695,9 +695,10 @@ class Report(unittest.TestCase):
 class GroupsPart(unittest.TestCase):
     """Cell 10: an unmeasured check is unavailable, never a pass."""
 
-    def cell(self, rss_mb, cpu=0.5, killed=None):
+    def cell(self, rss_mb, cpu=0.5, killed=None, shards=1500):
         return {"rss_kb": [m * 1024 for m in rss_mb], "cpu_percent": [cpu] * 3, "killed": killed,
-                "up_secs": 40, "avail_secs": 40, "balanced_secs": 40, "settle_secs": 90, "settled": True}
+                "up_secs": 40, "avail_secs": 40, "balanced_secs": 40, "settle_secs": 90, "settled": True,
+                "side": "trial", "census": {"total": shards, "serving": shards, "placed": shards, "sweep_ms_max": 900}}
 
     def judge(self, small_head, small_base, large_head, large_base):
         checks = gate_groups.small_checks(small_head, small_base, 1500, 2, 250)
@@ -707,7 +708,7 @@ class GroupsPart(unittest.TestCase):
     def full(self):
         kill = {"survivor_peak_rss_kb": [900 * 1024, 950 * 1024]}
         return (self.cell([400] * 3), self.cell([200] * 3),
-                self.cell([1500] * 3, killed=kill), self.cell([800] * 3))
+                self.cell([1500] * 3, killed=kill, shards=5000), self.cell([800] * 3, shards=5000))
 
     def test_all_measured_within_bounds_passes(self):
         self.assertEqual(self.judge(*self.full()), "pass")
@@ -744,13 +745,42 @@ class GroupsPart(unittest.TestCase):
         self.assertIn("612 s", checks[0]["detail"])
         self.assertEqual(self.judge(a, b, lost, d), "fail")
 
-    def test_cpu_over_the_bound_passes_only_when_v07_is_as_busy(self):
+    def test_cpu_over_the_bound_fails_only_when_v07_is_quieter(self):
         a, b, c, d = self.full()
         noisy = self.cell([400] * 3, cpu=2.5)
-        busy_base = self.cell([200] * 3, cpu=2.0)
-        self.assertEqual(self.judge(noisy, busy_base, c, d), "pass")
         quiet_base = self.cell([200] * 3, cpu=0.5)
         self.assertEqual(self.judge(noisy, quiet_base, c, d), "fail")
+        # v0.7 as busy as the head: the runner was not idle, so nothing is decided.
+        busy_base = self.cell([200] * 3, cpu=60.0)
+        checks = gate_groups.small_checks(noisy, busy_base, 1500, 2, 250)
+        cpu = [c for c in checks if "idle CPU" in c["name"]][0]
+        self.assertEqual(cpu["status"], "unavailable")
+        self.assertIn("dedicated runner", cpu["detail"])
+        self.assertEqual(self.judge(noisy, busy_base, c, d), "unavailable")
+
+    def test_a_census_that_saw_no_groups_fails(self):
+        a, b, c, d = self.full()
+        for seen in (0, 1499):
+            empty = dict(a, census={"total": seen, "serving": seen, "placed": seen})
+            checks = gate_groups.small_checks(empty, b, 1500, 2, 250)
+            self.assertEqual(gate_groups.verdict(checks), "fail", seen)
+            self.assertIn(f"census saw {seen} of 1500", checks[0]["detail"])
+        # The baseline's census gets the same rule, as a check that was not measured.
+        checks = gate_groups.small_checks(a, dict(b, census={"total": 0}), 1500, 2, 250)
+        self.assertEqual(gate_groups.verdict(checks), "unavailable")
+
+    def test_an_unsettled_side_decides_nothing(self):
+        a, b, c, d = self.full()
+        unsettled = dict(a, settled=False, settle_secs=600, side="head")
+        self.assertEqual(self.judge(unsettled, b, c, d), "unavailable")
+        self.assertEqual(self.judge(a, dict(b, settled=False, settle_secs=600, side="baseline"), c, d), "unavailable")
+        # Even a sample that would have failed: an unsettled one is not read.
+        loud = dict(unsettled, rss_kb=[2000 * 1024] * 3, cpu_percent=[50.0] * 3)
+        self.assertEqual(self.judge(loud, b, c, d), "unavailable")
+
+    def test_an_empty_memory_reading_is_not_divided_by(self):
+        a, b, c, d = self.full()
+        self.assertEqual(self.judge(dict(a, rss_kb=[]), b, c, d), "unavailable")
 
     def test_twice_the_time_to_leaders_fails(self):
         a, b, c, d = self.full()
@@ -759,7 +789,7 @@ class GroupsPart(unittest.TestCase):
 
     def test_a_head_that_leads_but_never_balances_fails_with_the_count(self):
         a, b, c, d = self.full()
-        lopsided = dict(a, balanced_secs=None, census={"total": 1500, "led": 1500, "placed": 1200})
+        lopsided = dict(a, balanced_secs=None, census={"total": 1500, "serving": 1500, "placed": 1200})
         checks = gate_groups.small_checks(lopsided, b, 1500, 2, 250)
         self.assertEqual(gate_groups.verdict(checks), "fail")
         self.assertIn("300 of 1500", [c["detail"] for c in checks if "placed leader" in c["name"]][0])

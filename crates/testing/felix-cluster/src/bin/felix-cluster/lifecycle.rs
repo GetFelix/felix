@@ -8,18 +8,20 @@ use felix_cluster::session;
 use felix_cluster::{CacheSpec, Cluster, ClusterConfig, StreamSpec};
 
 use crate::args::{flag, flag_usize};
+use crate::census;
 use crate::signals::stop_signal;
 use crate::{STREAM, init_tracing};
 
 pub(crate) async fn up(args: &[String]) -> Result<()> {
     init_tracing(true);
+    let started = std::time::Instant::now();
     let nodes = flag_usize(args, "--nodes")?.unwrap_or(3);
     eprintln!("starting a {nodes}-node cluster...");
-    let started = std::time::Instant::now();
-    let census_secs = flag_usize(args, "--census")?;
     let mut config = cluster_config(nodes, true);
-    config.streams = vec![up_stream(args)?];
-    // With --census the start does not wait for every hand-over; the census below counts them.
+    let spec = up_stream(args)?;
+    config.streams = vec![spec.clone()];
+    let census_secs = flag_usize(args, "--census")?;
+    // The start does not wait for every hand-over to the placed leader; the census counts them.
     config.pending_raft_hand_overs = census_secs.is_some();
     config.broker_env = perf_broker_env(|name| std::env::var(name).ok());
     let cluster = Cluster::start(config).await?;
@@ -39,7 +41,7 @@ pub(crate) async fn up(args: &[String]) -> Result<()> {
 
     eprintln!("\ncluster up.\n");
     if let Some(secs) = census_secs {
-        census(&cluster, started, Duration::from_secs(secs as u64)).await;
+        census::run(&cluster, started, &spec, Duration::from_secs(secs as u64)).await;
     }
     print_topology(&cluster).await?;
     println!("\nsession   {}", path.display());
@@ -54,36 +56,6 @@ pub(crate) async fn up(args: &[String]) -> Result<()> {
     session.remove_if_ours(&path);
     cluster.shutdown().await;
     Ok(())
-}
-
-/// Print how many shards have a leader, and how many are led by the broker
-/// placement names, every few seconds until all are or `bound` passes.
-/// `elapsed` counts from the start of `up`. A perf run reads these lines.
-async fn census(cluster: &Cluster, started: std::time::Instant, bound: Duration) {
-    let deadline = std::time::Instant::now() + bound;
-    loop {
-        match cluster.raft_leadership_census().await {
-            Ok(c) => {
-                println!(
-                    "census elapsed={} total={} led={} placed={}",
-                    started.elapsed().as_secs(),
-                    c.total,
-                    c.led,
-                    c.placed
-                );
-                if c.placed == c.total {
-                    println!("census done balanced");
-                    return;
-                }
-            }
-            Err(err) => eprintln!("census failed: {err:#}"),
-        }
-        if std::time::Instant::now() >= deadline {
-            println!("census done bound");
-            return;
-        }
-        tokio::time::sleep(Duration::from_secs(5)).await;
-    }
 }
 
 /// Wait for a stop signal, rewriting the session file with fresh tokens every

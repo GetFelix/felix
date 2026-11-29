@@ -31,20 +31,34 @@ cleanup() {
     mkdir -p "$UP_LOG_DIR" && gzip -c "$work/up.log" > "$UP_LOG_DIR/$side-$shards.up.log.gz" || true
   fi
   if [ -n "$cluster_pid" ]; then
-    kill "$cluster_pid" 2>/dev/null || true
+    # The brokers are the cluster's children and a SIGTERM during start-up skips its teardown, so
+    # the whole process group goes: first politely, after 60 s by force.
+    kill -TERM -- "-$cluster_pid" 2>/dev/null || kill "$cluster_pid" 2>/dev/null || true
+    for _ in $(seq 1 60); do
+      pgrep -g "$cluster_pid" >/dev/null 2>&1 || break
+      sleep 1
+    done
+    kill -KILL -- "-$cluster_pid" 2>/dev/null || true
     wait "$cluster_pid" 2>/dev/null || true
   fi
   rm -rf "$work"
 }
 trap cleanup EXIT
 
-# The Raft side counts leaders itself (`up --census`): it has a hand-over to the placed leader
-# after the first election that the hybrid does not, so "has a leader" and "led as placed" are
-# two numbers. The census bound is also the harness's own wait for the shard's first writes.
+# A broker left over from an earlier trial would add its memory and CPU to this one.
+if pgrep -x felix-broker >/dev/null; then
+  echo "felix-broker processes are already running: $(pgrep -x felix-broker | tr '\n' ' ')" >&2
+  exit 1
+fi
+
+# Both sides count shards the same way (`up --census`, one inspect call per broker per shard):
+# available means some broker takes writes for the shard, placed means the broker its assignment
+# names does. Raft elects first and then hands over to the placed broker, so the two differ there.
 census_secs=${CENSUS_SECS:-600}
-census=()
-[ "$engine" != raft ] || census=(--census "$census_secs")
-"$bin/felix-cluster" up --nodes 3 --stream groups --shards "$shards" --replication-factor 3 ${census[@]+"${census[@]}"} >"$work/up.log" 2>&1 &
+# Its own process group, so cleanup can reach brokers a half-started cluster leaves behind.
+starter=()
+command -v setsid >/dev/null && starter=(setsid)
+${starter[@]+"${starter[@]}"} "$bin/felix-cluster" up --nodes 3 --stream groups --shards "$shards" --replication-factor 3 --census "$census_secs" >"$work/up.log" 2>&1 &
 cluster_pid=$!
 started=$SECONDS
 # `up` returns once every group has the leader placement names, within the harness's budgets
@@ -66,30 +80,32 @@ done
 grep -q '^cluster up\.' "$work/up.log" || up_failed "cluster did not come up"
 up_secs=$((SECONDS - started))
 
-# Availability (some leader) and balance (the placed leader), from the census lines. The hybrid
-# elects no one but placement's broker, so for the baseline both are the start-up time.
-avail_secs=$up_secs; balanced_secs=$up_secs; census_last='null'
-if [ "$engine" = raft ]; then
-  for _ in $(seq 1 $((census_secs + 900))); do
-    grep -q '^census done' "$work/up.log" && break
-    kill -0 "$cluster_pid" 2>/dev/null || up_failed "cluster exited during the census"
-    sleep 1
-  done
-  grep -q '^census done' "$work/up.log" || up_failed "the census did not finish"
-  lines=$(grep '^census elapsed=' "$work/up.log" || true)
-  [ -n "$lines" ] || up_failed "the census printed nothing"
-  field() { sed -E "s/.*$1=([0-9]+).*/\1/" <<<"$2"; }
-  last=$(tail -1 <<<"$lines")
-  t=$(field total "$last"); l=$(field led "$last"); pl=$(field placed "$last")
-  census_last=$(jq -cn --argjson t "$t" --argjson l "$l" --argjson p "$pl" '{total: $t, led: $l, placed: $p}')
-  first_led=$(awk -F'[ =]' '{ for (i = 1; i < NF; i++) { if ($i == "elapsed") e = $(i + 1); if ($i == "total") t = $(i + 1); if ($i == "led") l = $(i + 1) } if (l == t) { print e; exit } }' <<<"$lines")
-  first_placed=$(awk -F'[ =]' '{ for (i = 1; i < NF; i++) { if ($i == "elapsed") e = $(i + 1); if ($i == "total") t = $(i + 1); if ($i == "placed") p = $(i + 1) } if (p == t) { print e; exit } }' <<<"$lines")
-  echo "census: total=$t led=$l placed=$pl at the end; every group led after ${first_led:-never} s, every group led as placed after ${first_placed:-never} s"
-  if [ -z "$first_led" ]; then
-    up_failed "$l of $t groups had a leader after $(field elapsed "$last") s ($pl led as placed)"
-  fi
-  avail_secs=$first_led; balanced_secs=${first_placed:-null}
-fi
+# Availability and balance, from the census lines, the same way on both sides.
+field() { sed -E "s/.*[ ]$1=([0-9]+).*/\1/" <<<"$2"; }
+for _ in $(seq 1 $((census_secs + 900))); do
+  grep -q '^census done' "$work/up.log" && break
+  kill -0 "$cluster_pid" 2>/dev/null || up_failed "cluster exited during the census"
+  sleep 1
+done
+grep -q '^census done' "$work/up.log" || up_failed "the census did not finish"
+lines=$(grep '^census elapsed=' "$work/up.log" || true)
+[ -n "$lines" ] || up_failed "the census printed nothing"
+last=$(tail -1 <<<"$lines")
+t=$(field total "$last"); l=$(field serving "$last"); pl=$(field placed "$last")
+sweep_ms_max=$(while read -r line; do field sweep_ms "$line"; done <<<"$lines" | sort -n | tail -1)
+# A census that saw fewer groups than were created proves nothing.
+[ "$t" -ge "$shards" ] || up_failed "census saw $t of $shards groups"
+first_of() {
+  awk -v key="$1" '{ e = ""; t = ""; v = ""
+    for (i = 1; i <= NF; i++) { split($i, kv, "="); if (kv[1] == "elapsed") e = kv[2]; if (kv[1] == "total") t = kv[2]; if (kv[1] == key) v = kv[2] }
+    if (t != "" && v == t) { print e; exit } }' <<<"$lines"
+}
+first_serving=$(first_of serving); first_placed=$(first_of placed)
+census_last=$(jq -cn --argjson t "$t" --argjson l "$l" --argjson p "$pl" --argjson ms "${sweep_ms_max:-0}" \
+  '{total: $t, serving: $l, placed: $p, sweep_ms_max: $ms}')
+echo "census: total=$t serving=$l placed=$pl at the end; every group served after ${first_serving:-never} s, led as placed after ${first_placed:-never} s; slowest sweep ${sweep_ms_max} ms"
+[ -n "$first_serving" ] || up_failed "$l of $t groups were served after $(field elapsed "$last") s ($pl led as placed)"
+avail_secs=$first_serving; balanced_secs=${first_placed:-null}
 
 pids=($(pgrep -P "$cluster_pid" -x felix-broker | sort -n))
 [ "${#pids[@]}" -eq 3 ] || { echo "expected 3 felix-broker children, found ${#pids[@]}" >&2; exit 1; }
@@ -101,7 +117,12 @@ case "${engine:-default}" in
   *) [ "$markers" -eq 0 ] || { echo "baseline carries $markers raft markers" >&2; exit 1; } ;;
 esac
 
-rss_kb() { awk '/^VmRSS:/ {print $2}' "/proc/$1/status"; }
+rss_kb() {
+  local v
+  v=$(awk '/^VmRSS:/ {print $2}' "/proc/$1/status" 2>/dev/null)
+  [ -n "$v" ] || { echo "broker $1 has no resident-memory reading" >&2; return 1; }
+  echo "$v"
+}
 # utime + stime in clock ticks; fields 12 and 13 after the ") " that closes the command name.
 ticks() { sed 's/.*) //' "/proc/$1/stat" | awk '{print $12 + $13}'; }
 hz=$(getconf CLK_TCK)
@@ -136,6 +157,9 @@ for p in "${pids[@]}"; do rss0+=("$(rss_kb "$p")"); done
 sample_cpu "$window"
 rss1=()
 for p in "${pids[@]}"; do rss1+=("$(rss_kb "$p")"); done
+for v in "${rss0[@]}" "${rss1[@]}"; do
+  [ -n "$v" ] || { echo "a broker gave no resident-memory reading" >&2; exit 1; }
+done
 echo "idle $side shards=$shards: rss_kb start=${rss0[*]} end=${rss1[*]} cpu_percent=${cpu[*]}"
 
 killed=null

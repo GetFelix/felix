@@ -20,6 +20,7 @@
 
 mod args;
 mod attach;
+mod census;
 mod demos;
 mod fixture;
 mod lifecycle;

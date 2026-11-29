@@ -52,7 +52,7 @@ pub mod scenarios;
 pub mod session;
 pub mod wait;
 
-pub use cluster::{Assignment, Cluster, LeadershipCensus};
+pub use cluster::{Assignment, Cluster};
 pub use config::{
     CacheSpec, ClusterConfig, KafkaListener, StreamSpec, skip_on_raft_retire_with_hybrid,
     skip_on_raft_until, suite_runs_on_raft,

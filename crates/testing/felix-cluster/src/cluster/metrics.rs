@@ -386,61 +386,6 @@ impl Cluster {
         self.raft_leader_terms_of(targets).await.err()
     }
 
-    /// How many configured Raft shards have a leader, and how many are led by
-    /// the broker placement names, by every running broker's own report.
-    ///
-    /// The first is availability: a group with a leader takes writes. The
-    /// second adds the hand-over to placement's broker, which the hybrid
-    /// never does. Reads one member per broker per shard; nothing is written.
-    pub async fn raft_leadership_census(&self) -> Result<LeadershipCensus> {
-        use felix_client::ShardKind;
-        let mut targets = Vec::new();
-        for spec in self.config.streams.iter().filter(|spec| spec.durable) {
-            targets.push(("stream", ShardKind::Stream, spec.name.clone(), spec.shards));
-        }
-        for spec in &self.config.caches {
-            targets.push(("cache", ShardKind::Cache, spec.name.clone(), spec.shards));
-        }
-        let owners = self.shard_owners().await.context("read the assignments")?;
-        let mut clients = Vec::new();
-        for id in self.node_ids() {
-            let Some(node) = self.node(&id) else { continue };
-            let client =
-                crate::client::connect(node.client_addr, &self.tenant_id, &self.inspector_token())
-                    .await
-                    .with_context(|| format!("could not ask {id}"))?;
-            clients.push((id, client));
-        }
-        let mut census = LeadershipCensus::default();
-        for (label, kind, name, shards) in &targets {
-            for shard in 0..*shards {
-                census.total += 1;
-                let key = format!(
-                    "{label}/{}/{}/{name}/{shard}",
-                    self.tenant_id, self.namespace
-                );
-                let mut members = Vec::new();
-                for (id, client) in &clients {
-                    let view = client
-                        .inspect_shard(*kind, &self.tenant_id, &self.namespace, name, shard)
-                        .await;
-                    if let Some(raft) = view.ok().and_then(|view| view.raft) {
-                        members.push((id.clone(), raft));
-                    }
-                }
-                match classify_leadership(owners.get(&key).map(String::as_str), &members) {
-                    Leadership::Placed => {
-                        census.led += 1;
-                        census.placed += 1;
-                    }
-                    Leadership::Elsewhere => census.led += 1,
-                    Leadership::None => {}
-                }
-            }
-        }
-        Ok(census)
-    }
-
     /// The term each configured Raft shard's placed leader leads it in.
     async fn raft_leader_terms(&self) -> Result<std::collections::BTreeMap<String, u64>, String> {
         use felix_client::ShardKind;
@@ -532,45 +477,6 @@ impl Cluster {
 /// the shard's group in by its own member's report, or why the group still
 /// has a hand-over ahead of it.
 ///
-/// Raft shards by how far their leadership has come, from [`Cluster::raft_leadership_census`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct LeadershipCensus {
-    /// Shards counted.
-    pub total: usize,
-    /// Shards some broker leads.
-    pub led: usize,
-    /// Shards led by the broker placement names.
-    pub placed: usize,
-}
-
-/// Who leads one shard, by its members' own reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Leadership {
-    /// The broker placement names leads.
-    Placed,
-    /// Another broker leads.
-    Elsewhere,
-    /// No member is a leader that hears itself named.
-    None,
-}
-
-/// A member leads when it is one and names itself, which a deposed leader that
-/// hears no one does not.
-pub(crate) fn classify_leadership(
-    placed: Option<&str>,
-    members: &[(String, felix_wire::InspectedRaft)],
-) -> Leadership {
-    let leader = members
-        .iter()
-        .filter(|(id, member)| member.role == "leader" && member.leader.as_deref() == Some(id))
-        .max_by_key(|(_, member)| member.term);
-    match leader {
-        None => Leadership::None,
-        Some((id, _)) if Some(id.as_str()) == placed => Leadership::Placed,
-        Some(_) => Leadership::Elsewhere,
-    }
-}
-
 /// A leader that names nobody, or somebody else, was deposed or is giving
 /// its term up. Placement's broker must hold a voter of the group: one that
 /// holds none is never handed the leadership, and this never says it leads.

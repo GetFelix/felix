@@ -304,28 +304,32 @@ of memory swing.
 
 `gate-groups.yml` measures it: the v0.7 release and the candidate each start
 three brokers with one RF 3 stream of N shards, one after the other in the
-same job. The job records two times, counted from the start of the cluster.
-Availability is when every group has some leader. Balance is when every
-group is led by the broker placement names, which the Raft engine reaches by
-a hand-over after its first election and the hybrid never needs. The Raft
-side polls every broker's own report of every group (`felix-cluster up
---census`) for at most ten minutes and keeps the count of groups still
-unbalanced. The job then settles until the busiest broker's CPU holds within
-10% across two 30 s windows (ten minutes at most) and reads every broker's
-resident memory and CPU from `/proc` over a 60 s idle window. At 5,000 shards
-the candidate then takes ingest load, one broker is killed ten seconds in,
-and the survivors' peak memory minus v0.7's idle mean is the figure held
-under 1 GB. If availability is reached and balance is not, the memory and CPU
-figures are still read, after the bound, and the part fails on balance. A
-candidate in which some group has no leader after ten minutes fails, with the
-count.
+same job. The job records two times, counted from the start of the cluster and
+the same way on both sides (`felix-cluster up --census`: each broker is asked
+for its own view of every shard). Availability is when every group is served
+by some broker. Balance is when every group is served by the broker its
+assignment names, which the Raft engine reaches by a hand-over after its
+first election and the hybrid never needs. The census polls for at most ten
+minutes, runs one task per broker, and records how long its slowest sweep
+took. A census that saw fewer groups than were created fails. The job then
+settles until the busiest broker's CPU holds within 10% across two 30 s
+windows (ten minutes at most) and reads every broker's resident memory and CPU
+from `/proc` over a 60 s idle window. A side that did not settle in time
+decides nothing: its memory and CPU checks are `unavailable`. At 5,000
+shards the candidate then takes ingest load, one broker is killed ten
+seconds in, and the survivors' peak memory minus v0.7's idle mean is the
+figure held under 1 GB. If availability is reached and balance is not, the
+memory and CPU figures are still read, and the part fails on balance. A
+candidate in which some group is served by nobody after ten minutes fails.
 
-The memory limits are absolute. Availability time and idle CPU are
-judged against v0.7 measured in the same job, because a hosted runner is
-noisy: a candidate fails on availability only when it is more than twice v0.7's, and
-on idle CPU only when it is over the bound and more than twice v0.7's. The
-absolute numbers are always reported. The hosted run screens for gross
-failures. The deciding numbers come from a dedicated runner, where
+The memory limits are absolute. Availability is judged against v0.7 measured
+in the same job: the candidate fails when it is more than twice v0.7's.
+Idle CPU passes only under the bound (2% at 1,500, 5% at 5,000). Over it, the
+check fails when v0.7 in the same job was quieter than the candidate. When it
+was not, the runner was not idle (v0.7 itself sat at 55 to 111% of a core on
+a hosted runner) and the check is `unavailable`, to be decided on a dedicated
+runner. The absolute numbers are always reported. The hosted run screens for
+gross failures. The deciding numbers come from a dedicated runner, where
 `scripts/ci/gate-groups-cell.sh` runs as it is (plain bash, inputs from
 arguments and the environment). Anything the job could not run is
 `unavailable` in the report, never a pass. 10,000 members are not run on a

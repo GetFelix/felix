@@ -5,8 +5,10 @@ name: Gate - groups per broker
 # release and this commit run the same shards one after the other on one runner.
 # Resident memory and CPU come from /proc per broker, after the groups settle:
 #
-# Two times are recorded: every group has some leader, and every group is led by its placed
-# leader (a hand-over the hybrid has no need of).
+# Two times are recorded, counted the same way on both sides (`felix-cluster up --census`):
+# every group is served by some broker, and every group is served by the broker its assignment
+# names (Raft elects first and hands over; v0.7 has no hand-over). A side whose CPU did not
+# settle, or a census that saw fewer groups than were created, decides nothing.
 #
 # - small size (1,500): memory at most 250 MB over v0.7 per broker, idle CPU under 2%.
 # - large size (5,000): idle CPU under 5%, total memory reported, and with one broker
@@ -98,6 +100,7 @@ jobs:
           done
           [[ "$SETTLE" =~ ^[0-9]{1,4}$ ]] || { echo "settle_secs is not a number"; exit 1; }
           [[ "$BASELINE" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$ ]] || { echo "bad baseline ref"; exit 1; }
+          [ "${NUMBERS%% *}" != "$(cut -d' ' -f2 <<<"$NUMBERS")" ] || { echo "small_members and members must differ"; exit 1; }
           case "$ENGINE" in raft|hybrid) ;; *) echo "engine must be raft"; exit 1 ;; esac
 
       - name: Not applicable to the hybrid
@@ -140,6 +143,11 @@ jobs:
           if ! grep -q -- '--replication-factor' /tmp/felix-gate-baseline/crates/testing/felix-cluster/src/bin/felix-cluster/lifecycle.rs; then
             git -C /tmp/felix-gate-baseline apply "$GITHUB_WORKSPACE/scripts/ci/gate-baseline-up-flags.patch"
           fi
+          # The census that times both sides the same way (`up --census`) is head's own source,
+          # wired into the baseline's harness by a patch.
+          census_dir=crates/testing/felix-cluster/src/bin/felix-cluster
+          cp "$census_dir/census.rs" "/tmp/felix-gate-baseline/$census_dir/census.rs"
+          git -C /tmp/felix-gate-baseline apply "$GITHUB_WORKSPACE/scripts/ci/gate-baseline-census.patch"
           (cd /tmp/felix-gate-baseline && CARGO_TARGET_DIR="$CARGO_TARGET_DIR_BASELINE" \
             cargo build --locked --release -p felix-broker-service --bin felix-broker \
             -p felix-cluster --bin felix-cluster -p felix-loadgen --bin felix-loadgen)
