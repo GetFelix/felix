@@ -9,6 +9,7 @@ use openraft::storage::RaftLogStorage;
 use super::writes::append_flushed;
 use super::*;
 use crate::raft_log::TailBudget;
+use crate::raft_log::reader::PAGE_BYTES;
 
 fn segment_reads(raft: &RaftLog<Types, Codec>) -> u64 {
     raft.shared.segment_reads.load(Ordering::Relaxed)
@@ -51,6 +52,66 @@ async fn fresh_entries_are_read_from_memory() {
         segment_reads(&raft) > 0,
         "a reopened log holds none in memory"
     );
+}
+
+/// Committed entries far ahead of apply are read from memory, as apply
+/// reads them, however far past the cache's capacity they run. Once
+/// applied they go back to the capacity (#3428).
+#[tokio::test]
+async fn entries_still_to_apply_are_read_from_memory() {
+    let dir = tempdir().expect("dir");
+    let mut raft = open(&dir);
+    let mut reader = raft.reader();
+    reader.applied_below(0);
+    let entries = commands(1, 0..60, "command");
+    append_flushed(&mut raft, &entries).await;
+
+    assert_eq!(
+        reader.try_get_log_entries(0..60).await.expect("read"),
+        entries
+    );
+    assert_eq!(segment_reads(&raft), 0, "apply read the segments");
+
+    reader.applied_below(60);
+    let more = commands(1, 60..61, "command");
+    append_flushed(&mut raft, &more).await;
+    assert_eq!(
+        reader.try_get_log_entries(0..61).await.expect("read").len(),
+        61
+    );
+    assert!(segment_reads(&raft) > 0, "applied entries were kept");
+}
+
+/// Memory holding more than a page of entries still to apply serves a
+/// replication read one page, as the segments would. All of it would be one
+/// message, which can pass the wire's frame limit.
+#[tokio::test]
+async fn a_limited_read_from_memory_is_one_page() {
+    let dir = tempdir().expect("dir");
+    let mut raft = open(&dir);
+    let mut reader = raft.reader();
+    reader.applied_below(0);
+    let payload = "x".repeat(900);
+    let entries = commands(1, 0..14, &payload);
+    append_flushed(&mut raft, &entries).await;
+    assert_eq!(
+        reader.try_get_log_entries(0..14).await.expect("read"),
+        entries
+    );
+    assert_eq!(segment_reads(&raft), 0, "the rest proves nothing otherwise");
+
+    let page = reader.limited_get_log_entries(0, 14).await.expect("read");
+    let bytes: usize = page
+        .iter()
+        .map(|entry| match &entry.payload {
+            EntryPayload::Normal(data) => data.len(),
+            _ => 0,
+        })
+        .sum();
+    assert!(!page.is_empty());
+    assert!(bytes <= PAGE_BYTES, "{bytes} bytes in one read");
+    assert_eq!(page, entries[..page.len()]);
+    assert_eq!(segment_reads(&raft), 0, "the page came from the segments");
 }
 
 /// A range that starts below what memory holds comes from the segments,
