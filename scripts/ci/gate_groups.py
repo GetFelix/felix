@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Judge the groups-per-broker part of the no-regression gate (docs/release-gate.md, cell 10).
+
+  gate_groups.py CELL_DIR OUT_DIR --engine raft --small N --large N --small-cpu P --large-cpu P
+                 --over-baseline-mb MB --kill-add-mb MB
+
+CELL_DIR holds `<side>-<shards>.json` from gate-groups-cell.sh, `side` being `head` or `baseline`.
+Writes OUT_DIR/result.json and OUT_DIR/section.md. A check that was not measured is
+`unavailable`, never `pass`; a head trial that did not produce a file is a `fail`.
+"""
+import argparse
+import json
+import pathlib
+import sys
+
+
+def load(root, side, shards):
+    path = pathlib.Path(root) / f"{side}-{shards}.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+def mb(kb):
+    return kb / 1024.0
+
+
+def mean(values):
+    return sum(values) / len(values)
+
+
+def check(name, status, detail):
+    return {"name": name, "status": status, "detail": detail}
+
+
+def small_checks(head, base, shards, cpu_limit, over_mb):
+    if head is None:
+        return [check(f"{shards}: head ran", "fail", "the head trial produced no result")]
+    top = max(head["cpu_percent"])
+    out = [check(
+        f"{shards}: idle CPU per broker under {cpu_limit}% of one core",
+        "pass" if top < cpu_limit else "fail",
+        "head " + ", ".join(f"{c:.2f}%" for c in head["cpu_percent"]),
+    )]
+    if base is None:
+        out.append(check(
+            f"{shards}: resident memory per broker at most {over_mb} MB over v0.7",
+            "unavailable", "the v0.7 baseline trial did not run",
+        ))
+        return out
+    floor = mean(base["rss_kb"])
+    adds = [mb(r - floor) for r in head["rss_kb"]]
+    out.append(check(
+        f"{shards}: resident memory per broker at most {over_mb} MB over v0.7",
+        "pass" if max(adds) <= over_mb else "fail",
+        f"head {', '.join(f'{mb(r):.0f}' for r in head['rss_kb'])} MB; v0.7 "
+        f"{', '.join(f'{mb(r):.0f}' for r in base['rss_kb'])} MB (mean {mb(floor):.0f}); "
+        f"adds {', '.join(f'{a:+.0f}' for a in adds)} MB",
+    ))
+    return out
+
+
+def large_checks(head, base, shards, cpu_limit, kill_mb):
+    if head is None:
+        return [check(f"{shards}: head ran", "fail", "the head trial produced no result")]
+    out = [check(
+        f"{shards}: idle CPU per broker under {cpu_limit}% of one core",
+        "pass" if max(head["cpu_percent"]) < cpu_limit else "fail",
+        "head " + ", ".join(f"{c:.2f}%" for c in head["cpu_percent"]),
+    )]
+    total = f"head total {mb(sum(head['rss_kb'])):.0f} MB idle"
+    if base is not None:
+        total += f"; v0.7 total {mb(sum(base['rss_kb'])):.0f} MB idle"
+    out.append(check(f"{shards}: total memory (reported)", "reported", total))
+    name = f"{shards}: Raft adds under {kill_mb} MB per broker with one broker killed under load"
+    killed = head.get("killed")
+    if base is None:
+        out.append(check(name, "unavailable", "the v0.7 baseline trial did not run"))
+    elif not killed:
+        out.append(check(name, "unavailable", "the kill-under-load phase did not run"))
+    else:
+        floor = mean(base["rss_kb"])
+        adds = [mb(r - floor) for r in killed["survivor_peak_rss_kb"]]
+        out.append(check(
+            name, "pass" if max(adds) < kill_mb else "fail",
+            f"survivors' peak {', '.join(f'{mb(r):.0f}' for r in killed['survivor_peak_rss_kb'])} MB "
+            f"against v0.7 idle mean {mb(floor):.0f} MB; adds {', '.join(f'{a:+.0f}' for a in adds)} MB",
+        ))
+    return out
+
+
+def verdict(checks):
+    statuses = [c["status"] for c in checks if c["status"] != "reported"]
+    if "fail" in statuses:
+        return "fail"
+    return "unavailable" if "unavailable" in statuses or not statuses else "pass"
+
+
+def main(argv):
+    p = argparse.ArgumentParser()
+    p.add_argument("cells")
+    p.add_argument("out")
+    p.add_argument("--engine", default="raft")
+    p.add_argument("--small", type=int, required=True)
+    p.add_argument("--large", type=int, required=True)
+    p.add_argument("--small-cpu", type=float, required=True)
+    p.add_argument("--large-cpu", type=float, required=True)
+    p.add_argument("--over-baseline-mb", type=float, required=True)
+    p.add_argument("--kill-add-mb", type=float, required=True)
+    a = p.parse_args(argv)
+
+    checks = small_checks(load(a.cells, "head", a.small), load(a.cells, "baseline", a.small),
+                          a.small, a.small_cpu, a.over_baseline_mb)
+    checks += large_checks(load(a.cells, "head", a.large), load(a.cells, "baseline", a.large),
+                           a.large, a.large_cpu, a.kill_add_mb)
+    status = verdict(checks)
+    bad = [c for c in checks if c["status"] in ("fail", "unavailable")]
+    summary = {"pass": "every check measured and within its bound",
+               "fail": "; ".join(c["name"] for c in checks if c["status"] == "fail"),
+               "unavailable": "not measured: " + "; ".join(c["name"] for c in bad)}[status]
+    out = pathlib.Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "result.json").write_text(json.dumps(
+        {"part": "groups", "engine": a.engine, "status": status, "summary": summary,
+         "checks": checks}), encoding="utf-8")
+    lines = [f"### 6. Groups per broker: {status}", "",
+             "Three brokers, RF 3, idle, resident memory and CPU read from `/proc` per broker.", "",
+             "| Check | Status | Measured |", "|---|---|---|"]
+    lines += [f"| {c['name']} | {c['status']} | {c['detail']} |" for c in checks]
+    lines += ["", "10,000 members are not measured on a hosted runner."]
+    (out / "section.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
