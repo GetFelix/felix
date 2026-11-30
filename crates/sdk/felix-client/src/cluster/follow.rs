@@ -149,6 +149,7 @@ impl ClusterSubscription {
                     Ok(Err(err)) => return Err(err),
                     Err(join) => return Err(anyhow::Error::new(join).context("resubscribe task")),
                 };
+                tracing::warn!(stream = %self.stream, broker = %client.dialled(), last = ?self.last_offset, "DIAG resubscribed");
                 self.client = client;
                 self.subscription = subscription;
                 match reason {
@@ -193,6 +194,7 @@ impl ClusterSubscription {
                         cause.is::<SubscriptionLost>() || cause.is::<SubscriptionLagged>()
                     }) =>
                 {
+                    tracing::warn!(stream = %self.stream, broker = %self.client.dialled(), last = ?self.last_offset, error = %format!("{err:#}"), "DIAG subscription lost");
                     if self.resume_point().is_none() {
                         return Err(err);
                     }
@@ -208,8 +210,10 @@ impl ClusterSubscription {
                 return Ok(Some(event));
             }
             let Some(moved) = self.subscription.shard_moved().cloned() else {
+                tracing::warn!(stream = %self.stream, last = ?self.last_offset, "DIAG clean end");
                 return Ok(None);
             };
+            tracing::warn!(stream = %self.stream, broker = %self.client.dialled(), last = ?self.last_offset, ?moved, "DIAG shard moved");
             let cluster = Arc::clone(&self.cluster);
             let last_offset = self.last_offset;
             let started = self.started();
@@ -348,6 +352,7 @@ impl Client {
                 Ok(reopened) => return Ok(reopened),
                 Err(err) => err,
             };
+            tracing::warn!(attempt, error = %format!("{error:#}"), "DIAG reopen attempt failed");
             if next_step(&error, Attempt::default()) == Next::Fail {
                 return Err(error);
             }

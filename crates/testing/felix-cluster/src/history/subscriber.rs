@@ -147,6 +147,10 @@ impl Follower {
                 () = stop.cancelled() => return,
                 reason = self.session() => reason,
             };
+            {
+                let r = self.record.lock().expect("subscription lock");
+                tracing::warn!(subscriber = r.subscriber, list = %r.list, next = r.next, %reason, "DIAG session ended");
+            }
             if self.opened && self.ended.is_none() {
                 self.ended = Some(reason);
             }
@@ -207,6 +211,7 @@ impl Follower {
             self.opened = true;
         }
 
+        tracing::warn!(list = %list, from, broker = %subscription.client().dialled(), "DIAG session opened");
         loop {
             let event = match subscription.next_event().await {
                 Ok(Some(event)) => event,

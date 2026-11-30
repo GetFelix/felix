@@ -122,7 +122,7 @@ pub(crate) fn capture_control_plane() {
             }
         };
         let filter = tracing_subscriber::EnvFilter::new(
-            "warn,felix_controlplane_service=info,felix_cluster=info",
+            "warn,felix_controlplane_service=info,felix_cluster=info,felix_client=debug",
         );
         // A test that installed its own subscriber keeps it.
         let _ = tracing_subscriber::fmt()
