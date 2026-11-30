@@ -146,14 +146,15 @@ tlc() {
   # 124 from `timeout` is a walk that spent its budget.
   local limit=()
   if [ "$mode" = simulate ]; then limit=(timeout "${TLA_SIM_MINUTES:-25}m"); fi
+  # The JVM default heap is a quarter of RAM; big placement configurations slow about 3x once it fills.
   local status=0
   if command -v java >/dev/null 2>&1 && java -version >/dev/null 2>&1; then
-    (cd "$SPEC_DIR" && ${limit[@]+"${limit[@]}"} java -XX:+UseParallelGC -jar "../../$JAR" \
+    (cd "$SPEC_DIR" && ${limit[@]+"${limit[@]}"} java -XX:+UseParallelGC "-XX:MaxRAMPercentage=${TLC_HEAP_PERCENT:-70}" -jar "../../$JAR" \
       -metadir "$scratch" "${flags[@]}") || status=$?
   elif engine="$(scripts/container_engine.sh)" && [ -n "$engine" ]; then
     "$engine" run --rm \
       -v "$PWD/$SPEC_DIR:/spec" -v "$PWD/$JAR:/tla2tools.jar" -v "$scratch:/scratch" \
-      -w /spec docker.io/library/eclipse-temurin:21-jre ${limit[@]+"${limit[@]}"} java -XX:+UseParallelGC -jar /tla2tools.jar \
+      -w /spec docker.io/library/eclipse-temurin:21-jre ${limit[@]+"${limit[@]}"} java -XX:+UseParallelGC "-XX:MaxRAMPercentage=${TLC_HEAP_PERCENT:-70}" -jar /tla2tools.jar \
       -metadir /scratch "${flags[@]}" || status=$?
   else
     echo "check_tla.sh needs java, docker or podman" >&2
