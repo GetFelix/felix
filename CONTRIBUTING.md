@@ -178,20 +178,21 @@ filler that restates what was just said.
     fixed time, and its figure includes the same per-second work in every rep
     and every run:
     - `b1`: 20 msg/s on aarch64 and 100 msg/s on x86_64, for 300 s.
-    - `b64`: 4,000 msg/s for 20 s on both.
+    - `b64`: 3,000 msg/s for 27 s on aarch64 and 4,000 msg/s for 20 s on
+      x86_64.
 
     Unpaced, a rep on a fast runner finishes sooner and picks up less
     per-second work. More reps do not help with that, since every rep in a
     run shares the runner.
   - What each cell can see, in instructions per message. `b1` publishes one
     message at a time, so it measures the cost of a lone publish plus the
-    broker's per-second work at that pace: 487,638 on aarch64 and 262,977 on
-    x86_64. It turns red at +3%, which is +14.6k per message on aarch64 and
-    +7.9k on x86_64; a smaller change to the per-message path cannot move it
+    broker's per-second work at that pace: 420,920 on aarch64 and 243,076 on
+    x86_64. It turns red at +3%, which is +12.6k per message on aarch64 and
+    +7.3k on x86_64; a smaller change to the per-message path cannot move it
     past the tolerance. `b1` is the cell for a cost added to a lone publish (a
     timer, a wake, a syscall, an extra task hop). `b64` publishes batches,
-    costs 10,477 (aarch64) and 11,108 (x86_64) per message, and turns red at
-    +314 and +333 per message. It is the cell for a cost added per message
+    costs 10,595 (aarch64) and 11,037 (x86_64) per message, and turns red at
+    +318 and +331 per message. It is the cell for a cost added per message
     inside a batch. A cost added per batch or per publish call shows in `b1`
     first. `b64_mqtt_idle` repeats `b64` on a broker whose MQTT listener is on
     and idle, and is held to `b64` from the same run; it has no baseline value
@@ -228,7 +229,7 @@ filler that restates what was just said.
     a broker at full speed). A change to per-second work moves both cells as
     if it were per-message cost.
   - A rep that could not hold its pace is a measurement failure: it issued
-    more than 3% off the rate, or took more than 3% (plus 1 s for the last
+    more than 3% off the rate, or took more than 3% (plus 3 s for the last
     acks) over its time. The run fails, says which rep and why, prints each
     cell's count and issued rate next to the baseline, and still uploads the
     result file with every rep in it. A slow runner does this, so rerun once.

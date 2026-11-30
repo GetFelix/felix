@@ -13,6 +13,8 @@ use felix_common::lifecycle;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> Result<()> {
+    #[cfg(feature = "mimalloc")]
+    felix_broker_service::allocator::disable_transparent_huge_pages();
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .on_thread_park(name_runtime_worker)

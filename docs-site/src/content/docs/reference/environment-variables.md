@@ -1854,6 +1854,18 @@ never be the one that applies.
 
 **Default**: `16`
 
+### `MIMALLOC_ALLOW_THP`
+
+**Description**: Whether the broker's allocator (mimalloc) may use transparent huge pages. Many idle shards spread small long-lived objects across pages, and 2 MiB pages multiply resident memory. The broker turns huge pages off at start-up unless this variable is set, in which case mimalloc follows it. mimalloc's other `MIMALLOC_*` variables work as its documentation describes. Linux only.
+
+**Type**: `0` or `1`
+
+**Default**: unset, which the broker treats as `0`
+
+```bash
+export MIMALLOC_ALLOW_THP="1"   # opt back in to huge pages
+```
+
 ## Configuration File
 
 ### `FELIX_BROKER_CONFIG`

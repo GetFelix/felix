@@ -6,6 +6,7 @@
 //! serve concurrent readers, because `pread` does not touch the file cursor.
 
 use crate::fs::File;
+use std::cell::Cell;
 use std::io;
 
 use crate::io::read_at;
@@ -13,6 +14,13 @@ use crate::io::read_at;
 /// Read-ahead window. Large enough that a scan of small records is dominated by
 /// memcpy rather than syscalls, small enough to stay comfortably in L2.
 pub(super) const READ_CHUNK_BYTES: usize = 64 * 1024;
+
+thread_local! {
+    /// One window kept per thread between cursors. Opening many logs makes a
+    /// cursor per segment read, and a fresh buffer each time leaves the
+    /// allocator holding pages it touched once.
+    static SPARE: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
 
 /// A sliding read-ahead window over a segment file.
 ///
@@ -29,25 +37,35 @@ pub(super) struct SegmentCursor<'a> {
     /// Bytes at or past this position read as absent, as if the file ended
     /// here.
     end: u64,
+    /// Read ahead no further than this. Bytes past it are still served when
+    /// asked for; a small file is just read in one short read.
+    ahead_end: u64,
 }
 
 impl<'a> SegmentCursor<'a> {
     pub(super) fn new(file: &'a File) -> Self {
         Self {
             file,
-            buf: vec![0u8; READ_CHUNK_BYTES],
+            buf: SPARE.try_with(Cell::take).unwrap_or_default(),
             buf_start: 0,
             buf_len: 0,
             end: u64::MAX,
+            ahead_end: u64::MAX,
         }
     }
 
     /// A cursor that sees the file as if it were cut at `end`.
     pub(super) fn ending_at(file: &'a File, end: u64) -> Self {
-        Self {
-            end,
-            ..Self::new(file)
-        }
+        let mut cursor = Self::new(file);
+        cursor.end = end;
+        cursor.ahead_end = end;
+        cursor
+    }
+
+    /// Read ahead only up to `ahead_end`, without hiding what lies past it.
+    pub(super) fn reading_ahead_to(mut self, ahead_end: u64) -> Self {
+        self.ahead_end = ahead_end;
+        self
     }
 
     /// Bytes available at `pos`, up to at least `want` where the file allows.
@@ -62,7 +80,10 @@ impl<'a> SegmentCursor<'a> {
         if !cached {
             // A record bigger than the window gets a one-off larger read rather
             // than a permanently inflated buffer.
-            let capacity = want.max(READ_CHUNK_BYTES);
+            let ahead = usize::try_from(self.ahead_end.saturating_sub(pos))
+                .unwrap_or(usize::MAX)
+                .min(READ_CHUNK_BYTES);
+            let capacity = want.max(ahead);
             if self.buf.len() < capacity {
                 self.buf.resize(capacity, 0);
             }
@@ -74,6 +95,23 @@ impl<'a> SegmentCursor<'a> {
         let from = (pos - self.buf_start) as usize;
         let to = self.buf_len.min(from + want);
         Ok(&self.buf[from..to])
+    }
+}
+
+impl Drop for SegmentCursor<'_> {
+    fn drop(&mut self) {
+        // An oversized window from a big record is not worth keeping.
+        if self.buf.capacity() <= READ_CHUNK_BYTES {
+            let buf = std::mem::take(&mut self.buf);
+            let _ = SPARE.try_with(|spare| {
+                let kept = spare.take();
+                spare.set(if kept.capacity() >= buf.capacity() {
+                    kept
+                } else {
+                    buf
+                });
+            });
+        }
     }
 }
 
