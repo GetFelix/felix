@@ -99,6 +99,54 @@ async fn a_connection_dialled_from_a_group_thread_runs_on_the_broker_runtime() {
     listener.stop().await;
 }
 
+/// A request that finds a live connection takes no lock a dial holds, and no
+/// lock it could be handed while its thread is busy. A group thread that is
+/// kept busy part way through a request does not hold up the other groups'
+/// requests to the same peer, a cache group's behind a stream group's (#3503).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_from_a_busy_group_thread_does_not_hold_up_the_peer() {
+    let listener = Listener::start(PEER, Arc::new(CountingHandler::default())).await;
+    let addr = listener.addr;
+    let pool = pool(config());
+    pool.request(PEER, addr, forward()).await.expect("first");
+
+    let dialling = pool.hold_dialing(PEER).await;
+    let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let sender = Arc::clone(&pool);
+    let group = std::thread::Builder::new()
+        .name("felix-raft-group-test".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let mut request = Box::pin(sender.request(PEER, addr, forward()));
+                let _ = futures::poll!(&mut request);
+                let _ = polled_tx.send(());
+                // Busy: the request is not polled again until released.
+                let _ = release_rx.recv();
+                let _ = request.await;
+            });
+        })
+        .expect("spawn group thread");
+    polled_rx.await.expect("polled");
+    drop(dialling);
+
+    let answered =
+        tokio::time::timeout(Duration::from_secs(5), pool.request(PEER, addr, forward())).await;
+    assert!(
+        matches!(answered, Ok(Ok(_))),
+        "the request waited on the busy thread"
+    );
+
+    release_tx.send(()).expect("release");
+    group.join().expect("group thread");
+    pool.shutdown().await;
+    listener.stop().await;
+}
+
 /// A connection that drops with requests in flight must fail them at that
 /// moment. `docs/internal-protocol.md` requires no forwarded publish is left
 /// pending, and waiting out the request timeout is not the same thing.

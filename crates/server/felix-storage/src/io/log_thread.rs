@@ -50,6 +50,10 @@ pub(crate) struct LogThread {
     budget: &'static SpinBudget,
     /// Jobs submitted and not yet finished.
     pending: Arc<AtomicUsize>,
+    /// Held by whatever is running this log's work: a job, for its whole
+    /// run, or a caller working inline ([`Self::try_inline`]). With
+    /// `pending`, it is what keeps an inline write from passing a job.
+    turn: Arc<Mutex<()>>,
     /// The running thread's queue, if there is a thread. Jobs are only sent
     /// under this lock, and the thread clears it under the same lock before
     /// exiting, so no job can be left behind in a queue nobody reads.
@@ -91,6 +95,7 @@ impl LogThread {
             spin: Duration::ZERO,
             budget: SpinBudget::process(),
             pending: Arc::new(AtomicUsize::new(0)),
+            turn: Arc::default(),
             queue: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             polls: Arc::default(),
@@ -124,6 +129,25 @@ impl LogThread {
         .await
     }
 
+    /// The right to run work on the calling thread, granted only while no
+    /// job is queued or running: every job takes the turn for its whole run,
+    /// so a job submitted meanwhile waits for the guard to drop. The caller
+    /// runs its work before giving the guard back, so nothing submitted
+    /// after it can land first, and nothing submitted before it can be
+    /// passed.
+    pub(crate) fn try_inline(&self) -> Option<Inline<'_>> {
+        let turn = self.turn.try_lock()?;
+        // Under the turn, so a job counted here has not finished, and one
+        // not counted yet is submitted after this caller.
+        (self.pending.load(Ordering::Acquire) == 0).then_some(Inline { _turn: turn })
+    }
+
+    /// Jobs submitted and not yet finished.
+    #[cfg(test)]
+    pub(crate) fn pending(&self) -> usize {
+        self.pending.load(Ordering::Acquire)
+    }
+
     /// Run `work` on the thread and return its result.
     ///
     /// The work owns everything it touches and runs to the end even if the
@@ -148,7 +172,9 @@ impl LogThread {
     ) -> io::Result<T> {
         let (reply, answer) = oneshot::channel();
         self.pending.fetch_add(1, Ordering::AcqRel);
+        let turn = Arc::clone(&self.turn);
         let job: Job = Box::new(move |pending: &AtomicUsize| {
+            let _turn = turn.lock();
             let (result, after) = work(&|| reply.is_closed());
             pending.fetch_sub(1, Ordering::AcqRel);
             let _ = reply.send(result);
@@ -224,6 +250,11 @@ impl std::fmt::Debug for LogThread {
             .field("name", &self.name)
             .finish_non_exhaustive()
     }
+}
+
+/// The turn [`LogThread::try_inline`] gave; jobs wait while it is held.
+pub(crate) struct Inline<'a> {
+    _turn: parking_lot::MutexGuard<'a, ()>,
 }
 
 /// The process-wide cap on log threads polling for their next job at once.

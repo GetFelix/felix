@@ -1,1 +1,0 @@
-- The cluster test suites run on Raft (`FELIX_TEST_SHARD_ENGINE=hybrid` is refused), and the Raft cluster jobs gate a merge. `docs/hybrid-retirement.md` records the order.

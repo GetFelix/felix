@@ -16,6 +16,7 @@ mod gap;
 mod generation_start;
 mod head_floor;
 mod headers;
+mod inline_append;
 mod offload;
 mod placed_at_a_base_offset;
 #[cfg(target_os = "linux")]

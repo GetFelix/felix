@@ -1093,6 +1093,11 @@ impl GroupRuntime {
             ShardKind::Stream => &inner.raft,
             ShardKind::Cache => &inner.raft_cache,
         };
+        // Every member on the root shares its mark writes, so they run here,
+        // not on the thread of the member that asked (#3503).
+        if let (Some(marks), Some(home)) = (&marks, &inner.home) {
+            marks.mark_log().run_on(home.clone());
+        }
         let group = Group::open(
             group,
             reform_epoch,

@@ -15,9 +15,16 @@ use crate::peer::metrics;
 /// One peer broker, and this broker's connections to it.
 pub(super) struct Peer {
     pub(super) node_id: String,
-    /// Async because establishing is held across a dial: concurrent requests to
-    /// a cold peer must produce one connection attempt, not one each.
-    pub(super) state: tokio::sync::Mutex<PeerState>,
+    /// Never held across an await. Every Raft group on the broker sends
+    /// through here, many from their group threads, and an async lock hands
+    /// itself to its next waiter, which then holds it until its thread polls
+    /// it: one busy stream group thread would hold up a cache group's sends
+    /// (#3503).
+    pub(super) state: parking_lot::Mutex<PeerState>,
+    /// Held across a dial, so concurrent requests to a cold peer produce one
+    /// connection attempt, not one each. A request waits on it only while the
+    /// peer has fewer connections than `conns_per_peer`, even if one exists.
+    pub(super) dialing: Arc<tokio::sync::Mutex<()>>,
     /// Forwards and everything else are bounded apart: forwards can sit out a
     /// whole quorum wait, and if they could take every permit the replication
     /// that ends those waits would be shed.
@@ -36,7 +43,8 @@ impl Peer {
     pub(super) fn new(node_id: String, max_inflight: usize) -> Self {
         Self {
             node_id,
-            state: tokio::sync::Mutex::new(PeerState::default()),
+            state: parking_lot::Mutex::new(PeerState::default()),
+            dialing: Arc::default(),
             inflight: Arc::new(Semaphore::new(max_inflight)),
             replication_inflight: Arc::new(Semaphore::new(max_inflight)),
             raft_entries_inflight: Arc::new(Semaphore::new(max_inflight)),
@@ -50,36 +58,21 @@ impl Peer {
         pool: &PeerPool,
         addr: SocketAddr,
     ) -> std::result::Result<Arc<PeerConnection>, PeerError> {
-        let mut state = self.state.lock().await;
-        state.drop_dead();
-
-        if let Some(connection) = state.next(pool.config.conns_per_peer) {
-            return Ok(connection);
+        if let Some(ready) = self.ready(pool, addr) {
+            return ready;
         }
-        // Port 0 is a node the catalog has no address for. Use a connection
-        // already open to it, or refuse without dialling: a failed dial would
-        // start a backoff that outlasts the catalog catching up.
-        if addr.port() == 0 {
-            return state.next(1).ok_or_else(|| PeerError::Unavailable {
-                node_id: self.node_id.clone(),
-                detail: "no address for it in the node catalog".to_string(),
-            });
+        let _dialing = self.dialing.lock().await;
+        // Another request may have dialled while this one waited.
+        if let Some(ready) = self.ready(pool, addr) {
+            return ready;
         }
-
-        if let Some(remaining) = state.backoff_remaining() {
-            return Err(PeerError::Unavailable {
-                node_id: self.node_id.clone(),
-                detail: format!(
-                    "reconnecting in {remaining:?} after {} failed attempts",
-                    state.attempts
-                ),
-            });
-        }
-
-        if state.attempts > 0 {
+        let attempts = self.state.lock().attempts;
+        if attempts > 0 {
             metrics::record_reconnect();
         }
-        match pool.dial(&self.node_id, addr).await {
+        let dialled = pool.dial(&self.node_id, addr).await;
+        let mut state = self.state.lock();
+        match dialled {
             Ok(connection) => {
                 state.attempts = 0;
                 state.backoff_until = None;
@@ -93,6 +86,41 @@ impl Peer {
                 Err(err)
             }
         }
+    }
+
+    /// A connection to use or the refusal to give, or `None` when this
+    /// request should dial.
+    fn ready(
+        &self,
+        pool: &PeerPool,
+        addr: SocketAddr,
+    ) -> Option<std::result::Result<Arc<PeerConnection>, PeerError>> {
+        let mut state = self.state.lock();
+        state.drop_dead();
+
+        if let Some(connection) = state.next(pool.config.conns_per_peer) {
+            return Some(Ok(connection));
+        }
+        // Port 0 is a node the catalog has no address for. Use a connection
+        // already open to it, or refuse without dialling: a failed dial would
+        // start a backoff that outlasts the catalog catching up.
+        if addr.port() == 0 {
+            return Some(state.next(1).ok_or_else(|| PeerError::Unavailable {
+                node_id: self.node_id.clone(),
+                detail: "no address for it in the node catalog".to_string(),
+            }));
+        }
+
+        if let Some(remaining) = state.backoff_remaining() {
+            return Some(Err(PeerError::Unavailable {
+                node_id: self.node_id.clone(),
+                detail: format!(
+                    "reconnecting in {remaining:?} after {} failed attempts",
+                    state.attempts
+                ),
+            }));
+        }
+        None
     }
 }
 

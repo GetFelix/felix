@@ -297,6 +297,26 @@ poll. From eight cores, one per core is as many as could poll at once before
 there was a cap. Past that the thread parks. The caller hears its result before the thread writes any index entries,
 and frees its batch itself.
 
+On a Raft log, an append of up to 128 KiB of records that finds nothing queued
+or running on the append thread writes on the caller's thread instead. At one
+publish in flight the thread has parked between appends, and waking it and
+hearing back cost more than the write. Every job holds the thread's turn for
+its whole run, index entries included, and the caller takes that turn only
+when it is free and no job is counted as queued, so an inline append cannot
+pass one submitted before it, and one submitted meanwhile waits for it. The
+caller also gives up and hands over to the thread, having changed nothing, if
+any lock it needs is held or the batch needs a roll, whose seal is an fsync.
+The size bound keeps the blocking `write` on a runtime worker to one small
+copy into the page cache. A throttled `write` would still hold the worker, so
+after any append `write` slower than 10 ms the log keeps its appends on the
+thread for a second (`a_slow_write_keeps_appends_on_the_thread`). `block_in_place` is not used: it panics on a
+current-thread runtime and costs more than the write it would wrap. Hybrid
+logs keep the hand-off.
+
+> `an_append_never_passes_one_queued_before_it` and
+> `a_burst_mixing_inline_and_queued_appends_keeps_their_order` check the
+> order; `the_inline_turn_waits_for_a_jobs_trailing_work` checks the turn.
+
 The batch is encoded and given its place under the segment lock, written with
 the lock released, and made visible under the lock again. A reader or a flush
 needs that lock only for pointer work, so neither waits on the disk behind an
@@ -326,7 +346,10 @@ is holding. When no append is queued or running there is nothing to wait
 behind, and the flush takes its bound on the caller without waking the thread.
 
 An append whose caller gives up before the append thread starts on it is
-skipped and spends no offsets. Once started, the batch is written and kept
+skipped and spends no offsets. An inline append runs to the end within one
+poll, so its caller cannot give up partway, and an append behind a skipped one
+still waits for the thread to skip it
+(`an_append_behind_a_cancelled_one_waits_for_the_thread_to_skip_it`). Once started, the batch is written and kept
 whatever the caller does, as it was when the write ran in the caller's own
 poll: cutting it back would free the blocks preallocated past it, and a flush
 may already have covered it. A caller that orders batches by offset, such as

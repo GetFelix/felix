@@ -69,6 +69,8 @@ struct Inner {
     sequence: AtomicU64,
     queue: parking_lot::Mutex<Queue>,
     writer: tokio::sync::Mutex<Writer>,
+    /// See [`MarkLog::run_on`].
+    runtime: parking_lot::Mutex<Option<tokio::runtime::Handle>>,
     /// Shards whose log mark is written in batches. Locked before `queue`.
     batched: parking_lot::Mutex<HashMap<Arc<str>, Source>>,
     batcher: AtomicBool,
@@ -216,6 +218,7 @@ impl MarkLog {
                     failed_from: None,
                     failed_before: Vec::new(),
                 }),
+                runtime: parking_lot::Mutex::default(),
                 batched: parking_lot::Mutex::default(),
                 batcher: AtomicBool::new(false),
                 batch_interval: parking_lot::Mutex::default(),
@@ -273,21 +276,53 @@ impl MarkLog {
         // sync is two full flushes that stall the device for everyone. The
         // guard goes with the write, so a caller that gives up (the commit
         // usually wins its race) does not let the next one start another.
-        let vouching = Arc::clone(&self.inner.vouching).lock_owned().await;
-        if self.inner.vouched.load(Ordering::Acquire) {
-            return Ok(());
-        }
+        // On the log's runtime, so a lock handed to a waiter is not held
+        // until that waiter's busy thread polls it.
         let inner = Arc::clone(&self.inner);
-        felix_common::blocking::spawn(move || {
-            let _vouching = vouching;
-            #[cfg(test)]
-            inner.vouch_writes.fetch_add(1, Ordering::Relaxed);
-            crate::run_state::record_vouched_unsynced(&inner.root).map_err(io::Error::other)?;
-            inner.vouched.store(true, Ordering::Release);
-            Ok(())
+        self.spawn(async move {
+            let vouching = Arc::clone(&inner.vouching).lock_owned().await;
+            if inner.vouched.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            felix_common::blocking::spawn(move || {
+                let _vouching = vouching;
+                #[cfg(test)]
+                inner.vouch_writes.fetch_add(1, Ordering::Relaxed);
+                crate::run_state::record_vouched_unsynced(&inner.root).map_err(io::Error::other)?;
+                inner.vouched.store(true, Ordering::Release);
+                Ok(())
+            })
+            .await
+            .map_err(io::Error::other)?
         })
         .await
         .map_err(io::Error::other)?
+    }
+
+    /// Run this log's shared work on `runtime` from now on: each write
+    /// that answers every queued caller, the batcher and the vouch.
+    ///
+    /// Every member on the root waits on that work, so it must not run on
+    /// the thread of whichever member happened to ask for it. A Raft
+    /// broker passes its own runtime, so a member on a busy group thread
+    /// (stream groups opening in bulk) cannot hold the writer while its
+    /// thread is elsewhere and make a cache group's vote or log mark wait
+    /// for that thread (#3503). Without it the work runs on the caller's
+    /// runtime.
+    pub fn run_on(&self, runtime: tokio::runtime::Handle) {
+        *self.inner.runtime.lock() = Some(runtime);
+    }
+
+    fn spawn<F>(&self, work: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let runtime = self.inner.runtime.lock().clone();
+        match runtime {
+            Some(runtime) => runtime.spawn(work),
+            None => tokio::spawn(work),
+        }
     }
 
     /// Fail every later [`Self::vouch_unsynced`] that has to write, as a
@@ -532,7 +567,7 @@ impl MarkLog {
         }
         let weak: Weak<Inner> = Arc::downgrade(&self.inner);
         let limit = interval.saturating_mul(STALL_INTERVALS);
-        tokio::spawn(async move {
+        drop(self.spawn(async move {
             let mut ticks = tokio::time::interval(interval);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // The start of the last batch written: every position flushed
@@ -594,7 +629,7 @@ impl MarkLog {
                     }
                 }
             }
-        });
+        }));
     }
 
     /// Make the next write rewrite the file once it is this long. Tests use
@@ -741,7 +776,7 @@ impl MarkLog {
     /// file.
     async fn wait(&self, ticket: u64) -> io::Result<()> {
         let log = self.clone();
-        tokio::spawn(async move { log.take_and_write(ticket).await })
+        self.spawn(async move { log.take_and_write(ticket).await })
             .await
             .map_err(io::Error::other)?
     }

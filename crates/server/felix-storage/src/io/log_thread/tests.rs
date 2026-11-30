@@ -474,3 +474,99 @@ async fn run_behind_waits_only_for_pending_jobs() {
         "it ran before the job ahead of it"
     );
 }
+
+/// The calling thread gets the turn only while nothing is queued or running,
+/// and a job submitted while it holds the turn waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_inline_turn_excludes_queued_and_running_jobs() {
+    let thread = Arc::new(LogThread::new("test-inline"));
+    assert!(thread.try_inline().is_some(), "an idle thread refused");
+
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (started, running) = tokio::sync::oneshot::channel();
+    let first = {
+        let thread = Arc::clone(&thread);
+        tokio::spawn(async move {
+            thread
+                .run(move || {
+                    let _ = started.send(());
+                    let _ = held.recv();
+                    Ok(())
+                })
+                .await
+        })
+    };
+    running.await.expect("started");
+    assert!(thread.try_inline().is_none(), "granted while a job runs");
+    let queued = {
+        let thread = Arc::clone(&thread);
+        tokio::spawn(async move { thread.run(|| Ok(())).await })
+    };
+    while thread.pending() < 2 {
+        tokio::task::yield_now().await;
+    }
+    release.send(()).expect("release");
+    first.await.expect("join").expect("run");
+    // The first job is done, the second may not have started.
+    let inline = thread.try_inline();
+    assert!(
+        inline.is_none() || queued.is_finished(),
+        "granted while a job was queued"
+    );
+    drop(inline);
+    queued.await.expect("join").expect("run");
+
+    let turn = thread.try_inline().expect("idle again");
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let job = {
+        let thread = Arc::clone(&thread);
+        let ran = Arc::clone(&ran);
+        tokio::spawn(async move {
+            thread
+                .run(move || {
+                    ran.store(true, Ordering::Release);
+                    Ok(())
+                })
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !ran.load(Ordering::Acquire),
+        "a job ran under an inline turn"
+    );
+    drop(turn);
+    job.await.expect("join").expect("run");
+    assert!(ran.load(Ordering::Acquire));
+}
+
+/// Work a job does after its caller has the result (an append's index
+/// write) still holds the turn, though nothing is pending by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_inline_turn_waits_for_a_jobs_trailing_work() {
+    let thread = LogThread::new("test-inline-then");
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (done, trailing) = std::sync::mpsc::channel::<()>();
+    thread
+        .run_then(
+            |_| (Ok(()), ()),
+            move |()| {
+                let _ = held.recv();
+                let _ = done.send(());
+            },
+        )
+        .await
+        .expect("run");
+    assert_eq!(thread.pending(), 0);
+    assert!(
+        thread.try_inline().is_none(),
+        "granted while a job's trailing work ran"
+    );
+    release.send(()).expect("release");
+    trailing.recv().expect("trailing work done");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while thread.try_inline().is_none() {
+        assert!(std::time::Instant::now() < deadline, "never idle again");
+        tokio::task::yield_now().await;
+    }
+}

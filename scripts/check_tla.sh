@@ -580,6 +580,8 @@ expectations=(
   "FelixRaftReformKeptTermsT violates NeverVouchesByT"
   "FelixRaftReformKeptCampaign pass"
   "FelixRaftReformKeptCampaignLoneVote violates KeptLossBound"
+  "FelixRaftReformKeptPurgeHappens violates NeverPurgeHidesEntry"
+  "FelixRaftReformKeptPurgeLogOnly violates NeverHidesMembership"
   "FelixRaftReformReplacedDiskByBroker violates OffsetNeverReused"
   "FelixRaftReformReplacedDiskLost violates OffsetNeverReused"
   "FelixRaftReformEpochNotChecked pass"
@@ -838,6 +840,8 @@ expectations=(
   "FelixRaftCacheTrimReachRetryAfterRetire violates NeverRetryAfterRetire"
   "FelixRaftCacheTrimReachInstalledFloor violates NeverInstalledFloor"
   "FelixRaftCacheFull pass"
+  "FelixRaftCacheFullCr0 pass"
+  "FelixRaftCacheFullSn0 pass"
   "FelixRaftCacheFullSnapshot pass"
   "FelixRaftCacheFullNotRecorded violates FullFinal"
   "FelixRaftCacheFullSnapshotRawSize violates MembersAgree"
@@ -905,6 +909,8 @@ fi
 # nightly. JointDead and JointDeadOneSet run there as well, reported only
 # (tla-walk.yml, #2729); FelixRaftWrittenCommitsReformJointDeadOneSetDirected
 # reaches JointDeadOneSet's violation in seconds and is registered.
+# FelixRaftReformKeptPurgeSmall passes in 1 h 49 min and runs nightly
+# (tla-walk.yml); FelixRaftReformKeptPurge runs past four hours.
 # FelixRaftReformKeptTerms passes in 56 minutes and
 # FelixRaftReformTwoReformsOldRestore in 4 h 16 min on a CI runner, past a
 # pull request's hour, so they are not registered and run nightly
@@ -915,9 +921,10 @@ fi
 # (191M distinct states) in 90 minutes on 16 cores, about ten hours on a CI
 # runner by its siblings' times, past the nightly job's six. Run it on a
 # build box.
-# FelixRaftPlacementFull (160 minutes on a CI runner),
-# FelixRaftPlacementRewindSpare (176 minutes) and
-# FelixRaftPlacementDirectTerms (4 h 49 min) run nightly (tla-walk.yml).
+# FelixRaftPlacementFull (160 minutes on a CI runner), its one-change-of-term
+# sibling FelixRaftPlacementFullC1 (52 minutes), FelixRaftPlacementRewindSpare
+# (176 minutes) and FelixRaftPlacementDirectTerms (4 h 49 min) run nightly
+# (tla-walk.yml).
 # FelixRaftPlacementMoveWipeFull did not finish in three hours and
 # FelixRaftPlacementTransferMoveFull, TransferMove with a write, not in six,
 # so nothing checks them yet (issue 2497).
@@ -949,9 +956,13 @@ fi
 # A configuration missing here weighs one, so it is never left to
 # `--plan-heavy`: give a new heavy one its weight.
 weights=(
+  "FelixRaftCacheFullCr0 8"
+  "FelixRaftCacheFullSn0 2"
   "FelixRaftReformKeptOldKept 29"
   "FelixRaftReformKeptOldKeptCap 6"
   "FelixRaftReformKeptCampaign 5"
+  "FelixRaftReformKeptPurgeHappens 8"
+  "FelixRaftReformKeptPurgeLogOnly 2"
   "FelixShardMoveGiveUpKeep 22"
   "FelixShardMoveGiveUpKeepLive 22"
   "FelixShardMoveGiveUpFailoverLive 13"
