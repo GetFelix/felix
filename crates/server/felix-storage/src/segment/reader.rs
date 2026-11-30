@@ -105,7 +105,7 @@ impl SegmentReader {
 
         let version = self.version(shard_label)?;
         let header_len = record_header_len(version) as usize;
-        let mut cursor = SegmentCursor::new(&self.file);
+        let mut cursor = SegmentCursor::new(&self.file).reading_ahead_to(valid_bytes);
 
         while position < valid_bytes && !budget.is_spent() {
             let header_slice = cursor.slice_at(position, header_len)?;
@@ -182,7 +182,7 @@ impl SegmentReader {
         let mut position = index.seek_position(offset);
         let version = self.version(shard_label)?;
         let header_len = record_header_len(version) as usize;
-        let mut cursor = SegmentCursor::new(&self.file);
+        let mut cursor = SegmentCursor::new(&self.file).reading_ahead_to(valid_bytes);
         while position < valid_bytes {
             let header_slice = cursor.slice_at(position, header_len)?;
             let record_header = RecordHeader::decode_in(header_slice, version).map_err(|err| {
@@ -211,7 +211,7 @@ impl SegmentReader {
     ) -> Result<Option<Option<u64>>> {
         let version = self.version(shard_label)?;
         let header_len = record_header_len(version) as usize;
-        let mut cursor = SegmentCursor::new(&self.file);
+        let mut cursor = SegmentCursor::new(&self.file).reading_ahead_to(valid_bytes);
         while position < valid_bytes {
             let header_slice = cursor.slice_at(position, header_len)?;
             let record_header = RecordHeader::decode_in(header_slice, version).map_err(|err| {

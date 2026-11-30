@@ -2591,9 +2591,9 @@ async fn an_older_member_is_refused_after_a_flagged_delete() {
 
 /// A member already in the group that comes back on an older build (a wiped
 /// volume, the same id) answers the next append with a conflict below what
-/// it acknowledged. The leader asks its level again and sends it nothing
-/// while it is below the floor, then feeds it again once it reports the
-/// floor.
+/// it acknowledged. The leader asks its level again and sends it no entry
+/// and no commit index while it is below the floor, then feeds it again
+/// once it reports the floor.
 #[tokio::test]
 async fn the_leader_holds_a_member_below_the_floor_until_it_reports_it() {
     use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
@@ -2622,8 +2622,13 @@ async fn the_leader_holds_a_member_below_the_floor_until_it_reports_it() {
         axum::Router::new()
             .route(
                 &crate::raft::peer_route("append-entries"),
-                axum::routing::post(move || {
-                    appends.fetch_add(1, Ordering::SeqCst);
+                axum::routing::post(move |body: axum::Json<serde_json::Value>| {
+                    // A heartbeat without the commit index feeds nothing, and
+                    // openraft goes on sending those to a held member.
+                    let entries = body["entries"].as_array().is_some_and(|e| !e.is_empty());
+                    if entries || !body["leader_commit"].is_null() {
+                        appends.fetch_add(1, Ordering::SeqCst);
+                    }
                     let reply = if conflict.load(Ordering::SeqCst) {
                         "Conflict"
                     } else {

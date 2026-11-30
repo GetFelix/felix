@@ -11,6 +11,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import gate_groups  # noqa: E402
 import gate_perf  # noqa: E402
 import gate_report  # noqa: E402
 
@@ -689,6 +690,129 @@ class Report(unittest.TestCase):
 
     def test_unavailable_engine_is_not_available_not_pass(self):
         self.assertEqual(self.verdict({n: "unavailable" for n, _ in gate_report.PARTS}), "NOT AVAILABLE")
+
+
+class GroupsPart(unittest.TestCase):
+    """Cell 10: an unmeasured check is unavailable, never a pass."""
+
+    def cell(self, rss_mb, cpu=0.5, killed=None, shards=1500):
+        return {"rss_kb": [m * 1024 for m in rss_mb], "cpu_percent": [cpu] * 3, "killed": killed,
+                "up_secs": 40, "avail_secs": 40, "balanced_secs": 40, "settle_secs": 90, "settled": True,
+                "side": "trial", "census": {"total": shards, "serving": shards, "placed": shards, "sweep_ms_max": 900}}
+
+    def judge(self, small_head, small_base, large_head, large_base):
+        checks = gate_groups.small_checks(small_head, small_base, 1500, 2, 250)
+        checks += gate_groups.large_checks(large_head, large_base, 5000, 5, 1024)
+        return gate_groups.verdict(checks)
+
+    def full(self):
+        kill = {"survivor_peak_rss_kb": [900 * 1024, 950 * 1024]}
+        return (self.cell([400] * 3), self.cell([200] * 3),
+                self.cell([1500] * 3, killed=kill, shards=5000), self.cell([800] * 3, shards=5000))
+
+    def test_all_measured_within_bounds_passes(self):
+        self.assertEqual(self.judge(*self.full()), "pass")
+
+    def test_memory_over_the_baseline_fails(self):
+        a, b, c, d = self.full()
+        self.assertEqual(self.judge(self.cell([460] * 3), b, c, d), "fail")
+
+    def test_idle_cpu_over_the_bound_fails(self):
+        a, b, c, d = self.full()
+        b = self.cell([200] * 3, cpu=0.5)
+        self.assertEqual(self.judge(self.cell([400] * 3, cpu=2.5), b, c, d), "fail")
+
+    def test_missing_baseline_is_unavailable(self):
+        a, b, c, d = self.full()
+        self.assertEqual(self.judge(a, None, c, d), "unavailable")
+        self.assertEqual(self.judge(a, b, c, None), "unavailable")
+
+    def test_missing_kill_phase_is_unavailable(self):
+        a, b, c, d = self.full()
+        c["killed"] = None
+        self.assertEqual(self.judge(a, b, c, d), "unavailable")
+
+    def test_a_head_trial_that_did_not_run_fails(self):
+        a, b, c, d = self.full()
+        self.assertEqual(self.judge(None, b, c, d), "fail")
+        self.assertEqual(self.judge(a, b, None, d), "fail")
+
+    def test_head_that_never_got_every_leader_fails_with_its_time(self):
+        a, b, c, d = self.full()
+        lost = {"failed": "up", "up_secs": 612, "reason": "Error: not every Raft shard was led"}
+        checks = gate_groups.small_checks(lost, b, 1500, 2, 250)
+        self.assertEqual(gate_groups.verdict(checks), "fail")
+        self.assertIn("612 s", checks[0]["detail"])
+        self.assertEqual(self.judge(a, b, lost, d), "fail")
+
+    def test_cpu_over_the_bound_fails_only_when_v07_is_quieter(self):
+        a, b, c, d = self.full()
+        noisy = self.cell([400] * 3, cpu=2.5)
+        quiet_base = self.cell([200] * 3, cpu=0.5)
+        self.assertEqual(self.judge(noisy, quiet_base, c, d), "fail")
+        # v0.7 as busy as the head: the runner was not idle, so nothing is decided.
+        busy_base = self.cell([200] * 3, cpu=60.0)
+        checks = gate_groups.small_checks(noisy, busy_base, 1500, 2, 250)
+        cpu = [c for c in checks if "idle CPU" in c["name"]][0]
+        self.assertEqual(cpu["status"], "unavailable")
+        self.assertIn("dedicated runner", cpu["detail"])
+        self.assertEqual(self.judge(noisy, busy_base, c, d), "unavailable")
+
+    def test_cpu_noise_within_a_quarter_of_v07_is_not_a_fail(self):
+        a, b, c, d = self.full()
+
+        def cpu_status(head_cpu):
+            checks = gate_groups.small_checks(self.cell([400] * 3, cpu=head_cpu), self.cell([200] * 3, cpu=40.0), 1500, 2, 250)
+            return [x for x in checks if "idle CPU" in x["name"]][0]["status"]
+
+        self.assertEqual(cpu_status(40.0 * 1.25), "unavailable")
+        self.assertEqual(cpu_status(40.0 * 1.25 + 0.1), "fail")
+
+    def test_a_census_that_saw_no_groups_fails(self):
+        a, b, c, d = self.full()
+        for seen in (0, 1499):
+            empty = dict(a, census={"total": seen, "serving": seen, "placed": seen})
+            checks = gate_groups.small_checks(empty, b, 1500, 2, 250)
+            self.assertEqual(gate_groups.verdict(checks), "fail", seen)
+            self.assertIn(f"census saw {seen} of 1500", checks[0]["detail"])
+        # The baseline's census gets the same rule, as a check that was not measured.
+        checks = gate_groups.small_checks(a, dict(b, census={"total": 0}), 1500, 2, 250)
+        self.assertEqual(gate_groups.verdict(checks), "unavailable")
+
+    def test_an_unsettled_side_decides_nothing(self):
+        a, b, c, d = self.full()
+        unsettled = dict(a, settled=False, settle_secs=600, side="head")
+        self.assertEqual(self.judge(unsettled, b, c, d), "unavailable")
+        self.assertEqual(self.judge(a, dict(b, settled=False, settle_secs=600, side="baseline"), c, d), "unavailable")
+        # Even a sample that would have failed: an unsettled one is not read.
+        loud = dict(unsettled, rss_kb=[2000 * 1024] * 3, cpu_percent=[50.0] * 3)
+        self.assertEqual(self.judge(loud, b, c, d), "unavailable")
+
+    def test_an_empty_memory_reading_is_not_divided_by(self):
+        a, b, c, d = self.full()
+        self.assertEqual(self.judge(dict(a, rss_kb=[]), b, c, d), "unavailable")
+
+    def test_twice_the_time_to_leaders_fails(self):
+        a, b, c, d = self.full()
+        slow = dict(a, avail_secs=100)
+        self.assertEqual(self.judge(slow, b, c, d), "fail")
+
+    def test_a_head_that_leads_but_never_balances_fails_with_the_count(self):
+        a, b, c, d = self.full()
+        lopsided = dict(a, balanced_secs=None, census={"total": 1500, "serving": 1500, "placed": 1200})
+        checks = gate_groups.small_checks(lopsided, b, 1500, 2, 250)
+        self.assertEqual(gate_groups.verdict(checks), "fail")
+        self.assertIn("300 of 1500", [c["detail"] for c in checks if "placed leader" in c["name"]][0])
+
+    def test_baseline_that_never_formed_is_unavailable(self):
+        a, b, c, d = self.full()
+        lost = {"failed": "up", "up_secs": 300, "reason": "Too many open files"}
+        self.assertEqual(self.judge(a, lost, c, d), "unavailable")
+
+    def test_kill_under_load_over_a_gigabyte_fails(self):
+        a, b, c, d = self.full()
+        c["killed"] = {"survivor_peak_rss_kb": [800 * 1024 + 1100 * 1024, 900 * 1024]}
+        self.assertEqual(self.judge(a, b, c, d), "fail")
 
 
 if __name__ == "__main__":
