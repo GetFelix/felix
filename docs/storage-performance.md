@@ -215,6 +215,16 @@ runtime worker, and polling there holds up every other task on that worker. A fl
 no append queued takes its bound on the caller instead of handing it to the
 thread, which saves the hand-off and the thread's poll after it.
 
+An append on a Raft log does the same when nothing is queued or running on
+the thread and the batch holds at most 128 KiB of records: it writes on the
+caller. With one publish in flight the thread parks between appends, because
+the next one comes later than the 20 µs window. A hop trace at RF 1 with 1 KiB
+records put 12 µs on waking the thread and 14 µs on the result reaching the
+caller, around a 7 µs `write`. Inline, both waits go. The write blocks a
+runtime worker for that copy into the page cache, which the size bound keeps
+small. A `write` slower than 10 ms, which is what throttling looks like, sends
+the log's appends back to the thread for a second.
+
 The caller hears its result before the thread writes any index entries, and
 the batch is freed by the caller that allocated it, so a lone publisher waits
 only for the `write`. Index entries go to the file 256 at a time rather than
