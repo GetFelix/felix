@@ -6151,9 +6151,8 @@ a `Leader` stream at RF 3 is not tested.
 > `a_closed_terms_waiter_is_told_promptly_once_a_later_term_is_seen`.
 
 A new group goes through this once: the broker that formed it leads its
-first term, then hands over. The test harness's
-`Cluster::await_raft_leaders_placed` waits until every shard's placed leader
-leads. `Cluster::start` returns only after it, unless the test sets
+first term, then hands over. `Cluster::start` waits for every placed leader
+(`Cluster::await_raft_leaders_placed`) unless the test sets
 `ClusterConfig::pending_raft_hand_overs`, and so does the `client-fixture`
 cluster (#3130, #3157).
 
@@ -6163,24 +6162,18 @@ Pacing keeps this from churning:
   failed, or it won the election again), it waits `backoff` (30 s) before
   the next try, doubling up to `backoff_cap` (10 min), with 20% jitter. A
   new placement leader, or the leadership landing elsewhere, starts it
-  again. A target that lags never passes rule 3, so it costs nothing.
-  A member counts as answering for about 5 s after its last answer, so a
-  broker that died just now can still get one transfer, which fails and
-  starts the backoff.
+  again. A lagging target never passes rule 3. A member counts as answering
+  for about 5 s, so a broker that just died can get one transfer, which fails.
 - **Budget.** Each broker runs at most `permits` (8) placement transfers at
-  once and starts at most `starts_per_second` (20). A new group is formed by
-  the lowest broker id of its set, so at start-up that one broker hands over
-  about two thirds of an RF 3 stream's shards; the budget sets how long a
-  new cluster stays off placement. Waiters are served in
-  order, so a group that just finished cannot take its permit again ahead
-  of the others, and a group waiting its turn still takes a new target. When
-  placement names a restarted broker leader again, the others hand its
-  shards back a few at a time.
+  once and starts at most `starts_per_second` (20); at start-up the lowest
+  broker id, which forms each group, hands over about two thirds of an RF 3
+  stream's shards at this rate. Waiters are served in order. When placement
+  names a restarted broker leader again, the others hand its shards back a
+  few at a time.
 
-The values are fields of `RuntimeConfig::placement`. For tests,
-`FELIX_TEST_RAFT_PLACED_PERMITS` and `FELIX_TEST_RAFT_PLACED_STARTS_PER_SEC`
-set them on a broker; they are not supported in production. Placement's leader is
-only a preference: routing follows the group's real leader.
+The values are fields of `RuntimeConfig::placement`; tests set them with
+`FELIX_TEST_RAFT_PLACED_PERMITS` and `FELIX_TEST_RAFT_PLACED_STARTS_PER_SEC`.
+Placement's leader is only a preference: routing follows the real leader.
 
 Rule 4 means a group with a voter down keeps whatever leader it elected. If
 placement then named a different member, the two would disagree until the
@@ -6319,11 +6312,8 @@ How a broker reports its copy id:
   a rotated copy, its own report replaces this one, and a target naming the
   old copy forms nothing: a copy refuses requests for any member id but its
   own.
-- **As fast as the control plane answers.** Reports go one at a time, and
-  a tick keeps sending owed ones for up to a second, so the control plane's
-  answers set the pace. No target is written before every placed broker
-  has reported, so a fixed count per tick would hold a new cluster of
-  thousands of shards to that count per broker per second.
+- **As fast as the control plane answers,** one at a time for up to a second
+  a tick: no target is written until every placed broker has reported.
 - **Until the target names it.** A report is idempotent. The broker sends
   it again 5 seconds after the control plane refuses it (a shard not on Raft
   yet, a placement not acknowledged by every broker, a control plane below
