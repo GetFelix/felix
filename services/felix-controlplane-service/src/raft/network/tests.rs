@@ -179,3 +179,44 @@ fn backoff_starts_at_the_heartbeat_and_is_capped() {
         [150, 300, 600, 1000, 1000, 1000].map(Duration::from_millis)
     );
 }
+
+#[test]
+fn an_append_reply_maps_to_the_result_openraft_expects() {
+    use crate::raft::types::test_log_id;
+    let (prev, last) = (Some(test_log_id(1, 3)), Some(test_log_id(1, 5)));
+    let partial = wire::LogId { term: 1, index: 4 };
+    let higher = wire::Vote {
+        term: 2,
+        voted_for: 1,
+        committed: true,
+    };
+    let cases = [
+        (wire::AppendEntriesResponse::Success, Ok(last)),
+        (wire::AppendEntriesResponse::Success, Ok(prev)),
+        (
+            wire::AppendEntriesResponse::PartialSuccess(Some(partial)),
+            Ok(Some(test_log_id(1, 4))),
+        ),
+        (
+            wire::AppendEntriesResponse::Conflict,
+            Err(AppendError::Conflict {
+                log_id: test_log_id(1, 3),
+                hint: None,
+            }),
+        ),
+        (
+            wire::AppendEntriesResponse::HigherVote(higher),
+            Err(AppendError::HigherVote(higher.into())),
+        ),
+    ];
+    for (i, (response, expected)) in cases.into_iter().enumerate() {
+        // The second case is a heartbeat: nothing sent past `prev`.
+        let sent = if i == 1 { None } else { last };
+        assert_eq!(append_result(response, prev, sent), Some(expected));
+    }
+    // An empty prefix cannot conflict.
+    assert_eq!(
+        append_result(wire::AppendEntriesResponse::Conflict, None, last),
+        None
+    );
+}
