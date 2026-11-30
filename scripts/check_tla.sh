@@ -579,6 +579,7 @@ expectations=(
   "FelixRaftReformKeptTermsT violates NeverVouchesByT"
   "FelixRaftReformKeptCampaign pass"
   "FelixRaftReformKeptCampaignLoneVote violates KeptLossBound"
+  "FelixRaftReformKeptPurgeHappens violates NeverHidesMembership"
   "FelixRaftReformReplacedDiskByBroker violates OffsetNeverReused"
   "FelixRaftReformReplacedDiskLost violates OffsetNeverReused"
   "FelixRaftReformEpochNotChecked pass"
@@ -904,6 +905,8 @@ fi
 # nightly. JointDead and JointDeadOneSet run there as well, reported only
 # (tla-walk.yml, #2729); FelixRaftWrittenCommitsReformJointDeadOneSetDirected
 # reaches JointDeadOneSet's violation in seconds and is registered.
+# FelixRaftReformKeptPurgeSmall passes in 1 h 39 min and runs nightly
+# (tla-walk.yml); FelixRaftReformKeptPurge runs past two hours.
 # FelixRaftReformKeptTerms passes in 56 minutes and
 # FelixRaftReformTwoReformsOldRestore in 4 h 16 min on a CI runner, past a
 # pull request's hour, so they are not registered and run nightly
@@ -950,6 +953,7 @@ weights=(
   "FelixRaftReformKeptOldKept 29"
   "FelixRaftReformKeptOldKeptCap 6"
   "FelixRaftReformKeptCampaign 5"
+  "FelixRaftReformKeptPurgeHappens 35"
   "FelixShardMoveGiveUpKeep 22"
   "FelixShardMoveGiveUpKeepLive 22"
   "FelixShardMoveGiveUpFailoverLive 13"
