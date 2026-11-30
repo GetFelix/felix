@@ -496,6 +496,10 @@ pub(crate) async fn handle_subscribe_message(
                 return Ok(true);
             }
             Err(err) => {
+                // Unregistered before any wait on the event stream below: a
+                // client that stopped reading would otherwise leave its
+                // fanout queue registered and filling.
+                drop(subscription);
                 subscriptions.release();
                 tracing::info!(error = %err, "subscription replay failed");
                 // The history is cut short, and a bare finish would read as
