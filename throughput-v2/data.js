@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796011448370,
+  "lastUpdate": 1796012558843,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -76648,6 +76648,58 @@ window.BENCHMARK_DATA = {
             "range": "8699.41",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1271717.63\nmean: 1273522.86\nstdev: 8699.41\ncv: 0.68%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "367e8ddaa6ae91a0cdd90b7367bab6aa1a3eb9e7",
+          "message": "perf(storage): segment reads reuse one window per thread and read ahead only what the segment holds (#3489)\n\nOpening a Raft shard makes several segment cursors (recovery scan, header\nreads, openraft's start-up reads), and each allocated and zeroed a 64 KiB\nwindow. With mimalloc, those short-lived buffers leave touched pages behind\nacross thousands of opens. A cursor now takes a per-thread spare window and\nbounds its read-ahead by the segment's valid bytes; header-only reads read\njust the header. The poison rewrite and zero-tail probe buffers are sized to\nthe bytes left. Records read and torn-tail/corruption verdicts are unchanged.",
+          "timestamp": "2026-11-29T20:17:12-08:00",
+          "tree_id": "d8789d126201804477eafe8e624dc1843c4311ac",
+          "url": "https://github.com/GetFelix/felix/commit/367e8ddaa6ae91a0cdd90b7367bab6aa1a3eb9e7"
+        },
+        "date": 1796012558050,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 584885.86,
+            "range": "39883.02",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 584885.86\nmean: 587072.40\nstdev: 39883.02\ncv: 6.79%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 584885.86,
+            "range": "39883.02",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 584885.86\nmean: 587072.40\nstdev: 39883.02\ncv: 6.79%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 131353.3,
+            "range": "755.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 131353.30\nmean: 131579.14\nstdev: 755.70\ncv: 0.57%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1313533.05,
+            "range": "7556.97",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1313533.05\nmean: 1315791.39\nstdev: 7556.97\ncv: 0.57%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
