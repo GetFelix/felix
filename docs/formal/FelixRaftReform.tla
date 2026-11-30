@@ -356,6 +356,10 @@ Voters(c) == c.o \cup c.n
 Named(c) == {m[1] : m \in Voters(c)}
 InitConfig == Simple({<<b, 0>> : b \in InitBrokers})
 
+\* In `ordered`, the mark that epoch e's list of targets was lost (LoseOrdered).
+LostMark == Simple({})
+OrderedLost(e) == [e |-> e, v |-> LostMark] \in ordered
+
 \* First voters the membership change does not single out are interchangeable.
 Symm == Permutations(InitBrokers \ {ChangeOut, ChangeIn})
 
@@ -823,7 +827,8 @@ LoseOrdered ==
     /\ ~OrderedLost(cpEpoch)
     /\ ordered' = ordered \cup {[e |-> cpEpoch, v |-> LostMark]}
     /\ UNCHANGED <<cpEpoch, cpMem, placed, everPlaced, dead, cpFloor, plans, forms, lost>>
-    /\ UNCHANGED <<brokerVars, acked, elected, counters, diskVars>>
+    /\ UNCHANGED <<ep, cid, term, role, log, commit, match, retired, boot, msgs, acked, elected>>
+    /\ UNCHANGED <<counters, diskVars>>
 
 \* A power cut on a relaxed broker: the copy loses some of its unsynced
 \* tail and rotates (the log is below its mark). It keeps its term and vote.
