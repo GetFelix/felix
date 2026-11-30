@@ -166,9 +166,11 @@ jobs:
       matrix:
         config:
           - FelixRaftPlacementFull
+          - FelixRaftPlacementFullC1
           - FelixRaftPlacementRewindSpare
           - FelixRaftWrittenFailover
           - FelixRaftReformTwoReformsOldRestore
+          - FelixRaftReformTwoReformsOldRestoreCut1
           - FelixRaftReformKeptTerms
           # The pass that checks OffsetNeverReused across a joint change. It
           # did not finish in six hours on a runner (#2729); two siblings

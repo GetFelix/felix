@@ -528,6 +528,7 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftPlacement.cfg` | `FelixRaftPlacement.tla`: three voters and a spare broker, one term, one write, one move by the control plane (a learner entry and a `change_membership` call), no lost disk, every rule on | pass `OneLeaderPerTerm`, `LogMatching`, `LeaderCompleteness`, `StateMachineSafety`, `AckedSurvive`, `AckedOnDisk`, `OffsetNeverReused`, `DeliveredAgree`, `CommitNeverLowers` (534K distinct states). With one term `LeaderCompleteness` has no earlier term to check, and with one write `OffsetNeverReused` has one record |
 | `FelixRaftPlacementFailover.cfg` | the same with two terms and no write: a new leader finishes the move or acts on the target again | pass the election, log and commit checks (7.8M distinct states). With no write the Acked, Offset and Delivered checks have nothing to hold |
 | `FelixRaftPlacementFull.cfg` | the same with two terms and the write | pass the same (39.3M distinct states, 160 minutes on a CI runner); not registered, checked nightly |
+| `FelixRaftPlacementFullC1.cfg` | `...Full.cfg` with one call instead of two | pass the same (11.3M distinct states, depth 37, 52 min on a CI runner); not registered, checked nightly |
 | `FelixRaftPlacementReseat.cfg` | three brokers, two terms: one directory is wiped, the copy takes a new copy id and the leader swaps it in | pass the same (347K distinct states) |
 | `FelixRaftPlacementShrink.cfg` | three brokers, two terms: a seat is removed, three voters become two, and the removed copy is deleted under the rule | pass the same (314K distinct states) |
 | `FelixRaftPlacementMoveWipe.cfg` | the move in one term with one lost directory and the moved copy deleted under the rule | pass the same (5.7M distinct states) |
@@ -671,6 +672,7 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftReformTwoReformsTrailingFloorAllDead.cfg` | the same with both copies that counted the record dead: the documented residual of a trailing floor | violate `OffsetNeverReused` (408k distinct states, 31 seconds) |
 | `FelixRaftReformTwoReformsEpochMark.cfg` | witness: an epoch-0 restore and a dead epoch-0 voter leave the second re-form unmarked, and it keeps an epoch-1 record | violate `NeverKeepsAcrossOldRestore` (84k distinct states, 6 seconds) |
 | `FelixRaftReformTwoReformsOldRestore.cfg` | the same bounds as a pass, with a second write so epoch 2 writes too | pass the same as `...TrailingFloor.cfg` (380.6M distinct states, depth 43, 4 h 16 min on a CI runner); not registered for pull requests, runs nightly (`tla-walk.yml`) |
+| `FelixRaftReformTwoReformsOldRestoreCut1.cfg` | the same with one cut instead of two | pass the same (30.5M distinct states, depth 40, 40 min on a CI runner); not registered, checked nightly |
 | `FelixRaftReformAlone.cfg` | `Kept` with `Alone = "whole"`: a standalone broker's group of one, one power cut that rotates the copy as a restore with a saved commit that can lag what was synced, and one self re-form | pass `OneLeaderPerTerm`, `AckedSurvive`, `StateMachineSafety`, `OffsetNeverReused`, `KeptLossBound` |
 | `FelixRaftReformAloneCutToCommit.cfg` | the same with the usual vouch rule, which cuts the base at the lagging saved commit | violate `KeptLossBound` |
 | `FelixRaftReformAloneTwoCuts.cfg` | the same as `FelixRaftReformAlone.cfg` with two power cuts, two re-forms and three plans: a cut can fall between the plan, the stop, the epoch write and the start, or after a finished re-form | pass the same as `FelixRaftReformAlone.cfg` (#3048) |
@@ -940,6 +942,8 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftCacheTrimFloorPastUnanswered.cfg` | the producer sends its own sequence as the floor, past a request it has no answer for | violate `ForgetsOnlyDone`: that request commits later and is answered "forgotten", never applied |
 | `FelixRaftCacheTrimNoFloorClamp.cfg` | the producer sends its sequence plus one as the floor and apply does not clamp it to the entry's sequence | violate `ForgetsOnlyDone`: the first copy drops its own answer, and a retry that commits before the answer reaches the producer is answered "forgotten" |
 | `FelixRaftCacheFull.cfg` | the state bound (issue #2460): a bound of one, an add, a delete and a put, four proposals with retries, one leader change, one crash, one snapshot. The second of the add and the put answers "full", and a retry after the delete gets the same answer | pass `FullFinal`, `SumExact`, `AnswersKept` |
+| `FelixRaftCacheFullCr0.cfg` | the same with no crash | pass the same (9.8M distinct states, depth 26, 8 min on a CI runner) |
+| `FelixRaftCacheFullSn0.cfg` | the same with no snapshot | pass the same (1.9M distinct states, depth 29, 2 min on a CI runner) |
 | `FelixRaftCacheFullSnapshot.cfg` | the bound with a snapshot that holds live records only: an expiring put and an add, clocks 0..1, one crash, one snapshot. A member that restored the snapshot and one that replayed the log judge the add the same | pass `MembersAgree`, `ProjectionIsFold` |
 | `FelixRaftCacheFullNotRecorded.cfg` | a "full" answer is not kept | violate `FullFinal`: a retry after the delete applies the add its first commit refused |
 | `FelixRaftCacheFullSnapshotRawSize.cfg` | the bound counts an expired record no expiry delete removed yet | violate `MembersAgree`: the member that replayed the log answers "full", the one that restored the snapshot applies the add |
@@ -4894,9 +4898,9 @@ every pull request that touches code (`scripts/check_spec_pairing.py`).
 
 Some configurations are too big for that hour, and run nightly instead, each in
 its own job with a six-hour limit (the `exhaustive` job in
-`.github/workflows/tla-walk.yml`): `FelixRaftPlacementFull.cfg`,
+`.github/workflows/tla-walk.yml`): `FelixRaftPlacementFull.cfg`, `FelixRaftPlacementFullC1.cfg`,
 `FelixRaftPlacementRewindSpare.cfg`, `FelixRaftWrittenFailover.cfg`,
-`FelixRaftReformTwoReformsOldRestore.cfg`, `FelixRaftReformKeptTerms.cfg` and
+`FelixRaftReformTwoReformsOldRestore.cfg`, `FelixRaftReformTwoReformsOldRestoreCut1.cfg`, `FelixRaftReformKeptTerms.cfg` and
 `FelixRaftWrittenCommitsReformJointCutDead.cfg`. Each must pass. A failure
 shows as a failed run of that nightly workflow. Either set can also be run on
 a branch through the dispatch of either workflow.
