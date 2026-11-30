@@ -4072,18 +4072,18 @@ sequenceDiagram
 **As built.** `RaftEngine::publish` hands a batch to
 `Broker::propose_publish`. The broker takes the batch's place in the
 stream's hand-over order and calls `propose` while it holds that place, so
-the order of hand-overs is the order openraft gives out indexes. The
-batch then waits for `await_commit`, which checks the term of the entry at
-its offset, and for the batch handed over before it. If nothing is held
-ahead of it and the read bound covers it, the publisher's own task appends
-it to the replay ring and fans it out as one shared envelope, encoded once
-per frame shape, then answers the publisher. A stream whose subscribers
-`Block` skips this, so a full subscriber never holds up an answer.
-Otherwise the batch joins the stream's commit hold,
-whose release task does the same once the bound passes it, the way a held
-`Quorum` batch is released on the hybrid. Either way the batch keeps its
-place in the hand-over order until it is fanned out, so the next batch
-cannot overtake it.
+the order of hand-overs is the order openraft gives out indexes. The batch
+then waits for `await_commit`, which checks the term of the entry at its
+offset, and for the batch handed over before it. Then it joins the stream's
+commit hold, gives up its turn and is answered, so neither the answer nor
+the next batch waits on the fanout. The hold's one release appends each
+batch to the ring and fans it out, in hand-over order. If nothing else was
+held, the publisher's task runs the release after its answer, and hands it
+to a task after a few passes, when the bound stops it, or under `Block`. A
+reader at the answered offset joins at the log's tail, so it gets the batch
+live or from the ring. A commit is answered once its state updates reach the
+view. A pass over the log waits for the hold, busy until the fanout is done. Past 1024 batches or 64 MiB in the hold, the next batch
+waits for room with its turn, and the stall refusal bounds those behind it.
 
 A publish answered at its commit waits for openraft's answer at the
 apply, not for the write or the leader's own flush first: the commit
@@ -4443,19 +4443,19 @@ broker's lease and the hybrid's fence are not asked.
   and waits.
 - Each page of a replay's history passes the read barrier again. A page
   that is refused (the follower's leader gave no read index, or the leader
-  serving the replay has not opened its term) ends the replay with a reset
-  event stream, not a clean end: the pages already sent are a prefix of
-  the history. The client resumes after the last record it received
-  (`docs/protocol.md`, "Shard moves"). A reader that takes that prefix for
-  the whole history skips acknowledged records, which is what issue #3112
-  saw in a test.
+  serving the replay has not opened its term) ends the replay with
+  `shard_moved` naming no owner, not a clean end: the pages already sent
+  are a prefix of the history. The client resumes after the last record it
+  received (`docs/protocol.md`, "Shard moves"). A reader that takes that
+  prefix for the whole history skips acknowledged records (#3112); a reset
+  in its place could discard the hello and strand the subscribe (#3502).
 
 > `services/felix-broker-service/src/serving/quic/handlers/subscribe/tests/handle_subscribe.rs`,
 > `a_raft_shard_is_subscribed_to_on_its_leader_and_followers`,
 > `a_follower_behind_a_resume_offset_redirects_to_its_leader`,
 > `a_member_with_no_leader_serves_no_reader`,
 > `a_leader_no_majority_answers_serves_no_reader`,
-> `a_replay_that_loses_its_shard_part_way_is_reset_not_finished`;
+> `a_replay_that_loses_its_shard_part_way_ends_as_a_move`;
 > `services/felix-broker-service/src/shards/raft/tests.rs`,
 > `a_restarted_follower_forwards_before_it_hears_its_leader`,
 > `a_deposed_leader_lets_its_subscribers_go`;
@@ -6152,9 +6152,8 @@ a `Leader` stream at RF 3 is not tested.
 > `a_closed_terms_waiter_is_told_promptly_once_a_later_term_is_seen`.
 
 A new group goes through this once: the broker that formed it leads its
-first term, then hands over. The test harness's
-`Cluster::await_raft_leaders_placed` waits until every shard's placed leader
-leads. `Cluster::start` returns only after it, unless the test sets
+first term, then hands over. `Cluster::start` waits for every placed leader
+(`Cluster::await_raft_leaders_placed`) unless the test sets
 `ClusterConfig::pending_raft_hand_overs`, and so does the `client-fixture`
 cluster (#3130, #3157).
 
@@ -6164,19 +6163,18 @@ Pacing keeps this from churning:
   failed, or it won the election again), it waits `backoff` (30 s) before
   the next try, doubling up to `backoff_cap` (10 min), with 20% jitter. A
   new placement leader, or the leadership landing elsewhere, starts it
-  again. A target that lags never passes rule 3, so it costs nothing.
-  A member counts as answering for about 5 s after its last answer, so a
-  broker that died just now can still get one transfer, which fails and
-  starts the backoff.
-- **Budget.** Each broker runs at most `permits` (2) placement transfers at
-  once and starts at most `starts_per_second` (5). Waiters are served in
-  order, so a group that just finished cannot take its permit again ahead
-  of the others, and a group waiting its turn still takes a new target. When
-  placement names a restarted broker leader again, the others hand its
-  shards back a few at a time.
+  again. A lagging target never passes rule 3. A member counts as answering
+  for about 5 s, so a broker that just died can get one transfer, which fails.
+- **Budget.** Each broker runs at most `permits` (8) placement transfers at
+  once and starts at most `starts_per_second` (20); at start-up the lowest
+  broker id, which forms each group, hands over about two thirds of an RF 3
+  stream's shards at this rate. Waiters are served in order. When placement
+  names a restarted broker leader again, the others hand its shards back a
+  few at a time.
 
-The values are fields of `RuntimeConfig::placement`. Placement's leader is
-only a preference: routing follows the group's real leader.
+The values are fields of `RuntimeConfig::placement`; tests set them with
+`FELIX_TEST_RAFT_PLACED_PERMITS` and `FELIX_TEST_RAFT_PLACED_STARTS_PER_SEC`.
+Placement's leader is only a preference: routing follows the real leader.
 
 Rule 4 means a group with a voter down keeps whatever leader it elected. If
 placement then named a different member, the two would disagree until the
@@ -6315,6 +6313,8 @@ How a broker reports its copy id:
   a rotated copy, its own report replaces this one, and a target naming the
   old copy forms nothing: a copy refuses requests for any member id but its
   own.
+- **As fast as the control plane answers,** one at a time for up to a second
+  a tick: no target is written until every placed broker has reported.
 - **Until the target names it.** A report is idempotent. The broker sends
   it again 5 seconds after the control plane refuses it (a shard not on Raft
   yet, a placement not acknowledged by every broker, a control plane below
