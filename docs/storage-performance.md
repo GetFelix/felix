@@ -570,7 +570,17 @@ members keeps each member's small, long-lived objects in separate 2 MiB pages, s
 memory grows with the member count. Set `MIMALLOC_ALLOW_THP=1` to put them back; any value
 of that variable is passed through untouched.
 
-RESULTS_PLACEHOLDER
+Measured on one hosted runner, three brokers, one RF 3 stream, two trials per size, brokers
+averaged after the idle CPU settled:
+
+| Shards (members per broker) | RSS per broker, huge pages on | off | Idle CPU per broker, on | off |
+| --- | --- | --- | --- | --- |
+| 500 | 524 MB | 259 MB | 7.5% of a core | 7.7% |
+| 1,500 | 889 MB | 602 MB | 19.8% | 20.4% |
+
+Memory grows 0.37 MB per member with huge pages on and 0.34 MB with them off. The saving is
+mostly a lower fixed cost per broker. Instructions per message and the 1 KiB latency cells
+did not move beyond noise.
 
 ## Methodology notes
 
