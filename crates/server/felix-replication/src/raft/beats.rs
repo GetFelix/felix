@@ -29,6 +29,11 @@ pub(crate) struct Beats {
     /// How long the receiver waits for the rest once one has answered.
     wait: Duration,
     queued: Arc<parking_lot::Mutex<Queued>>,
+    /// Where a batch's timer and send run: the runtime the transport was
+    /// built on, never the group thread of whichever heartbeat opened the
+    /// batch. There a busy thread would hold up every other group's
+    /// heartbeat in the batch, a cache's behind a stream's (#3503).
+    home: Option<tokio::runtime::Handle>,
 }
 
 #[derive(Default)]
@@ -61,6 +66,7 @@ impl Beats {
             window,
             wait,
             queued: Arc::default(),
+            home: tokio::runtime::Handle::try_current().ok(),
         })
     }
 
@@ -84,12 +90,25 @@ pub(crate) fn straggler_wait(config: &RuntimeConfig) -> Duration {
     (config.heartbeat / 4).max(config.beat_window)
 }
 
+/// Run `work` on `home`, or on the current runtime without one.
+fn spawn(home: Option<&tokio::runtime::Handle>, work: impl Future<Output = ()> + Send + 'static) {
+    drop(match home {
+        Some(home) => home.spawn(work),
+        None => tokio::spawn(work),
+    });
+}
+
 /// Send `batch` and hand each heartbeat its answer.
-fn flush(inner: &Arc<dyn RaftTransport>, wait: Duration, batch: Batch) {
+fn flush(
+    home: Option<&tokio::runtime::Handle>,
+    inner: &Arc<dyn RaftTransport>,
+    wait: Duration,
+    batch: Batch,
+) {
     let inner = Arc::clone(inner);
     // On its own task, so a caller that stops waiting does not take the
     // other groups' heartbeats with it.
-    tokio::spawn(async move {
+    spawn(home, async move {
         let count = batch.beats.len();
         let mut answers = inner.send_beats(batch.beats, wait).await.into_iter();
         for waiter in batch.waiters {
@@ -136,13 +155,15 @@ impl RaftTransport for Beats {
                 false => (None, first.then_some(batch.id)),
             }
         };
+        let home = self.home.as_ref();
         if let Some(full) = full {
-            flush(&self.inner, self.wait, full);
+            flush(home, &self.inner, self.wait, full);
         } else if let Some(id) = timer {
             let queued = Arc::clone(&self.queued);
             let inner = Arc::clone(&self.inner);
             let (window, wait) = (self.window, self.wait);
-            tokio::spawn(async move {
+            let timer_home = self.home.clone();
+            spawn(home, async move {
                 tokio::time::sleep(window).await;
                 let batch = {
                     let mut queued = queued.lock();
@@ -153,7 +174,7 @@ impl RaftTransport for Beats {
                     }
                 };
                 if let Some(batch) = batch {
-                    flush(&inner, wait, batch);
+                    flush(timer_home.as_ref(), &inner, wait, batch);
                 }
             });
         }
