@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796043280845,
+  "lastUpdate": 1796052077973,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -76960,6 +76960,58 @@ window.BENCHMARK_DATA = {
             "range": "10698.65",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 838642.63\nmean: 843737.52\nstdev: 10698.65\ncv: 1.27%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "11cb7cf66508dee02302a706b97593d9e89a91f1",
+          "message": "perf(broker): a Raft publish is answered before its fanout (#3449) (#3495)\n\n* perf(broker): a Raft publish is answered before its fanout (#3449)\n\nOn a Raft leader a publish fanned its batch out to every subscriber while\nit held the shard's commit turn, and only then answered. Ack latency grew\nwith subscriber count and the next batch settled behind the fanout.\n\nEvery batch now joins the stream's commit hold, gives up its turn and is\nanswered. The hold's single release appends and fans out in offset order.\nWhen nothing else was held the publisher's own task runs the release after\nits answer (complete_then), handing it to a task after a few passes, when\nthe bound stops it, or under Block. The hold stays busy until the fanout\nis done, so a pass over the log still waits for it. A commit with state\nupdates is still answered once they are in the view. The fanout checks\nthe coop budget every 64 subscribers, settling its depth reservation per\nrun so a cancel there leaks none.\n\nSpec-Unaffected: delivery scheduling inside one broker; Raft log, commit and term rules are unchanged\n\n* perf(broker): bound the Raft commit hold and answer commits before their fanout (#3449)\n\nA batch answered before its fanout gives up its turn as it joins the\nhold, so a release slower than the commits let the hold grow without\nlimit. The hold now counts batches and bytes queued or going out; past\n1024 batches or 64 MiB the next batch waits for room with its turn, so\nthe batches behind it wait and the stall refusal bounds them, as when\nthe fanout ran under the turn.\n\nA commit with state updates is answered once the release appends it,\nnot after the release's passes: the release yields after that append,\nand answer() drives it only until the view has the updates.\n\nAn inline release hands over only when something is still queued.\nIdempotent QUIC publishes answer through complete_then and finish the\ndelivery on their own task; publish_direct finishes it before returning.\n\nTests: a full hold holds back its publishers (by count and by bytes);\nan inline release hands over after its passes; a reader registered at\na complete_then answer gets the batch live; a follower pass waits for a\nbusy hold and delivers once; the answer test runs batch after batch on\na multi-thread runtime; joiners assert their whole run.\n\nSpec-Unaffected: delivery scheduling and backpressure inside one broker; Raft log, commit and term rules are unchanged\n\n* test(broker): slow subscribers get batches committed out of order in offset order (#3449)\n\nHalf of eight subscribers read slowly with queues of two, under Block and\nDropNew, while 120 batches commit in reversed bursts. Every subscriber\nsees offsets strictly increasing, and under Block sees all of them. With\nthe hold's single-release guard removed it fails on the first run.\n\nSpec-Unaffected: test only\n\n* docs: a Raft publish is answered before its fanout under every queue policy (#3449)\n\nAlso moves three line citations in replication-engine.md that main's\nchanges left stale.\n\nSpec-Unaffected: docs only\n\n* fix(broker): complete_then under answer_within returns at its timeout (#3449)\n\npublish_direct now answers through complete_then, which went on to wait\nfor the batch's commit after a timeout answer. A direct publish to a\nleader cut off from its followers then never returned, and several Raft\nshard tests hung on it. Under answer_within a batch not yet committed at\nthe answer is left to Drop, which finishes it on a task as complete does.\n\nSpec-Unaffected: answer scheduling inside one broker; Raft log, commit and term rules are unchanged\n\n* fix(broker): a publisher dropped while its commit reaches the view still releases its batch (#3449)\n\n* fix(broker): collapse nested if; trim doc line to the size ceiling (#3449)",
+          "timestamp": "2026-11-30T07:12:44-08:00",
+          "tree_id": "fbbfbcd3f20541ea301c8ef119f80b0770a967c3",
+          "url": "https://github.com/GetFelix/felix/commit/11cb7cf66508dee02302a706b97593d9e89a91f1"
+        },
+        "date": 1796052077210,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 362756.54,
+            "range": "16725.89",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 362756.54\nmean: 365771.94\nstdev: 16725.89\ncv: 4.57%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 362756.54,
+            "range": "16725.89",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 362756.54\nmean: 365771.94\nstdev: 16725.89\ncv: 4.57%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 85849.81,
+            "range": "1923.83",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 85849.81\nmean: 85213.74\nstdev: 1923.83\ncv: 2.26%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 858498.06,
+            "range": "19238.33",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 858498.06\nmean: 852137.36\nstdev: 19238.33\ncv: 2.26%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
