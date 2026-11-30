@@ -840,6 +840,8 @@ expectations=(
   "FelixRaftCacheTrimReachRetryAfterRetire violates NeverRetryAfterRetire"
   "FelixRaftCacheTrimReachInstalledFloor violates NeverInstalledFloor"
   "FelixRaftCacheFull pass"
+  "FelixRaftCacheFullCr0 pass"
+  "FelixRaftCacheFullSn0 pass"
   "FelixRaftCacheFullSnapshot pass"
   "FelixRaftCacheFullNotRecorded violates FullFinal"
   "FelixRaftCacheFullSnapshotRawSize violates MembersAgree"
@@ -919,7 +921,8 @@ fi
 # (191M distinct states) in 90 minutes on 16 cores, about ten hours on a CI
 # runner by its siblings' times, past the nightly job's six. Run it on a
 # build box.
-# FelixRaftPlacementFull (160 minutes on a CI runner) and
+# FelixRaftPlacementFullC1 (52 minutes), the same with one change of term,
+# runs nightly beside FelixRaftPlacementFull (160 minutes on a CI runner) and
 # FelixRaftPlacementRewindSpare (176 minutes) run nightly (tla-walk.yml).
 # FelixRaftPlacementMoveWipeFull did not finish in three hours and
 # FelixRaftPlacementTransferMoveFull, TransferMove with a write, not in six,
@@ -952,6 +955,8 @@ fi
 # A configuration missing here weighs one, so it is never left to
 # `--plan-heavy`: give a new heavy one its weight.
 weights=(
+  "FelixRaftCacheFullCr0 8"
+  "FelixRaftCacheFullSn0 2"
   "FelixRaftReformKeptOldKept 29"
   "FelixRaftReformKeptOldKeptCap 6"
   "FelixRaftReformKeptCampaign 5"

@@ -166,9 +166,11 @@ jobs:
       matrix:
         config:
           - FelixRaftPlacementFull
+          - FelixRaftPlacementFullC1
           - FelixRaftPlacementRewindSpare
           - FelixRaftWrittenFailover
           - FelixRaftReformTwoReformsOldRestore
+          - FelixRaftReformTwoReformsOldRestoreCut1
           - FelixRaftReformKeptTerms
           - FelixRaftReformKeptPurgeSmall
           # The pass that checks OffsetNeverReused across a joint change. It
