@@ -2,8 +2,8 @@
 
 This page is the design for track 4 of the one-engine plan (issue #2167):
 every shard runs one Raft group, through openraft, behind the engine
-interface. The group runtime and its ticker are built ("Group runtime"
-below) and no shard runs on them. The rest is not built yet. The decisions
+interface. Raft is the only shard engine (#2259), and the identity checks
+and the re-form command below are built. The decisions
 it rests on are in
 [`replication-engine.md`](replication-engine.md), which this page calls "the
 engine page". Read its "Decisions" first. The protocol being replaced is in
@@ -8426,16 +8426,16 @@ before `save_vote` returns in every mode.
 | The written report: every leader asks; a strict follower reports at the write, after its marker sync; a relaxed follower's answer at the write is its report, counted by the leader | Built: `Ask` and `Router::call` in `felix-replication/src/raft/network.rs`, `Reports::ask` and `Reports::answered` in `raft/written.rs`, `Group::answer` in `raft/group.rs` | `raft/tests/written.rs`: `a_relaxed_leader_acknowledges_on_relaxed_followers_reports`, `relaxed_followers_answer_with_their_written_position`, `a_relaxed_leader_counts_only_reports_of_its_term`, `a_relaxed_leader_acknowledges_on_strict_followers_reports` |
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:253` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |
-| A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:95` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`); the re-form that calls it is not built | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
+| A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:95` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`), read by `felix_replication::raft::reform_report` | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
 | Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:771` `sync` | a snapshot never covers an entry above `flushed` |
 | The periodic flusher's failure poisons a Raft log and rotates the copy | `felix-storage/src/disk_log/sync.rs:278` `PeriodicSyncer` | a failed tick rotates, as a failed commit flush does |
-| The re-form reads every reservation and pads above the highest (with the re-form command) | `raft_copy/vouch.rs` (`ReformPlan::first_index`); the re-form command is not built | `FelixRaftWrittenCommitsReform.cfg` as a cluster test |
+| The re-form reads every reservation and pads above the highest (with the re-form command) | `raft_copy/vouch.rs` (`ReformPlan::first_index`), used by the re-form command | `raft_shards/reform.rs`: `a_relaxed_leader_and_follower_lose_power_and_the_re_form_keeps_every_ack` gives out no offset again |
 | Docs: this page's commit, read-bound and floor claims, `docs/durable-storage.md`, the status table | `docs/` | |
 
 Cluster and simulator tests: the `power-loss` nemesis on a relaxed RF 3
 group, with a majority cut, must end in a closed group, and after the
-re-form a history with gaps and no reused offset; the same on `on_commit`
-must lose nothing.
+re-form a history with gaps and no reused offset (`raft_shards/reform.rs`
+cuts two of three, with or without the leader); `on_commit` must lose nothing.
 
 What the model does not check yet: a re-form after two terms under the
 proposal. There the longest kept log can hold an uncommitted entry at an
