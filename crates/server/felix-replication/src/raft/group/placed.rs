@@ -37,7 +37,11 @@ pub struct Placement {
     pub backoff: Duration,
     pub backoff_cap: Duration,
     /// Placement transfers one broker has in flight at once. Each closes
-    /// its shard for up to an election timeout.
+    /// its shard for up to an election timeout. A new group is formed by
+    /// the lowest broker id of its set and then handed to the leader
+    /// placement names, so at start-up one broker hands over about two
+    /// thirds of an RF 3 stream's shards: at 2 permits and 5 starts a
+    /// second, 5,000 shards took over ten minutes.
     pub permits: usize,
     /// Placement transfers one broker starts per second, at most.
     pub starts_per_second: u32,
@@ -50,8 +54,8 @@ impl Default for Placement {
             led_min: Duration::from_secs(10),
             backoff: Duration::from_secs(30),
             backoff_cap: Duration::from_secs(600),
-            permits: 2,
-            starts_per_second: 5,
+            permits: 16,
+            starts_per_second: 50,
         }
     }
 }

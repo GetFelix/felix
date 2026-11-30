@@ -6167,8 +6167,11 @@ Pacing keeps this from churning:
   A member counts as answering for about 5 s after its last answer, so a
   broker that died just now can still get one transfer, which fails and
   starts the backoff.
-- **Budget.** Each broker runs at most `permits` (2) placement transfers at
-  once and starts at most `starts_per_second` (5). Waiters are served in
+- **Budget.** Each broker runs at most `permits` (16) placement transfers at
+  once and starts at most `starts_per_second` (50). A new group is formed by
+  the lowest broker id of its set, so at start-up that one broker hands over
+  about two thirds of an RF 3 stream's shards; the budget sets how long a
+  new cluster stays off placement. Waiters are served in
   order, so a group that just finished cannot take its permit again ahead
   of the others, and a group waiting its turn still takes a new target. When
   placement names a restarted broker leader again, the others hand its
@@ -6314,6 +6317,11 @@ How a broker reports its copy id:
   a rotated copy, its own report replaces this one, and a target naming the
   old copy forms nothing: a copy refuses requests for any member id but its
   own.
+- **As fast as the control plane answers.** Reports go one at a time, and
+  a tick keeps sending owed ones for up to a second, so the control plane's
+  answers set the pace. No target is written before every placed broker
+  has reported, so a fixed count per tick would hold a new cluster of
+  thousands of shards to that count per broker per second.
 - **Until the target names it.** A report is idempotent. The broker sends
   it again 5 seconds after the control plane refuses it (a shard not on Raft
   yet, a placement not acknowledged by every broker, a control plane below
