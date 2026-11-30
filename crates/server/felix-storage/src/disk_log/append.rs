@@ -235,6 +235,8 @@ impl DiskLog {
         let submitted = std::time::Instant::now();
         let _turn = inner.appender.try_inline()?;
         let began = std::time::Instant::now();
+        crate::hops::mark(crate::hops::Stage::WriteHanded);
+        crate::hops::mark(crate::hops::Stage::WriteStarted);
         let kept = inner.append_now(
             records,
             digests,
@@ -244,6 +246,7 @@ impl DiskLog {
             &|| false,
             false,
         )?;
+        crate::hops::mark(crate::hops::Stage::WriteDone);
         if let Some(clock) = clock {
             clock.add(began.saturating_duration_since(submitted), began.elapsed());
         }
@@ -280,6 +283,7 @@ impl DiskLog {
         let order = order.cloned();
         let clock = clock.cloned();
         let submitted = std::time::Instant::now();
+        crate::hops::mark(crate::hops::Stage::WriteHanded);
         let appended = inner
             .appender
             .run_then(
@@ -287,6 +291,7 @@ impl DiskLog {
                 // thread has not started on is then skipped.
                 move |gone| {
                     let began = std::time::Instant::now();
+                    crate::hops::mark(crate::hops::Stage::WriteStarted);
                     let kept = appender
                         .append_now(
                             &records,
@@ -298,6 +303,7 @@ impl DiskLog {
                             true,
                         )
                         .expect("an append that may wait always runs");
+                    crate::hops::mark(crate::hops::Stage::WriteDone);
                     // Before the reply, so the caller reads its own job.
                     if let Some(clock) = &clock {
                         clock.add(began.saturating_duration_since(submitted), began.elapsed());
