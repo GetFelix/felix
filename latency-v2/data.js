@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796011445565,
+  "lastUpdate": 1796012555236,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -97350,6 +97350,72 @@ window.BENCHMARK_DATA = {
             "range": "989.19",
             "unit": "us",
             "extra": "trials: 5\nmedian: 569.00\nmean: 895.00\nstdev: 989.19\ncv: 110.52%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "367e8ddaa6ae91a0cdd90b7367bab6aa1a3eb9e7",
+          "message": "perf(storage): segment reads reuse one window per thread and read ahead only what the segment holds (#3489)\n\nOpening a Raft shard makes several segment cursors (recovery scan, header\nreads, openraft's start-up reads), and each allocated and zeroed a 64 KiB\nwindow. With mimalloc, those short-lived buffers leave touched pages behind\nacross thousands of opens. A cursor now takes a per-thread spare window and\nbounds its read-ahead by the segment's valid bytes; header-only reads read\njust the header. The poison rewrite and zero-tail probe buffers are sized to\nthe bytes left. Records read and torn-tail/corruption verdicts are unchanged.",
+          "timestamp": "2026-11-29T20:17:12-08:00",
+          "tree_id": "d8789d126201804477eafe8e624dc1843c4311ac",
+          "url": "https://github.com/GetFelix/felix/commit/367e8ddaa6ae91a0cdd90b7367bab6aa1a3eb9e7"
+        },
+        "date": 1796012527783,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 68,
+            "range": "1.73",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 68.00\nmean: 67.00\nstdev: 1.73\ncv: 2.59%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 117,
+            "range": "1.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 117.00\nmean: 117.20\nstdev: 1.10\ncv: 0.93%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 142,
+            "range": "106.67",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 142.00\nmean: 188.20\nstdev: 106.67\ncv: 56.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 82,
+            "range": "3.11",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 82.00\nmean: 82.80\nstdev: 3.11\ncv: 3.76%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 172,
+            "range": "109.94",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 172.00\nmean: 218.40\nstdev: 109.94\ncv: 50.34%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 271,
+            "range": "305.36",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 271.00\nmean: 395.20\nstdev: 305.36\ncv: 77.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
