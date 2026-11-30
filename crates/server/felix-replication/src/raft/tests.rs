@@ -32,6 +32,7 @@ mod commit;
 mod core_stall;
 mod deliver;
 mod driver;
+mod future_sizes;
 mod groups;
 mod idempotent;
 mod identity;

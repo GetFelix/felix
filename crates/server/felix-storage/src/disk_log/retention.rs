@@ -12,95 +12,79 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use tokio::sync::Notify;
-
 use super::segments::{RetentionOutcome, remove_segment_files};
+use super::sweeper::{Job, Registration, Work};
 use super::{LogInner, now_micros};
 use crate::{Result, StorageError, metrics_names};
 
-/// Background task that enforces retention on a timer.
+/// Enforces retention on a timer.
 ///
-/// Holds only a weak reference to the log, so a dropped log stops the work
-/// instead of being kept alive by its own housekeeping.
+/// An entry on the runtime's sweeper rather than a task of its own: see
+/// `super::sweeper`. Holds only a weak reference to the log, so a dropped log
+/// stops the work instead of being kept alive by its own housekeeping.
 #[derive(Debug)]
 pub(super) struct RetentionTask {
-    shutdown: Arc<Notify>,
-    handle: tokio::task::JoinHandle<()>,
+    registration: Registration,
+}
+
+struct SweepJob<F>(F);
+
+impl<F, Fut> Job for SweepJob<F>
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<RetentionOutcome>> + Send + 'static,
+{
+    fn start(&self) -> Option<Work> {
+        let sweep = (self.0)();
+        Some(Box::pin(async move {
+            match sweep.await {
+                Ok(outcome) if outcome.segments_deleted > 0 => {
+                    tracing::info!(
+                        segments = outcome.segments_deleted,
+                        bytes = outcome.bytes_reclaimed,
+                        base_offset = outcome.base_offset,
+                        "retention deleted segments"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    metrics::counter!(metrics_names::RETENTION_FAILURES_TOTAL).increment(1);
+                    tracing::error!(error = %err, "retention sweep failed");
+                }
+            }
+        }))
+    }
 }
 
 impl RetentionTask {
     /// Run `sweep` every `interval` until shutdown.
     ///
-    /// A failed sweep is logged and retried on the next tick rather than
-    /// killing the task: a transient I/O error must not silently turn retention
-    /// off for the rest of the process's life, because the symptom of that is a
-    /// full disk hours later.
+    /// The first sweep is one interval after this call, never at once: a
+    /// sweep racing `open` would let a freshly opened log delete records
+    /// before its caller has read anything. Callers wanting an immediate pass
+    /// have `enforce_retention_now`.
+    ///
+    /// A failed sweep is logged and retried on the next tick: a transient I/O
+    /// error must not silently turn retention off for the rest of the
+    /// process's life, because the symptom of that is a full disk hours later.
     pub(super) fn spawn<F, Fut>(interval: Duration, sweep: F) -> Result<Self>
     where
-        F: Fn() -> Fut + Send + 'static,
-        Fut: Future<Output = Result<RetentionOutcome>> + Send,
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<RetentionOutcome>> + Send + 'static,
     {
-        if tokio::runtime::Handle::try_current().is_err() {
-            return Err(StorageError::InvalidConfig(
+        let registration = Registration::register(interval, SweepJob(sweep)).ok_or(
+            StorageError::InvalidConfig(
                 "retention needs a Tokio runtime; open the log from async code or leave retention_bytes and retention_age unset",
-            ));
-        }
-        let shutdown = Arc::new(Notify::new());
-        let signal = Arc::clone(&shutdown);
-        let handle = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            // A stall must not queue up a burst of sweeps; one late sweep
-            // reclaims exactly what five would have.
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Consume the immediate first tick. A sweep racing `open` would
-            // mean a freshly opened log could delete records before its caller
-            // has read anything, which makes "what can I still read" depend on
-            // scheduling. Callers wanting an immediate pass have
-            // `enforce_retention_now`.
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        match sweep().await {
-                            Ok(outcome) if outcome.segments_deleted > 0 => {
-                                tracing::info!(
-                                    segments = outcome.segments_deleted,
-                                    bytes = outcome.bytes_reclaimed,
-                                    base_offset = outcome.base_offset,
-                                    "retention deleted segments"
-                                );
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                metrics::counter!(metrics_names::RETENTION_FAILURES_TOTAL)
-                                    .increment(1);
-                                tracing::error!(error = %err, "retention sweep failed");
-                            }
-                        }
-                    }
-                    // No final sweep on shutdown: retention is not a durability
-                    // obligation, and deleting data on the way out is the last
-                    // thing a stopping process should do.
-                    _ = signal.notified() => return,
-                }
-            }
-        });
-        Ok(Self { shutdown, handle })
+            ),
+        )?;
+        Ok(Self { registration })
     }
 
-    /// Stop the task and wait for it to observe the signal.
+    /// Stop the timer and wait out a sweep in flight. No final sweep:
+    /// retention is not a durability obligation, and deleting data on the way
+    /// out is the last thing a stopping process should do.
     pub(super) async fn shutdown(self) {
-        self.shutdown.notify_waiters();
-        // `notify_waiters` does not latch, so a task not yet parked on
-        // `notified()` would miss it; nudge until it lands.
-        loop {
-            if self.handle.is_finished() {
-                break;
-            }
-            self.shutdown.notify_waiters();
-            tokio::task::yield_now().await;
-        }
-        let _ = self.handle.await;
+        self.registration.stop().await;
     }
 }
 
