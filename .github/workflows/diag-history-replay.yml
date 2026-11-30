@@ -1,6 +1,8 @@
 name: diag history replay
 on:
   workflow_dispatch:
+  push:
+    branches: ["diag/history-replay-*"]
 permissions:
   contents: read
 jobs:
