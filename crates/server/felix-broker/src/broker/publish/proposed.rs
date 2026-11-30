@@ -658,12 +658,12 @@ impl<E: Send + 'static> ProposedPublish<E> {
     }
 
     async fn answer(&mut self) -> std::result::Result<PublishOutcome, E> {
-        let Some(finishing) = self.finishing.as_mut() else {
+        if self.finishing.is_none() {
             return Ok(PublishOutcome {
                 subscribers: 0,
                 offsets: None,
             });
-        };
+        }
         let count = self.count;
         let written = self.answer_at.take();
         // The batch's offsets, if the engine says it may be answered where
@@ -673,8 +673,7 @@ impl<E: Send + 'static> ProposedPublish<E> {
             Some((end.checked_sub(count)?, end - 1))
         };
         let mut refusal = self.refusal.take();
-        // Set once `finishing` is done, so it is not run again.
-        let mut finished = false;
+        let finishing_slot = &mut self.finishing;
         let release_slot = &mut self.releasing;
         let answered = async {
             let refused = async {
@@ -687,15 +686,16 @@ impl<E: Send + 'static> ProposedPublish<E> {
                 biased;
                 // First: this is what sends `written` and the refusal, and a
                 // commit that is already known wins.
-                done = finishing => done,
+                done = finishing_slot.as_mut().expect("checked above") => done,
                 Some(offsets) = written => return Err(Early::Written(offsets)),
                 // Held no offset, so nothing waits on its answer: the turn
                 // is still taken behind the earlier batches, on a task.
                 Some(error) = refused => return Err(Early::Refused(error)),
             };
-            finished = true;
-            // In its slot before anything waits, so a timeout leaves it to
-            // `Drop` rather than cutting it short.
+            // Cleared with the release moved into its slot, in one step: a
+            // drop while the view applies must neither poll the finished
+            // `finishing` again nor lose the release.
+            *finishing_slot = None;
             *release_slot = done.release.map(releasing);
             if let Some(in_view) = done.in_view {
                 in_view_driving(in_view, release_slot).await;
@@ -708,9 +708,6 @@ impl<E: Send + 'static> ProposedPublish<E> {
                 #[cfg(any(test, feature = "test-support"))]
                 crate::timer_probe::note_armed();
                 let answered = tokio::time::timeout(timeout, answered).await;
-                if finished {
-                    self.finishing = None;
-                }
                 match answered {
                     Ok(answered) => answered,
                     // `Drop` finishes the batch on a task.
@@ -718,9 +715,6 @@ impl<E: Send + 'static> ProposedPublish<E> {
                 }
             }
         };
-        if finished {
-            self.finishing = None;
-        }
         let batch_first = self.batch_first;
         let outcome = match answered {
             Ok(outcome) => outcome.map_err(|error| {
@@ -761,17 +755,18 @@ impl<E: Send + 'static> Drop for ProposedPublish<E> {
             return;
         };
         let releasing = self.releasing.take();
-        match self.finishing.take() {
-            Some(finishing) => runtime.spawn(async move {
+        let finishing = self.finishing.take();
+        // A pending release always runs, exactly once.
+        runtime.spawn(async move {
+            if let Some(finishing) = finishing {
                 if let Some(handle) = finishing.await.release {
                     release_inline(&handle).await;
                 }
-            }),
-            None => match releasing {
-                Some(releasing) => runtime.spawn(releasing),
-                None => return,
-            },
-        };
+            }
+            if let Some(releasing) = releasing {
+                releasing.await;
+            }
+        });
     }
 }
 

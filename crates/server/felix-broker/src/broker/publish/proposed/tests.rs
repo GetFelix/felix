@@ -1369,3 +1369,45 @@ async fn complete_then_returns_at_its_timeout_and_delivers_on_a_late_commit() {
     engine.commit(0, Ok(()));
     assert_eq!(next(&mut receiver).await.base_offset(), Some(0));
 }
+
+/// **A publisher dropped while its commit's state updates reach the view
+/// still has its batch released, once, and the stream goes on.** The
+/// finished batch is not run again, and its release is not lost with it:
+/// a lost release leaves the hold busy, and nothing after it is delivered.
+#[tokio::test]
+async fn a_publisher_dropped_waiting_on_the_view_still_releases_its_batch() {
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let (mut receiver, _guard) = subscriber(&broker).await;
+    let engine = Arc::new(Engine::default());
+    let proposer = Arc::clone(&engine);
+    let ops: Arc<[crate::commit::StateOp]> = Arc::new([crate::commit::StateOp::Put {
+        key: "k".to_owned(),
+        value: Bytes::from_static(b"v"),
+    }]);
+    let proposed = broker
+        .propose(
+            &handle,
+            vec![Bytes::from_static(b"first")],
+            crate::Attribution::default(),
+            None::<crate::broker::publish::Expected<&'static str>>,
+            None,
+            Some(ops),
+            Duration::MAX,
+            move |_| proposer.propose(1),
+        )
+        .expect("handed over");
+    // The release stalls before its append, so the view never applies.
+    handle.stall_releases(true);
+    let waiting = tokio::spawn(async move { proposed.complete().await.map(|_| ()) });
+    engine.commit(0, Ok(()));
+    until("the release is held", || handle.release_stalled()).await;
+    waiting.abort();
+    assert!(waiting.await.expect_err("dropped").is_cancelled());
+    handle.stall_releases(false);
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(0));
+    let second = propose_one(&broker, &handle, &engine, Bytes::from_static(b"second"));
+    engine.commit(1, Ok(()));
+    second.complete().await.expect("answered");
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(1));
+    until("the hold is idle", || !handle.state.held.is_busy()).await;
+}
