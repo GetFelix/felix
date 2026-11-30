@@ -1683,9 +1683,10 @@ A broker builds its answer from disk without opening the copy
 the record's epoch, from the epoch's first index up, in the current copy and
 every kept one. A purge drops entries once a snapshot covers them, and the
 snapshot then holds the newest membership, so each copy's snapshot is read too
-when its membership entry is in the epoch. With the ordered list lost, only a
-snapshot may name a move's new voters: a log-only read misses them
-(`FelixRaftReformKeptPurgeLogOnly.cfg`). A copy purged past its snapshot fails
+when its membership entry is in the epoch. With the ordered list lost, the plan
+is marked Unknown before any membership is read, so a purge never decides the
+outcome; the snapshot read keeps the answer complete, and a log-only read
+would miss a move's new voters (`FelixRaftReformKeptPurgeLogOnly.cfg`). A copy purged past its snapshot fails
 the answer. A copy whose `raft-epoch` names another epoch adds no voter set;
 one with no `raft-epoch` past epoch 0 (a learner placed fresh, an old restore)
 adds every membership it holds, which can only mark the plan. Below the first
