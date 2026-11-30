@@ -61,6 +61,10 @@ on:
         description: "Seconds of idle CPU sampling"
         type: string
         default: "60"
+      before_ref:
+        description: "DIAG: a Raft ref run as a third side, before the fix"
+        type: string
+        default: "b82e3f848e7944a3d326c293735a0d145d202f57"
   workflow_call:
     inputs:
       engine: { type: string, default: raft }
@@ -157,6 +161,12 @@ jobs:
           (cd /tmp/felix-gate-baseline && CARGO_TARGET_DIR="$CARGO_TARGET_DIR_BASELINE" \
             cargo build --locked --release -p felix-broker-service --bin felix-broker \
             -p felix-cluster --bin felix-cluster -p felix-loadgen --bin felix-loadgen)
+          git worktree add /tmp/felix-gate-before "${{ inputs.before_ref }}"
+          (cd /tmp/felix-gate-before && CARGO_TARGET_DIR=/tmp/felix-gate-target-before \
+            cargo build --locked --release -p felix-broker-service --bin felix-broker \
+            -p felix-cluster --bin felix-cluster -p felix-loadgen --bin felix-loadgen)
+          mkdir -p /tmp/felix-gate/before
+          cp /tmp/felix-gate-target-before/release/{felix-cluster,felix-loadgen,felix-broker} /tmp/felix-gate/before/
           CARGO_TARGET_DIR="$CARGO_TARGET_DIR_HEAD" cargo build --locked --release \
             -p felix-broker-service --bin felix-broker \
             -p felix-cluster --bin felix-cluster \
@@ -196,7 +206,9 @@ jobs:
             kill=0; [ "$size" = "$LARGE" ] && kill=1
             ENGINE= scripts/ci/gate-groups-cell.sh /tmp/felix-gate/baseline baseline "$size" "$SETTLE" "$WINDOW" 0 "cells/baseline-$size.json" \
               || echo "::warning::the baseline trial at $size members failed"
-            ENGINE=raft scripts/ci/gate-groups-cell.sh /tmp/felix-gate/head head "$size" "$SETTLE" "$WINDOW" "$kill" "cells/head-$size.json" \
+            FELIX_CLUSTER_VERBOSE=1 RUST_LOG="info,openraft=warn" ENGINE=raft scripts/ci/gate-groups-cell.sh /tmp/felix-gate/before before "$size" "$SETTLE" "$WINDOW" 0 "cells/before-$size.json" \
+              || echo "::warning::the before trial at $size members failed"
+            FELIX_CLUSTER_VERBOSE=1 RUST_LOG="info,openraft=warn" ENGINE=raft scripts/ci/gate-groups-cell.sh /tmp/felix-gate/head head "$size" "$SETTLE" "$WINDOW" 0 "cells/head-$size.json" \
               || echo "::warning::the head trial at $size members failed"
           done
           ls -l cells
