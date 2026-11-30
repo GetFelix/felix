@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796052540092,
+  "lastUpdate": 1796054502916,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -97878,6 +97878,72 @@ window.BENCHMARK_DATA = {
             "range": "1112.90",
             "unit": "us",
             "extra": "trials: 5\nmedian: 958.00\nmean: 1396.80\nstdev: 1112.90\ncv: 79.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4a1280cebb04763b57c50b2c360ac070e7f58bfb",
+          "message": "fix(raft): work every group shares no longer waits on one group's thread (#3503) (#3506)\n\n* fix(raft): work every group shares no longer waits on one group's thread (#3503)\n\n#3481 gave cache groups their own threads, but three things every group on a\nbroker shares still ran on, or were handed through, whichever group's thread\ntouched them first, so a cache group still waited behind stream groups:\n\n- Heartbeat batches (raft/beats.rs): the window timer and the send were\n  spawned on the thread of the heartbeat that opened the batch. A cache\n  heartbeat joining a batch a stream group opened waited for that stream\n  thread to fire the timer, send, and hand back answers.\n- The data root's mark log (raft_copy/marks.rs): the task that writes a\n  queued batch, the batcher and the vouch were spawned on the caller's\n  runtime, a group thread for every vote save. A taker on a busy stream\n  thread held the shared writer (a FIFO async lock) until that thread polled\n  it, so cache vote saves and batched log marks waited, and appends stall\n  once the batched marks fall five intervals behind. The canary run shows\n  stream save_vote calls taking 240-295 ms during the bulk create.\n- A peer's connection list (peer/pool/state.rs) was a tokio Mutex taken\n  twice per Raft send, from group threads. An async lock is handed to its\n  next waiter, which holds it until its thread polls it.\n\nNow heartbeat batches and mark writes run on the broker runtime, and the\nconnection list is a parking_lot lock never held across an await; only a\nrequest with no connection to use waits on a separate dial lock. Each fix\nhas a test that fails without it.\n\nSpec-Unaffected: changes which thread runs shared work and which lock guards the connection list; no change to what is written, voted, acked or served, or in what order.\n\n* docs(raft): cite mark_batched on its line; say exactly when a send waits on the dial lock (#3503)\n\nSpec-Unaffected: comment and docs only.",
+          "timestamp": "2026-11-30T07:54:28-08:00",
+          "tree_id": "52aad33458fc5da5c6caeca35ecfb13ae868cbd5",
+          "url": "https://github.com/GetFelix/felix/commit/4a1280cebb04763b57c50b2c360ac070e7f58bfb"
+        },
+        "date": 1796054488564,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 68,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 68.00\nmean: 68.20\nstdev: 0.45\ncv: 0.66%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 116,
+            "range": "2.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 116.00\nmean: 117.00\nstdev: 2.00\ncv: 1.71%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 142,
+            "range": "4.16",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 142.00\nmean: 141.60\nstdev: 4.16\ncv: 2.94%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 82,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 82.00\nmean: 82.40\nstdev: 1.14\ncv: 1.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 174,
+            "range": "5.81",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 174.00\nmean: 174.20\nstdev: 5.81\ncv: 3.33%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 262,
+            "range": "100.99",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 262.00\nmean: 318.80\nstdev: 100.99\ncv: 31.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
