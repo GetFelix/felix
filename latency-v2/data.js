@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796055381080,
+  "lastUpdate": 1796057485719,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -98076,6 +98076,72 @@ window.BENCHMARK_DATA = {
             "range": "1120.06",
             "unit": "us",
             "extra": "trials: 5\nmedian: 519.00\nmean: 1086.00\nstdev: 1120.06\ncv: 103.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6eab35e6ecc74decdc747243791f6b7806d16d42",
+          "message": "tla: faster versions of the slowest cache, placement and re-form configurations (#3508)\n\n* ci(tla): give TLC 70% of the runner's memory as heap\n\n* wip: candidate shrunk bounds for measurement\n\n* wip: cache full candidates\n\n* wip: round 2 candidates\n\n* wip: balance round 3 dispatch\n\nSpec-Unaffected: model-check script weights only; no protocol or state-machine change.\n\n* ci(tla): shrink the slowest configurations, keep the originals' coverage\n\nAdds FelixRaftPlacementFullC1, ...TwoReformsOldRestoreCut1 (nightly) and\n...CacheFullCr0, ...CacheFullSn0 (registered). The StaleWipeRewind and joint\ncandidates lost their traces or ran past six hours and are dropped.\n\nSpec-Unaffected: model-check configurations and scripts only; no protocol or state-machine change.",
+          "timestamp": "2026-11-30T08:37:34-08:00",
+          "tree_id": "04f492611c21cb2a94976823a580dd14c15ff059",
+          "url": "https://github.com/GetFelix/felix/commit/6eab35e6ecc74decdc747243791f6b7806d16d42"
+        },
+        "date": 1796057473092,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 60,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 60.00\nmean: 60.20\nstdev: 0.45\ncv: 0.74%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 79,
+            "range": "4.09",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 79.00\nmean: 81.80\nstdev: 4.09\ncv: 5.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 144,
+            "range": "349.41",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 144.00\nmean: 296.00\nstdev: 349.41\ncv: 118.04%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 76,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 76.00\nmean: 76.20\nstdev: 0.84\ncv: 1.10%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 166,
+            "range": "35.74",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 166.00\nmean: 186.20\nstdev: 35.74\ncv: 19.19%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 280,
+            "range": "920.90",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 280.00\nmean: 776.20\nstdev: 920.90\ncv: 118.64%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
