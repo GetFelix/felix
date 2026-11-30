@@ -192,7 +192,7 @@ impl PeerPool {
     /// holds, without dialling or waiting on a dial in progress.
     pub(crate) fn connected_capabilities(&self, node_id: &str) -> Option<PeerCapabilities> {
         let peer = self.peers.lock().get(node_id).cloned()?;
-        let state = peer.state.try_lock().ok()?;
+        let state = peer.state.lock();
         state
             .connections
             .iter()
@@ -249,13 +249,21 @@ impl PeerPool {
         self.peers.lock().len()
     }
 
+    /// Hold `node_id`'s dial lock until the guard drops, as a dial in
+    /// progress would.
+    #[cfg(test)]
+    pub(crate) async fn hold_dialing(&self, node_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let peer = self.peer(node_id);
+        Arc::clone(&peer.dialing).lock_owned().await
+    }
+
     /// Live connections across all peers. Test and metrics surface.
     #[cfg(test)]
     pub(crate) async fn connection_count(&self) -> usize {
         let peers: Vec<_> = self.peers.lock().values().cloned().collect();
         let mut total = 0;
         for peer in peers {
-            total += peer.state.lock().await.live_connections();
+            total += peer.state.lock().live_connections();
         }
         total
     }
@@ -265,7 +273,9 @@ impl PeerPool {
         self.shutdown.cancel();
         let peers: Vec<_> = self.peers.lock().drain().map(|(_, peer)| peer).collect();
         for peer in peers {
-            peer.state.lock().await.close_all("broker shutting down");
+            // After any dial in progress, so its connection is closed too.
+            let _dialing = peer.dialing.lock().await;
+            peer.state.lock().close_all("broker shutting down");
         }
         metrics::set_connections(0);
         metrics::set_streams(0);
@@ -405,7 +415,7 @@ impl PeerPool {
         let mut streams = 0;
         let mut idle_peers = Vec::new();
         for (id, peer) in peers {
-            let mut state = peer.state.lock().await;
+            let mut state = peer.state.lock();
             state.evict_idle(self.config.idle_timeout);
             let live = state.live_connections();
             connections += live;

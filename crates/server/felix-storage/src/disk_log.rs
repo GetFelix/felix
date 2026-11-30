@@ -1716,6 +1716,9 @@ impl DiskLog {
             inline_roll_active: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_next_append: std::sync::atomic::AtomicBool::new(false),
+            inline_paused_until: AtomicU64::new(0),
+            #[cfg(test)]
+            inline_appends: AtomicU64::new(0),
             #[cfg(test)]
             hold_next_append: Mutex::new(None),
             #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
@@ -2738,6 +2741,12 @@ struct LogInner {
     /// Refuses the next append with an I/O error, writing nothing.
     #[cfg(test)]
     fail_next_append: std::sync::atomic::AtomicBool,
+    /// When appends may write on their caller's thread again, as nanoseconds
+    /// past [`append::since_start`]'s epoch: set by a slow write.
+    inline_paused_until: AtomicU64,
+    /// Appends written on their caller's thread.
+    #[cfg(test)]
+    inline_appends: AtomicU64,
     /// Holds the next append at a point, until the sender is used or dropped.
     #[cfg(test)]
     hold_next_append: Mutex<Option<(append::HoldAt, std::sync::mpsc::Receiver<()>)>>,

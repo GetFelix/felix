@@ -48,6 +48,7 @@ pub(super) struct WriteTimes {
     /// From the first try to the last answer, polled.
     pub(super) waited: Duration,
     /// Waiting for the append thread (or a blocking-pool thread) to start.
+    /// Near zero for a write made on the caller's thread.
     pub(super) started_after: Duration,
     /// Writing, on that thread.
     pub(super) wrote: Duration,
