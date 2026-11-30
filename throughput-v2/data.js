@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796006857628,
+  "lastUpdate": 1796011448370,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -76596,6 +76596,58 @@ window.BENCHMARK_DATA = {
             "range": "58600.35",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 828948.82\nmean: 807761.71\nstdev: 58600.35\ncv: 7.25%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "308f239febb8170e644c91822cdaf29776281b35",
+          "message": "perf(ipm): refresh the baseline after #3472, and aarch64 b64 runs at 3,000 msg/s (#3488)\n\n* perf(ipm): aarch64 b64 runs at 3,000 msg/s for 27 s\n\n* perf(ipm): refresh the baseline after #3472\n\n* docs(contributing): the instruction-count figures and red lines follow the refreshed baseline\n\n* test(ipm): a paced rep allows 3 s for its last acks, which take about 2 s under callgrind on aarch64\n\n* docs(contributing): a paced rep's ack allowance is 3 s\n\n* test(ipm): the drain-allowance test follows the 3 s allowance",
+          "timestamp": "2026-11-30T03:56:59Z",
+          "tree_id": "6eca68abadb68626c8fec91470efb3c483645f8a",
+          "url": "https://github.com/GetFelix/felix/commit/308f239febb8170e644c91822cdaf29776281b35"
+        },
+        "date": 1796011447892,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 532753.07,
+            "range": "31669.27",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 532753.07\nmean: 527057.12\nstdev: 31669.27\ncv: 6.01%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 532753.07,
+            "range": "31669.27",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 532753.07\nmean: 527057.12\nstdev: 31669.27\ncv: 6.01%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 127171.76,
+            "range": "869.94",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 127171.76\nmean: 127352.28\nstdev: 869.94\ncv: 0.68%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1271717.63,
+            "range": "8699.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1271717.63\nmean: 1273522.86\nstdev: 8699.41\ncv: 0.68%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
