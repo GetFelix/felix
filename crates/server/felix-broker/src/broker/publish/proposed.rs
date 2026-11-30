@@ -629,12 +629,20 @@ impl<E: Send + 'static> ProposedPublish<E> {
     /// [`Self::complete`], handing the answer to `answered` as soon as it
     /// is known, then finishing the batch on this task, its fanout included
     /// when nothing else was held. [`Self::complete`] leaves that to a task
-    /// spawned for it, one more wakeup per publish.
+    /// spawned for it, one more wakeup per publish. Under
+    /// [`Self::answer_within`], a batch answered before it is committed is
+    /// finished on a task instead, so this returns with the answer.
     pub async fn complete_then(
         mut self,
         answered: impl FnOnce(std::result::Result<PublishOutcome, E>),
     ) {
+        let bounded = self.answer_within.is_some();
         answered(self.answer().await);
+        // A caller that bounded its wait is not held past it by a commit
+        // still to come: `Drop` finishes the batch on a task.
+        if bounded && self.finishing.is_some() {
+            return;
+        }
         // Each is left in place while it runs: dropped part way, `Drop`
         // hands it to a task, since a release cut short ends the stream's
         // delivery.

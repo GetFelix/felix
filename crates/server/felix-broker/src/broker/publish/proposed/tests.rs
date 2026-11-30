@@ -1346,3 +1346,26 @@ async fn answer_within_bounds_the_answer_on_one_timer_and_without_deadline_on_no
     assert!(waited.is_err(), "answered with no commit: {waited:?}");
     assert_eq!(crate::timer_probe::armed() - armed, 0);
 }
+
+/// **`complete_then` under `answer_within` returns once the timeout
+/// answers, and the batch is still delivered when it commits later.**
+/// Waiting there for the commit would hold a direct publish to a leader
+/// cut off from its followers for as long as the cut lasts.
+#[tokio::test]
+async fn complete_then_returns_at_its_timeout_and_delivers_on_a_late_commit() {
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let (mut receiver, _guard) = subscriber(&broker).await;
+    let engine = Arc::new(Engine::default());
+    let bounded = propose_one(&broker, &handle, &engine, Bytes::from_static(b"late"))
+        .answer_within(Duration::from_millis(50), || "timed out");
+    let mut answered = None;
+    let returned = tokio::time::timeout(
+        Duration::from_secs(5),
+        bounded.complete_then(|outcome| answered = Some(outcome)),
+    )
+    .await;
+    assert!(returned.is_ok(), "held past its timeout");
+    assert!(matches!(answered, Some(Err("timed out"))));
+    engine.commit(0, Ok(()));
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(0));
+}
