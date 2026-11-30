@@ -350,7 +350,9 @@ claim_publish                      │   complete_publish                       
    this step (`complete_publish_answering`), so the ack neither waits for
    the subscriber loop nor queues behind the subscriber tasks it wakes. The
    batch keeps its commit turn until its fanout is done, so delivery order
-   does not change. Three cases still answer after the fanout: a `Quorum`
+   does not change. On a Raft leader every publish, `Block` included, is
+   answered before its fanout, and the stream's commit hold keeps the order
+   instead (below). Three cases still answer after the fanout: a `Quorum`
    stream (answered after its quorum wait), a `Block` subscriber queue
    policy (whose point is that the publisher waits for every queue), and
    publishes that do not go through the worker's plain path (idempotent,

@@ -105,7 +105,7 @@ code (`services/felix-broker-service/src/node/sim.rs`).
 The broker's publish path takes offsets before it waits on durability
 (`crates/server/felix-broker/src/broker/publish.rs:269`, `begin_append`), then
 `Completion::commit` makes the batch durable and marks the shard in
-`AppendedShards` (`crates/server/felix-broker/src/broker/publish/completion.rs:335` `mark`,
+`AppendedShards` (`crates/server/felix-broker/src/broker/publish/completion.rs:338` `mark`,
 `crates/server/felix-broker/src/broker/appended.rs:18` `AppendedShards`). That wakes the
 driver, which ships each follower one batch from its cursor (`felix-replication/src/driver.rs`,
 `ship.rs` `ship_once`, `follower.rs` `FollowerCursor`). The follower
@@ -120,8 +120,8 @@ generation start (`felix-replication/src/quorum.rs` `counted_offset`), and publi
 `QuorumMarks` (`felix-replication/src/quorum.rs`). Writers wait in `await_quorum`
 (`felix-replication/src/quorum.rs`), called from the service:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:932` `await_commit` and `:1015` `await_commit`,
-  `serving/quic/handlers/publish/direct.rs:227` `await_commit`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:936` `await_commit` and `:1019` `await_commit`,
+  `serving/quic/handlers/publish/direct.rs:230` `await_commit`
 - MQTT: `serving/mqtt/writes.rs:459` `await_commit`
 - Kafka: `serving/kafka.rs:327` `await_commit`
 - Atomic commits: `serving/commit_ops.rs:439` `await_commit`
