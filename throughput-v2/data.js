@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796021096765,
+  "lastUpdate": 1796043280845,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -76908,6 +76908,58 @@ window.BENCHMARK_DATA = {
             "range": "52762.90",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1807173.25\nmean: 1786311.53\nstdev: 52762.90\ncv: 2.95%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d7fe358fce139cc805ee300a698279f2469f6f6d",
+          "message": "fix(subscribe): a replay refused at a leader transfer ends as a move, not a reset (#3502) (#3504)\n\n* fix(subscribe): a replay refused at a leader transfer ends as a move, not a reset (#3502)\n\nA replay refused right after `subscribed` (a leader still settling, a\nlapsed lease) reset the event stream. A reset discards what the client has\nnot read, the hello included, and the client's event router drops a stream\nit cannot read a hello from, so the subscribe waited for its stream\nforever. The history subscriber in run 46362631123 stopped at 430 of 544.\n\nThe broker now ends such a replay with `shard_moved` naming no owner and\nfinishes the stream, as a deposal does, so the client follows it from its\nlast offset. The Rust client also bounds the wait for a subscription's\nevent stream by its connect timeout and fails it as SubscriptionLost,\nwhich every resubscribe loop retries, and the router drops waiters whose\nsubscribe gave up.\n\nSpec-Unaffected: subscription transport framing and client retry only; no replicated log, commit or leadership state changes.\n\n* fix(subscribe): unregister a failed replay's subscription before ending its stream (#3502)\n\nSpec-Unaffected: drops a subscriber registration earlier on a failed replay; no replicated state changes.",
+          "timestamp": "2026-11-30T12:45:37Z",
+          "tree_id": "87e739d75c3d5185a214f0f74d73d34c62c7b2c6",
+          "url": "https://github.com/GetFelix/felix/commit/d7fe358fce139cc805ee300a698279f2469f6f6d"
+        },
+        "date": 1796043279834,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 353388.93,
+            "range": "16322.39",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 353388.93\nmean: 351369.99\nstdev: 16322.39\ncv: 4.65%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 353388.93,
+            "range": "16322.39",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 353388.93\nmean: 351369.99\nstdev: 16322.39\ncv: 4.65%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83864.26,
+            "range": "1069.86",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83864.26\nmean: 84373.75\nstdev: 1069.86\ncv: 1.27%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 838642.63,
+            "range": "10698.65",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 838642.63\nmean: 843737.52\nstdev: 10698.65\ncv: 1.27%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
