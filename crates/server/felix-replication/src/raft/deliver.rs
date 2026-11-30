@@ -857,6 +857,28 @@ impl IdempotentPublish {
             }
         }
     }
+
+    /// [`Self::complete`], handing the answer to `answered` and then
+    /// finishing the batch's delivery on this task rather than one spawned
+    /// for it.
+    pub async fn complete_then(
+        self,
+        answered: impl FnOnce(Result<IdempotentOutcome, CommitError>),
+    ) {
+        match self.0 {
+            Answer::Proposed(proposed) => {
+                proposed
+                    .complete_then(|outcome| {
+                        answered(outcome.map(|outcome| IdempotentOutcome {
+                            outcome,
+                            duplicate: false,
+                        }));
+                    })
+                    .await;
+            }
+            answer => answered(Self(answer).complete().await),
+        }
+    }
 }
 
 /// A batch handed to the group, as [`settled`] follows it.

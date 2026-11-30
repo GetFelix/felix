@@ -360,6 +360,18 @@ impl RaftIdempotentPublish {
     pub async fn complete_outcome(self) -> Result<felix_broker::IdempotentOutcome, CommitError> {
         self.0.complete().await
     }
+
+    /// [`Self::complete`], handing the answer to `answered` and then
+    /// finishing the batch's delivery on this task rather than one spawned
+    /// for it.
+    pub async fn complete_then(
+        self,
+        answered: impl FnOnce(Result<Option<(u64, u64)>, CommitError>),
+    ) {
+        self.0
+            .complete_then(|outcome| answered(outcome.map(|outcome| outcome.outcome.offsets)))
+            .await;
+    }
 }
 
 /// What an idempotent publish waits on when no Raft group can run a shard.
@@ -373,6 +385,10 @@ impl RaftIdempotentPublish {
     }
 
     pub async fn complete_outcome(self) -> Result<felix_broker::IdempotentOutcome, CommitError> {
+        match self {}
+    }
+
+    pub async fn complete_then(self, _: impl FnOnce(Result<Option<(u64, u64)>, CommitError>)) {
         match self {}
     }
 }

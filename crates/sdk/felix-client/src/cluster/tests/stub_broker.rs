@@ -277,6 +277,12 @@ impl StubBroker {
         self.seen.width_latency.store(millis, Ordering::SeqCst);
     }
 
+    /// Reset the next `count` event streams with nothing written, which is
+    /// what a client sees of a stream reset before it read the hello.
+    pub(super) fn lose_hellos(&self, count: usize) {
+        self.seen.lost_hellos.store(count, Ordering::SeqCst);
+    }
+
     /// The producer id and sequence of each idempotent batch it took.
     pub(super) fn producer_sequences(&self) -> Vec<(u64, u64)> {
         self.seen.producers.lock().unwrap().clone()
@@ -361,6 +367,8 @@ struct Seen {
     /// What each `Auth` offered.
     offers: Arc<Mutex<Vec<Offered>>>,
     named: Arc<Mutex<Vec<Named>>>,
+    /// How many more event streams to reset before their hello is written.
+    lost_hellos: Arc<AtomicUsize>,
 }
 
 impl Default for Seen {
@@ -393,6 +401,7 @@ impl Default for Seen {
             blocks: Arc::default(),
             offers: Arc::default(),
             named: Arc::default(),
+            lost_hellos: Arc::default(),
         }
     }
 }
@@ -784,6 +793,18 @@ async fn serve_stream(
                     _ => None,
                 };
                 write_message(&mut *send.lock().await, answer).await?;
+                let lose = opened.is_some()
+                    && seen
+                        .lost_hellos
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                            left.checked_sub(1)
+                        })
+                        .is_ok();
+                if lose {
+                    let mut events = connection.open_uni().await?;
+                    events.reset(quinn::VarInt::from_u32(1))?;
+                    continue;
+                }
                 if let Some(subscription_id) = opened {
                     let mut events = connection.open_uni().await?;
                     write_message(&mut events, Message::EventStreamHello { subscription_id })

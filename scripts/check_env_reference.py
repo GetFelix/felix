@@ -62,6 +62,10 @@ NOT_OPERATIONAL = {
     # Overrides the Raft group thread count, which is derived from the
     # machine, for tests and A/B runs. Documented in `docs/per-shard-raft.md`.
     "FELIX_TEST_RAFT_GROUP_THREADS",
+    # The placement hand-over budget, for a cluster test that must catch a
+    # hand-over in flight. Documented in `docs/per-shard-raft.md`.
+    "FELIX_TEST_RAFT_PLACED_PERMITS",
+    "FELIX_TEST_RAFT_PLACED_STARTS_PER_SEC",
     # The cluster harness's default shard engine for a suite. Documented in
     # `docs/cluster-harness.md`.
     "FELIX_TEST_SHARD_ENGINE",

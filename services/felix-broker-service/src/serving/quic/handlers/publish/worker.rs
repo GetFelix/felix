@@ -806,15 +806,19 @@ impl LaneWork {
         let shard = shard.clone();
         match proposed {
             Ok(proposed) => {
+                // Answered first, then the delivery is finished on this task.
                 self.work.spawn(async move {
-                    let result = proposed.complete().await;
-                    let result = result.map(|offsets| offsets.map(|(first, _)| first));
-                    settle(
-                        job.response,
-                        job.acked_on_enqueue,
-                        Some(&shard),
-                        result.map_err(Into::into),
-                    );
+                    proposed
+                        .complete_then(|result| {
+                            let result = result.map(|offsets| offsets.map(|(first, _)| first));
+                            settle(
+                                job.response,
+                                job.acked_on_enqueue,
+                                Some(&shard),
+                                result.map_err(Into::into),
+                            );
+                        })
+                        .await;
                 });
             }
             Err(err) => settle(job.response, job.acked_on_enqueue, Some(&shard), Err(err)),

@@ -344,8 +344,12 @@ graph LR
   publish is answered after its quorum wait, and under the `Block` queue
   policy the answer still follows the fanout, since that policy promises the
   publisher waits for every subscriber's queue. Idempotent, forwarded and
-  conditional publishes also answer after the fanout. A pipelining client
-  still gets its answers in request order (`AckOrder`).
+  conditional publishes also answer after the fanout. On a Raft leader
+  every batch, under any policy, is answered once it joins the stream's
+  commit hold, before its fanout; the hold's single release keeps delivery
+  in offset order, and past 1024 batches or 64 MiB in the hold the next
+  publish waits for room. A pipelining client still gets its answers in
+  request order (`AckOrder`).
 - Answering first takes the subscriber loop off the ack's path. Fanout wakes
   one feeder task per subscriber, and each of those drives a lane, a
   connection writer and a QUIC send. Answered after the fanout, the ack waited
@@ -571,6 +575,26 @@ the RF 3 cells of `gate-perf.yml`. It exists so a branch can be measured without
 the v0.7.2 release binary. The workflow that ran the hybrid and Raft side by side went with the
 hybrid. It is not a required check and does not block a PR: a shared runner is too noisy for
 that.
+
+## Transparent huge pages
+
+The broker's allocator is mimalloc, and it turns transparent huge pages off at start-up
+(`allocator::disable_transparent_huge_pages`). With them on, a broker holding many idle Raft
+members keeps each member's small, long-lived objects in separate 2 MiB pages, so resident
+memory grows with the member count. Set `MIMALLOC_ALLOW_THP=1` to put them back; any value
+of that variable is passed through untouched.
+
+Measured on one hosted runner, three brokers, one RF 3 stream, two trials per size, brokers
+averaged after the idle CPU settled:
+
+| Shards (members per broker) | RSS per broker, huge pages on | off | Idle CPU per broker, on | off |
+| --- | --- | --- | --- | --- |
+| 500 | 524 MB | 259 MB | 7.5% of a core | 7.7% |
+| 1,500 | 889 MB | 602 MB | 19.8% | 20.4% |
+
+Memory grows 0.37 MB per member with huge pages on and 0.34 MB with them off. The saving is
+mostly a lower fixed cost per broker. Instructions per message and the 1 KiB latency cells
+did not move beyond noise.
 
 ## Methodology notes
 
