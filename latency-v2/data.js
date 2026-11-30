@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796021093917,
+  "lastUpdate": 1796043275350,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -97680,6 +97680,72 @@ window.BENCHMARK_DATA = {
             "range": "669.01",
             "unit": "us",
             "extra": "trials: 5\nmedian: 447.00\nmean: 663.60\nstdev: 669.01\ncv: 100.81%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d7fe358fce139cc805ee300a698279f2469f6f6d",
+          "message": "fix(subscribe): a replay refused at a leader transfer ends as a move, not a reset (#3502) (#3504)\n\n* fix(subscribe): a replay refused at a leader transfer ends as a move, not a reset (#3502)\n\nA replay refused right after `subscribed` (a leader still settling, a\nlapsed lease) reset the event stream. A reset discards what the client has\nnot read, the hello included, and the client's event router drops a stream\nit cannot read a hello from, so the subscribe waited for its stream\nforever. The history subscriber in run 46362631123 stopped at 430 of 544.\n\nThe broker now ends such a replay with `shard_moved` naming no owner and\nfinishes the stream, as a deposal does, so the client follows it from its\nlast offset. The Rust client also bounds the wait for a subscription's\nevent stream by its connect timeout and fails it as SubscriptionLost,\nwhich every resubscribe loop retries, and the router drops waiters whose\nsubscribe gave up.\n\nSpec-Unaffected: subscription transport framing and client retry only; no replicated log, commit or leadership state changes.\n\n* fix(subscribe): unregister a failed replay's subscription before ending its stream (#3502)\n\nSpec-Unaffected: drops a subscriber registration earlier on a failed replay; no replicated state changes.",
+          "timestamp": "2026-11-30T12:45:37Z",
+          "tree_id": "87e739d75c3d5185a214f0f74d73d34c62c7b2c6",
+          "url": "https://github.com/GetFelix/felix/commit/d7fe358fce139cc805ee300a698279f2469f6f6d"
+        },
+        "date": 1796043254019,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 151,
+            "range": "6.78",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 151.00\nmean: 153.00\nstdev: 6.78\ncv: 4.43%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 213,
+            "range": "367.87",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 213.00\nmean: 373.00\nstdev: 367.87\ncv: 98.62%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 360,
+            "range": "507.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 360.00\nmean: 650.60\nstdev: 507.71\ncv: 78.04%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 194,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 194.00\nmean: 193.60\nstdev: 0.55\ncv: 0.28%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 384,
+            "range": "8.23",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 384.00\nmean: 383.20\nstdev: 8.23\ncv: 2.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 633,
+            "range": "237.48",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 633.00\nmean: 695.20\nstdev: 237.48\ncv: 34.16%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
