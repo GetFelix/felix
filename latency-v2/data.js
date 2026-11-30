@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796054971990,
+  "lastUpdate": 1796055381080,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -98010,6 +98010,72 @@ window.BENCHMARK_DATA = {
             "range": "802.30",
             "unit": "us",
             "extra": "trials: 5\nmedian: 1830.00\nmean: 1552.80\nstdev: 802.30\ncv: 51.67%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "aa524599d0fdab820553c8717cffd353c08106b0",
+          "message": "spec(raft): a snapshot can purge membership entries in the re-form model (#2689) (#3491)\n\n* spec(raft): a snapshot can purge membership entries in the re-form model (#2689)\n\nA copy with kept copies can purge its log through its saved commit. The\nre-form reads the memberships above the purge point from the log and the\nnewest at or below it from the snapshot's metadata, as\nraft_copy/report.rs does. Three configs: the purge case, a witness that\nit is reached, and a mutant with the snapshot and the ordered targets\nunread.\n\n* spec(raft): shape the purge configs to the move, the purge and the re-form\n\nUnshaped, both ran out two hours at depth 14 with no violation. The\nmutant with memberships read from the log only is dropped: the seed and\nthe ordered targets already name every voter set in this model.\n\n* spec(raft): a small purge config that can finish\n\nFelixRaftReformKeptPurge ran out two hours at depth 18 (144M distinct\nstates, no violation); its witness reached NeverHidesMembership at depth\n17 in 35 minutes. The small twin has no write or power cut and stops at\ndepth 20.\n\n* spec(raft): register the purge configs and point the re-form docs at them (#2689)\n\nFelixRaftReformKeptPurgeHappens is registered (violates\nNeverHidesMembership, 35 min). FelixRaftReformKeptPurgeSmall passes in\n1 h 39 min and runs nightly; FelixRaftReformKeptPurge runs past two\nhours and is listed as unregistered.\n\n* spec(raft): the re-form model can lose its ordered targets and reads the snapshot's own membership (#2689)\n\n* spec(raft): name the evidence for the purge configs (#2689)\n\n* spec(raft): define the lost-list mark before its first use (#2689)\n\n* docs(tla): measured numbers for the purge configs (#2689)\n\n* docs(formal): a purge never decides a re-form's outcome\n\nSpec-Unaffected: docs-only.\n\n* docs(per-shard-raft): reflow the re-form read paragraph within the line ceiling\n\nSpec-Unaffected: docs-only.",
+          "timestamp": "2026-11-30T08:02:39-08:00",
+          "tree_id": "a66ff408d340320b33f005178a033f2065c8b030",
+          "url": "https://github.com/GetFelix/felix/commit/aa524599d0fdab820553c8717cffd353c08106b0"
+        },
+        "date": 1796055362092,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 121,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 121.00\nmean: 121.40\nstdev: 1.14\ncv: 0.94%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 168,
+            "range": "3.11",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 168.00\nmean: 168.80\nstdev: 3.11\ncv: 1.85%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 231,
+            "range": "259.48",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 231.00\nmean: 341.00\nstdev: 259.48\ncv: 76.09%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 164,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 164.00\nmean: 164.60\nstdev: 0.89\ncv: 0.54%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 325,
+            "range": "9.86",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 325.00\nmean: 330.40\nstdev: 9.86\ncv: 2.99%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 519,
+            "range": "1120.06",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 519.00\nmean: 1086.00\nstdev: 1120.06\ncv: 103.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
