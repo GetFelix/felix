@@ -368,9 +368,11 @@ impl RaftNetworkV2<TypeConfig> for HttpNetwork {
             }
             _ => {}
         }
+        // A peer that claims a conflict on an empty prefix is broken.
+        // Unreachable makes openraft back off rather than retry it at once.
         append_result(response, rpc.prev_log_id, wire::lib_log_id(last)).ok_or_else(|| {
             let err = std::io::Error::other("conflict reported with no prev_log_id");
-            RPCError::Network(NetworkError::new(&err))
+            RPCError::Unreachable(Unreachable::new(&err))
         })
     }
 
