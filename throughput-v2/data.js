@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796054976497,
+  "lastUpdate": 1796055385578,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -77168,6 +77168,58 @@ window.BENCHMARK_DATA = {
             "range": "103421.11",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1195578.39\nmean: 1174477.43\nstdev: 103421.11\ncv: 8.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "aa524599d0fdab820553c8717cffd353c08106b0",
+          "message": "spec(raft): a snapshot can purge membership entries in the re-form model (#2689) (#3491)\n\n* spec(raft): a snapshot can purge membership entries in the re-form model (#2689)\n\nA copy with kept copies can purge its log through its saved commit. The\nre-form reads the memberships above the purge point from the log and the\nnewest at or below it from the snapshot's metadata, as\nraft_copy/report.rs does. Three configs: the purge case, a witness that\nit is reached, and a mutant with the snapshot and the ordered targets\nunread.\n\n* spec(raft): shape the purge configs to the move, the purge and the re-form\n\nUnshaped, both ran out two hours at depth 14 with no violation. The\nmutant with memberships read from the log only is dropped: the seed and\nthe ordered targets already name every voter set in this model.\n\n* spec(raft): a small purge config that can finish\n\nFelixRaftReformKeptPurge ran out two hours at depth 18 (144M distinct\nstates, no violation); its witness reached NeverHidesMembership at depth\n17 in 35 minutes. The small twin has no write or power cut and stops at\ndepth 20.\n\n* spec(raft): register the purge configs and point the re-form docs at them (#2689)\n\nFelixRaftReformKeptPurgeHappens is registered (violates\nNeverHidesMembership, 35 min). FelixRaftReformKeptPurgeSmall passes in\n1 h 39 min and runs nightly; FelixRaftReformKeptPurge runs past two\nhours and is listed as unregistered.\n\n* spec(raft): the re-form model can lose its ordered targets and reads the snapshot's own membership (#2689)\n\n* spec(raft): name the evidence for the purge configs (#2689)\n\n* spec(raft): define the lost-list mark before its first use (#2689)\n\n* docs(tla): measured numbers for the purge configs (#2689)\n\n* docs(formal): a purge never decides a re-form's outcome\n\nSpec-Unaffected: docs-only.\n\n* docs(per-shard-raft): reflow the re-form read paragraph within the line ceiling\n\nSpec-Unaffected: docs-only.",
+          "timestamp": "2026-11-30T08:02:39-08:00",
+          "tree_id": "a66ff408d340320b33f005178a033f2065c8b030",
+          "url": "https://github.com/GetFelix/felix/commit/aa524599d0fdab820553c8717cffd353c08106b0"
+        },
+        "date": 1796055384925,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 366902.83,
+            "range": "9487.91",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 366902.83\nmean: 366139.37\nstdev: 9487.91\ncv: 2.59%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 366902.83,
+            "range": "9487.91",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 366902.83\nmean: 366139.37\nstdev: 9487.91\ncv: 2.59%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84975.51,
+            "range": "5864.15",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84975.51\nmean: 82627.66\nstdev: 5864.15\ncv: 7.10%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 849755.14,
+            "range": "58641.57",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 849755.14\nmean: 826276.59\nstdev: 58641.57\ncv: 7.10%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
