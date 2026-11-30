@@ -77,8 +77,12 @@ impl ReadBounds for Bound {
 }
 
 async fn broker(bound: ReadBound) -> (Broker, StreamHandle, Arc<Bound>) {
+    broker_on(Broker::new(EphemeralCache::new().into()), bound).await
+}
+
+/// [`broker`], on a broker built by the caller.
+async fn broker_on(broker: Broker, bound: ReadBound) -> (Broker, StreamHandle, Arc<Bound>) {
     let bounds = Arc::new(Bound(Mutex::new(bound)));
-    let broker = Broker::new(EphemeralCache::new().into());
     broker.set_read_bounds(Arc::clone(&bounds) as Arc<dyn ReadBounds>);
     broker.register_tenant("t1").await.expect("tenant");
     broker
@@ -360,6 +364,77 @@ async fn concurrent_batches_go_out_in_order_to_every_subscriber() {
             seen, run,
             "a gap or a repeat for a reader that joined at {first}"
         );
+    }
+}
+
+/// **Batches committed out of order reach slow subscribers in offset
+/// order.** Under `Block` every subscriber gets every batch; under
+/// `DropNew` a slow one may lose some but never sees a later batch before
+/// an earlier one. Answered before the fanout, a batch whose publisher
+/// released it on its own task could otherwise pass one a full subscriber
+/// still holds up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_subscribers_get_interleaved_batches_in_offset_order() {
+    const BATCHES: usize = 120;
+    for policy in [crate::SubQueuePolicy::Block, crate::SubQueuePolicy::DropNew] {
+        let configured = Broker::new(EphemeralCache::new().into())
+            .with_topic_capacity(2)
+            .expect("capacity")
+            .with_subscriber_queue_policy(policy);
+        let (broker, handle, _) = broker_on(configured, ReadBound::Unbounded).await;
+        let (receivers, _guards) = subscribers(&broker, 8).await;
+        // Half the subscribers read slowly, so their queues stay full and
+        // the fanouts of later batches meet them mid-wait.
+        let readers: Vec<_> = receivers
+            .into_iter()
+            .enumerate()
+            .map(|(at, mut receiver)| {
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    while let Ok(Some(envelope)) =
+                        tokio::time::timeout(Duration::from_millis(500), receiver.recv()).await
+                    {
+                        seen.push(envelope.base_offset().expect("offset"));
+                        if at % 2 == 0 {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    }
+                    seen
+                })
+            })
+            .collect();
+        let engine = Arc::new(Engine::default());
+        let publishes: Vec<_> = (0..BATCHES)
+            .map(|at| {
+                let proposed = propose_one(&broker, &handle, &engine, Bytes::from(at.to_string()));
+                tokio::spawn(proposed.complete_then(|outcome| {
+                    outcome.expect("committed");
+                }))
+            })
+            .collect();
+        // Commits land in reversed bursts, so publishers hear back out of
+        // order and several releases could be wanted at once.
+        for burst in (0..BATCHES).collect::<Vec<_>>().chunks(10) {
+            for &at in burst.iter().rev() {
+                engine.commit(at, Ok(()));
+            }
+            tokio::task::yield_now().await;
+        }
+        for publish in publishes {
+            publish.await.expect("joined");
+        }
+        for (at, reader) in readers.into_iter().enumerate() {
+            let seen = reader.await.expect("reader");
+            assert!(
+                seen.windows(2).all(|pair| pair[0] < pair[1]),
+                "{policy:?} subscriber {at} saw batches out of order: {seen:?}"
+            );
+            if policy == crate::SubQueuePolicy::Block {
+                let all: Vec<u64> = (0..BATCHES as u64).collect();
+                assert_eq!(seen, all, "{policy:?} subscriber {at} missed a batch");
+            }
+        }
+        until("the release ended", || !handle.state.held.is_busy()).await;
     }
 }
 
