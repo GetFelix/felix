@@ -86,8 +86,9 @@ fn b64_pace() -> (u64, Duration) {
 const PACE_TOLERANCE_PCT: f64 = 3.0;
 
 /// Added to a paced rep's allowed wall time for the last acks to come back,
-/// which on a 20 s rep is more than the percentage allows.
-const ACK_DRAIN: Duration = Duration::from_secs(1);
+/// which on a 20 s rep is more than the percentage allows. Under callgrind on
+/// aarch64 the drain alone takes about 2 s since appends await their reply.
+const ACK_DRAIN: Duration = Duration::from_secs(3);
 
 /// The `b1` pace in messages a second. The instrumented broker's capacity is
 /// what bounds it: on aarch64 it executes 14 to 19M guest instructions a
