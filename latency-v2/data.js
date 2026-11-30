@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796016010541,
+  "lastUpdate": 1796018336129,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -97482,6 +97482,72 @@ window.BENCHMARK_DATA = {
             "range": "27.13",
             "unit": "us",
             "extra": "trials: 5\nmedian: 341.00\nmean: 324.60\nstdev: 27.13\ncv: 8.36%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6ab0e46ce513cf6f83738ece4db6c9206fe0b342",
+          "message": "deps: openraft 0.10.2, for its idle-member memory fixes (#3493)\n\n* deps(raft): pin openraft to upstream main f74c1f80 for its idle-member memory fixes\n\nopenraft#2569: on main, not yet released, histograms are zero-sized with\nruntime-stats off (#2487, #2467), engine and responder queues start empty\n(#2440), and rare channel message variants are boxed (#2493, #2494, #2495).\nAll three openraft crates pin the same rev. No Felix API change was needed.\n\nSpec-Unaffected: dependency pin and docs; no Felix protocol or state-machine change.\n\n* fix(controlplane): map append replies without the removed AppendEntriesResponse; tighten raft_memory to measured values\n\nopenraft main moved the v1 AppendEntriesResponse to openraft-legacy. The\ncontrol plane now maps its wire reply to AppendResult itself, as the old\nconversion did, except that a conflict reported with no prev_log_id is a\nnetwork error instead of a panic.\n\nopenraft now heartbeats a member whose entries are held, so the hold test\ncounts only appends that carry entries or a commit index, which is what\nthe hold guards.\n\nraft_memory measures 115 KB a member (235 KB on 0.10.1) and no large\nallocations (25 MiB before); the bounds move to 160 KB and 8 MiB.\n\nSpec-Unaffected: dependency API migration and test bounds; no protocol or state-machine change.\n\n* test(raft): form the lost-appends election group all at once; per-shard-raft.md back under its ceiling\n\nopenraft's initialize now returns only once the membership is flushed\n(openraft c9a9937b), so forming the group one member at a time let a's\nvote reach b or c before its own initialize. That member refused it and,\nwith every append lost, never learned the membership (seen in CI). A\n500 ms gap between initializes reproduces it locally every time.\n\nSpec-Unaffected: test setup and docs only.\n\n* fix(controlplane): a peer that claims an impossible conflict is unreachable, so openraft backs off\n\n* deps: openraft 0.10.2, the release with the idle-member memory fixes\n\n* test(raft): commit tests form the group on all three at once, as initialize now waits for the flush",
+          "timestamp": "2026-11-29T21:53:47-08:00",
+          "tree_id": "f201c92b23d68f1d0143c16535d919178da902f4",
+          "url": "https://github.com/GetFelix/felix/commit/6ab0e46ce513cf6f83738ece4db6c9206fe0b342"
+        },
+        "date": 1796018323456,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 67,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 67.00\nmean: 67.20\nstdev: 0.84\ncv: 1.25%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 114,
+            "range": "2.70",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 114.00\nmean: 114.40\nstdev: 2.70\ncv: 2.36%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 137,
+            "range": "413.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 137.00\nmean: 422.00\nstdev: 413.10\ncv: 97.89%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 82,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 82.00\nmean: 82.20\nstdev: 0.84\ncv: 1.02%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 174,
+            "range": "4.88",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 174.00\nmean: 175.40\nstdev: 4.88\ncv: 2.78%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 273,
+            "range": "389.91",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 273.00\nmean: 435.00\nstdev: 389.91\ncv: 89.63%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
