@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795997592695,
+  "lastUpdate": 1796006857628,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -76544,6 +76544,58 @@ window.BENCHMARK_DATA = {
             "range": "25738.94",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1652580.49\nmean: 1654595.46\nstdev: 25738.94\ncv: 1.56%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "23030b14182575f32fe4f67a60fd9920ec320e3f",
+          "message": "ci(gate): measure groups per broker on Raft against v0.7.3 (#3485)\n\n* ci(gate): the groups part measures memory and idle CPU per broker on the Raft engine\n\n* ci(gate): groups artifact holds only the result; up logs upload apart\n\n* ci(gate): groups job raises the open-file limit and the harness's start-up budgets\n\n* ci(gate): groups cell records time to every leader, settles until CPU stops falling\n\n* ci(gate): groups time and idle CPU judged against v0.7 in the same job; docs\n\n* ci(gate): groups cell counts leaders and placed leaders separately (felix-cluster up --census)\n\n* ci(gate): groups census counts the same way on both sides; unsettled and empty samples decide nothing; stricter CPU rule; broker cleanup\n\n* ci(gate): the census names the placed leader from the control plane's assignment, as clients see it\n\n* ci(gate): the census follows the highest-term leader, counts answered groups, and tolerates CPU noise",
+          "timestamp": "2026-11-30T02:31:08Z",
+          "tree_id": "b67cf56aca0707b6ff215cd993fe8a5724e2478e",
+          "url": "https://github.com/GetFelix/felix/commit/23030b14182575f32fe4f67a60fd9920ec320e3f"
+        },
+        "date": 1796006857068,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 376262.45,
+            "range": "10478.40",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 376262.45\nmean: 372957.02\nstdev: 10478.40\ncv: 2.81%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 376262.45,
+            "range": "10478.40",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 376262.45\nmean: 372957.02\nstdev: 10478.40\ncv: 2.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 82894.88,
+            "range": "5860.03",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 82894.88\nmean: 80776.17\nstdev: 5860.03\ncv: 7.25%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 828948.82,
+            "range": "58600.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 828948.82\nmean: 807761.71\nstdev: 58600.35\ncv: 7.25%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
