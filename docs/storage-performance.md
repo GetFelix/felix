@@ -562,6 +562,16 @@ the v0.7.2 release binary. The workflow that ran the hybrid and Raft side by sid
 hybrid. It is not a required check and does not block a PR: a shared runner is too noisy for
 that.
 
+## Transparent huge pages
+
+The broker's allocator is mimalloc, and it turns transparent huge pages off at start-up
+(`allocator::disable_transparent_huge_pages`). With them on, a broker holding many idle Raft
+members keeps each member's small, long-lived objects in separate 2 MiB pages, so resident
+memory grows with the member count. Set `MIMALLOC_ALLOW_THP=1` to put them back; any value
+of that variable is passed through untouched.
+
+RESULTS_PLACEHOLDER
+
 ## Methodology notes
 
 - **Warm-up is mandatory.** The first appends pay for segment creation,
