@@ -479,7 +479,7 @@ pub(crate) fn plan_reform_as<B: Ord + Clone>(
         .zip(&vouched)
         .enumerate()
         .max_by(|(n, (a, va)), (m, (b, vb))| {
-            va.cmp(vb)
+            vb.cmp(va)
                 .then(a.last.cmp(&b.last))
                 .then(a.end.cmp(&b.end))
                 .then(m.cmp(n))
