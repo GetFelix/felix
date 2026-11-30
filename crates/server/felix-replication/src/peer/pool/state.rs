@@ -22,8 +22,8 @@ pub(super) struct Peer {
     /// (#3503).
     pub(super) state: parking_lot::Mutex<PeerState>,
     /// Held across a dial, so concurrent requests to a cold peer produce one
-    /// connection attempt, not one each. Only a request that finds no
-    /// connection to use waits on it.
+    /// connection attempt, not one each. A request waits on it only while the
+    /// peer has fewer connections than `conns_per_peer`, even if one exists.
     pub(super) dialing: Arc<tokio::sync::Mutex<()>>,
     /// Forwards and everything else are bounded apart: forwards can sit out a
     /// whole quorum wait, and if they could take every permit the replication
