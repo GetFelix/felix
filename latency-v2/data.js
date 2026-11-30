@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796012555236,
+  "lastUpdate": 1796016010541,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -97416,6 +97416,72 @@ window.BENCHMARK_DATA = {
             "range": "305.36",
             "unit": "us",
             "extra": "trials: 5\nmedian: 271.00\nmean: 395.20\nstdev: 305.36\ncv: 77.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "71afa8bf5f825ebaf5e3c2b9c4419c5cd775c53a",
+          "message": "test(raft): a relaxed leader and follower lose power and the re-form keeps what a disk holds (#2250) (#3484)\n\n* test(raft): a relaxed leader and follower lose power and the re-form keeps what a disk holds (#2250)\n\nTwo of three relaxed brokers lose power with the leader among them, the\nthird is killed with its page cache. The plan needs no loss accepted,\nevery record acknowledged below its base is served at its offset, every\none above is held nowhere, and no offset is given out again. Also drops\nthe per-shard-raft.md claims that the re-form is not built.\n\n* test(raft): the leader-and-follower power cut must lose no acknowledged record, checked against the kept copy (#2250)\n\n* DO NOT MERGE: temporary mutant, the re-form planner picks the shortest vouched prefix as base\n\n* Revert \"DO NOT MERGE: temporary mutant, the re-form planner picks the shortest vouched prefix as base\"\n\nThis reverts commit c92c00a1c056272264cf0f15be0097e30142343b.",
+          "timestamp": "2026-11-30T05:12:39Z",
+          "tree_id": "658de3db863b26b8d1b69856d5f33c75338ac7bf",
+          "url": "https://github.com/GetFelix/felix/commit/71afa8bf5f825ebaf5e3c2b9c4419c5cd775c53a"
+        },
+        "date": 1796015981290,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 92,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 92.00\nmean: 92.40\nstdev: 0.55\ncv: 0.59%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 124,
+            "range": "1.82",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 124.00\nmean: 124.60\nstdev: 1.82\ncv: 1.46%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 164,
+            "range": "268.36",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 164.00\nmean: 285.60\nstdev: 268.36\ncv: 93.96%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 126,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 126.00\nmean: 125.60\nstdev: 0.55\ncv: 0.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 242,
+            "range": "6.15",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 242.00\nmean: 240.60\nstdev: 6.15\ncv: 2.56%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 341,
+            "range": "27.13",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 341.00\nmean: 324.60\nstdev: 27.13\ncv: 8.36%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
