@@ -8,15 +8,21 @@ use felix_cluster::session;
 use felix_cluster::{CacheSpec, Cluster, ClusterConfig, StreamSpec};
 
 use crate::args::{flag, flag_usize};
+use crate::census;
 use crate::signals::stop_signal;
 use crate::{STREAM, init_tracing};
 
 pub(crate) async fn up(args: &[String]) -> Result<()> {
     init_tracing(true);
+    let started = std::time::Instant::now();
     let nodes = flag_usize(args, "--nodes")?.unwrap_or(3);
     eprintln!("starting a {nodes}-node cluster...");
     let mut config = cluster_config(nodes, true);
-    config.streams = vec![up_stream(args)?];
+    let spec = up_stream(args)?;
+    config.streams = vec![spec.clone()];
+    let census_secs = flag_usize(args, "--census")?;
+    // The start does not wait for every hand-over to the placed leader; the census counts them.
+    config.pending_raft_hand_overs = census_secs.is_some();
     config.broker_env = perf_broker_env(|name| std::env::var(name).ok());
     let cluster = Cluster::start(config).await?;
 
@@ -34,6 +40,9 @@ pub(crate) async fn up(args: &[String]) -> Result<()> {
     session.write(&path)?;
 
     eprintln!("\ncluster up.\n");
+    if let Some(secs) = census_secs {
+        census::run(&cluster, started, &spec, Duration::from_secs(secs as u64)).await;
+    }
     print_topology(&cluster).await?;
     println!("\nsession   {}", path.display());
     println!("\n  felix-cluster subscribe        # in another window");
