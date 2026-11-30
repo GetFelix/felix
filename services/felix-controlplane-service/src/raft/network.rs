@@ -17,8 +17,7 @@ use openraft::errors::{NetworkError, RPCError, ReplicationClosed, StreamingError
 use openraft::network::v2::RaftNetworkV2;
 use openraft::network::{Backoff, RPCOption, RaftNetworkFactory};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, AppendResult, SnapshotResponse, VoteRequest,
-    VoteResponse,
+    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
 
 use std::collections::BTreeMap;
@@ -27,7 +26,7 @@ use std::sync::Arc;
 use felix_storage::raft_log::transfer;
 
 use super::hold::Hold;
-use super::types::{Snapshot, TypeConfig, Vote};
+use super::types::{LogId, Snapshot, TypeConfig, Vote};
 use super::{NodeId, PeerSecurity, wire};
 
 pub(super) struct HttpNetworkFactory {
@@ -326,12 +325,10 @@ impl RaftNetworkV2<TypeConfig> for HttpNetwork {
             if !rpc.entries.is_empty() {
                 return Err(RPCError::Unreachable(held));
             }
-            // An empty append is a heartbeat, which openraft sends only while
-            // nothing else is queued for this member: it is caught up and
-            // nothing new has been written. Once entries are held, openraft
-            // retries them and sends no heartbeat. Without the commit index
-            // the member applies nothing, not even entries it was fed before
-            // the hold.
+            // An empty append is a heartbeat, which openraft sends whether or
+            // not entries for this member are held. It carries no entry to
+            // decode, and without the commit index the member applies
+            // nothing, not even entries it was fed before the hold.
             rpc.leader_commit = None;
         }
         let request = wire::AppendEntriesRequest {
@@ -371,20 +368,10 @@ impl RaftNetworkV2<TypeConfig> for HttpNetwork {
             }
             _ => {}
         }
-        let response = match response {
-            wire::AppendEntriesResponse::Success => AppendEntriesResponse::Success,
-            wire::AppendEntriesResponse::PartialSuccess(matched) => {
-                AppendEntriesResponse::PartialSuccess(wire::lib_log_id(matched))
-            }
-            wire::AppendEntriesResponse::Conflict => AppendEntriesResponse::Conflict,
-            wire::AppendEntriesResponse::HigherVote(vote) => {
-                AppendEntriesResponse::HigherVote(vote.into())
-            }
-        };
-        Ok(
-            response
-                .into_append_result(rpc.prev_log_id, wire::lib_log_id(last).or(rpc.prev_log_id)),
-        )
+        append_result(response, rpc.prev_log_id, wire::lib_log_id(last)).ok_or_else(|| {
+            let err = std::io::Error::other("conflict reported with no prev_log_id");
+            RPCError::Network(NetworkError::new(&err))
+        })
     }
 
     async fn vote(
@@ -458,6 +445,26 @@ impl RaftNetworkV2<TypeConfig> for HttpNetwork {
     fn backoff(&self) -> Option<Backoff> {
         Some(Backoff::new(backoff_delays(self.heartbeat)))
     }
+}
+
+/// openraft's result for `response` to an append from `prev` that ends at
+/// `last`. Success acknowledges everything sent, or `prev` for a heartbeat. A
+/// conflict is always at `prev`, and an empty prefix cannot conflict, so a
+/// peer that claims one gets `None`.
+fn append_result(
+    response: wire::AppendEntriesResponse,
+    prev: Option<LogId>,
+    last: Option<LogId>,
+) -> Option<AppendResult<TypeConfig>> {
+    Some(match response {
+        wire::AppendEntriesResponse::Success => Ok(last.or(prev)),
+        wire::AppendEntriesResponse::PartialSuccess(matched) => Ok(wire::lib_log_id(matched)),
+        wire::AppendEntriesResponse::Conflict => Err(AppendError::Conflict {
+            log_id: prev?,
+            hint: None,
+        }),
+        wire::AppendEntriesResponse::HigherVote(vote) => Err(AppendError::HigherVote(vote.into())),
+    })
 }
 
 #[cfg(test)]
