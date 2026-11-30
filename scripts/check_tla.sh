@@ -841,6 +841,8 @@ expectations=(
   "FelixRaftCacheFull pass"
   "FelixRaftCacheFullSnapshot pass"
   "FelixRaftCacheFullNotRecorded violates FullFinal"
+  "FelixRaftCacheFullNotRecordedCr0 violates FullFinal"
+  "FelixRaftCacheFullNotRecordedSn0 violates FullFinal"
   "FelixRaftCacheFullSnapshotRawSize violates MembersAgree"
   "FelixRaftCacheFullReachFull violates NeverFull"
 )
