@@ -1139,6 +1139,9 @@ weights=(
 # by two or more. Only shard balancing reads this; which configurations a
 # pull request runs still goes by `weights`.
 pr_minutes=(
+  "FelixRaftPlacementStaleWipeRewindSameInc 180"
+  "FelixRaftPlacementStaleWipeRewindSameIncEW 180"
+  "FelixRaftPlacementStaleWipeRewindMV3 180"
   "FelixHeadTrimCrashTwoPromotions 1"
   "FelixRaft 2"
   "FelixRaftCrashes 4"
