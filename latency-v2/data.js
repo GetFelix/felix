@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795997589167,
+  "lastUpdate": 1796006853477,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -97218,6 +97218,72 @@ window.BENCHMARK_DATA = {
             "range": "407.15",
             "unit": "us",
             "extra": "trials: 5\nmedian: 285.00\nmean: 461.60\nstdev: 407.15\ncv: 88.20%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "23030b14182575f32fe4f67a60fd9920ec320e3f",
+          "message": "ci(gate): measure groups per broker on Raft against v0.7.3 (#3485)\n\n* ci(gate): the groups part measures memory and idle CPU per broker on the Raft engine\n\n* ci(gate): groups artifact holds only the result; up logs upload apart\n\n* ci(gate): groups job raises the open-file limit and the harness's start-up budgets\n\n* ci(gate): groups cell records time to every leader, settles until CPU stops falling\n\n* ci(gate): groups time and idle CPU judged against v0.7 in the same job; docs\n\n* ci(gate): groups cell counts leaders and placed leaders separately (felix-cluster up --census)\n\n* ci(gate): groups census counts the same way on both sides; unsettled and empty samples decide nothing; stricter CPU rule; broker cleanup\n\n* ci(gate): the census names the placed leader from the control plane's assignment, as clients see it\n\n* ci(gate): the census follows the highest-term leader, counts answered groups, and tolerates CPU noise",
+          "timestamp": "2026-11-30T02:31:08Z",
+          "tree_id": "b67cf56aca0707b6ff215cd993fe8a5724e2478e",
+          "url": "https://github.com/GetFelix/felix/commit/23030b14182575f32fe4f67a60fd9920ec320e3f"
+        },
+        "date": 1796006817712,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 148,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 148.00\nmean: 147.80\nstdev: 0.45\ncv: 0.30%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 198,
+            "range": "3.39",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 198.00\nmean: 199.00\nstdev: 3.39\ncv: 1.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 251,
+            "range": "448.92",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 251.00\nmean: 522.80\nstdev: 448.92\ncv: 85.87%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 194,
+            "range": "1.82",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 194.00\nmean: 193.60\nstdev: 1.82\ncv: 0.94%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 399,
+            "range": "25.59",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 399.00\nmean: 398.80\nstdev: 25.59\ncv: 6.42%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 651,
+            "range": "654.91",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 651.00\nmean: 919.40\nstdev: 654.91\ncv: 71.23%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
