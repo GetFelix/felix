@@ -1779,7 +1779,15 @@ impl DiskLog {
                 // costs no task. A held lock means a roll or flush is under
                 // way, so let the flush look.
                 Some(inner) => {
-                    inner.check_healthy().is_ok() && inner.fully_durable_now() != Some(true)
+                    let pending =
+                        inner.check_healthy().is_ok() && inner.fully_durable_now() != Some(true);
+                    // If the log was dropped meanwhile, this is the last
+                    // reference, and closing its files must not run on the
+                    // sweeper's driver.
+                    if let Some(last) = Arc::into_inner(inner) {
+                        tokio::task::spawn_blocking(move || drop(last));
+                    }
+                    pending
                 }
             };
             let syncer = PeriodicSyncer::spawn(interval, pending, move || {

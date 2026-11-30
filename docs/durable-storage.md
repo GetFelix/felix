@@ -311,6 +311,11 @@ The idle check must not wait on the log's locks, since the sweeper would then
 wait too. When a lock is held, as across an inline roll's fsync, the check
 answers "maybe" and the flush task looks properly.
 
+One log cannot stop the others. If asking a log for its work panics, the
+sweeper logs it and puts that log back on the heap for its next interval, as it
+does when the work itself panics. A runtime that shuts down drops its sweeper
+with it, even if the sweeper never got to run.
+
 None of this changes what an acknowledgement means. Under `Periodic` an append
 is acknowledged when its bytes reach the page cache, and a `Quorum` write is
 acknowledged once a majority has written it, before any fsync, as before.

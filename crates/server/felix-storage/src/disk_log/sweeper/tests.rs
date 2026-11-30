@@ -5,7 +5,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
-use super::{Job, Registration, Work};
+use super::{Job, Registration, SWEEPERS, Work};
 
 /// A log as the syncer sees it: writes bump `written`, a flush makes
 /// everything written before it `synced`.
@@ -179,6 +179,8 @@ async fn a_dropped_registration_ticks_no_more() {
     assert_eq!(starts.load(Ordering::SeqCst), seen);
 }
 
+/// The first runtime is dropped before its driver is ever polled, so the
+/// driver future is dropped unpolled. That must still mark the sweeper dead.
 #[test]
 fn a_runtime_that_shut_down_leaves_no_dead_sweeper_behind() {
     let runtime = || {
@@ -188,6 +190,7 @@ fn a_runtime_that_shut_down_leaves_no_dead_sweeper_behind() {
             .unwrap()
     };
     let first = runtime();
+    let first_id = first.handle().id();
     let (job, _, _) = counting(Duration::ZERO);
     let kept = first.block_on(async { Registration::register(Duration::from_millis(1), job) });
     drop(first);
@@ -199,7 +202,54 @@ fn a_runtime_that_shut_down_leaves_no_dead_sweeper_behind() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     });
     assert!(starts.load(Ordering::SeqCst) > 0);
+    assert!(
+        !SWEEPERS
+            .lock()
+            .iter()
+            .any(|sweeper| sweeper.runtime == first_id),
+        "the dropped runtime's sweeper is still listed"
+    );
     drop(kept);
+}
+
+struct PanicsOnStart(Arc<AtomicUsize>);
+
+impl Job for PanicsOnStart {
+    fn start(&self) -> Option<Work> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        panic!("injected start panic");
+    }
+}
+
+/// A panic in one log's `start` must not stop the driver for every other log,
+/// nor leave that log in flight for `stop` to wait on.
+#[tokio::test(start_paused = true)]
+async fn a_panicking_start_stops_neither_the_other_logs_nor_stop() {
+    const INTERVAL: Duration = Duration::from_millis(10);
+    let starts = Arc::new(AtomicUsize::new(0));
+    let panicky = Registration::register(INTERVAL, PanicsOnStart(Arc::clone(&starts))).unwrap();
+    let logs: Vec<Arc<FakeLog>> = (0..4).map(|_| Arc::new(FakeLog::default())).collect();
+    let _registrations: Vec<Registration> = logs
+        .iter()
+        .map(|log| Registration::register(INTERVAL, FlushFake(Arc::clone(log))).unwrap())
+        .collect();
+
+    for round in 1..=5u64 {
+        for log in &logs {
+            log.written.store(round, Ordering::SeqCst);
+        }
+        tokio::time::sleep(INTERVAL * 2).await;
+        for log in &logs {
+            assert_eq!(log.synced.load(Ordering::SeqCst), round, "round {round}");
+        }
+    }
+    assert!(
+        starts.load(Ordering::SeqCst) > 1,
+        "the panicking entry was not rescheduled"
+    );
+    tokio::time::timeout(Duration::from_secs(1), panicky.stop())
+        .await
+        .expect("stop waited on a start that panicked");
 }
 
 #[test]

@@ -11,6 +11,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -148,7 +149,10 @@ impl Sweeper {
             wake: Notify::new(),
             alive: AtomicBool::new(true),
         });
-        handle.spawn(Arc::clone(&sweeper).drive());
+        // The guard goes in before the first poll: a runtime dropped before
+        // the driver ever runs drops the future unpolled, and that must still
+        // mark the sweeper dead.
+        handle.spawn(Self::drive(Gone(Arc::clone(&sweeper))));
         sweepers.push(Arc::clone(&sweeper));
         Some(sweeper)
     }
@@ -170,19 +174,13 @@ impl Sweeper {
         }
     }
 
-    async fn drive(self: Arc<Self>) {
-        struct Gone<'a>(&'a AtomicBool);
-        impl Drop for Gone<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        let _gone = Gone(&self.alive);
+    async fn drive(gone: Gone) {
+        let this = &gone.0;
         let mut due = Vec::new();
         loop {
             let now = Instant::now();
             let next = {
-                let mut heap = self.heap.lock();
+                let mut heap = this.heap.lock();
                 while let Some(Reverse(head)) = heap.peek()
                     && head.at <= now
                 {
@@ -193,17 +191,17 @@ impl Sweeper {
             };
             for head in due.drain(..) {
                 if let Some(entry) = head.entry.upgrade() {
-                    Arc::clone(&self).fire(entry, now);
+                    Arc::clone(this).fire(entry, now);
                 }
             }
             match next {
                 Some(at) => {
                     tokio::select! {
                         _ = tokio::time::sleep_until(at) => {}
-                        _ = self.wake.notified() => {}
+                        _ = this.wake.notified() => {}
                     }
                 }
-                None => self.wake.notified().await,
+                None => this.wake.notified().await,
             }
         }
     }
@@ -221,17 +219,30 @@ impl Sweeper {
             // once its work is done.
             state.in_flight = true;
         }
-        let next = fired + entry.interval;
-        let Some(work) = entry.job.start() else {
-            entry.state.lock().in_flight = false;
-            entry.settled.notify_waiters();
-            self.schedule(next, &entry);
-            return;
-        };
         let done = Done {
             sweeper: self,
+            next: fired + entry.interval,
             entry,
-            next,
+        };
+        // A panic in one log's `start` must not take down the driver, which
+        // would stop every log on this runtime and leave this entry in flight
+        // for `stop` to wait on forever. Dropping `done` puts it back.
+        let started = std::panic::catch_unwind(AssertUnwindSafe(|| done.entry.job.start()));
+        let work = match started {
+            Ok(Some(work)) => work,
+            Ok(None) => return,
+            Err(panic) => {
+                let reason = panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic");
+                tracing::error!(
+                    reason,
+                    "a periodic log job panicked while starting; retrying next tick"
+                );
+                return;
+            }
         };
         tokio::spawn(async move {
             // Dropped after the work, or in its place if it panics, so the
@@ -239,6 +250,15 @@ impl Sweeper {
             let _done = done;
             work.await;
         });
+    }
+}
+
+/// Marks its sweeper dead when the driver future is dropped, polled or not.
+struct Gone(Arc<Sweeper>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        self.0.alive.store(false, Ordering::Release);
     }
 }
 

@@ -821,3 +821,23 @@ async fn a_flush_hands_off_rather_than_wait_for_the_segment_lock() {
     sync.await.expect("flush");
     assert_eq!(log.durable_offset(), 2);
 }
+
+/// The sweeper's idle check must not wait on a lock. A held lock reads as
+/// "cannot tell", which the periodic probe treats as pending.
+#[tokio::test]
+async fn the_idle_check_cannot_tell_while_a_lock_is_held() {
+    let dir = tempdir().expect("dir");
+    let log = open(&dir, FsyncMode::OnCommit);
+    log.append(&records(&["a"])).await.expect("append");
+    assert_eq!(log.inner.fully_durable_now(), Some(true));
+
+    {
+        let _segments = log.inner.segments.write();
+        assert_eq!(log.inner.fully_durable_now(), None);
+    }
+    {
+        let _seal = log.inner.pending_seal.lock();
+        assert_eq!(log.inner.fully_durable_now(), None);
+    }
+    assert_eq!(log.inner.fully_durable_now(), Some(true));
+}
