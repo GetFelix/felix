@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796052547211,
+  "lastUpdate": 1796054507646,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -77064,6 +77064,58 @@ window.BENCHMARK_DATA = {
             "range": "14641.48",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1241014.97\nmean: 1243687.46\nstdev: 14641.48\ncv: 1.18%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4a1280cebb04763b57c50b2c360ac070e7f58bfb",
+          "message": "fix(raft): work every group shares no longer waits on one group's thread (#3503) (#3506)\n\n* fix(raft): work every group shares no longer waits on one group's thread (#3503)\n\n#3481 gave cache groups their own threads, but three things every group on a\nbroker shares still ran on, or were handed through, whichever group's thread\ntouched them first, so a cache group still waited behind stream groups:\n\n- Heartbeat batches (raft/beats.rs): the window timer and the send were\n  spawned on the thread of the heartbeat that opened the batch. A cache\n  heartbeat joining a batch a stream group opened waited for that stream\n  thread to fire the timer, send, and hand back answers.\n- The data root's mark log (raft_copy/marks.rs): the task that writes a\n  queued batch, the batcher and the vouch were spawned on the caller's\n  runtime, a group thread for every vote save. A taker on a busy stream\n  thread held the shared writer (a FIFO async lock) until that thread polled\n  it, so cache vote saves and batched log marks waited, and appends stall\n  once the batched marks fall five intervals behind. The canary run shows\n  stream save_vote calls taking 240-295 ms during the bulk create.\n- A peer's connection list (peer/pool/state.rs) was a tokio Mutex taken\n  twice per Raft send, from group threads. An async lock is handed to its\n  next waiter, which holds it until its thread polls it.\n\nNow heartbeat batches and mark writes run on the broker runtime, and the\nconnection list is a parking_lot lock never held across an await; only a\nrequest with no connection to use waits on a separate dial lock. Each fix\nhas a test that fails without it.\n\nSpec-Unaffected: changes which thread runs shared work and which lock guards the connection list; no change to what is written, voted, acked or served, or in what order.\n\n* docs(raft): cite mark_batched on its line; say exactly when a send waits on the dial lock (#3503)\n\nSpec-Unaffected: comment and docs only.",
+          "timestamp": "2026-11-30T07:54:28-08:00",
+          "tree_id": "52aad33458fc5da5c6caeca35ecfb13ae868cbd5",
+          "url": "https://github.com/GetFelix/felix/commit/4a1280cebb04763b57c50b2c360ac070e7f58bfb"
+        },
+        "date": 1796054506488,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 547546.26,
+            "range": "37383.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 547546.26\nmean: 549203.41\nstdev: 37383.35\ncv: 6.81%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 547546.26,
+            "range": "37383.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 547546.26\nmean: 549203.41\nstdev: 37383.35\ncv: 6.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 131644.34,
+            "range": "1896.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 131644.34\nmean: 131737.33\nstdev: 1896.70\ncv: 1.44%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1316443.39,
+            "range": "18967.04",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1316443.39\nmean: 1317373.35\nstdev: 18967.04\ncv: 1.44%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
