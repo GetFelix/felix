@@ -4081,8 +4081,7 @@ held, the publisher's task runs the release after its answer, and hands it
 to a task after a few passes, when the bound stops it, or under `Block`. A
 reader at the answered offset joins at the log's tail, so it gets the batch
 live or from the ring. A commit is answered once its state updates reach the
-view. A pass over the log waits for the hold, which stays busy until the
-fanout is done. Past 1024 batches or 64 MiB in the hold, the next batch
+view. A pass over the log waits for the hold, busy until the fanout is done. Past 1024 batches or 64 MiB in the hold, the next batch
 waits for room with its turn, and the stall refusal bounds those behind it.
 
 A publish answered at its commit waits for openraft's answer at the

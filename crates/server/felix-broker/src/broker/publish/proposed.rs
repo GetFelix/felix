@@ -758,10 +758,10 @@ impl<E: Send + 'static> Drop for ProposedPublish<E> {
         let finishing = self.finishing.take();
         // A pending release always runs, exactly once.
         runtime.spawn(async move {
-            if let Some(finishing) = finishing {
-                if let Some(handle) = finishing.await.release {
-                    release_inline(&handle).await;
-                }
+            if let Some(finishing) = finishing
+                && let Some(handle) = finishing.await.release
+            {
+                release_inline(&handle).await;
             }
             if let Some(releasing) = releasing {
                 releasing.await;
