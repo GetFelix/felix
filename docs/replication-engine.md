@@ -853,9 +853,18 @@ used by every shard group and by the control plane, tested once.
 
 ### openraft version
 
-The adapter targets openraft 0.10, pinned to an exact version in
-`Cargo.toml` and `Cargo.lock`. That version is 0.10.1 (2026-11-19), which
-adds the changes below to 0.10.0. The node ticker needs `Trigger::tick()` (`docs/per-shard-raft.md`,
+The adapter targets openraft 0.10, pinned to one upstream `main` commit
+(`f74c1f80`, 2026-11-29) in `Cargo.toml` and `Cargo.lock`. All three openraft
+crates name the same rev. Felix never pins a fork, and moves back to a release
+once one carries the changes this rev is pinned for. They cut what an idle
+member holds: with the `runtime-stats` feature off, which Felix leaves off, the
+runtime-stats and log-stage histograms are zero-sized (openraft#2487) and so is
+the shared replicate-batch histogram (openraft#2467); the engine output and
+responder queues start empty (openraft#2440); and the rare large variants of
+the state-machine, snapshot-install and API channel messages are boxed
+(openraft#2493, #2494, #2495), so each channel's first block is smaller.
+
+The 0.10.1 release (2026-11-19) added the changes below to 0.10.0. The node ticker needs `Trigger::tick()` (`docs/per-shard-raft.md`,
 "One timer for every group"). openraft#2313 (issue #2312) resets a drained
 queue to its start, so an idle member stops touching every page of its
 queues, and openraft#2314 starts those queues at 64 slots instead of
