@@ -413,7 +413,8 @@ pub fn read_segment_header(
     shard_label: &str,
 ) -> Result<SegmentHeader> {
     let file = File::open(path)?;
-    let mut cursor = SegmentCursor::new(&file);
+    // Only the header is wanted, so nothing past it is read.
+    let mut cursor = SegmentCursor::new(&file).reading_ahead_to(0);
     let bytes = cursor.slice_at(0, SEGMENT_HEADER_LEN as usize)?;
     SegmentHeader::decode(bytes).map_err(|err| {
         StorageError::Corruption(err.in_segment(shard_label, segment_id).at_position(0))
@@ -435,7 +436,8 @@ pub(crate) fn record_generation_at(
     }
     let header_len = record_header_len(version);
     let file = File::open(path)?;
-    let mut cursor = SegmentCursor::new(&file);
+    // Only the header is wanted, so nothing past it is read.
+    let mut cursor = SegmentCursor::new(&file).reading_ahead_to(0);
     let bytes = cursor.slice_at(position, header_len as usize)?;
     if bytes.is_empty() {
         return Ok(None);
@@ -533,7 +535,7 @@ fn is_zero_filled_tail(
 /// Where the run of zero bytes that ends the file begins, searching no
 /// earlier than `from`. `None` when the file does not end in a zero byte.
 fn trailing_zeros_start(file: &File, from: u64, file_len: u64) -> Result<Option<u64>> {
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; file_len.saturating_sub(from).min(64 * 1024) as usize];
     let mut last_nonzero: Option<u64> = None;
     let mut at = from;
     while at < file_len {
