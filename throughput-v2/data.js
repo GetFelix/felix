@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796055385578,
+  "lastUpdate": 1796057489489,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -77220,6 +77220,58 @@ window.BENCHMARK_DATA = {
             "range": "58641.57",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 849755.14\nmean: 826276.59\nstdev: 58641.57\ncv: 7.10%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6eab35e6ecc74decdc747243791f6b7806d16d42",
+          "message": "tla: faster versions of the slowest cache, placement and re-form configurations (#3508)\n\n* ci(tla): give TLC 70% of the runner's memory as heap\n\n* wip: candidate shrunk bounds for measurement\n\n* wip: cache full candidates\n\n* wip: round 2 candidates\n\n* wip: balance round 3 dispatch\n\nSpec-Unaffected: model-check script weights only; no protocol or state-machine change.\n\n* ci(tla): shrink the slowest configurations, keep the originals' coverage\n\nAdds FelixRaftPlacementFullC1, ...TwoReformsOldRestoreCut1 (nightly) and\n...CacheFullCr0, ...CacheFullSn0 (registered). The StaleWipeRewind and joint\ncandidates lost their traces or ran past six hours and are dropped.\n\nSpec-Unaffected: model-check configurations and scripts only; no protocol or state-machine change.",
+          "timestamp": "2026-11-30T08:37:34-08:00",
+          "tree_id": "04f492611c21cb2a94976823a580dd14c15ff059",
+          "url": "https://github.com/GetFelix/felix/commit/6eab35e6ecc74decdc747243791f6b7806d16d42"
+        },
+        "date": 1796057488594,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 728503.72,
+            "range": "78431.49",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 728503.72\nmean: 733764.93\nstdev: 78431.49\ncv: 10.69%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 728503.72,
+            "range": "78431.49",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 728503.72\nmean: 733764.93\nstdev: 78431.49\ncv: 10.69%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 182570.97,
+            "range": "2201.30",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 182570.97\nmean: 182028.95\nstdev: 2201.30\ncv: 1.21%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1825709.66,
+            "range": "22013.02",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1825709.66\nmean: 1820289.44\nstdev: 22013.02\ncv: 1.21%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
