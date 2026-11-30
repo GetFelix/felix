@@ -5,8 +5,9 @@
 //! the history it turns live. A test therefore reads until nothing has come
 //! for a while. What it must not do is read a subscription the broker ended
 //! the same way. A broker that stops serving the shard part way through the
-//! history resets the event stream, and the client is expected to resume from
-//! its last offset. The records read up to then are a prefix, and asserting on
+//! history ends the event stream with `shard_moved` (or resets it, after any
+//! other replay failure), and the client is expected to resume from its last
+//! offset. The records read up to then are a prefix, and asserting on
 //! them reports acknowledged records as lost (#3112).
 use std::future::Future;
 use std::time::Duration;

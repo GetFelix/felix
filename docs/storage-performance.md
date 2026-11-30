@@ -334,8 +334,12 @@ graph LR
   publish is answered after its quorum wait, and under the `Block` queue
   policy the answer still follows the fanout, since that policy promises the
   publisher waits for every subscriber's queue. Idempotent, forwarded and
-  conditional publishes also answer after the fanout. A pipelining client
-  still gets its answers in request order (`AckOrder`).
+  conditional publishes also answer after the fanout. On a Raft leader
+  every batch, under any policy, is answered once it joins the stream's
+  commit hold, before its fanout; the hold's single release keeps delivery
+  in offset order, and past 1024 batches or 64 MiB in the hold the next
+  publish waits for room. A pipelining client still gets its answers in
+  request order (`AckOrder`).
 - Answering first takes the subscriber loop off the ack's path. Fanout wakes
   one feeder task per subscriber, and each of those drives a lane, a
   connection writer and a QUIC send. Answered after the fanout, the ack waited
