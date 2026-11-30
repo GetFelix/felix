@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796060653165,
+  "lastUpdate": 1796063255066,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -98208,6 +98208,72 @@ window.BENCHMARK_DATA = {
             "range": "213.66",
             "unit": "us",
             "extra": "trials: 5\nmedian: 409.00\nmean: 501.40\nstdev: 213.66\ncv: 42.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ad0f52ff3217061204f7f59bf7f9cf82e0af2b31",
+          "message": "perf(storage,raft): one sweeper per runtime for periodic fsync and retention; smaller per-group futures (#3494)\n\n* perf(storage): one sweeper per runtime runs the periodic fsync and retention timers\n\n* perf(raft): box the membership pass, the lease renewal and the write, so the futures every group keeps are small\n\n* fix(storage): a panicking start or an unpolled driver no longer strands the sweeper\n\nThe driver's dead-sweeper guard is now built before the spawn, so a runtime\ndropped before the driver runs still clears it from SWEEPERS. A panic in a\nlog's Job::start is caught, logged, and the entry rescheduled, so it cannot\nstop the driver for every log on the runtime or leave the entry in flight\nfor stop() to wait on. The periodic probe hands a last LogInner reference\nto a blocking thread instead of closing files on the driver.\n\nSpec-Unaffected: periodic timer robustness only; no change to what is written, acked or served.",
+          "timestamp": "2026-11-30T18:20:00Z",
+          "tree_id": "392d5aed60ba670b4a315c7f561a40236ffc962f",
+          "url": "https://github.com/GetFelix/felix/commit/ad0f52ff3217061204f7f59bf7f9cf82e0af2b31"
+        },
+        "date": 1796063236646,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 147,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 147.00\nmean: 147.40\nstdev: 0.55\ncv: 0.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 195,
+            "range": "1.87",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 195.00\nmean: 196.00\nstdev: 1.87\ncv: 0.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 248,
+            "range": "189.70",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 248.00\nmean: 381.20\nstdev: 189.70\ncv: 49.76%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 194,
+            "range": "10.62",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 194.00\nmean: 198.40\nstdev: 10.62\ncv: 5.35%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 400,
+            "range": "213.93",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 400.00\nmean: 509.80\nstdev: 213.93\ncv: 41.96%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 1454,
+            "range": "733.15",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 1454.00\nmean: 1317.80\nstdev: 733.15\ncv: 55.63%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
