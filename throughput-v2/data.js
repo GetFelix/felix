@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796012558843,
+  "lastUpdate": 1796016015170,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -76700,6 +76700,58 @@ window.BENCHMARK_DATA = {
             "range": "7556.97",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1313533.05\nmean: 1315791.39\nstdev: 7556.97\ncv: 0.57%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "71afa8bf5f825ebaf5e3c2b9c4419c5cd775c53a",
+          "message": "test(raft): a relaxed leader and follower lose power and the re-form keeps what a disk holds (#2250) (#3484)\n\n* test(raft): a relaxed leader and follower lose power and the re-form keeps what a disk holds (#2250)\n\nTwo of three relaxed brokers lose power with the leader among them, the\nthird is killed with its page cache. The plan needs no loss accepted,\nevery record acknowledged below its base is served at its offset, every\none above is held nowhere, and no offset is given out again. Also drops\nthe per-shard-raft.md claims that the re-form is not built.\n\n* test(raft): the leader-and-follower power cut must lose no acknowledged record, checked against the kept copy (#2250)\n\n* DO NOT MERGE: temporary mutant, the re-form planner picks the shortest vouched prefix as base\n\n* Revert \"DO NOT MERGE: temporary mutant, the re-form planner picks the shortest vouched prefix as base\"\n\nThis reverts commit c92c00a1c056272264cf0f15be0097e30142343b.",
+          "timestamp": "2026-11-30T05:12:39Z",
+          "tree_id": "658de3db863b26b8d1b69856d5f33c75338ac7bf",
+          "url": "https://github.com/GetFelix/felix/commit/71afa8bf5f825ebaf5e3c2b9c4419c5cd775c53a"
+        },
+        "date": 1796016014406,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 545573.84,
+            "range": "42577.43",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 545573.84\nmean: 529315.72\nstdev: 42577.43\ncv: 8.04%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 545573.84,
+            "range": "42577.43",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 545573.84\nmean: 529315.72\nstdev: 42577.43\ncv: 8.04%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 128813.06,
+            "range": "1585.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 128813.06\nmean: 128780.85\nstdev: 1585.70\ncv: 1.23%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1288130.64,
+            "range": "15856.97",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1288130.64\nmean: 1287808.52\nstdev: 15856.97\ncv: 1.23%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
