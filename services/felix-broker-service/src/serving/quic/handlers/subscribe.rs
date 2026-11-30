@@ -57,7 +57,8 @@ use feeder::{SubscriberRevocation, run_lane_feeder};
 use replay::{CountingSink, EventFormat, ReplayRevoked, write_history, write_replay};
 
 /// Application code on an event stream reset because this broker stopped
-/// serving the shard before the subscription went live.
+/// serving the shard before the subscription went live, and the
+/// `shard_moved` that normally says so could not be written.
 const NOT_SERVING_HERE: quinn::VarInt = quinn::VarInt::from_u32(1);
 
 /// Application code on an event stream reset because the replay failed some
@@ -497,24 +498,37 @@ pub(crate) async fn handle_subscribe_message(
             Err(err) => {
                 subscriptions.release();
                 tracing::info!(error = %err, "subscription replay failed");
-                // The history is cut short whatever the cause: the shard
-                // stopped being served here (lease lapsed, shard moved), it
-                // was closed under the read, or the read itself failed.
-                // Finishing the stream would read as a clean end; a reset
-                // reads as a lost subscription, which the client resumes from
-                // its last offset wherever the shard is served now. A no-op
-                // when the failure was the client going away.
+                // The history is cut short, and a bare finish would read as
+                // a clean end. A shard this broker cannot read right now
+                // (lease lapsed, deposed, a new leader still settling) ends
+                // as a deposal does: `shard_moved` with no resume point, then
+                // a finish, which the client follows to whoever serves the
+                // shard. A reset would discard whatever the client has not
+                // read yet, the hello included, and a stream that loses its
+                // hello cannot be matched to its subscription (#3502). Any
+                // other failure resets, which reads as a lost subscription.
+                // A no-op when the failure was the client going away.
                 let not_serving = err.chain().any(|cause| {
                     matches!(
                         cause.downcast_ref::<felix_broker::BrokerError>(),
                         Some(felix_broker::BrokerError::NotReadable { .. })
                     )
                 });
-                let _ = event_send.reset(if not_serving {
-                    NOT_SERVING_HERE
-                } else {
-                    REPLAY_FAILED
-                });
+                if !not_serving {
+                    let _ = event_send.reset(REPLAY_FAILED);
+                    return Ok(true);
+                }
+                let moved = felix_broker::ShardMoved {
+                    resume_from: None,
+                    to: felix_broker::ShardHandoff::default(),
+                };
+                let written = match feeder::shard_moved_frame(subscription_id, &moved) {
+                    Ok(frame) => event_send.write_all(&frame).await.is_ok(),
+                    Err(_) => false,
+                };
+                if !written || event_send.finish().is_err() {
+                    let _ = event_send.reset(NOT_SERVING_HERE);
+                }
                 return Ok(true);
             }
         };

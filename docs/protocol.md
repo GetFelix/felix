@@ -2584,14 +2584,23 @@ The same goes for a rebuild the new leader asks of it.
 
 A subscription still reading its history from disk on a `Quorum` stream, or
 on any Raft shard, waits at the committed mark. If the broker stops serving the
-shard before the mark reaches the end of that history, the event stream is
-reset rather than ended with `shard_moved`. On a Raft shard the same happens
-when a page of the history is refused its read index (the member lost its
-leader, or the leader has not opened its term). The records sent before the
-reset are a prefix of the history, never all of it: a clean end would read as
-the whole history and the reader would skip the rest. The client then resumes
-after the last record it received, or where it asked to start if it received
-none.
+shard before the mark reaches the end of that history, the event stream ends
+with `shard_moved` with no `resume_from` and no owner, as a deposed leader's
+does. On a Raft shard the same happens when a page of the history is refused
+its read index (the member lost its leader, or the leader has not opened its
+term). The records sent before it are a prefix of the history, never all of
+it: a clean end would read as the whole history and the reader would skip the
+rest. The client then resumes after the last record it received, or where it
+asked to start if it received none, on whichever broker serves the shard.
+
+The broker does not reset the stream for this. A reset discards everything the
+client has not read yet, `event_stream_hello` included, and a stream without
+its hello cannot be matched to its subscription: the subscribe that is waiting
+for it never hears of it. A refusal straight after `subscribed` hit exactly
+that (#3502). The Rust client also stops waiting for a subscription's event
+stream after its connect timeout and fails the subscribe as
+`SubscriptionLost`, which its resubscribe loops retry, so a broker that does
+reset early cannot hang it.
 
 A cache watch on a Raft member that loses its leader is ended rather than
 left to go quiet, with `shard_moved` naming no owner and `resume_from` at the
@@ -2603,11 +2612,14 @@ one serves the shard, so a member cut off in the minority does not hold the
 watch until the deadline.
 
 > `services/felix-broker-service/src/serving/quic/handlers/subscribe/tests/handle_subscribe.rs`,
-> `a_replay_that_loses_its_shard_part_way_is_reset_not_finished`.
+> `a_replay_that_loses_its_shard_part_way_ends_as_a_move`,
+> `a_replay_refused_before_the_client_reads_still_delivers_its_end`;
+> `crates/sdk/felix-client/src/cluster/tests/lost_hello.rs`,
+> `a_subscribe_whose_event_stream_lost_its_hello_is_retried`.
 
-The same holds for any other failure while that history is being written: the
-shard closing on the broker, or a read of its log failing. The event stream is
-reset, never finished, so a clean end before live delivery only ever follows a
+Any other failure while that history is being written (the shard closing on
+the broker, or a read of its log failing) resets the event stream. It is never
+finished bare, so a clean end before live delivery only ever follows a
 last frame that says why (`subscription_ended`, or the error of a revoked
 credential).
 
