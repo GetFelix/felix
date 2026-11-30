@@ -853,11 +853,10 @@ used by every shard group and by the control plane, tested once.
 
 ### openraft version
 
-The adapter targets openraft 0.10, pinned to one upstream `main` commit
-(`f74c1f80`, 2026-11-29) in `Cargo.toml` and `Cargo.lock`. All three openraft
-crates name the same rev. Felix never pins a fork, and moves back to a release
-once one carries the changes this rev is pinned for. They cut what an idle
-member holds: with the `runtime-stats` feature off, which Felix leaves off, the
+The adapter targets openraft 0.10.2, pinned exactly in `Cargo.toml` and
+`Cargo.lock`, and all three openraft crates move together. Felix never pins a
+fork. 0.10.2 cuts what an idle member holds: with the `runtime-stats` feature
+off, which Felix leaves off, the
 runtime-stats and log-stage histograms are zero-sized (openraft#2487) and so is
 the shared replicate-batch histogram (openraft#2467); the engine output and
 responder queues start empty (openraft#2440); and the rare large variants of

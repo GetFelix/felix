@@ -132,20 +132,19 @@ bytes = "1"
 # and crash-point tests re-run, never a lockfile refresh. See
 # docs/replication-engine.md, "openraft version".
 #
-# An upstream `main` commit after 0.10.1, until a release carries the same
-# changes. 0.10.1 brought `Trigger::tick()`, which the node ticker needs, the
-# queue changes for idle members (openraft#2313, #2314, #2324, #2400),
-# `client_write_many` with a `WriteOption` (openraft#2321), and election and
-# heartbeat deadlines in place of openraft's ticker (openraft#2343, #2378).
-# This rev adds the idle-member memory fixes: no runtime-stats histograms with
-# the feature off (openraft#2487, #2467), engine and responder queues that
-# start empty (#2440), and boxed rare channel messages (#2493, #2494, #2495).
-# All three crates must name the same rev.
-openraft = { git = "https://github.com/databendlabs/openraft", rev = "f74c1f8005362e553df6d7fd23e18b08db949535", default-features = false }
-# One shared router for every group's messages.
-openraft-multi = { git = "https://github.com/databendlabs/openraft", rev = "f74c1f8005362e553df6d7fd23e18b08db949535" }
-# The tokio runtime the shard groups wrap.
-openraft-rt-tokio = { git = "https://github.com/databendlabs/openraft", rev = "f74c1f8005362e553df6d7fd23e18b08db949535" }
+# The 0.10.2 release. 0.10.1 brought `Trigger::tick()`, which the node ticker
+# needs, the queue changes for idle members (openraft#2313, #2314, #2324,
+# #2400), `client_write_many` with a `WriteOption` (openraft#2321), and election
+# and heartbeat deadlines in place of openraft's ticker (openraft#2343, #2378).
+# 0.10.2 adds the idle-member memory fixes: no runtime-stats histograms with the
+# feature off (openraft#2487, #2467), engine and responder queues that start
+# empty (#2440), and boxed rare channel messages (#2493, #2494, #2495). All
+# three crates move together.
+openraft = { version = "=0.10.2", default-features = false }
+# One shared router for every group's messages. Same version as `openraft`.
+openraft-multi = { version = "=0.10.2" }
+# The tokio runtime the shard groups wrap. Same version as `openraft`.
+openraft-rt-tokio = { version = "=0.10.2" }
 uuid = { version = "1", features = ["v4", "serde"] }
 # `test-util` (paused time) is a dev-dependency feature, added per member.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }

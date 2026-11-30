@@ -2538,8 +2538,9 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "openraft"
-version = "0.10.1"
-source = "git+https://github.com/databendlabs/openraft?rev=f74c1f8005362e553df6d7fd23e18b08db949535#f74c1f8005362e553df6d7fd23e18b08db949535"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "868351338c7502549b10057f9c356ef994142d9b7b991a2cbd1340db31f4614a"
 dependencies = [
  "anyerror",
  "backoff-series",
@@ -2564,8 +2565,9 @@ dependencies = [
 
 [[package]]
 name = "openraft-macros"
-version = "0.10.1"
-source = "git+https://github.com/databendlabs/openraft?rev=f74c1f8005362e553df6d7fd23e18b08db949535#f74c1f8005362e553df6d7fd23e18b08db949535"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb3c655ffe10e3d2fc763e2909ed831f2fbe7288a899643a35f50449ca69b9c1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2575,8 +2577,9 @@ dependencies = [
 
 [[package]]
 name = "openraft-multi"
-version = "0.10.1"
-source = "git+https://github.com/databendlabs/openraft?rev=f74c1f8005362e553df6d7fd23e18b08db949535#f74c1f8005362e553df6d7fd23e18b08db949535"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e6a218411081cad37c9b95457f6603f7bc322c762f693c821b463330ae700ab"
 dependencies = [
  "anyerror",
  "openraft",
@@ -2584,8 +2587,9 @@ dependencies = [
 
 [[package]]
 name = "openraft-rt"
-version = "0.10.1"
-source = "git+https://github.com/databendlabs/openraft?rev=f74c1f8005362e553df6d7fd23e18b08db949535#f74c1f8005362e553df6d7fd23e18b08db949535"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4d7ebb71e0978be54d0fa3b9ad3e3ac95541db656c5c0bd81651b927272492a"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -2596,8 +2600,9 @@ dependencies = [
 
 [[package]]
 name = "openraft-rt-tokio"
-version = "0.10.1"
-source = "git+https://github.com/databendlabs/openraft?rev=f74c1f8005362e553df6d7fd23e18b08db949535#f74c1f8005362e553df6d7fd23e18b08db949535"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9b59ac80d81a5cb8c48872e152a12be3e8468884e036f3f3709c91c81925eef"
 dependencies = [
  "futures-util",
  "openraft-rt",
@@ -3784,7 +3789,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
