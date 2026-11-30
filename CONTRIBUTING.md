@@ -229,7 +229,7 @@ filler that restates what was just said.
     a broker at full speed). A change to per-second work moves both cells as
     if it were per-message cost.
   - A rep that could not hold its pace is a measurement failure: it issued
-    more than 3% off the rate, or took more than 3% (plus 1 s for the last
+    more than 3% off the rate, or took more than 3% (plus 3 s for the last
     acks) over its time. The run fails, says which rep and why, prints each
     cell's count and issued rate next to the baseline, and still uploads the
     result file with every rep in it. A slow runner does this, so rerun once.
