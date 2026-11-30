@@ -6167,8 +6167,8 @@ Pacing keeps this from churning:
   A member counts as answering for about 5 s after its last answer, so a
   broker that died just now can still get one transfer, which fails and
   starts the backoff.
-- **Budget.** Each broker runs at most `permits` (16) placement transfers at
-  once and starts at most `starts_per_second` (50). A new group is formed by
+- **Budget.** Each broker runs at most `permits` (8) placement transfers at
+  once and starts at most `starts_per_second` (20). A new group is formed by
   the lowest broker id of its set, so at start-up that one broker hands over
   about two thirds of an RF 3 stream's shards; the budget sets how long a
   new cluster stays off placement. Waiters are served in
@@ -6177,7 +6177,9 @@ Pacing keeps this from churning:
   placement names a restarted broker leader again, the others hand its
   shards back a few at a time.
 
-The values are fields of `RuntimeConfig::placement`. Placement's leader is
+The values are fields of `RuntimeConfig::placement`. For tests,
+`FELIX_TEST_RAFT_PLACED_PERMITS` and `FELIX_TEST_RAFT_PLACED_STARTS_PER_SEC`
+set them on a broker; they are not supported in production. Placement's leader is
 only a preference: routing follows the group's real leader.
 
 Rule 4 means a group with a voter down keeps whatever leader it elected. If
