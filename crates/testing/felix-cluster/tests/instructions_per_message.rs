@@ -716,8 +716,9 @@ fn a_paced_rep_that_fell_behind_is_a_failed_measurement() {
 
 #[test]
 fn a_short_paced_rep_gets_time_for_its_last_acks() {
-    assert_eq!(pace_problem(4000, 80_000, &rep(1.0, 21.4, 4000.0)), None);
-    assert!(pace_problem(4000, 80_000, &rep(1.0, 21.8, 4000.0)).is_some());
+    // A 20 s rep may take 3% plus the 3 s drain: 23.6 s.
+    assert_eq!(pace_problem(4000, 80_000, &rep(1.0, 23.5, 4000.0)), None);
+    assert!(pace_problem(4000, 80_000, &rep(1.0, 23.8, 4000.0)).is_some());
 }
 
 #[test]
