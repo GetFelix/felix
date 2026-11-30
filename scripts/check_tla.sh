@@ -443,6 +443,8 @@ expectations=(
   "FelixRaftPlacementStaleWipeRewind pass"
   "FelixRaftPlacementStaleWipeRewindSameInc violates AckedOnDisk"
   "FelixRaftPlacementStaleWipeRewindSameIncC2 violates AckedOnDisk"
+  "FelixRaftPlacementStaleWipeRewindSameIncEW violates AckedOnDisk"
+  "FelixRaftPlacementStaleWipeRewindSameIncMV3 violates AckedOnDisk"
   "FelixRaftPlacementDirectTermsNoBarrier violates StateMachineSafety"
   "FelixRaftPlacementTransferMove pass"
   "FelixRaftPlacementTransferMoveSelfRemove violates NeverLeadsRemoved"
