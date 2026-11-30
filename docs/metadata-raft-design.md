@@ -1481,7 +1481,7 @@ member neither reads a 0.9 member's store nor talks to it. What follows is
 how that step was made safe.
 
 The workspace pins openraft 0.10 exactly, and the control plane runs that
-pin: today one commit just past 0.10.0, and `=0.10.1` once that is released
+pin: one upstream commit past 0.10.1, until a release carries its memory fixes
 ([`replication-engine.md`](replication-engine.md), "openraft version"). It
 moved first, still on redb and still with its leader id (a term and a node
 id), so the library change and the store change are separate steps.

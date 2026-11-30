@@ -681,6 +681,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cty"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b365fabc795046672053e29c954733ec3b05e4be654ab130fe8f1f94d7051f35"
+
+[[package]]
 name = "curve25519-dalek"
 version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -891,7 +897,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -986,6 +992,7 @@ dependencies = [
  "futures",
  "jsonwebtoken",
  "libc",
+ "libmimalloc-sys",
  "metrics",
  "metrics-exporter-prometheus",
  "mimalloc",
@@ -2186,6 +2193,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
 dependencies = [
  "cc",
+ "cty",
 ]
 
 [[package]]
@@ -2538,9 +2546,9 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "openraft"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d327a24b1daed791b4aaf14f6f6b5a23abf7b1952afad6f091e8fc5f71403222"
+checksum = "868351338c7502549b10057f9c356ef994142d9b7b991a2cbd1340db31f4614a"
 dependencies = [
  "anyerror",
  "backoff-series",
@@ -2565,9 +2573,9 @@ dependencies = [
 
 [[package]]
 name = "openraft-macros"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3b10ab72e76b9be32669b7e650b67fe3db825b5bb41d9d47c4dc782355fcdd3"
+checksum = "bb3c655ffe10e3d2fc763e2909ed831f2fbe7288a899643a35f50449ca69b9c1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2577,9 +2585,9 @@ dependencies = [
 
 [[package]]
 name = "openraft-multi"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b37011b2a3f9b51ddf566fef1f3148fae1e4c2f1665cd8271e923acc33e3e23"
+checksum = "0e6a218411081cad37c9b95457f6603f7bc322c762f693c821b463330ae700ab"
 dependencies = [
  "anyerror",
  "openraft",
@@ -2587,9 +2595,9 @@ dependencies = [
 
 [[package]]
 name = "openraft-rt"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45f10019e3c1bfc75a6270addac570d692588c3bebcd18f60a2cbd6cbd0655fc"
+checksum = "d4d7ebb71e0978be54d0fa3b9ad3e3ac95541db656c5c0bd81651b927272492a"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -2600,9 +2608,9 @@ dependencies = [
 
 [[package]]
 name = "openraft-rt-tokio"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "346d0d56c907f19682088616c286a95e479af9475618c754ba902fab3fb6756c"
+checksum = "b9b59ac80d81a5cb8c48872e152a12be3e8468884e036f3f3709c91c81925eef"
 dependencies = [
  "futures-util",
  "openraft-rt",
@@ -2939,7 +2947,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3258,7 +3266,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3316,7 +3324,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3789,10 +3797,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4573,7 +4581,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

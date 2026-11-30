@@ -649,3 +649,68 @@ fn headers_that_do_not_fit_their_body_are_fatal() {
 }
 
 mod generations;
+
+/// Records of 1000-byte payloads past two read-ahead windows, and the byte
+/// span of each.
+fn segment_past_two_windows() -> (Vec<u8>, Vec<(u64, u64)>) {
+    let mut bytes = SegmentHeader::new(0, 1).encode().to_vec();
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    while bytes.len() < READ_CHUNK_BYTES * 2 {
+        let start = bytes.len() as u64;
+        encode_record(
+            &mut bytes,
+            offset,
+            1,
+            &[5u8; 1000],
+            None,
+            None,
+            &Default::default(),
+        );
+        spans.push((start, bytes.len() as u64));
+        offset += 1;
+    }
+    (bytes, spans)
+}
+
+#[test]
+fn a_tail_torn_at_a_read_ahead_edge_is_repaired_to_the_last_whole_record() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("a.log");
+    let (bytes, spans) = segment_past_two_windows();
+    let edge = (READ_CHUNK_BYTES + SEGMENT_HEADER_LEN as usize) as u64;
+    // Cut at the second window's edge, and one byte into a record that
+    // crosses it.
+    for cut in [READ_CHUNK_BYTES as u64, edge, edge + 1] {
+        let (whole, _) = spans
+            .iter()
+            .enumerate()
+            .find(|(_, (start, end))| *start < cut && cut < *end)
+            .map(|(i, span)| (i, *span))
+            .expect("a record crosses the cut");
+        std::fs::write(&path, &bytes[..cut as usize]).expect("write");
+        let outcome = scan(&path).expect("scan should repair");
+        assert_eq!(outcome.record_count, whole as u64, "cut at {cut}");
+        assert_eq!(outcome.valid_bytes, spans[whole].0, "cut at {cut}");
+        assert!(outcome.torn_tail.is_some(), "cut at {cut}");
+    }
+}
+
+#[test]
+fn a_small_segment_scanned_after_a_large_one_sees_only_its_own_bytes() {
+    let dir = tempdir().expect("dir");
+    let big = dir.path().join("big.log");
+    let small = dir.path().join("small.log");
+    let (bytes, spans) = segment_past_two_windows();
+    std::fs::write(&big, &bytes).expect("write");
+    // Fills this thread's spare window with the big segment's bytes.
+    assert_eq!(scan(&big).expect("scan").record_count, spans.len() as u64);
+
+    // The small one is torn inside its second record. Stale bytes from the
+    // big scan past its end must not complete that record.
+    std::fs::write(&small, &bytes[..spans[1].1 as usize - 1]).expect("write");
+    let outcome = scan(&small).expect("scan should repair");
+    assert_eq!(outcome.record_count, 1);
+    assert_eq!(outcome.valid_bytes, spans[1].0);
+    assert!(outcome.torn_tail.is_some());
+}

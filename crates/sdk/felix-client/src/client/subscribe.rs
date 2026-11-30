@@ -222,7 +222,23 @@ impl Connection {
             })
             .await
             .map_err(|_| anyhow::anyhow!("event stream router closed"))?;
-        let recv = stream_rx.await.context("event stream response dropped")??;
+        // Bounded: a broker that resets the event stream before this reads
+        // its hello leaves nothing to match it to the subscription by, and
+        // an unbounded wait here would hang the subscribe (#3502). Losing
+        // the stream is what happened, so it fails as a lost subscription,
+        // which every resubscribe loop retries.
+        let recv = match tokio::time::timeout(self.runtime_config.connect_timeout, stream_rx).await
+        {
+            Ok(answer) => answer.context("event stream response dropped")??,
+            Err(_) => {
+                return Err(anyhow::Error::new(crate::SubscriptionLost {
+                    reason: format!(
+                        "subscription {subscription_id}'s event stream did not arrive within {:?}",
+                        self.runtime_config.connect_timeout
+                    ),
+                }));
+            }
+        };
         let current = self.event_conn_counts[connection_index].fetch_add(1, Ordering::Relaxed) + 1;
         t_gauge!(
             "felix_client_event_conn_subscriptions",

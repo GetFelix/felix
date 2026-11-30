@@ -105,7 +105,7 @@ code (`services/felix-broker-service/src/node/sim.rs`).
 The broker's publish path takes offsets before it waits on durability
 (`crates/server/felix-broker/src/broker/publish.rs:269`, `begin_append`), then
 `Completion::commit` makes the batch durable and marks the shard in
-`AppendedShards` (`crates/server/felix-broker/src/broker/publish/completion.rs:335` `mark`,
+`AppendedShards` (`crates/server/felix-broker/src/broker/publish/completion.rs:338` `mark`,
 `crates/server/felix-broker/src/broker/appended.rs:18` `AppendedShards`). That wakes the
 driver, which ships each follower one batch from its cursor (`felix-replication/src/driver.rs`,
 `ship.rs` `ship_once`, `follower.rs` `FollowerCursor`). The follower
@@ -120,8 +120,8 @@ generation start (`felix-replication/src/quorum.rs` `counted_offset`), and publi
 `QuorumMarks` (`felix-replication/src/quorum.rs`). Writers wait in `await_quorum`
 (`felix-replication/src/quorum.rs`), called from the service:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:932` `await_commit` and `:1015` `await_commit`,
-  `serving/quic/handlers/publish/direct.rs:227` `await_commit`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:936` `await_commit` and `:1019` `await_commit`,
+  `serving/quic/handlers/publish/direct.rs:230` `await_commit`
 - MQTT: `serving/mqtt/writes.rs:459` `await_commit`
 - Kafka: `serving/kafka.rs:327` `await_commit`
 - Atomic commits: `serving/commit_ops.rs:439` `await_commit`
@@ -853,9 +853,17 @@ used by every shard group and by the control plane, tested once.
 
 ### openraft version
 
-The adapter targets openraft 0.10, pinned to an exact version in
-`Cargo.toml` and `Cargo.lock`. That version is 0.10.1 (2026-11-19), which
-adds the changes below to 0.10.0. The node ticker needs `Trigger::tick()` (`docs/per-shard-raft.md`,
+The adapter targets openraft 0.10.2, pinned exactly in `Cargo.toml` and
+`Cargo.lock`, and all three openraft crates move together. Felix never pins a
+fork. 0.10.2 cuts what an idle member holds: with the `runtime-stats` feature
+off, which Felix leaves off, the
+runtime-stats and log-stage histograms are zero-sized (openraft#2487) and so is
+the shared replicate-batch histogram (openraft#2467); the engine output and
+responder queues start empty (openraft#2440); and the rare large variants of
+the state-machine, snapshot-install and API channel messages are boxed
+(openraft#2493, #2494, #2495), so each channel's first block is smaller.
+
+The 0.10.1 release (2026-11-19) added the changes below to 0.10.0. The node ticker needs `Trigger::tick()` (`docs/per-shard-raft.md`,
 "One timer for every group"). openraft#2313 (issue #2312) resets a drained
 queue to its start, so an idle member stops touching every page of its
 queues, and openraft#2314 starts those queues at 64 slots instead of

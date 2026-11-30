@@ -726,6 +726,9 @@ pub(crate) struct RaftSettings {
     pub(crate) election_max: Option<Duration>,
     pub(crate) cache_snapshot_every: Option<u64>,
     pub(crate) cache_log_keep: Option<u64>,
+    /// Placement hand-overs in flight and started per second, per broker.
+    pub(crate) placed_permits: Option<usize>,
+    pub(crate) placed_starts_per_second: Option<usize>,
 }
 
 pub(crate) fn shard_raft_settings() -> Result<RaftSettings> {
@@ -752,8 +755,21 @@ pub(crate) fn shard_raft_settings() -> Result<RaftSettings> {
             std::env::var(CACHE_LOG_KEEP).ok().as_deref(),
         )?
         .map(|keep| keep as u64),
+        placed_permits: parse_count(
+            PLACED_PERMITS,
+            std::env::var(PLACED_PERMITS).ok().as_deref(),
+        )?,
+        placed_starts_per_second: parse_count(
+            PLACED_STARTS,
+            std::env::var(PLACED_STARTS).ok().as_deref(),
+        )?,
     })
 }
+
+/// Test-only overrides of the placement hand-over budget, for a cluster test
+/// that has to catch a hand-over in flight.
+const PLACED_PERMITS: &str = "FELIX_TEST_RAFT_PLACED_PERMITS";
+const PLACED_STARTS: &str = "FELIX_TEST_RAFT_PLACED_STARTS_PER_SEC";
 
 /// How many entries a Raft cache shard commits between two snapshots of its
 /// own state. A member further behind than the entries kept under the last

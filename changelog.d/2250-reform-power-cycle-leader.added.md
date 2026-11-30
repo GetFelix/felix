@@ -1,0 +1,1 @@
+A cluster test cuts the power of a relaxed Raft leader and one follower while the third broker, killed with its page cache, holds every acknowledged record. The re-form must lose none of them, serve each at its offset, and give out no offset again (#2250).

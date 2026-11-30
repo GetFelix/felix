@@ -973,7 +973,10 @@ async fn a_target_that_cannot_catch_up_gets_no_transfer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn placement_transfers_are_bounded_per_broker() {
     const GROUPS: u32 = 8;
-    let mut cluster = Cluster::with(quick_placement(), true);
+    const PERMITS: usize = 2;
+    let mut config = quick_placement();
+    config.placement.permits = PERMITS;
+    let mut cluster = Cluster::with(config, true);
     for n in 0..GROUPS {
         cluster.form(n).await;
         prefer_everywhere(&cluster, n, "b");
@@ -992,9 +995,8 @@ async fn placement_transfers_are_bounded_per_broker() {
     .await;
     down(&cluster, "b", false);
     eventually(|| all_on_b(&cluster).then_some(())).await;
-    let permits = Placement::default().permits;
     for runtime in cluster.runtimes() {
-        assert!(runtime.placed_transfers_peak() <= permits);
+        assert!(runtime.placed_transfers_peak() <= PERMITS);
     }
     assert!(cluster.runtime("a").placed_transfers_peak() > 0);
     cluster.stop().await;
@@ -3174,11 +3176,16 @@ async fn a_leader_that_loses_its_appends_does_not_stall_the_next_election() {
     cluster.open(0).await;
     cluster.net.lose_appends.store(true, Relaxed);
     cluster.net.late_pre_vote_grants.store(true, Relaxed);
-    for runtime in cluster.runtimes() {
-        runtime
-            .initialize(&shard(0), members())
-            .await
-            .expect("initialize");
+    // All three at once, a first. Forming a group elects the member that
+    // forms it, and `initialize` returns only once the membership is
+    // flushed, so one at a time lets a's vote reach b or c before its own
+    // initialize. That member refuses it, and with every append lost it
+    // never learns the membership and never stands.
+    let (runtimes, key) = (cluster.runtimes(), shard(0));
+    let init = |n: usize| runtimes[n].initialize(&key, members());
+    let (a, b, c) = tokio::join!(init(0), init(1), init(2));
+    for result in [a, b, c] {
+        result.expect("initialize");
     }
     let leads = |cluster: &Cluster, above: u64| {
         let statuses = cluster.statuses(0).into_iter();

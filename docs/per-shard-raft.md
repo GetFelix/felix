@@ -2,8 +2,8 @@
 
 This page is the design for track 4 of the one-engine plan (issue #2167):
 every shard runs one Raft group, through openraft, behind the engine
-interface. The group runtime and its ticker are built ("Group runtime"
-below) and no shard runs on them. The rest is not built yet. The decisions
+interface. Raft is the only shard engine (#2259), and the identity checks
+and the re-form command below are built. The decisions
 it rests on are in
 [`replication-engine.md`](replication-engine.md), which this page calls "the
 engine page". Read its "Decisions" first. The protocol being replaced is in
@@ -3186,8 +3186,8 @@ Two things are left for the pull request that puts stream shards on Raft
 Memory per member is measured by a test
 (`crates/server/felix-replication/tests/raft_memory.rs`): 120 idle members
 in one process, a third of them leaders, counting live heap bytes added on
-top of the open logs. It fails above 256 KB per member and runs in pull
-request CI with the rest of the `raft` feature's tests. Run it by hand with
+top of the open logs: 115 KB at the pinned openraft rev, 235 KB on 0.10.1.
+It fails above 160 KB and runs in PR CI with the `raft` tests. Run it with
 `cargo test -p felix-replication --features raft --test raft_memory -- --nocapture`.
 `RAFT_MEMORY_TRACE=<bytes>` makes the test print the call sites of the live
 allocations of at least that size.
@@ -4071,18 +4071,18 @@ sequenceDiagram
 **As built.** `RaftEngine::publish` hands a batch to
 `Broker::propose_publish`. The broker takes the batch's place in the
 stream's hand-over order and calls `propose` while it holds that place, so
-the order of hand-overs is the order openraft gives out indexes. The
-batch then waits for `await_commit`, which checks the term of the entry at
-its offset, and for the batch handed over before it. If nothing is held
-ahead of it and the read bound covers it, the publisher's own task appends
-it to the replay ring and fans it out as one shared envelope, encoded once
-per frame shape, then answers the publisher. A stream whose subscribers
-`Block` skips this, so a full subscriber never holds up an answer.
-Otherwise the batch joins the stream's commit hold,
-whose release task does the same once the bound passes it, the way a held
-`Quorum` batch is released on the hybrid. Either way the batch keeps its
-place in the hand-over order until it is fanned out, so the next batch
-cannot overtake it.
+the order of hand-overs is the order openraft gives out indexes. The batch
+then waits for `await_commit`, which checks the term of the entry at its
+offset, and for the batch handed over before it. Then it joins the stream's
+commit hold, gives up its turn and is answered, so neither the answer nor
+the next batch waits on the fanout. The hold's one release appends each
+batch to the ring and fans it out, in hand-over order. If nothing else was
+held, the publisher's task runs the release after its answer, and hands it
+to a task after a few passes, when the bound stops it, or under `Block`. A
+reader at the answered offset joins at the log's tail, so it gets the batch
+live or from the ring. A commit is answered once its state updates reach the
+view. A pass over the log waits for the hold, busy until the fanout is done. Past 1024 batches or 64 MiB in the hold, the next batch
+waits for room with its turn, and the stall refusal bounds those behind it.
 
 A publish answered at its commit waits for openraft's answer at the
 apply, not for the write or the leader's own flush first: the commit
@@ -4442,19 +4442,19 @@ broker's lease and the hybrid's fence are not asked.
   and waits.
 - Each page of a replay's history passes the read barrier again. A page
   that is refused (the follower's leader gave no read index, or the leader
-  serving the replay has not opened its term) ends the replay with a reset
-  event stream, not a clean end: the pages already sent are a prefix of
-  the history. The client resumes after the last record it received
-  (`docs/protocol.md`, "Shard moves"). A reader that takes that prefix for
-  the whole history skips acknowledged records, which is what issue #3112
-  saw in a test.
+  serving the replay has not opened its term) ends the replay with
+  `shard_moved` naming no owner, not a clean end: the pages already sent
+  are a prefix of the history. The client resumes after the last record it
+  received (`docs/protocol.md`, "Shard moves"). A reader that takes that
+  prefix for the whole history skips acknowledged records (#3112); a reset
+  in its place could discard the hello and strand the subscribe (#3502).
 
 > `services/felix-broker-service/src/serving/quic/handlers/subscribe/tests/handle_subscribe.rs`,
 > `a_raft_shard_is_subscribed_to_on_its_leader_and_followers`,
 > `a_follower_behind_a_resume_offset_redirects_to_its_leader`,
 > `a_member_with_no_leader_serves_no_reader`,
 > `a_leader_no_majority_answers_serves_no_reader`,
-> `a_replay_that_loses_its_shard_part_way_is_reset_not_finished`;
+> `a_replay_that_loses_its_shard_part_way_ends_as_a_move`;
 > `services/felix-broker-service/src/shards/raft/tests.rs`,
 > `a_restarted_follower_forwards_before_it_hears_its_leader`,
 > `a_deposed_leader_lets_its_subscribers_go`;
@@ -6151,9 +6151,8 @@ a `Leader` stream at RF 3 is not tested.
 > `a_closed_terms_waiter_is_told_promptly_once_a_later_term_is_seen`.
 
 A new group goes through this once: the broker that formed it leads its
-first term, then hands over. The test harness's
-`Cluster::await_raft_leaders_placed` waits until every shard's placed leader
-leads. `Cluster::start` returns only after it, unless the test sets
+first term, then hands over. `Cluster::start` waits for every placed leader
+(`Cluster::await_raft_leaders_placed`) unless the test sets
 `ClusterConfig::pending_raft_hand_overs`, and so does the `client-fixture`
 cluster (#3130, #3157).
 
@@ -6163,19 +6162,18 @@ Pacing keeps this from churning:
   failed, or it won the election again), it waits `backoff` (30 s) before
   the next try, doubling up to `backoff_cap` (10 min), with 20% jitter. A
   new placement leader, or the leadership landing elsewhere, starts it
-  again. A target that lags never passes rule 3, so it costs nothing.
-  A member counts as answering for about 5 s after its last answer, so a
-  broker that died just now can still get one transfer, which fails and
-  starts the backoff.
-- **Budget.** Each broker runs at most `permits` (2) placement transfers at
-  once and starts at most `starts_per_second` (5). Waiters are served in
-  order, so a group that just finished cannot take its permit again ahead
-  of the others, and a group waiting its turn still takes a new target. When
-  placement names a restarted broker leader again, the others hand its
-  shards back a few at a time.
+  again. A lagging target never passes rule 3. A member counts as answering
+  for about 5 s, so a broker that just died can get one transfer, which fails.
+- **Budget.** Each broker runs at most `permits` (8) placement transfers at
+  once and starts at most `starts_per_second` (20); at start-up the lowest
+  broker id, which forms each group, hands over about two thirds of an RF 3
+  stream's shards at this rate. Waiters are served in order. When placement
+  names a restarted broker leader again, the others hand its shards back a
+  few at a time.
 
-The values are fields of `RuntimeConfig::placement`. Placement's leader is
-only a preference: routing follows the group's real leader.
+The values are fields of `RuntimeConfig::placement`; tests set them with
+`FELIX_TEST_RAFT_PLACED_PERMITS` and `FELIX_TEST_RAFT_PLACED_STARTS_PER_SEC`.
+Placement's leader is only a preference: routing follows the real leader.
 
 Rule 4 means a group with a voter down keeps whatever leader it elected. If
 placement then named a different member, the two would disagree until the
@@ -6314,6 +6312,8 @@ How a broker reports its copy id:
   a rotated copy, its own report replaces this one, and a target naming the
   old copy forms nothing: a copy refuses requests for any member id but its
   own.
+- **As fast as the control plane answers,** one at a time for up to a second
+  a tick: no target is written until every placed broker has reported.
 - **Until the target names it.** A report is idempotent. The broker sends
   it again 5 seconds after the control plane refuses it (a shard not on Raft
   yet, a placement not acknowledged by every broker, a control plane below
@@ -8426,16 +8426,16 @@ before `save_vote` returns in every mode.
 | The written report: every leader asks; a strict follower reports at the write, after its marker sync; a relaxed follower's answer at the write is its report, counted by the leader | Built: `Ask` and `Router::call` in `felix-replication/src/raft/network.rs`, `Reports::ask` and `Reports::answered` in `raft/written.rs`, `Group::answer` in `raft/group.rs` | `raft/tests/written.rs`: `a_relaxed_leader_acknowledges_on_relaxed_followers_reports`, `relaxed_followers_answer_with_their_written_position`, `a_relaxed_leader_counts_only_reports_of_its_term`, `a_relaxed_leader_acknowledges_on_strict_followers_reports` |
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:253` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |
-| A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:95` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`); the re-form that calls it is not built | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
+| A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:95` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`), read by `felix_replication::raft::reform_report` | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
 | Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:771` `sync` | a snapshot never covers an entry above `flushed` |
 | The periodic flusher's failure poisons a Raft log and rotates the copy | `felix-storage/src/disk_log/sync.rs:279` `PeriodicSyncer` | a failed tick rotates, as a failed commit flush does |
-| The re-form reads every reservation and pads above the highest (with the re-form command) | `raft_copy/vouch.rs` (`ReformPlan::first_index`); the re-form command is not built | `FelixRaftWrittenCommitsReform.cfg` as a cluster test |
+| The re-form reads every reservation and pads above the highest (with the re-form command) | `raft_copy/vouch.rs` (`ReformPlan::first_index`), used by the re-form command | `raft_shards/reform.rs`: `a_relaxed_leader_and_follower_lose_power_and_the_re_form_keeps_every_ack` gives out no offset again |
 | Docs: this page's commit, read-bound and floor claims, `docs/durable-storage.md`, the status table | `docs/` | |
 
 Cluster and simulator tests: the `power-loss` nemesis on a relaxed RF 3
 group, with a majority cut, must end in a closed group, and after the
-re-form a history with gaps and no reused offset; the same on `on_commit`
-must lose nothing.
+re-form a history with gaps and no reused offset (`raft_shards/reform.rs`
+cuts two of three, with or without the leader); `on_commit` must lose nothing.
 
 What the model does not check yet: a re-form after two terms under the
 proposal. There the longest kept log can hold an uncommitted entry at an
