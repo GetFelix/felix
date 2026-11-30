@@ -1,1 +1,1 @@
-A cluster test cuts the power of a relaxed Raft leader and one follower, re-forms the shard, and checks that the re-form loses only records no disk holds and gives out no offset again (#2250).
+A cluster test cuts the power of a relaxed Raft leader and one follower while the third broker, killed with its page cache, holds every acknowledged record. The re-form must lose none of them, serve each at its offset, and give out no offset again (#2250).
