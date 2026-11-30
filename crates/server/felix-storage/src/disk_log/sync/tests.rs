@@ -125,7 +125,7 @@ async fn a_flush_that_never_advances_gives_up_instead_of_spinning() {
 
 #[test]
 fn spawning_a_periodic_syncer_without_a_runtime_is_an_error() {
-    let err = PeriodicSyncer::spawn(Duration::from_millis(1), || async { Ok(0) })
+    let err = PeriodicSyncer::spawn(Duration::from_millis(1), || true, || async { Ok(0) })
         .expect_err("no runtime");
     assert!(matches!(err, StorageError::InvalidConfig(_)));
     assert!(err.to_string().contains("Tokio runtime"), "{err}");
@@ -167,13 +167,17 @@ async fn truncation_can_lower_the_durable_bound_exclusively() {
 async fn the_periodic_syncer_flushes_on_its_interval() {
     let flushes = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&flushes);
-    let syncer = PeriodicSyncer::spawn(Duration::from_millis(50), move || {
-        let counter = Arc::clone(&counter);
-        async move {
-            counter.fetch_add(1, Ordering::SeqCst);
-            Ok(0)
-        }
-    })
+    let syncer = PeriodicSyncer::spawn(
+        Duration::from_millis(50),
+        || true,
+        move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(0)
+            }
+        },
+    )
     .expect("spawn");
 
     tokio::time::sleep(Duration::from_millis(175)).await;
@@ -189,13 +193,17 @@ async fn the_periodic_syncer_flushes_on_its_interval() {
 async fn the_periodic_syncer_survives_a_failing_flush() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&attempts);
-    let syncer = PeriodicSyncer::spawn(Duration::from_millis(5), move || {
-        let counter = Arc::clone(&counter);
-        async move {
-            counter.fetch_add(1, Ordering::SeqCst);
-            Err(StorageError::SyncFailed("transient".into()))
-        }
-    })
+    let syncer = PeriodicSyncer::spawn(
+        Duration::from_millis(5),
+        || true,
+        move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Err(StorageError::SyncFailed("transient".into()))
+            }
+        },
+    )
     .expect("spawn");
 
     tokio::time::sleep(Duration::from_millis(40)).await;

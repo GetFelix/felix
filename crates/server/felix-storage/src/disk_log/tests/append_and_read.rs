@@ -223,3 +223,38 @@ async fn a_record_larger_than_a_segment_still_round_trips() {
     let values = read_all(&log, 0).await;
     assert_eq!(values, vec!["before".to_string(), big, "after".to_string()]);
 }
+
+/// Many `Periodic` logs share one timer. Each written log still reaches disk
+/// on its own ticks, an idle one is never flushed, and shutdown flushes what
+/// a tick has not reached yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_logs_on_one_sweeper_each_reach_disk_and_idle_ones_never_flush() {
+    let interval = Duration::from_millis(20);
+    let dirs: Vec<TempDir> = (0..16).map(|_| tempdir().expect("dir")).collect();
+    let logs: Vec<DiskLog> = dirs
+        .iter()
+        .map(|dir| open(dir, FsyncMode::Periodic { interval }))
+        .collect();
+    let (written, idle) = logs.split_at(12);
+    for log in written {
+        log.append(&records(&["a", "b"])).await.expect("append");
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while written.iter().any(|log| log.durable_offset() < 2) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a written log was never synced"
+        );
+        tokio::time::sleep(interval).await;
+    }
+    tokio::time::sleep(interval * 3).await;
+    assert!(idle.iter().all(|log| log.flushes_performed() == 0));
+
+    // A write no tick has reached yet is flushed by shutdown.
+    let last = &written[0];
+    let before = last.flushes_performed();
+    last.append(&records(&["c"])).await.expect("append");
+    last.shutdown().await.expect("shutdown");
+    assert_eq!(last.durable_offset(), 3);
+    assert!(last.flushes_performed() > before);
+}

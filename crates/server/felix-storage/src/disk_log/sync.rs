@@ -30,7 +30,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{Mutex, MutexGuard, Notify, watch};
+use tokio::sync::{Mutex, MutexGuard, watch};
+
+use super::sweeper::Registration;
 
 use crate::Result;
 use crate::log::{FsyncMode, Offset};
@@ -269,82 +271,91 @@ impl Durability {
     }
 }
 
-/// Background task that flushes on a timer for `FsyncMode::Periodic`.
+/// Flushes a log on a timer for `FsyncMode::Periodic`.
 ///
-/// Owns its own shutdown signal so a dropped log does not leave a task running
-/// against a closed file, and so graceful shutdown can flush one last time
+/// An entry on the runtime's sweeper rather than a task of its own: see
+/// `super::sweeper`. Graceful shutdown takes it off and flushes one last time
 /// before the process exits.
-#[derive(Debug)]
 pub(super) struct PeriodicSyncer {
-    shutdown: Arc<Notify>,
-    handle: tokio::task::JoinHandle<()>,
+    registration: Registration,
+    flush: Arc<dyn Fn() -> FlushWork + Send + Sync>,
+}
+
+impl std::fmt::Debug for PeriodicSyncer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeriodicSyncer")
+            .field("registration", &self.registration)
+            .finish_non_exhaustive()
+    }
+}
+
+type FlushWork = std::pin::Pin<Box<dyn Future<Output = Result<Offset>> + Send>>;
+
+struct FlushJob {
+    pending: Box<dyn Fn() -> bool + Send + Sync>,
+    flush: Arc<dyn Fn() -> FlushWork + Send + Sync>,
+}
+
+impl super::sweeper::Job for FlushJob {
+    fn start(&self) -> Option<super::sweeper::Work> {
+        if !(self.pending)() {
+            return None;
+        }
+        let flush = (self.flush)();
+        Some(Box::pin(async move {
+            if let Err(err) = flush.await {
+                metrics::counter!(metrics_names::SYNC_FAILURES_TOTAL).increment(1);
+                tracing::error!(error = %err, "periodic log flush failed");
+            }
+        }))
+    }
 }
 
 impl PeriodicSyncer {
-    /// Run `flush` every `interval` until shutdown.
+    /// Run `flush` every `interval` until shutdown, on ticks where `pending`
+    /// says there is something to flush.
+    ///
+    /// `pending` runs on the sweeper's driver, so it must not wait on a lock;
+    /// when it cannot tell, it should answer true and let `flush` decide.
     ///
     /// Fails rather than panics when there is no Tokio runtime: `Periodic` mode
     /// needs a timer, and a log opened outside a runtime would otherwise die at
     /// an unrelated call site with a message about reactors.
     ///
-    /// Flush failures are logged rather than killing the task. A failed fsync
-    /// poisons the log (see `LogInner::poison`), so the ticks that follow
+    /// Flush failures are logged and the next tick runs as usual. A failed
+    /// fsync poisons the log (see `LogInner::poison`), so the ticks that follow
     /// skip flushing and appends report the error instead.
-    pub(super) fn spawn<F, Fut>(interval: Duration, flush: F) -> Result<Self>
+    pub(super) fn spawn<P, F, Fut>(interval: Duration, pending: P, flush: F) -> Result<Self>
     where
-        F: Fn() -> Fut + Send + 'static,
-        Fut: Future<Output = Result<Offset>> + Send,
+        P: Fn() -> bool + Send + Sync + 'static,
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Offset>> + Send + 'static,
     {
-        if tokio::runtime::Handle::try_current().is_err() {
-            return Err(StorageError::InvalidConfig(
+        let flush: Arc<dyn Fn() -> FlushWork + Send + Sync> =
+            Arc::new(move || Box::pin(flush()) as FlushWork);
+        let job = FlushJob {
+            pending: Box::new(pending),
+            flush: Arc::clone(&flush),
+        };
+        let registration = Registration::register(interval, job).ok_or(
+            StorageError::InvalidConfig(
                 "FsyncMode::Periodic needs a Tokio runtime; open the log from async code or choose FsyncMode::None or OnCommit",
-            ));
-        }
-        let shutdown = Arc::new(Notify::new());
-        let signal = Arc::clone(&shutdown);
-        let handle = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            // Skipped ticks must not queue up into a burst of flushes after a
-            // stall; one late flush is as good as five.
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // The first tick fires immediately and has nothing to flush.
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        if let Err(err) = flush().await {
-                            metrics::counter!(metrics_names::SYNC_FAILURES_TOTAL).increment(1);
-                            tracing::error!(error = %err, "periodic log flush failed");
-                        }
-                    }
-                    _ = signal.notified() => {
-                        // Final flush so a graceful stop loses nothing that a
-                        // clean shutdown could have kept.
-                        if let Err(err) = flush().await {
-                            metrics::counter!(metrics_names::SYNC_FAILURES_TOTAL).increment(1);
-                            tracing::error!(error = %err, "final log flush failed");
-                        }
-                        return;
-                    }
-                }
-            }
-        });
-        Ok(Self { shutdown, handle })
+            ),
+        )?;
+        Ok(Self {
+            registration,
+            flush,
+        })
     }
 
-    /// Stop the task, waiting for its final flush to complete.
+    /// Stop the timer, waiting out a tick in flight, then flush once more so
+    /// a graceful stop loses nothing that a clean shutdown could have kept.
     pub(super) async fn shutdown(self) {
-        self.shutdown.notify_waiters();
-        // The task may not be parked on `notified()` yet; `notify_waiters` does
-        // not latch, so nudge it until it observes the signal.
-        loop {
-            if self.handle.is_finished() {
-                break;
-            }
-            self.shutdown.notify_waiters();
-            tokio::task::yield_now().await;
+        self.registration.stop().await;
+        if let Err(err) = (self.flush)().await {
+            metrics::counter!(metrics_names::SYNC_FAILURES_TOTAL).increment(1);
+            tracing::error!(error = %err, "final log flush failed");
         }
-        let _ = self.handle.await;
     }
 }
 

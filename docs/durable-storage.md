@@ -205,11 +205,12 @@ reaches a subscriber.
 | `Periodic { interval }` | background timer | bytes reach the page cache | one interval |
 | `OnCommit` | the append itself | bytes reach the device | none |
 
-Every open log has its own `Periodic` timer, and a tick with nothing to flush
-does not flush: no unsynced bytes, no retired segment awaiting its seal, and the
-durable offset already at the tail. A broker with hundreds of idle shard logs
-therefore issues no fsyncs, and `felix_storage_sync_total` tracks the logs being
-written rather than the number open.
+Every open log keeps its own `Periodic` schedule, and a tick with nothing to
+flush does not flush: no unsynced bytes, no retired segment awaiting its seal,
+and the durable offset already at the tail. A broker with hundreds of idle shard
+logs therefore issues no fsyncs, and `felix_storage_sync_total` tracks the logs
+being written rather than the number open. See [Periodic timers](#periodic-timers)
+for how the schedules run.
 
 `None` is not "no durability": the data survives a *process* crash, because the
 page cache belongs to the kernel. It does not survive a machine crash or power
@@ -278,6 +279,41 @@ sync in progress, and the sync still completes for whoever flushes next. If a
 thread cannot be started, the flush falls back to the blocking pool.
 [storage-performance.md](storage-performance.md#9-each-log-flushes-on-its-own-thread)
 has the measurements.
+
+### Periodic timers
+
+The `Periodic` flush and the retention pass do not get a task per log. Each
+Tokio runtime that opens logs has one sweeper: a heap of per-log deadlines and
+one task that sleeps until the earliest. When a log's deadline comes, the
+sweeper asks it whether there is anything to do. An idle log answers no and
+goes back on the heap one interval later, so it costs no task, no future and no
+fsync. A log with work gets a task of its own for that one flush or sweep.
+
+That keeps the `Periodic` promise per log:
+
+- **A write is flushed within one interval of being written, plus the flush
+  itself.** A log's next deadline is one interval after its last one fired.
+- **A slow fsync delays only its own log.** The sweeper never waits for a
+  flush; it starts it and moves on to the next deadline. The fsync itself runs
+  on the log's flush thread, as above.
+- **A tick that overruns its interval runs again as soon as it ends**, then
+  keeps the interval from there: one late flush, never a burst.
+- **One flush at a time per log.** A log is back on the heap only once its
+  flush has ended. The flush lock it takes is the one group commit uses, so a
+  periodic flush and an appender's flush still coalesce.
+- **The first tick is one interval after open**, never at open. For retention
+  this matters: a sweep racing `open` could delete records before the caller
+  has read anything. `enforce_retention_now` is the immediate pass.
+- **Shutdown takes the log off and waits out a flush in flight**, then flushes
+  once more. Retention does no final pass.
+
+The idle check must not wait on the log's locks, since the sweeper would then
+wait too. When a lock is held, as across an inline roll's fsync, the check
+answers "maybe" and the flush task looks properly.
+
+None of this changes what an acknowledgement means. Under `Periodic` an append
+is acknowledged when its bytes reach the page cache, and a `Quorum` write is
+acknowledged once a majority has written it, before any fsync, as before.
 
 ### Where the append runs
 
@@ -2160,7 +2196,9 @@ These properties are worth knowing, because each rules out a class of surprise:
   conservative end: a segment survives until everything in it has expired.
 - **It runs on its own timer, never on an append.** Retention is bulk file
   deletion; putting it on the publish path would trade a bounded disk for an
-  unbounded p999.
+  unbounded p999. The timer is a deadline on the runtime's sweeper (see
+  [Periodic timers](#periodic-timers)), and each due sweep runs on a task of
+  its own, so one slow sweep does not hold back another log's.
 - **A power loss mid-sweep leaves a longer log, never a gap.** Segments are
   unlinked oldest first, and the directory is synced after each unlink.
   Without the syncs the device could keep a newer unlink and lose an older one.

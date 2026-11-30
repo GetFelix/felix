@@ -72,6 +72,7 @@ mod rewind;
 mod sealed;
 mod segments;
 mod set;
+mod sweeper;
 #[cfg(feature = "raft")]
 pub mod switch;
 mod sync;
@@ -1771,7 +1772,17 @@ impl DiskLog {
 
         if let FsyncMode::Periodic { interval } = config.fsync_mode {
             let weak = Arc::downgrade(&inner);
-            let syncer = PeriodicSyncer::spawn(interval, move || {
+            let probe = weak.clone();
+            let pending = move || match probe.upgrade() {
+                None => false,
+                // Every open log ticks, and most are idle; an idle tick then
+                // costs no task. A held lock means a roll or flush is under
+                // way, so let the flush look.
+                Some(inner) => {
+                    inner.check_healthy().is_ok() && inner.fully_durable_now() != Some(true)
+                }
+            };
+            let syncer = PeriodicSyncer::spawn(interval, pending, move || {
                 let weak = weak.clone();
                 async move {
                     match weak.upgrade() {
