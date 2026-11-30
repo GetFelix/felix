@@ -390,3 +390,48 @@ async fn a_late_member_in_a_batch_is_refused_as_slow() {
         named(&answers[0])
     );
 }
+
+/// A batch's timer and send run on the runtime the transport was built on.
+/// A heartbeat that joins a batch another group's thread opened is answered
+/// while that thread is busy, so a cache group's heartbeat does not wait on a
+/// stream group's thread (#3503).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_goes_while_the_thread_that_opened_it_is_busy() {
+    let inner = Arc::new(Counting::default());
+    let beats = Beats::wrap(inner.clone(), WINDOW, WINDOW);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let thread = runtime.handle().clone();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let runner = std::thread::spawn(move || drop(runtime.block_on(stopped)));
+
+    // The first heartbeat opens the batch from the other thread, which is
+    // then kept busy before the window ends.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (opened, opening) = oneshot::channel();
+    let first = thread.spawn({
+        let beats = Arc::clone(&beats);
+        async move {
+            let mut send = beats.send(beat(0, "b"));
+            assert!(futures::poll!(&mut send).is_pending());
+            let _ = opened.send(());
+            let _ = held.recv();
+            send.await
+        }
+    });
+    opening.await.expect("opened");
+
+    let second = tokio::time::timeout(Duration::from_secs(5), beats.send(beat(1, "b"))).await;
+    assert_eq!(
+        second.as_ref().ok().and_then(named),
+        Some(1),
+        "the heartbeat waited on the busy thread"
+    );
+    drop(release);
+    assert_eq!(named(&first.await.expect("first")), Some(0));
+    assert_eq!(*inner.batches.lock(), vec![vec![0, 1]]);
+    drop(stop);
+    runner.join().expect("runner");
+}

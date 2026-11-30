@@ -3225,25 +3225,25 @@ one wake-up of the thread runs every ready task of every group on it.
 - On the group thread: openraft's tasks, the publish task, the membership
   driver and the group's other tasks.
 - Elsewhere: publishers, subscribers, the peer transport, the ticker and
-  `follow_commits` stay on the broker runtime, and log IO on the log's own
-  thread. `follow_commits` is kept off because one pass can fan a page of
-  records out to many subscribers without yielding. A write still crosses
-  threads entering a group (publisher to publish task, peer to core) and
-  leaving it (answers, fanout, network sends).
-- A group thread does not wait on disk in normal operation. Log work goes
-  to the log thread or a blocking task and is awaited. No caller of the log
-  thread polls for its answer, since other tasks wait behind it. A flush capture that runs inline
-  only tries the segment lock: if an append is rolling a segment under it,
-  the capture goes to the log thread instead of waiting there.
+  `follow_commits` (one pass can fan a page out to many subscribers without
+  yielding) stay on the broker runtime, and log IO on the log's own thread.
+  A write still crosses threads entering a group (publisher to publish task,
+  peer to core) and leaving it (answers, fanout, network sends).
+- A group thread does not wait on disk in normal operation. Log work goes to
+  the log thread or a blocking task and is awaited, never polled for; an inline
+  flush capture goes to the log thread if an append is rolling a segment.
 - A hot group shares its thread: the thread runs ready tasks in turn, and
   tokio makes a task that keeps finding work on channels give the thread up
   after a bounded number of steps. The state machine gives it up the same
   way while it applies a long run of entries. A single step that takes long
   (a large snapshot cut, say) still delays the thread's other groups.
-- The peer transport never runs on a group thread. A connection's quinn
-  driver and its stream pumps run on the dedicated QUIC I/O runtime when
-  there is one, and otherwise on the runtime the peer endpoint was bound on,
-  whatever thread dials. A group thread only hands frames to them.
+- Work all groups share never runs on, or waits for, one group's thread,
+  or a stream group busy opening in bulk would hold up a cache group (#3503).
+  Heartbeat batches' timers and sends and the data root's mark writes run on
+  the broker runtime. Once a peer has its full set of connections, a send
+  takes no lock held across an await (one waits only while the pool dials up
+  to its size). Quinn drivers and stream pumps run on the QUIC I/O runtime,
+  or else the runtime the peer endpoint was bound on.
 - A panic in a group task ends only that task, as on the broker runtime.
   The thread and its other groups keep running.
 
@@ -8420,7 +8420,7 @@ before `save_vote` returns in every mode.
 |---|---|---|
 | Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:347` `rotates_on_crash`, `run_state.rs:189` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
 | Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:146` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
-| Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:162` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:480` `mark_batched` | the mark never names an unsynced id |
+| Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:162` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:515` `mark_batched` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | new `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:13` `store`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |
 | Open the shard's Raft log with the broker's own fsync mode instead of `OnCommit` | `felix-broker-service/src/shards/raft.rs:250` `raft_fsync_mode` | a relaxed broker's shard commits before any fsync |
 | The written report: every leader asks; a strict follower reports at the write, after its marker sync; a relaxed follower's answer at the write is its report, counted by the leader | Built: `Ask` and `Router::call` in `felix-replication/src/raft/network.rs`, `Reports::ask` and `Reports::answered` in `raft/written.rs`, `Group::answer` in `raft/group.rs` | `raft/tests/written.rs`: `a_relaxed_leader_acknowledges_on_relaxed_followers_reports`, `relaxed_followers_answer_with_their_written_position`, `a_relaxed_leader_counts_only_reports_of_its_term`, `a_relaxed_leader_acknowledges_on_strict_followers_reports` |
