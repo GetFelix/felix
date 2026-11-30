@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796060657361,
+  "lastUpdate": 1796063259932,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -77324,6 +77324,58 @@ window.BENCHMARK_DATA = {
             "range": "19795.38",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1257190.57\nmean: 1257650.09\nstdev: 19795.38\ncv: 1.57%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ad0f52ff3217061204f7f59bf7f9cf82e0af2b31",
+          "message": "perf(storage,raft): one sweeper per runtime for periodic fsync and retention; smaller per-group futures (#3494)\n\n* perf(storage): one sweeper per runtime runs the periodic fsync and retention timers\n\n* perf(raft): box the membership pass, the lease renewal and the write, so the futures every group keeps are small\n\n* fix(storage): a panicking start or an unpolled driver no longer strands the sweeper\n\nThe driver's dead-sweeper guard is now built before the spawn, so a runtime\ndropped before the driver runs still clears it from SWEEPERS. A panic in a\nlog's Job::start is caught, logged, and the entry rescheduled, so it cannot\nstop the driver for every log on the runtime or leave the entry in flight\nfor stop() to wait on. The periodic probe hands a last LogInner reference\nto a blocking thread instead of closing files on the driver.\n\nSpec-Unaffected: periodic timer robustness only; no change to what is written, acked or served.",
+          "timestamp": "2026-11-30T18:20:00Z",
+          "tree_id": "392d5aed60ba670b4a315c7f561a40236ffc962f",
+          "url": "https://github.com/GetFelix/felix/commit/ad0f52ff3217061204f7f59bf7f9cf82e0af2b31"
+        },
+        "date": 1796063259333,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 361670.66,
+            "range": "12506.74",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 361670.66\nmean: 362929.12\nstdev: 12506.74\ncv: 3.45%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 361670.66,
+            "range": "12506.74",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 361670.66\nmean: 362929.12\nstdev: 12506.74\ncv: 3.45%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84118.36,
+            "range": "1111.32",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84118.36\nmean: 83483.03\nstdev: 1111.32\ncv: 1.33%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 841183.57,
+            "range": "11113.18",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 841183.57\nmean: 834830.26\nstdev: 11113.18\ncv: 1.33%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
