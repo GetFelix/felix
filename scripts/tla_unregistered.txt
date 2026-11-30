@@ -51,4 +51,4 @@ FelixRaftReformBatchKeptTwoReforms  past three hours on a CI runner, no violatio
 FelixRaftReformBatchKeptTwoReformsNoEarlier  past three hours on a CI runner, no violation at 123M distinct (dispatch 46104122614)
 FelixRaftReformBatchKeptOldKept  past three hours on a CI runner, no violation at 165M distinct (dispatch 46104122614)
 FelixRaftReformBatchKeptOldKeptNoEarlier  past three hours on a CI runner, no violation at 185M distinct (dispatch 46104122614)
-FelixRaftReformKeptPurge  runs past two hours on a CI runner (144M distinct states to depth 18, no violation, dispatch 46312836600); KeptPurgeSmall is its bounded twin
+FelixRaftReformKeptPurge  runs past four hours on a CI runner (172M distinct states to depth 19, no violation, dispatch 46336875614); KeptPurgeSmall is its bounded twin
