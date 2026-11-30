@@ -18,6 +18,22 @@ fn run_probe(thp_env: Option<&str>) -> String {
     text
 }
 
+/// This process's `THP_enabled` from `/proc`, empty where there is none.
+fn thp_enabled_field() -> String {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("THP_enabled:"))
+                .map(|v| v.trim().to_owned())
+        })
+        .unwrap_or_default()
+}
+
+fn thp_disabled_here() -> bool {
+    thp_enabled_field() == "0"
+}
+
 /// Child half: prints the option and, on Linux, the kernel's THP flag.
 #[test]
 fn probe() {
@@ -27,15 +43,7 @@ fn probe() {
     disable_transparent_huge_pages();
     // SAFETY: plain option getter.
     let opt = unsafe { mi_option_get(MI_OPTION_ALLOW_THP) };
-    let thp = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("THP_enabled:"))
-                .map(|v| v.trim().to_owned())
-        })
-        .unwrap_or_default();
-    println!("probe allow_thp={opt} thp_enabled={thp}");
+    println!("probe allow_thp={opt} thp_enabled={}", thp_enabled_field());
 }
 
 #[test]
@@ -54,5 +62,9 @@ fn operator_value_is_left_alone() {
     // 2 is a value only the real option can hold, so this also pins the index.
     let out = run_probe(Some("2"));
     assert!(out.contains("allow_thp=2"), "{out}");
-    assert!(!out.contains("thp_enabled=0"), "{out}");
+    // A parent that already has THP off (some containers) passes it on, so
+    // only a parent with THP on can show the probe left it alone.
+    if !thp_disabled_here() {
+        assert!(!out.contains("thp_enabled=0"), "{out}");
+    }
 }

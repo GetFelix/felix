@@ -2,7 +2,8 @@
 
 /// Index of `mi_option_allow_thp` in mimalloc v3's option enum. The crate
 /// exposes no constant for it; the test below checks the number against the
-/// library.
+/// library. v2 numbers it differently (37), so the `v2` feature needs this
+/// changed.
 #[cfg(feature = "mimalloc")]
 const MI_OPTION_ALLOW_THP: libmimalloc_sys::mi_option_t = 43;
 
@@ -14,14 +15,15 @@ const MI_OPTION_ALLOW_THP: libmimalloc_sys::mi_option_t = 43;
 /// ("Transparent huge pages").
 ///
 /// mimalloc reads the variable itself on the first allocation, which is before
-/// `main`. That read also makes the process-wide `prctl` call that stops the
-/// kernel's "always" mode, so setting the option here has to repeat it.
+/// `main`, and makes the process-wide `prctl` call only when it reads 0, so
+/// setting the option here has to repeat it.
 #[cfg(feature = "mimalloc")]
 pub fn disable_transparent_huge_pages() {
     if std::env::var_os("MIMALLOC_ALLOW_THP").is_some() {
         return;
     }
-    // SAFETY: plain option setter, safe to call at any time.
+    // SAFETY: a plain option setter. It is not thread safe, so it runs first
+    // in `main`, before any thread starts.
     unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_ALLOW_THP, 0) };
     #[cfg(target_os = "linux")]
     // SAFETY: PR_SET_THP_DISABLE takes only integer arguments.
