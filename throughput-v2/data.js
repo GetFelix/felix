@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795973708125,
+  "lastUpdate": 1795997592695,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -76492,6 +76492,58 @@ window.BENCHMARK_DATA = {
             "range": "7925.92",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 981379.63\nmean: 980422.24\nstdev: 7925.92\ncv: 0.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "432d23a1c90f8a2b8f074dbfe749af981129aa3e",
+          "message": "fix(deps): curve25519-dalek 5.1.0 past RUSTSEC-2026-0620; felix-sim's dependencies come with raft (#3487)\n\n* fix(deps): curve25519-dalek 5.1.0, past RUSTSEC-2026-0620\n\n* build(sim): felix-sim's dependencies come with its raft feature, so a plain build has none unused",
+          "timestamp": "2026-11-30T00:06:40Z",
+          "tree_id": "4845546dfe889641be4c3c5a14a6139003547c99",
+          "url": "https://github.com/GetFelix/felix/commit/432d23a1c90f8a2b8f074dbfe749af981129aa3e"
+        },
+        "date": 1795997591942,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 727689.68,
+            "range": "50376.48",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 727689.68\nmean: 717511.37\nstdev: 50376.48\ncv: 7.02%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 727689.68,
+            "range": "50376.48",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 727689.68\nmean: 717511.37\nstdev: 50376.48\ncv: 7.02%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 165258.05,
+            "range": "2573.89",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 165258.05\nmean: 165459.55\nstdev: 2573.89\ncv: 1.56%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1652580.49,
+            "range": "25738.94",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1652580.49\nmean: 1654595.46\nstdev: 25738.94\ncv: 1.56%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
