@@ -241,17 +241,31 @@ async fn a_new_copy_or_set_is_reported_at_once() {
     );
 }
 
+/// A new cluster of thousands of shards owes a report for every member at
+/// once, and no target is written before each placed broker has reported.
+/// A tick answered quickly sends them all, rather than a fixed share.
 #[tokio::test(start_paused = true)]
-async fn one_tick_sends_at_most_its_share_and_the_rest_follow() {
+async fn one_tick_sends_every_owed_report_the_control_plane_answers_in_time() {
     let link = accepting();
     let mut ids = CopyIds::default();
-    let many: Vec<Held> = (0..MAX_PER_TICK + 3)
+    let many: Vec<Held> = (0..1_000)
         .map(|i| held(&format!("s{i}"), 1, None))
         .collect();
     tick(&mut ids, &many, (1, 1), &link, "n1", None).await;
-    assert_eq!(sent(&link).len(), MAX_PER_TICK);
+    assert_eq!(sent(&link).len(), 1_000);
+}
+
+/// A slow control plane sets the pace: a tick stops starting reports once
+/// its budget is spent, and the next one sends the rest.
+#[tokio::test(start_paused = true)]
+async fn a_slow_control_plane_spreads_the_reports_over_ticks() {
+    let link = accepting().delay("report_raft_copy_id", Duration::from_millis(100));
+    let mut ids = CopyIds::default();
+    let many: Vec<Held> = (0..15).map(|i| held(&format!("s{i}"), 1, None)).collect();
     tick(&mut ids, &many, (1, 1), &link, "n1", None).await;
-    assert_eq!(sent(&link).len(), MAX_PER_TICK + 3);
+    assert_eq!(sent(&link).len(), 10);
+    tick(&mut ids, &many, (1, 1), &link, "n1", None).await;
+    assert_eq!(sent(&link).len(), 15);
 }
 
 /// A taken report starts the backoff over, so a later refusal waits only

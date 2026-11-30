@@ -21,6 +21,7 @@ pub(crate) struct FakeLink {
     reform_reports: Arc<Mutex<Vec<serde_json::Value>>>,
     reform_alone: Arc<Mutex<Vec<serde_json::Value>>>,
     failing: Arc<Mutex<std::collections::HashSet<&'static str>>>,
+    delays: Arc<Mutex<HashMap<&'static str, Duration>>>,
 }
 
 impl FakeLink {
@@ -40,6 +41,14 @@ impl FakeLink {
     #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     pub(crate) fn fail(self, call: &'static str) -> Self {
         self.failing.lock().unwrap().insert(call);
+        self
+    }
+
+    /// Answer `call` only after `delay`, as a control plane that is slow to
+    /// answer.
+    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
+    pub(crate) fn delay(self, call: &'static str, delay: Duration) -> Self {
+        self.delays.lock().unwrap().insert(call, delay);
         self
     }
 
@@ -157,6 +166,15 @@ impl ControlPlaneLink for FakeLink {
         report: &felix_replication::controlplane_link::RaftCopyId,
     ) -> Result<LinkResponse> {
         self.copy_ids.lock().unwrap().push(report.clone());
+        let delay = self
+            .delays
+            .lock()
+            .unwrap()
+            .get("report_raft_copy_id")
+            .copied();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         self.answer("report_raft_copy_id")
     }
 

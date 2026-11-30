@@ -972,7 +972,10 @@ async fn a_target_that_cannot_catch_up_gets_no_transfer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn placement_transfers_are_bounded_per_broker() {
     const GROUPS: u32 = 8;
-    let mut cluster = Cluster::with(quick_placement(), true);
+    const PERMITS: usize = 2;
+    let mut config = quick_placement();
+    config.placement.permits = PERMITS;
+    let mut cluster = Cluster::with(config, true);
     for n in 0..GROUPS {
         cluster.form(n).await;
         prefer_everywhere(&cluster, n, "b");
@@ -991,9 +994,8 @@ async fn placement_transfers_are_bounded_per_broker() {
     .await;
     down(&cluster, "b", false);
     eventually(|| all_on_b(&cluster).then_some(())).await;
-    let permits = Placement::default().permits;
     for runtime in cluster.runtimes() {
-        assert!(runtime.placed_transfers_peak() <= permits);
+        assert!(runtime.placed_transfers_peak() <= PERMITS);
     }
     assert!(cluster.runtime("a").placed_transfers_peak() > 0);
     cluster.stop().await;

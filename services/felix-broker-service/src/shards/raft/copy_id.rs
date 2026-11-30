@@ -39,8 +39,11 @@ const MAX_RETRY: Duration = Duration::from_secs(60);
 /// while its target still does not name the copy.
 pub(crate) const RESEND: Duration = Duration::from_secs(30);
 
-/// Most reports one tick sends. The rest wait for later ticks.
-const MAX_PER_TICK: usize = 32;
+/// How long one tick keeps starting reports. They go one at a time, so the
+/// control plane's answers set the pace: a fixed count per tick held a new
+/// cluster of thousands of shards to that count per broker per second, and
+/// no target is written before every placed broker has reported.
+const TICK_BUDGET: Duration = INTERVAL;
 
 /// How long one report may take before the tick gives up on it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -99,8 +102,8 @@ pub(crate) struct CopyIds {
 }
 
 impl CopyIds {
-    /// The members owed a report now, oldest attempt first, at most
-    /// [`MAX_PER_TICK`]. Forgets members no longer held.
+    /// The members owed a report now, oldest attempt first. Forgets members
+    /// no longer held.
     fn owed(&mut self, held: &[Held], now: Instant) -> Vec<Held> {
         let keys: BTreeSet<(ShardKey, u64)> = held
             .iter()
@@ -132,10 +135,7 @@ impl CopyIds {
             })
             .collect();
         owed.sort_by_key(|(at, _)| *at);
-        owed.into_iter()
-            .take(MAX_PER_TICK)
-            .map(|(_, held)| held.clone())
-            .collect()
+        owed.into_iter().map(|(_, held)| held.clone()).collect()
     }
 
     /// Records a report sent for `held`. Returns how many answered
@@ -188,9 +188,11 @@ fn retry_after(refused: u32) -> Duration {
 /// `registered_at_millis`.
 pub(crate) type Registration = (u64, u64);
 
-/// One tick: send each owed report. Anything but a 200 leaves it owed, to
-/// be sent again after a wait that grows from [`RETRY`]. The first refusal
-/// for a copy and set is logged; the rest are debug.
+/// One tick: send owed reports, one at a time, until none is left or
+/// [`TICK_BUDGET`] has passed; the rest wait for the next tick. Anything but
+/// a 200 leaves a report owed, to be sent again after a wait that grows from
+/// [`RETRY`]. The first refusal for a copy and set is logged; the rest are
+/// debug.
 pub(crate) async fn tick<L: ControlPlaneLink>(
     ids: &mut CopyIds,
     held: &[Held],
@@ -200,7 +202,11 @@ pub(crate) async fn tick<L: ControlPlaneLink>(
     bearer: Option<&str>,
 ) {
     let (incarnation, registered_at_millis) = registration;
-    for held in ids.owed(held, Instant::now()) {
+    let started = Instant::now();
+    for held in ids.owed(held, started) {
+        if started.elapsed() >= TICK_BUDGET {
+            break;
+        }
         let report = RaftCopyId {
             key: held.key.clone(),
             copy_id: held.copy,
