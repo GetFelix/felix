@@ -117,7 +117,7 @@ async fn a_moved_shard_keeps_its_group_state_and_counters() {
     // acknowledged before it are the ones the move has to carry.
     let deadline = tokio::time::Instant::now() + wait::budget(Duration::from_secs(120));
     loop {
-        cluster.place_shards_moving(2).await;
+        cluster.place_shards_moving().await;
         match cluster.counter_add_via(&first, CACHE, COUNTER, 1).await {
             Ok(_) => added += 1,
             Err(_) => unknown += 1,

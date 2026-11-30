@@ -525,29 +525,34 @@ pub(crate) fn split(batch: Batch) -> Result<(Proposal, Waiting), CommitError> {
     queued(commands, Vec::new(), term, bytes, ack)
 }
 
-/// The same for one consumer-group write: one entry, its payload the
+/// The same for consumer-group writes: one entry each, its payload the
 /// encoded [`felix_broker::GroupEntry`], stored with the log's group mark.
-/// Acknowledged once written; its caller waits for the apply.
+/// They are one write, so openraft appends all of them at consecutive
+/// indexes or none. Acknowledged once written; the caller waits for the
+/// apply.
 pub(crate) fn split_group(
-    entry: Bytes,
+    entries: Vec<Bytes>,
     timestamp_micros: u64,
     term: u64,
 ) -> Result<(Proposal, Waiting), CommitError> {
-    let bytes = entry.len();
-    let command = Command {
-        timestamp_micros,
-        payload: entry,
-        producer: None,
-        expected: None,
-        trim: None,
-        commit: false,
-        group: true,
-        publisher: None,
-        headers: None,
-        written: None,
-        cond: None,
-    };
-    queued(vec![command], Vec::new(), Some(term), bytes, AckAt::Written)
+    let bytes = entries.iter().map(Bytes::len).sum();
+    let commands = entries
+        .into_iter()
+        .map(|payload| Command {
+            timestamp_micros,
+            payload,
+            producer: None,
+            expected: None,
+            trim: None,
+            commit: false,
+            group: true,
+            publisher: None,
+            headers: None,
+            written: None,
+            cond: None,
+        })
+        .collect();
+    queued(commands, Vec::new(), Some(term), bytes, AckAt::Written)
 }
 
 /// The same for a cache shard's writes. Each is one entry, and the batch

@@ -35,10 +35,10 @@ pub struct IngestOptions {
     /// bytes, so a `subscribe` run in another process can report delivery
     /// latency.
     pub stamp_send_time: bool,
-    /// Publish through one shared `Client` per generator, which sends
-    /// each shard's records straight to the shard's owner, instead of one
-    /// plain connection per publisher whose batches a non-owner forwards.
-    pub cluster: bool,
+    /// Publish over plain connections spread across the brokers, whose
+    /// batches a non-owner forwards. Off by default: the generator shares one
+    /// cluster `Client` that sends each shard's records straight to its owner.
+    pub direct: bool,
     /// Publish at this many records per second across all publishers, instead
     /// of as fast as acks allow. A publisher that falls behind catches up, so
     /// the achieved rate stays at the target unless the broker cannot keep up.
@@ -139,10 +139,11 @@ pub(crate) async fn ingest(
     let IngestOptions {
         in_flight,
         stamp_send_time: stamp,
-        cluster: use_cluster,
+        direct,
         rate,
         ..
     } = *opts;
+    let use_cluster = !direct;
     let publishers = common.concurrency.max(1);
     let per = (common.total / publishers).max(1);
     let batch = common.batch.max(1);
@@ -189,6 +190,15 @@ pub(crate) async fn ingest(
         None
     };
 
+    // The client learns a shard's owner from an ack that names another broker,
+    // so sends pipelined before that ack are forwarded. Learn every owner now,
+    // so the measured window counts only steady-state forwards.
+    let warmup_forwarded = match &shared {
+        Some((cluster, _)) if in_flight > 0 => {
+            Some(learn_owners(cluster, common, stream, &plan, payload_bytes).await?)
+        }
+        _ => None,
+    };
     let forwarded_before = felix_client::publishes_forwarded();
     let started = start_instant(opts.start_at, "ingest");
     let deadline = opts.duration.map(|d| started + d);
@@ -474,6 +484,7 @@ pub(crate) async fn ingest(
         "per_shard_acked": per_shard_acked,
         "acked_sends": acked_sends,
         "forwarded_sends": forwarded_sends,
+        "warmup_forwarded_sends": warmup_forwarded,
         "forwarded_share": forwarded_share,
         "cluster": use_cluster,
         "throughput_msg_s": msg_s,
@@ -489,6 +500,70 @@ pub(crate) async fn ingest(
             "p50": p.p50_us, "p99": p.p99_us, "p999": p.p999_us, "max": p.max_us,
         })),
     }))
+}
+
+/// Most acked publishes spent learning one shard's owner before giving up.
+const WARMUP_TRIES: usize = 20;
+
+/// One key per distinct shard of the plan; unkeyed records all go to one shard.
+fn warmup_keys(plan: &KeyPlan) -> Vec<Option<String>> {
+    if plan.names.is_empty() {
+        return vec![None];
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    plan.names
+        .iter()
+        .zip(&plan.shards)
+        .filter(|(_, shard)| seen.insert(**shard))
+        .map(|(name, _)| Some(name.clone()))
+        .collect()
+}
+
+/// Sends acked publishes through the cluster client, one shard at a time,
+/// until a shard's ack no longer names another broker as its owner. Returns the
+/// forwards this took, which stay out of the measured window.
+async fn learn_owners(
+    cluster: &Arc<Client>,
+    common: &Common,
+    stream: &str,
+    plan: &KeyPlan,
+    payload_bytes: usize,
+) -> Result<u64> {
+    let target = Target {
+        tenant: common.tenant.clone(),
+        namespace: common.namespace.clone(),
+        stream: stream.to_string(),
+    };
+    let sink = Sink::Cluster(Arc::clone(cluster));
+    let template = vec![0u8; payload_bytes];
+    let before = felix_client::publishes_forwarded();
+    for key in warmup_keys(plan) {
+        let mut settled = false;
+        for _ in 0..WARMUP_TRIES {
+            let seen = felix_client::publishes_forwarded();
+            send(
+                &sink,
+                &target,
+                key.clone(),
+                &template,
+                1,
+                AckMode::PerBatch,
+                false,
+            )
+            .await
+            .context("ingest warm-up publish")?;
+            if felix_client::publishes_forwarded() == seen {
+                settled = true;
+                break;
+            }
+        }
+        if !settled {
+            anyhow::bail!(
+                "ingest warm-up: key {key:?} was still forwarded after {WARMUP_TRIES} acked publishes, so its shard's owner is not being learned"
+            );
+        }
+    }
+    Ok(felix_client::publishes_forwarded().saturating_sub(before))
 }
 
 /// Where a publisher's sends go.

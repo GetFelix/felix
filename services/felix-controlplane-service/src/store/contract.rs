@@ -19,7 +19,6 @@ pub(crate) mod raft_targets;
 pub(crate) mod rbac;
 pub(crate) mod reform_epochs;
 pub(crate) mod refresh_tokens;
-pub(crate) mod replica_reports;
 pub(crate) mod resources;
 pub(crate) mod revocations;
 pub(crate) mod root_sequences;

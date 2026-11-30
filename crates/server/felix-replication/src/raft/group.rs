@@ -2070,22 +2070,23 @@ impl Group {
         self.queue(split)
     }
 
-    /// Queue one consumer-group write, `entry` being its encoded
-    /// [`felix_broker::GroupEntry`], written only while this member leads
-    /// `term`. A cache shard has no groups and refuses it.
+    /// Queue consumer-group writes, each an encoded
+    /// [`felix_broker::GroupEntry`], appended together at consecutive
+    /// indexes only while this member leads `term`. A cache shard has no
+    /// groups and refuses them.
     ///
     /// An `Err` here means the write never reached the proposer, so nothing
     /// was appended; the future's errors come after it may have been.
     pub(crate) fn propose_group(
         &self,
-        entry: Bytes,
+        entries: Vec<Bytes>,
         timestamp_micros: u64,
         term: u64,
     ) -> Result<impl Future<Output = Result<Written, Unacknowledged>> + Send + use<>, CommitError>
     {
         let split = match self.cache {
             Some(_) => Err(propose::not_a_stream()),
-            None => propose::split_group(entry, timestamp_micros, term),
+            None => propose::split_group(entries, timestamp_micros, term),
         };
         // The gate answers as a write whose append is not known, without
         // sending it.
@@ -3230,6 +3231,15 @@ impl Group {
         let metrics = metrics.borrow_watched();
         let live = self.leader_live(&metrics);
         live && metrics.current_leader.is_some()
+    }
+
+    /// [`GroupStatus::leader_hint`] and [`GroupStatus::term`], read from one
+    /// borrow of the metrics without cloning them.
+    pub(crate) fn leader_hint(&self) -> (Option<MemberId>, u64) {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        (metrics.current_leader.clone(), metrics.current_term)
     }
 
     /// The committed log id, while this member leads its group.

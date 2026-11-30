@@ -23,6 +23,7 @@ use super::types::{Command, Membership, ShardTypes};
 use super::*;
 use crate::{ShardKey, ShardKind};
 
+mod apply_read;
 mod base_pull;
 mod beats;
 mod cache;
@@ -2267,7 +2268,7 @@ async fn closing_one_group_leaves_the_others() {
     cluster.stop().await;
 }
 
-/// `holds` and `hears_leader` answer as the status would, for a member that
+/// `holds`, `hears_leader` and `leader_hint` answer as the status would, for a member that
 /// is missing, running, stopped in place, or closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn holds_and_hears_leader_agree_with_status() {
@@ -2279,7 +2280,10 @@ async fn holds_and_hears_leader_agree_with_status() {
     let agrees = |n| {
         let status = runtime.status(&shard(n));
         runtime.holds(&shard(n)) == status.is_some()
-            && runtime.hears_leader(&shard(n)) == status.map(|status| status.leader.is_some())
+            && runtime.hears_leader(&shard(n))
+                == status.as_ref().map(|status| status.leader.is_some())
+            && runtime.leader_hint(&shard(n))
+                == status.map(|status| (status.leader_hint, status.term))
     };
 
     assert!(!runtime.holds(&shard(7)));
@@ -3731,10 +3735,12 @@ fn a_calls_deadline_is_under_the_election_timeout_and_no_less_than_the_heartbeat
 }
 
 #[test]
-fn group_threads_are_one_per_four_cores_and_none_under_four() {
+fn group_threads_are_one_per_four_cores_and_none_under_eight() {
     assert_eq!(runtime::group_threads_for(1), 0);
     assert_eq!(runtime::group_threads_for(3), 0);
-    assert_eq!(runtime::group_threads_for(4), 1);
+    assert_eq!(runtime::group_threads_for(4), 0);
+    assert_eq!(runtime::group_threads_for(7), 0);
+    assert_eq!(runtime::group_threads_for(8), 2);
     assert_eq!(runtime::group_threads_for(16), 4);
     assert_eq!(runtime::group_threads_for(64), 8);
     assert_eq!(

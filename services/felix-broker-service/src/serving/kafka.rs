@@ -127,12 +127,14 @@ impl Cluster for BrokerCluster {
             Ok(context) => {
                 let revocable = context.revocable;
                 let watched = revocable.clone();
-                Ok(Principal::with_permissions(tenant_id, context.matcher)
-                    .with_revocation(move || revocable.is_revoked())
-                    .with_end(move || {
-                        let watched = watched.clone();
-                        Box::pin(async move { watched.revoked().await })
-                    }))
+                Ok(
+                    Principal::with_permissions(tenant_id, context.scope.into_matcher())
+                        .with_revocation(move || revocable.is_revoked())
+                        .with_end(move || {
+                            let watched = watched.clone();
+                            Box::pin(async move { watched.revoked().await })
+                        }),
+                )
             }
             Err(err) if err.is::<crate::serving::revocation::Revoked>() => {
                 Err("token rejected: credential revoked".to_string())

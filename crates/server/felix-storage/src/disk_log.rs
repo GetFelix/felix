@@ -76,6 +76,8 @@ mod set;
 pub mod switch;
 mod sync;
 
+#[cfg(feature = "raft")]
+pub(crate) use append::WriteClock;
 pub use carried_floor::CarriedFloor;
 pub use dir_lock::RootLock;
 pub use producers::{ForgottenCuts, ProducerSequence, UnfinishedBatch};
@@ -104,8 +106,8 @@ use crate::log::{
 use crate::segment::{ReadBudget, TrimRecords};
 use crate::{CommitSequencer, CommitTurn, Result, StorageError, metrics_names};
 
-/// How long an append thread and a lone appender poll before parking. A
-/// wake-up on each side costs more than the `write` being handed over.
+/// How long an append thread polls before parking, within the process's spin
+/// budget. A wake-up costs more than the `write` being handed over.
 const APPEND_SPIN: std::time::Duration = std::time::Duration::from_micros(20);
 
 /// How often an advancing commit offset is written behind when the log is not
@@ -688,6 +690,19 @@ impl DiskLog {
         records: Vec<AppendRecord>,
         writers: WrittenBy,
     ) -> std::result::Result<Option<(PendingAppend, Vec<AppendRecord>)>, append::Refused> {
+        self.append_pending_at_timed(first_offset, records, writers, None)
+            .await
+    }
+
+    /// [`Self::append_pending_at_keeping`], adding where the write spent
+    /// its time to `clock`.
+    pub(crate) async fn append_pending_at_timed(
+        &self,
+        first_offset: Offset,
+        records: Vec<AppendRecord>,
+        writers: WrittenBy,
+        clock: Option<&Arc<append::WriteClock>>,
+    ) -> std::result::Result<Option<(PendingAppend, Vec<AppendRecord>)>, append::Refused> {
         let inner = Arc::clone(&self.inner);
         let (written, records) = Self::write_batch_keeping(
             inner,
@@ -695,6 +710,7 @@ impl DiskLog {
             append::WriteIf::At(first_offset),
             None,
             writers,
+            clock,
         )
         .await?;
         Ok(written.ok().map(|written| (written.pending, records)))
@@ -1698,6 +1714,8 @@ impl DiskLog {
             #[cfg(test)]
             inline_roll_active: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            fail_next_append: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
             hold_next_append: Mutex::new(None),
             #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
             head_trims: tokio::sync::Mutex::new(()),
@@ -1914,6 +1932,14 @@ impl DiskLog {
 
 #[cfg(any(test, feature = "fault-injection"))]
 impl DiskLog {
+    /// Refuse the next append with an I/O error, writing nothing. For tests.
+    #[cfg(test)]
+    pub(crate) fn fail_next_append(&self) {
+        self.inner
+            .fail_next_append
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Fail this log's next flush, as a failed fsync would: the log is
     /// poisoned and leaves its marker. For tests, in this crate and outside.
     pub fn fail_next_flush(&self) {
@@ -2633,7 +2659,8 @@ struct LogInner {
     #[cfg(test)]
     hold_next_seal: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     /// Stops the next reservation extension before it reserves anything,
-    /// until the sender is used or dropped.
+    /// until the sender is used or dropped. The extension holds the log
+    /// briefly to take it, so seeing it taken does not mean the log is free.
     #[cfg(test)]
     hold_next_extension: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     /// Stops the next reservation extension once it holds the log, just
@@ -2689,6 +2716,9 @@ struct LogInner {
     /// Set while a stretched inline rollover holds the segment lock.
     #[cfg(test)]
     inline_roll_active: std::sync::atomic::AtomicBool,
+    /// Refuses the next append with an I/O error, writing nothing.
+    #[cfg(test)]
+    fail_next_append: std::sync::atomic::AtomicBool,
     /// Holds the next append at a point, until the sender is used or dropped.
     #[cfg(test)]
     hold_next_append: Mutex<Option<(append::HoldAt, std::sync::mpsc::Receiver<()>)>>,

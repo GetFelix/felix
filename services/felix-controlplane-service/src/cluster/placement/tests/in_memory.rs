@@ -1,6 +1,5 @@
 //! An in-memory shard has one owner and no log: placed by `choose`, placed
-//! again in the same pass once its owner cannot keep it, at a new generation,
-//! and never from a replica report.
+//! again in the same pass once its owner cannot keep it, at a new generation.
 use std::sync::Arc;
 
 use felix_router::RegionRouter;
@@ -9,35 +8,8 @@ use super::reconciler::cluster;
 use super::*;
 use crate::store::ControlPlaneStore;
 
-/// Both engines: the step is the same on each.
-fn policies() -> [MovePolicy; 2] {
-    [
-        MovePolicy::default(),
-        MovePolicy {
-            raft_streams: true,
-            ..MovePolicy::default()
-        },
-    ]
-}
-
-/// Reports that would steer every hybrid step: each copy caught up, a
-/// member ready to re-admit, and a clock. The in-memory
-/// step must decide exactly as it does with none.
-struct Misleading;
-
-impl CaughtUp for Misleading {
-    fn is_caught_up(&self, _key: &ShardKey, _node_id: &str) -> bool {
-        true
-    }
-    fn reported_by(&self, _key: &ShardKey) -> Option<&str> {
-        Some("broker-c")
-    }
-    fn readmittable(&self, _key: &ShardKey, _generation: u64, _leader: &str) -> Option<String> {
-        Some("broker-c".to_string())
-    }
-    fn reclaimable(&self, _key: &ShardKey, _leader: &str, _followers: &[&str]) -> bool {
-        true
-    }
+fn policies() -> [MovePolicy; 1] {
+    [MovePolicy::default()]
 }
 
 fn in_memory(name: &str, shards: u32, replication_factor: u32) -> Stream {
@@ -97,27 +69,22 @@ fn a_new_in_memory_shard_gets_one_owner_and_no_followers() {
     }
 }
 
-/// **A live owner keeps its shard**, and no report moves it: not a
-/// caught-up follower, not a re-admission.
+/// **A live owner keeps its shard.**
 #[test]
-fn a_live_owner_keeps_its_shard_whatever_the_reports_say() {
+fn a_live_owner_keeps_its_shard() {
     let streams = vec![in_memory("ticks", 1, 3)];
     let nodes = live(&["broker-a", "broker-b", "broker-c"]);
     let existing = vec![assigned("ticks", "broker-a", &["broker-b", "broker-c"])];
     for policy in policies() {
-        let joint = MovePolicy {
-            joint_fence: true,
-            ..policy
-        };
-        let plan = plan_with(&streams, &[], &nodes, &existing, &Misleading, joint);
+        let plan = plan_with(&streams, &[], &nodes, &existing, &AsOf(NOW), policy);
         assert_eq!(plan.shards[0].decision, Decision::Kept, "{plan:?}");
     }
 }
 
 /// **An owner that is down, gone or deregistered past its lease is replaced
-/// in the same pass**, with no report present, on either engine.
+/// in the same pass**, with or without a clock.
 #[test]
-fn a_lost_owner_is_replaced_in_the_same_pass_with_no_reports() {
+fn a_lost_owner_is_replaced_in_the_same_pass() {
     let streams = vec![in_memory("ticks", 1, 1)];
     let existing = vec![assigned("ticks", "broker-a", &[])];
     for lifecycle in [
@@ -131,13 +98,12 @@ fn a_lost_owner_is_replaced_in_the_same_pass_with_no_reports() {
             nodes.push(node("broker-a", lifecycle, None));
         }
         for policy in policies() {
-            for caught_up in [&NothingCaughtUp as &dyn CaughtUp, &Misleading] {
+            for caught_up in [&NothingCaughtUp as &dyn CaughtUp, &AsOf(NOW)] {
                 let plan = plan_with(&streams, &[], &nodes, &existing, caught_up, policy.clone());
                 assert_eq!(
                     plan.shards[0].decision,
                     Decision::Place("broker-b".to_string(), Vec::new()),
-                    "{lifecycle:?}, raft_streams {}",
-                    policy.raft_streams,
+                    "{lifecycle:?}",
                 );
             }
         }
@@ -362,16 +328,9 @@ fn a_durable_shard_never_takes_the_in_memory_step() {
             &NothingCaughtUp,
             policy.clone(),
         );
-        // The hybrid waits visibly; a Raft group with no live member keeps
-        // its leader named until one is back.
-        let waits = if policy.raft_streams {
-            Decision::Kept
-        } else {
-            Decision::Unplaceable(Unplaceable::OwnerUnavailable {
-                leader: "broker-a".to_string(),
-            })
-        };
-        assert_eq!(durable.shards[0].decision, waits);
+        // A Raft group with no live member keeps its leader named until one
+        // is back.
+        assert_eq!(durable.shards[0].decision, Decision::Kept);
     }
 
     // A Raft shard whose leader drains is renamed to a member, by its step.
@@ -379,10 +338,7 @@ fn a_durable_shard_never_takes_the_in_memory_step() {
     let mut nodes = live(&["broker-a", "broker-b", "broker-c"]);
     nodes[0].status.lifecycle = NodeLifecycle::Draining;
     let existing = vec![assigned("ticks", "broker-a", &["broker-b"])];
-    let raft = MovePolicy {
-        raft_streams: true,
-        ..MovePolicy::default()
-    };
+    let raft = MovePolicy::default();
     let plan = plan_with(&streams, &[], &nodes, &existing, &NothingCaughtUp, raft);
     assert!(
         matches!(
@@ -453,7 +409,7 @@ fn an_operator_moves_an_in_memory_shard_in_one_write() {
         caches: &[],
         nodes: &nodes,
         existing: &existing,
-        caught_up: &Misleading,
+        caught_up: &AsOf(NOW),
         policy: MovePolicy::default(),
     };
     let step = start_move(&catalog, &existing[0].key, "broker-b").expect("moved");

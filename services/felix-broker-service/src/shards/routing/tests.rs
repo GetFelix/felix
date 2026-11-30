@@ -1651,3 +1651,39 @@ fn kafka_metadata_names_the_elected_leader_a_forward_cannot_reach() {
     );
     assert_eq!(kafka_placement(no_member), remote("broker-b"));
 }
+
+/// The publish path's one dispatch gives what `dispatch_write` and then
+/// `engine_dispatch` gave it as two: the same answer, and "another engine
+/// runs it" exactly when the engine answers.
+#[tokio::test]
+async fn a_write_dispatch_names_the_engine_exactly_when_it_answers() {
+    let routers = [
+        ingress(&[assignment(0, "broker-a", 3)], &[0]),
+        ingress(&[assignment(0, "broker-b", 2)], &[]),
+        ingress(&[], &[]),
+        engine_ingress(
+            PlacedOn {
+                leader: "broker-b",
+                member: true,
+            },
+            "us-west-2",
+            true,
+        ),
+        engine_ingress(
+            PlacedOn {
+                leader: "broker-b",
+                member: true,
+            },
+            "eu-west-1",
+            true,
+        ),
+    ];
+    for (n, ingress) in routers.iter().enumerate() {
+        let (expected, _) = ingress.dispatch_write(&key(0)).await;
+        let expected_engine = ingress.engine_dispatch(&key(0)).is_some();
+        let (dispatch, _, other_engine) = ingress.dispatch_write_engine(&key(0)).await;
+        assert_eq!(dispatch, expected, "router {n}");
+        assert_eq!(other_engine, expected_engine, "router {n}");
+    }
+    assert!(routers[3].engine_dispatch(&key(0)).is_some());
+}

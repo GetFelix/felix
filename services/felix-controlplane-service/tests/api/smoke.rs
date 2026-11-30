@@ -10,9 +10,8 @@ use felix_controlplane_service::auth::idp_registry::IdpIssuerConfig;
 use felix_controlplane_service::auth::rbac::policy_store::{GroupingRule, PolicyRule};
 use felix_controlplane_service::model::{
     Cache, CacheChange, CacheKey, CachePatchRequest, Namespace, NamespaceChange, NamespaceKey,
-    Node, NodeChange, NodeLifecycle, NodePatchRequest, ReplicaReport, ShardAssignment,
-    ShardAssignmentChange, ShardKey, Stream, StreamChange, StreamKey, StreamPatchRequest, Tenant,
-    TenantChange,
+    Node, NodeChange, NodeLifecycle, NodePatchRequest, ShardAssignment, ShardAssignmentChange,
+    ShardKey, Stream, StreamChange, StreamKey, StreamPatchRequest, Tenant, TenantChange,
 };
 use felix_controlplane_service::store::{
     AuthStore, ChangeSet, ControlPlaneStore, Page, PageRequest, Snapshot, StoreError, StoreResult,
@@ -1043,6 +1042,22 @@ impl ControlPlaneStore for FailingStore {
         Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
     }
 
+    async fn stream_delete_fences(
+        &self,
+    ) -> StoreResult<Vec<felix_controlplane_service::model::StreamDeleteFence>> {
+        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
+    }
+
+    async fn record_stream_stopped(
+        &self,
+        _node_id: &str,
+        _kind: felix_controlplane_service::model::ShardKind,
+        _key: &StreamKey,
+        _incarnation: u64,
+    ) -> StoreResult<bool> {
+        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
+    }
+
     async fn stream_changes(&self, _since: u64) -> StoreResult<ChangeSet<StreamChange>> {
         Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
     }
@@ -1280,19 +1295,6 @@ impl ControlPlaneStore for FailingStore {
     }
 
     async fn delete_shard_assignment(&self, _key: &ShardKey) -> StoreResult<()> {
-        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
-    }
-
-    async fn record_replica_report_with(
-        &self,
-        _report: ReplicaReport,
-        _leader: &str,
-        _readmits: bool,
-    ) -> StoreResult<felix_controlplane_service::store::ReportWrite> {
-        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
-    }
-
-    async fn list_replica_reports(&self) -> StoreResult<Vec<ReplicaReport>> {
         Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
     }
 

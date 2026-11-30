@@ -1,6 +1,6 @@
 //! A stream with a home region has copies only in that region, or in one the
-//! allowlist bridges it to: placed there, moved there, promoted there, and
-//! never moved elsewhere by an operator.
+//! allowlist bridges it to: placed there, and never moved elsewhere by an
+//! operator.
 use std::sync::Arc;
 
 use felix_router::RegionRouter;
@@ -51,22 +51,6 @@ fn placed_nodes(plan: &Plan) -> BTreeSet<String> {
             std::iter::once(leader.to_string()).chain(replicas.iter().cloned())
         })
         .collect()
-}
-
-pub(super) struct Level(BTreeSet<String>);
-
-impl CaughtUp for Level {
-    fn is_caught_up(&self, _key: &ShardKey, node_id: &str) -> bool {
-        self.0.contains(node_id)
-    }
-
-    fn reported_generation(&self, _key: &ShardKey) -> Option<u64> {
-        Some(3)
-    }
-}
-
-pub(super) fn level(nodes: &[&str]) -> Level {
-    Level(nodes.iter().map(|n| n.to_string()).collect())
 }
 
 #[test]
@@ -148,90 +132,11 @@ fn a_bridge_admits_the_region_it_leads_to() {
     assert_eq!(plan.to_place().count(), 0);
 }
 
-/// A leader in a region the stream may not be in -- its node moved region,
-/// or a bridge was removed -- is moved out like a draining node's.
-#[test]
-fn a_leader_outside_the_region_is_moved_into_it() {
-    let streams = vec![homed("orders", 1, 1, "eu")];
-    let existing = vec![assigned("orders", "us-1", &[])];
-
-    let plan = plan_with(
-        &streams,
-        &[],
-        &two_regions(),
-        &existing,
-        &NothingCaughtUp,
-        no_bridges(),
-    );
-
-    match &plan.shards[0].decision {
-        Decision::Move(MoveStep::Stage { successor }, _) => {
-            assert!(successor.starts_with("eu-"), "staged on {successor}");
-        }
-        other => panic!("expected a move into eu, got {other:?}"),
-    }
-}
-
-#[test]
-fn a_follower_outside_the_region_is_replaced_by_one_inside_it() {
-    let streams = vec![homed("orders", 1, 2, "eu")];
-    let existing = vec![assigned("orders", "eu-1", &["us-1"])];
-
-    let plan = plan_with(
-        &streams,
-        &[],
-        &two_regions(),
-        &existing,
-        &NothingCaughtUp,
-        no_bridges(),
-    );
-
-    match &plan.shards[0].decision {
-        Decision::Move(MoveStep::Reseat { from, to }, _) => {
-            assert_eq!(from, "us-1");
-            assert_eq!(to, "eu-2");
-        }
-        other => panic!("expected the us follower to be replaced, got {other:?}"),
-    }
-}
-
-/// Failover promotes only a replica the stream may be in, even when one
-/// outside its region also holds the log.
-#[test]
-fn failover_promotes_only_inside_the_region() {
-    let streams = vec![homed("orders", 1, 3, "eu")];
-    // eu-1 led and is gone.
-    let nodes = vec![in_region("eu-2", "eu"), in_region("us-1", "us")];
-    let existing = vec![assigned("orders", "eu-1", &["eu-2", "us-1"])];
-
-    let plan = plan_with(
-        &streams,
-        &[],
-        &nodes,
-        &existing,
-        &level(&["us-1"]),
-        no_bridges(),
-    );
-    assert_eq!(plan.to_place().count(), 0, "promoted outside the region");
-
-    let plan = plan_with(
-        &streams,
-        &[],
-        &nodes,
-        &existing,
-        &level(&["eu-2", "us-1"]),
-        no_bridges(),
-    );
-    let (_, leader, replicas) = plan.to_place().next().expect("promoted");
-    assert_eq!(leader, "eu-2");
-    assert!(replicas.is_empty(), "{replicas:?}");
-}
-
 #[test]
 fn an_operator_cannot_move_a_shard_out_of_its_region() {
     let streams = vec![homed("orders", 1, 1, "eu")];
     let nodes = two_regions();
-    let existing = vec![assigned("orders", "eu-1", &[])];
+    let existing = vec![formed(assigned("orders", "eu-1", &[]))];
     let catalog = Catalog {
         streams: &streams,
         caches: &[],

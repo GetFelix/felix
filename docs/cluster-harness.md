@@ -312,7 +312,7 @@ cluster.heal_all().await?;
 | `Suspend { node }` | `SIGSTOP`: alive, silent, holding its lease | Signal |
 | `Clock { process, fault }` | Time stepped (`StepMillis`, forward only on a broker) or running at a `Rate` | Clock fault file |
 | `Fsync { node, fault }` | Flushes slow (`Delay`), failing with `EIO` (`Fail`), or failing once (`FailOnce`) | Storage fault file |
-| `Write { node, fault }` | Segment writes failing with `ENOSPC` (`NoSpace`) or `EIO` (`Io`), or failing once with `EIO` (`IoOnce`) | Storage fault file |
+| `Write { node, fault }` | Segment and Raft mark writes failing with `ENOSPC` (`NoSpace`) or `EIO` (`Io`), or failing once with `EIO`: the next write of either kind (`IoOnce`), the next segment append (`SegmentIoOnce`) or the next mark write (`MarkIoOnce`) | Storage fault file |
 
 An endpoint is a broker (`Endpoint::node(id)`) or the control plane. A fault
 naming a broker the cluster does not have, or a link fault on a cluster
@@ -440,11 +440,12 @@ The fault is process-wide: `fail_once` fails whichever flush on that broker
 comes next, on any of its logs.
 
 The same file fails segment writes, the one `write` each appended batch
-makes, whether the broker leads the log or follows it:
+makes, whether the broker leads the log or follows it, and Raft mark writes:
 
 ```text
-write=enospc         # every segment write fails with ENOSPC; or eio
-write=eio_once       # the next segment write fails with EIO, later ones succeed
+write=enospc         # every segment and mark write fails with ENOSPC; or eio
+write=eio_once       # the next such write fails with EIO, later ones succeed
+write_to=segments    # only segment appends fail; or marks; any by default
 write_generation=1   # a new value arms eio_once again
 rewind=fail          # the rewind after a failed write fails too, poisoning the log
 write_delay_ms=200   # each segment write waits first, like a throttled write()
@@ -452,8 +453,10 @@ write_delay_ms=200   # each segment write waits first, like a throttled write()
 
 A failed write lands the first half of its batch and then reports, as a disk
 that fills mid-write does, so the test exercises the writer's rewind rather
-than a write that did nothing. Index writes, flushes and the small metadata
-files are not affected. The file is re-read on the next write or flush once
+than a write that did nothing. A failed mark write stops every Raft member
+on the broker until the mark file is rewritten, so a test of one failed
+append sets `write_to=segments`. Index writes, flushes and the other small
+metadata files are not affected. The file is re-read on the next write or flush once
 50 ms have passed.
 
 The same file cuts the power, for a broker started with

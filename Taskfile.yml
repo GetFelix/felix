@@ -93,13 +93,15 @@ tasks:
         done
         cargo test -p felix-cluster --no-fail-fast "${args[@]}"
         cargo test -p felix-cluster --doc
-  # The raft:: suite with groups on the runtime that opens them, as on a
-  # broker under four cores. The workspace run takes the machine's count.
-  test:raft-no-group-threads:
-    env:
-      FELIX_TEST_RAFT_GROUP_THREADS: "0"
+  # The raft:: suite with the group thread setting the workspace run does not
+  # get: none on eight cores or more, two below, where a broker runs none
+  # (`group_threads_for` in raft/runtime.rs). Between them both paths run on
+  # any runner.
+  test:raft-other-group-threads:
     cmds:
-      - "cargo test -p felix-replication --lib raft:: -- --test-threads 4"
+      - |
+        if [ "$(getconf _NPROCESSORS_ONLN)" -ge 8 ]; then threads=0; else threads=2; fi
+        FELIX_TEST_RAFT_GROUP_THREADS=$threads cargo test -p felix-replication --lib raft:: -- --test-threads 4
   # A test that has failed under load and passed alone, run hundreds of
   # times with every core busy. CI runs it after the suite.
   test:stress:
@@ -353,7 +355,7 @@ tasks:
   demo:cache:
     cmds: ["cargo run --release -p felix-broker-service --features demo --bin cache-demo -- {{.CLI_ARGS}}"]
   demo:latency:
-    cmds: ["cargo run --release -p felix-broker-service --bin latency-demo --all-features -- {{.CLI_ARGS}}"]
+    cmds: ["cargo run --release -p felix-broker-service --bin latency-demo --features demo -- {{.CLI_ARGS}}"]
   demo:notifications:
     cmds: ["cargo run --release -p felix-broker-service --bin pubsub-demo-notifications -- {{.CLI_ARGS}}"]
   demo:orders:

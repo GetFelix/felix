@@ -49,6 +49,13 @@ struct FakeState {
     new_term_after_propose: bool,
     /// Entries fold under this term instead of the one they were proposed in.
     fold_term: Option<u64>,
+    /// Read-index rounds taken: calls to `fresh`.
+    read_rounds: u64,
+    /// `leading` reports this term, as a deposed leader that has not heard
+    /// of its successor would.
+    stale_leading: Option<u64>,
+    /// The entries of each proposal, in the order proposed.
+    proposals: Vec<Vec<GroupOp>>,
     applied: Vec<(GroupEntry, Folded)>,
 }
 
@@ -104,6 +111,7 @@ impl Fake {
 impl GroupConsensus for Fake {
     async fn fresh(&self, _key: &GroupKey, _deadline: Instant) -> Result<FreshGroups> {
         let mut state = self.state.lock();
+        state.read_rounds += 1;
         if !state.stalled && !state.lag_reads {
             self.apply_through(&mut state, u64::MAX);
         }
@@ -113,7 +121,21 @@ impl GroupConsensus for Fake {
         })
     }
 
-    async fn propose(&self, _key: &GroupKey, term: u64, entry: &GroupEntry) -> Result<Proposed> {
+    fn leading(&self, _key: &GroupKey) -> Option<FreshGroups> {
+        let state = self.state.lock();
+        Some(FreshGroups {
+            term: state.stale_leading.unwrap_or_else(|| state.term()),
+            groups: Arc::clone(&self.groups),
+        })
+    }
+
+    async fn propose(
+        &self,
+        _key: &GroupKey,
+        term: u64,
+        entries: &[GroupEntry],
+    ) -> Result<Proposed> {
+        assert!(!entries.is_empty(), "an empty proposal");
         let mut state = self.state.lock();
         if std::mem::take(&mut state.new_term_before_propose) {
             state.new_term();
@@ -130,12 +152,19 @@ impl GroupConsensus for Fake {
             state.pending.push_back((at, injected));
             self.apply_through(&mut state, at.index);
         }
-        state.next_index += 1;
-        let proposed = Proposed {
-            term: state.term(),
-            index: state.next_index,
-        };
-        state.pending.push_back((proposed, entry.clone()));
+        let mut proposed = None;
+        for entry in entries {
+            state.next_index += 1;
+            let at = Proposed {
+                term: state.term(),
+                index: state.next_index,
+            };
+            state.pending.push_back((at, entry.clone()));
+            proposed = Some(at);
+        }
+        let ops = entries.iter().map(|entry| entry.op.clone()).collect();
+        state.proposals.push(ops);
+        let proposed = proposed.expect("not empty");
         if std::mem::take(&mut state.new_term_after_propose) {
             state.new_term();
         }
@@ -1174,4 +1203,235 @@ async fn an_applied_ack_whose_tracker_was_forgotten_is_lapsed() {
             "ack {offset}: {answer:?}"
         );
     }
+}
+
+fn read_rounds(fx: &Fixture) -> u64 {
+    fx.fake().state.lock().read_rounds
+}
+
+/// An ack from a tracker current in the term this member still serves
+/// takes no read-index round: its entries are bound to that term and
+/// answered once applied.
+#[tokio::test]
+async fn an_ack_on_a_current_tracker_takes_no_read_index() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
+    let before = read_rounds(&fx);
+    // As the broker settles: inherit, then ack.
+    for offset in [0, 2, 1] {
+        assert!(
+            fx.groups
+                .inherit_below(&key(G), 3, offset, later())
+                .await
+                .expect("inherit")
+        );
+        fx.groups.ack(&key(G), offset, later()).await.expect("ack");
+    }
+    assert_eq!(read_rounds(&fx), before, "a settle took a read index");
+    assert_eq!(fx.cursor(G), Some(3));
+}
+
+/// After a change of leader the tracker is of an older term, so the ack
+/// confirms the new term by a read index and hydrates before it decides.
+#[tokio::test]
+async fn an_ack_after_a_change_of_leader_takes_a_read_index() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
+    fx.fake().new_term();
+    let before = read_rounds(&fx);
+    // The rebuilt tracker has handed nothing out until it inherits.
+    let refused = fx.groups.ack(&key(G), 0, later()).await;
+    assert!(
+        matches!(refused, Err(BrokerError::GroupOffsetNotHandedOut { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(
+        read_rounds(&fx),
+        before + 1,
+        "the ack skipped the read index"
+    );
+    assert!(
+        fx.groups
+            .inherit_below(&key(G), 3, 0, later())
+            .await
+            .expect("inherit")
+    );
+    let before = read_rounds(&fx);
+    fx.groups.ack(&key(G), 0, later()).await.expect("ack");
+    assert_eq!(
+        read_rounds(&fx),
+        before,
+        "the new term's tracker is current"
+    );
+    assert_eq!(fx.cursor(G), Some(1));
+    // The rebuilt tracker kept the other claims.
+    assert_eq!(fx.poll(G, 3).await.expect("poll"), Vec::<u64>::new());
+}
+
+/// A settle that writes more than one entry proposes them as one write, in
+/// order, and they apply in that order.
+#[tokio::test]
+async fn a_settle_proposes_its_entries_as_one_write() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    // 0's dead letter committed and the advance over it did not, so its
+    // redriven ack writes a finish and an ack of its own.
+    let cre = fx.fake().groups.read().table().group(G).expect("group").cre;
+    let index = {
+        let mut state = fx.fake().state.lock();
+        state.next_index += 1;
+        state.next_index
+    };
+    let dead = GroupEntry {
+        group: G.to_owned(),
+        op: GroupOp::DeadLetter { cre, offset: 0 },
+    };
+    fx.fake().groups.write().apply(TERM, index, &dead);
+    fx.fake().new_term();
+    assert!(
+        fx.groups
+            .redrive(&key(G), 0, later())
+            .await
+            .expect("redrive")
+    );
+    let worker = GroupConsumer::new("svc", "w", 1, false);
+    let handed = fx.poll_as(1, Instant::now(), &worker).await.expect("poll");
+    assert_eq!(handed.first().map(|(offset, _)| *offset), Some(0));
+    let cre = fx.fake().groups.read().table().group(G).expect("group").cre;
+    let settle = vec![
+        GroupOp::FinishRedrive { cre, offset: 0 },
+        GroupOp::Ack { cre, offset: 0 },
+    ];
+    let proposals = fx.fake().state.lock().proposals.len();
+    fx.groups.ack(&key(G), 0, later()).await.expect("ack");
+    let state = fx.fake().state.lock();
+    assert_eq!(
+        &state.proposals[proposals..],
+        std::slice::from_ref(&settle),
+        "the settle's entries were not one proposal"
+    );
+    let applied: Vec<GroupOp> = state
+        .applied
+        .iter()
+        .rev()
+        .take(2)
+        .rev()
+        .map(|(entry, folded)| {
+            assert_eq!(*folded, Folded::Applied);
+            entry.op.clone()
+        })
+        .collect();
+    assert_eq!(applied, settle);
+}
+
+/// An ack that writes nothing answers from the applied cursor, which only a
+/// read index makes safe: a deposed leader that still thinks it leads would
+/// answer from a table its successor may have moved back.
+#[tokio::test]
+async fn an_ack_that_writes_nothing_takes_a_read_index() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
+    fx.groups.ack(&key(G), 0, later()).await.expect("ack");
+    // A new term's tracker inherits 0, already below the cursor.
+    fx.fake().new_term();
+    assert!(
+        !fx.groups
+            .inherit_below(&key(G), 3, 0, later())
+            .await
+            .expect("inherit")
+    );
+    let before = read_rounds(&fx);
+    fx.groups
+        .ack(&key(G), 0, later())
+        .await
+        .expect("a no-op ack");
+    assert_eq!(
+        read_rounds(&fx),
+        before + 1,
+        "a no-op ack took no read index"
+    );
+
+    // Deposed without hearing of it: `leading` still names the old term.
+    let deposed = fx.fake().state.lock().term();
+    fx.set(|s| s.stale_leading = Some(deposed));
+    fx.fake().new_term();
+    let before = read_rounds(&fx);
+    let answered = fx.groups.ack(&key(G), 0, later()).await;
+    assert_eq!(read_rounds(&fx), before + 1);
+    assert!(
+        matches!(
+            answered,
+            Err(BrokerError::StateNotReadable(NotReadable::Refused))
+        ),
+        "a deposed leader answered a no-op ack: {answered:?}"
+    );
+}
+
+/// A deposed leader whose tracker still looks current skips the read index,
+/// but the entries its ack writes are bound to the old term and refused, so
+/// the ack fails and the table takes nothing.
+#[tokio::test]
+async fn a_deposed_leaders_writing_ack_fails() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
+    let deposed = fx.fake().state.lock().term();
+    fx.set(|s| s.stale_leading = Some(deposed));
+    fx.fake().new_term();
+    let before = fx.fake().written().len();
+    // 0 closes a run (an advance), 2 is above a gap (an ack of its own).
+    for offset in [0, 2] {
+        let answered = fx.groups.ack(&key(G), offset, later()).await;
+        assert!(
+            answered.is_err(),
+            "a deposed leader's ack of {offset} answered {answered:?}"
+        );
+    }
+    assert_eq!(
+        fx.fake().written().len(),
+        before,
+        "an old term's write applied"
+    );
+    assert_eq!(fx.cursor(G), Some(0));
+}
+
+/// A successor seeks the group back over a record the deposed leader's
+/// tracker holds settled. The deposed leader's ack of it writes nothing,
+/// and must not answer OK from its own stale table.
+#[tokio::test]
+async fn a_deposed_leaders_ack_after_a_seek_back_fails() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
+    fx.groups.ack(&key(G), 0, later()).await.expect("ack");
+    assert_eq!(fx.cursor(G), Some(1));
+    let deposed = fx.fake().state.lock().term();
+    fx.set(|s| s.stale_leading = Some(deposed));
+    fx.fake().new_term();
+    // The successor's seek back to 0, committed but not yet applied here.
+    fx.set(|s| {
+        s.next_index += 1;
+        let at = Proposed {
+            term: s.term(),
+            index: s.next_index,
+        };
+        let seek = GroupEntry {
+            group: G.to_owned(),
+            op: GroupOp::Seek {
+                to: 0,
+                if_new: false,
+            },
+        };
+        s.pending.push_back((at, seek));
+    });
+    let answered = fx.groups.ack(&key(G), 0, later()).await;
+    assert!(
+        answered.is_err(),
+        "a deposed leader acked a record its successor owes again: {answered:?}"
+    );
+    assert_eq!(fx.cursor(G), Some(0), "the seek back applied");
 }

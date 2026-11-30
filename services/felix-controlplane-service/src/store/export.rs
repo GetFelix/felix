@@ -77,13 +77,6 @@ pub struct ExportedState {
     /// own log instead of this one.
     #[serde(default, skip_serializing_if = "crate::audit::AuditLog::is_empty")]
     pub(super) audit: crate::audit::AuditLog,
-    /// Each shard's last replica report. In a Raft snapshot because failover
-    /// promotes on them: a member restored without them could not replace a
-    /// dead leader whose last report predates the snapshot, since that leader
-    /// will never report again. Absent from older snapshots and left out
-    /// while empty, as for `moves_paused`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) replica_reports: Vec<crate::model::ReplicaReport>,
     /// Principal revocations, ordered by tenant and principal. Kept across a
     /// restore or migration, or a revoked token that has not expired would
     /// work again. Absent from older snapshots and left out while empty, as
@@ -107,6 +100,15 @@ pub struct ExportedState {
     /// As `deleted_stream_names`, for caches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) deleted_cache_names: Vec<crate::model::CacheKey>,
+    /// Stream deletes still waiting on their fence, ordered by name. Kept, or
+    /// a name could be created again while the deleted groups still commit.
+    /// Absent from older snapshots and left out while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) stream_fences: Vec<crate::model::StreamDeleteFence>,
+    /// Every target stored per shard at its incarnation, which a delete's
+    /// fence reads. Absent from older snapshots and left out while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) issued_targets: Vec<crate::model::IssuedTargets>,
     /// The group's identity, recorded once at formation. Absent from older
     /// snapshots and while none is recorded, as for `moves_paused`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -404,12 +406,14 @@ pub async fn export_state_from(
         fleet_enabled: store.enabled_fleet_features().await?,
         declared_dead: store.declared_dead().await?,
         audit: crate::audit::AuditLog::default(),
-        replica_reports: store.list_replica_reports().await?,
         principal_revocations: all_principal_revocations(store).await?,
         stream_tombstones: store.stream_tombstones().await?,
         cache_tombstones: store.cache_tombstones().await?,
         deleted_stream_names: store.deleted_stream_names().await?,
         deleted_cache_names: store.deleted_cache_names().await?,
+        stream_fences: store.stream_delete_fences().await?,
+        // A migration keeps no history; the live targets are in `shards`.
+        issued_targets: Vec::new(),
         cluster_identity: match store.group_identity().await? {
             crate::store::identity::GroupIdentity::Recorded(identity) => Some(identity),
             _ => None,

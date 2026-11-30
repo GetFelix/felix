@@ -1,0 +1,1 @@
+- A Raft log keeps the committed entries its state machine has not applied yet in memory, up to 64 MiB per log, so apply no longer reads them back from the segments when commit runs more than 4 MiB ahead. A busy single-member group read every record back on its group thread before it could acknowledge the write (#3428).

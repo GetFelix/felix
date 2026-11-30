@@ -4,6 +4,7 @@
   gate_perf.py compare RESULTS.jsonl [--mode release|engine] [--rounds N] [--aa]
                        [--expect-cells A,B] [--min-rounds N] [--md OUT] [--json OUT]
   gate_perf.py failover-max OUTPUT.txt
+  gate_perf.py merge OUT.jsonl IN.jsonl...
 
 RESULTS has one JSON object per trial:
 
@@ -68,6 +69,26 @@ def load(path):
             row = json.loads(line)
             cells.setdefault(row["cell"], {}).setdefault(row["side"], []).append(row)
     return cells
+
+
+def merge(out_path, in_paths):
+    """Concatenate per-job RESULTS files. A cell must come from one file only: its
+    ratios are paired inside the runner that measured it, never across runners."""
+    owner = {}
+    lines = []
+    for path in in_paths:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                cell = json.loads(line)["cell"]
+                if owner.setdefault(cell, path) != path:
+                    raise ValueError(f"cell {cell} has rows in {owner[cell]} and {path}")
+                lines.append(line)
+    with open(out_path, "w", encoding="utf-8") as out:
+        out.writelines(line + "\n" for line in lines)
+    return len(lines)
 
 
 def median(rows, key):
@@ -220,6 +241,29 @@ def render(verdicts):
     return "\n".join(lines) + "\n"
 
 
+def topology(cells):
+    """One line per cell and side that reports its mode: cluster mode (publishes sent
+    to shard leaders) or plain, and the forwarded sends seen. A cell whose sides ran
+    different modes is flagged, since the two would not be comparable."""
+    lines = []
+    for cell, sides in sorted(cells.items()):
+        modes = {}
+        for side, rows in sorted(sides.items()):
+            seen = {r["cluster"] for r in rows if "cluster" in r}
+            if not seen:
+                continue
+            fwd = [r["forwarded_sends"] for r in rows if r.get("forwarded_sends") is not None]
+            text = "mixed" if len(seen) > 1 else "cluster" if True in seen else "plain"
+            modes[side.removesuffix("_aa")] = text
+            acked = sum(r.get("acked_sends") or 0 for r in rows)
+            share = f" of {acked} acked ({sum(fwd) * 100 / acked:.2f}%)" if fwd and acked else ""
+            lines.append(f"{cell} {side}: {text}, forwarded sends "
+                         f"{sum(fwd) if fwd else 'not reported'}{share} over {len(rows)} trials")
+        if len(set(modes.values())) > 1:
+            lines.append(f"::warning::{cell}: the sides ran different modes {modes}")
+    return lines
+
+
 UNITS = {"ns": 1e-6, "µs": 1e-3, "us": 1e-3, "ms": 1.0, "s": 1000.0}
 
 
@@ -254,9 +298,19 @@ def main(argv):
                          help="engine mode: rounds both sides must complete for each cell")
     compare.add_argument("--md")
     compare.add_argument("--json")
+    merge_cmd = sub.add_parser("merge")
+    merge_cmd.add_argument("out")
+    merge_cmd.add_argument("inputs", nargs="+")
     failover = sub.add_parser("failover-max")
     failover.add_argument("output")
     args = parser.parse_args(argv)
+
+    if args.command == "merge":
+        try:
+            print(f"{merge(args.out, args.inputs)} rows")
+        except ValueError as err:
+            sys.exit(str(err))
+        return 0
 
     if args.command == "failover-max":
         with open(args.output, encoding="utf-8") as handle:
@@ -278,6 +332,9 @@ def main(argv):
     undecided = any(v["status"] == "undecided" for v in verdicts)
     status = "fail" if failed else "undecided" if undecided else "pass"
     table = render(verdicts)
+    notes = topology(load(args.results))
+    if notes:
+        table += "\nPublisher mode per side:\n\n" + "\n".join(f"- {n}" if not n.startswith("::") else n for n in notes) + "\n"
     if args.md:
         with open(args.md, "w", encoding="utf-8") as out:
             out.write(table)

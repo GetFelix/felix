@@ -2043,3 +2043,66 @@ async fn a_re_forms_gap_snapshot_folds_the_cache_through_the_base() {
     assert!(refused.is_err(), "folded below its snapshot");
 }
 mod watch;
+
+/// A cache group does not share a thread with stream groups: with every
+/// stream group thread held, as hundreds of shards opening at once hold it,
+/// the cache still takes a write and answers a read (#3470).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cache_answers_while_the_stream_groups_thread_is_busy() {
+    let threads = RuntimeConfig {
+        group_threads: 1,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(threads, true);
+    cluster.form(0).await;
+    cluster.form(N).await;
+    let (engine, _) = leading(&cluster).await;
+    for broker in BROKERS {
+        let runtime = cluster.runtime(broker);
+        assert_eq!(runtime.group_thread_loads(), vec![1], "{broker}");
+        assert_eq!(runtime.cache_thread_loads(), vec![1], "{broker}");
+    }
+    let mut held = Vec::new();
+    for broker in BROKERS {
+        let stream = cluster.runtime(broker).group(&shard(0)).expect("group");
+        held.push(hold_group_thread(&stream).await.expect("a group thread"));
+    }
+    // Well under an election timeout: a cache core that waited on the held
+    // thread would not answer at all.
+    let bound = Duration::from_millis(500);
+    let wrote = tokio::time::timeout(
+        bound,
+        engine.cache_write(&shard(N), put("k", b"one", 1), 0, PATIENCE),
+    )
+    .await;
+    assert!(
+        matches!(wrote, Ok(Ok(_))),
+        "the write waited on the stream groups' thread: {wrote:?}"
+    );
+    let read = tokio::time::timeout(bound, engine.cache_read(&shard(N), "k", PATIENCE)).await;
+    assert!(
+        matches!(read, Ok(Ok(Some(_)))),
+        "the read waited on the stream groups' thread: {read:?}"
+    );
+    drop(held);
+    cluster.stop().await;
+}
+
+/// Cache groups spread over as many threads as stream groups get, so many
+/// tenant caches do not all land on one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cache_groups_spread_over_their_own_threads() {
+    let threads = RuntimeConfig {
+        group_threads: 2,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(threads, true);
+    cluster.form(N).await;
+    cluster.form(N + 1).await;
+    for broker in BROKERS {
+        let runtime = cluster.runtime(broker);
+        assert_eq!(runtime.cache_thread_loads(), vec![1, 1], "{broker}");
+        assert_eq!(runtime.group_thread_loads(), vec![0, 0], "{broker}");
+    }
+    cluster.stop().await;
+}

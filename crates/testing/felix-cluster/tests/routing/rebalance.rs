@@ -142,7 +142,7 @@ async fn a_drained_broker_hands_its_shard_over_with_every_record() {
 
     cluster.drain_node(&owner).await.expect("drain");
     cluster
-        .drain_until_empty(&owner, 1, Duration::from_secs(60))
+        .drain_until_empty(&owner, Duration::from_secs(60))
         .await
         .expect("the shard should move off the draining broker");
 
@@ -316,7 +316,7 @@ async fn a_broker_that_joins_takes_shards_from_an_overloaded_one() {
         Duration::from_secs(90),
         "the joiner to lead half the shards",
         || async {
-            cluster.place_shards_moving(2).await;
+            cluster.place_shards_moving().await;
             match cluster.shard_owners().await {
                 Ok(owners) => {
                     owners.values().filter(|leader| **leader == joined).count() == 2
@@ -331,7 +331,7 @@ async fn a_broker_that_joins_takes_shards_from_an_overloaded_one() {
 
     // And it stays there: no further moves once balanced.
     for _ in 0..5 {
-        let outcome = cluster.place_shards_moving(2).await;
+        let outcome = cluster.place_shards_moving().await;
         assert_eq!(
             outcome.moved, 0,
             "placement kept moving after balance: {outcome:?}"
@@ -403,7 +403,7 @@ async fn a_destination_that_dies_mid_transfer_does_not_take_the_shard() {
         .expect("stop the successor");
 
     cluster
-        .drain_until_empty(&owner, 1, Duration::from_secs(90))
+        .drain_until_empty(&owner, Duration::from_secs(90))
         .await
         .expect("the shard should still leave the draining broker");
     let new_owner = cluster.owner(STREAM).await.expect("owner");
@@ -461,7 +461,7 @@ async fn a_drain_and_a_join_at_the_same_time_converge() {
     let joined = cluster.add_node().await.expect("add a broker");
 
     cluster
-        .drain_until_empty(&draining, 3, Duration::from_secs(120))
+        .drain_until_empty(&draining, Duration::from_secs(120))
         .await
         .expect("the draining broker should end up leading nothing");
     let owners = cluster.shard_owners().await.expect("owners");
@@ -1362,105 +1362,6 @@ async fn a_move_completes_while_a_publisher_keeps_writing() {
         "records acknowledged during the move are missing from {new_owner}: {} of {}",
         lost.len(),
         acknowledged.len()
-    );
-    cluster.shutdown().await;
-}
-
-/// **A move that cannot copy gives its slot back.** The destination stays
-/// live -- it heartbeats -- but the leader cannot reach it, so it never gets
-/// close. Past the move timeout the staging is undone in one write, the
-/// leader keeps serving throughout, and once the destination is reachable
-/// again the next attempt finishes.
-#[serial]
-#[tokio::test]
-async fn a_move_that_cannot_copy_is_abandoned_after_its_timeout() {
-    if felix_cluster::skip_on_raft_retire_with_hybrid(
-        "hybrid-only: abandons a staged move after its timeout; a Raft move has no staging to undo by timeout",
-    ) {
-        return;
-    }
-    use felix_controlplane_service::cluster::placement::MovePolicy;
-
-    let cluster = Cluster::start(ClusterConfig {
-        nodes: 2,
-        streams: vec![StreamSpec::new(STREAM, 1)],
-        ..Default::default()
-    })
-    .await
-    .expect("start cluster");
-    let owner = cluster.owner(STREAM).await.expect("owner");
-    let destination = cluster
-        .node_ids()
-        .into_iter()
-        .find(|id| id != &owner)
-        .expect("two brokers");
-    let mut sent = publish_batch(&cluster, &owner, "before", 20).await;
-
-    cluster.partition_node(&destination).expect("partition");
-    cluster.drain_node(&owner).await.expect("drain");
-    let policy = MovePolicy {
-        timeout_millis: Some(3_000),
-        ..MovePolicy::default()
-    };
-    let store = &cluster.control_plane.as_ref().expect("control plane").store;
-    let assignment = || async {
-        store
-            .list_shard_assignments()
-            .await
-            .expect("assignments")
-            .into_iter()
-            .find(|a| a.key.stream == STREAM)
-            .expect("assigned")
-    };
-
-    let deadline = std::time::Instant::now() + felix_cluster::wait::budget(Duration::from_secs(30));
-    let mut staged_at = None;
-    let abandoned = loop {
-        cluster
-            .control_plane
-            .as_ref()
-            .expect("control plane")
-            .place_shards_with(policy.clone())
-            .await;
-        let now = assignment().await;
-        if now.successor.is_some() {
-            staged_at.get_or_insert(now.generation);
-        } else if let Some(generation) = staged_at {
-            break (generation, now);
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the move was never abandoned: {now:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
-    let (staged_generation, undone) = abandoned;
-    assert_eq!(undone.leader, owner, "the leader never changed");
-    assert!(
-        undone.replicas.is_empty(),
-        "the partial copy is dropped: {undone:?}"
-    );
-    assert_eq!(
-        undone.generation,
-        staged_generation + 1,
-        "undone in one write, without a fence"
-    );
-    assert!(
-        undone.move_started_at_millis.is_some(),
-        "the shard keeps its place at the back of the queue"
-    );
-    sent.extend(publish_batch(&cluster, &owner, "while-stuck", 5).await);
-
-    cluster.heal_partitions().expect("heal");
-    cluster
-        .drain_until_empty(&owner, 1, Duration::from_secs(60))
-        .await
-        .expect("once reachable, the shard moves");
-    let got = replay_from(&cluster, &destination, Duration::from_secs(30)).await;
-    let lost = missing(&sent, &got);
-    assert!(
-        lost.is_empty(),
-        "records lost across the retried move: {lost:?}"
     );
     cluster.shutdown().await;
 }

@@ -90,7 +90,7 @@ pub(super) async fn stream_shards(
         .await?;
         return Ok(Step::Close(false));
     };
-    if ctx.tenant_id != tenant_id {
+    if ctx.tenant_id() != tenant_id {
         send_control_error(
             out_ack_tx,
             out_ack_depth,
@@ -219,7 +219,7 @@ pub(super) async fn cache_shards(
         .await?;
         return Ok(Step::Close(false));
     };
-    if ctx.tenant_id != tenant_id {
+    if ctx.tenant_id() != tenant_id {
         send_control_error(
             out_ack_tx,
             out_ack_depth,
@@ -296,7 +296,7 @@ pub(super) async fn shard_owners(
         .await?;
         return Ok(Step::Close(false));
     };
-    if ctx.tenant_id != tenant_id {
+    if ctx.tenant_id() != tenant_id {
         send_control_error(
             out_ack_tx,
             out_ack_depth,

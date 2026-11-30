@@ -116,7 +116,8 @@ run_agg() {
   pids=""
   for lg in ${LOADGENS}; do
     ( run_on_str "$lg" "export FELIX_MTU_UPPER_BOUND=4096; ${PUB_CONNS:+export FELIX_PUB_CONN_POOL=${PUB_CONNS};} ${PUB_SHARDING:+export FELIX_PUB_SHARDING=${PUB_SHARDING};} ulimit -n 1048576 || true
-felix-loadgen --brokers '${broker_addrs}' --tenant perf --token-file '${TOKEN_FILE}' --environment 'azure-nvme-multi' --scenario ingest --stream '${STREAM}' --payload-bytes 4096 --batch 64 --concurrency ${conc} --total ${total} --keys ${KEYS}
+cl=; h=\$(felix-loadgen --help 2>&1 || true); case "\$h" in *--cluster*) cl=--cluster;; esac
+felix-loadgen --brokers '${broker_addrs}' --tenant perf --token-file '${TOKEN_FILE}' --environment 'azure-nvme-multi' --scenario ingest --stream '${STREAM}' --payload-bytes 4096 --batch 64 --concurrency ${conc} --total ${total} --keys ${KEYS} \${cl}
 echo __RUNOK__" > "/tmp/agg-${lg}.txt" 2>&1 ) &
     pids="$pids $!"
   done

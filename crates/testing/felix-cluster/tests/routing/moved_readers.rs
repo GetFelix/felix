@@ -151,7 +151,7 @@ async fn a_moved_shard_ends_its_readers_on_the_old_leader() {
         Duration::from_secs(90),
         "the joiner to lead half the shards",
         || async {
-            cluster.place_shards_moving(2).await;
+            cluster.place_shards_moving().await;
             match cluster.shard_owners().await {
                 Ok(owners) => owners.values().filter(|leader| **leader == joined).count() == 2,
                 Err(_) => false,
@@ -189,7 +189,7 @@ async fn a_moved_shard_ends_its_readers_on_the_old_leader() {
     // The rest, by draining the old leader while it stays up.
     cluster.drain_node(&first).await.expect("drain");
     cluster
-        .drain_until_empty(&first, 2, Duration::from_secs(120))
+        .drain_until_empty(&first, Duration::from_secs(120))
         .await
         .expect("the old leader should end up leading nothing");
     let rest: Vec<String> = subscriptions

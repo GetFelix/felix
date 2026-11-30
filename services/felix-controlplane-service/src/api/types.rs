@@ -353,6 +353,14 @@ pub struct NodeHeartbeatRequest {
     /// from a broker that predates it, which is never told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registered_at_millis: Option<u64>,
+    /// Deleted stream incarnations this broker holds no member of and opens
+    /// none of again, answering the `stream_fences` it was given. Absent from
+    /// a broker with none, or that predates it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_streams: Vec<crate::model::StreamTombstone>,
+    /// As `stopped_streams`, for the `cache_fences` it was given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_caches: Vec<crate::model::CacheTombstone>,
 }
 
 /// A data root's storage id and last synced root sequence, as a heartbeat
@@ -399,6 +407,14 @@ pub struct NodeHeartbeatResponse {
     /// beat sent the record's `registered_at_millis`; left out otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub register_again: bool,
+    /// Deleted stream incarnations whose delete waits on this broker's word
+    /// that its members stopped. The broker answers with `stopped_streams`
+    /// once it has applied the delete and closed them. Left out while none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stream_fences: Vec<crate::model::StreamTombstone>,
+    /// As `stream_fences`, for deleted caches. Left out while none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache_fences: Vec<crate::model::CacheTombstone>,
 }
 
 /// A broker claiming its identity on boot.
@@ -791,16 +807,6 @@ pub struct ShardMove {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_millis: Option<u64>,
     pub generation: u64,
-    /// How many records the destination is behind the leader, from the
-    /// leader's latest report at this generation. Absent without one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lag_records: Option<u64>,
-    /// The leader's latest report at this generation names the destination
-    /// caught up.
-    pub caught_up: bool,
-    /// The fenced leader has reported that it stopped and its logs are level
-    /// on the destination; the next pass cuts over.
-    pub drained: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -878,35 +884,14 @@ pub struct ShardReplication {
     pub leader: String,
     /// The replication factor the stream or cache asks for.
     pub desired_replicas: u32,
-    /// Copies on a serving broker, the leader's included. A copy still being
-    /// added does not count until it is seated.
+    /// Copies on a serving broker that the shard's group reports voting,
+    /// the leader's included. A learner does not count.
     pub current_replicas: u32,
     /// `current_replicas < desired_replicas`.
     pub under_replicated: bool,
     /// Members of the replica set whose broker is not serving.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unavailable: Vec<String>,
-    /// Members of the replica set whose broker is serving but whose leader
-    /// has stopped shipping to them. Not counted in `current_replicas`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub halted: Vec<HaltedReplica>,
-    /// The broker a copy is being added on, while a restore is under way.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restoring: Option<String>,
-}
-
-/// A copy of a shard its leader has stopped shipping to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct HaltedReplica {
-    pub node_id: String,
-    /// `diverged` or `needs_bootstrap`; the broker's `/replication/halted`
-    /// says what each means and what to do about it.
-    pub reason: String,
-    /// The generation the leader reported it at.
-    pub generation: u64,
-    /// When a report first named it halted, on the store's clock. Placement
-    /// replaces the copy once it has been halted for the restore delay.
-    pub since_millis: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

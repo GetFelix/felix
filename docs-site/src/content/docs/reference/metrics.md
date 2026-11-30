@@ -220,7 +220,7 @@ The per-shard Raft groups: elections, membership, snapshots and how a leader rep
 | `felix_broker_raft_elections_in_flight` | gauge | - | Raft members on this broker let stand whose election is not over. Starts at `FELIX_SHARD_RAFT_ELECTIONS_AT_ONCE` and may reach four times that while elections win and vote saves keep up. Only in builds with the `raft` feature, which no release enables. |
 | `felix_broker_raft_elections_waiting` | gauge | - | Raft members on this broker whose wait for a leader ran out and that wait for a place to stand. Many for long means the groups here lost their leaders together and the disk is slow to take the votes. Only in builds with the `raft` feature, which no release enables. |
 | `felix_broker_raft_dropped_ticks_total` | counter | - | Timer checks the per-shard Raft ticker dropped because a group had not taken the previous one by the next interval, across every group on the broker. A dropped check loses nothing, since the next one does the same work; a rising count means some group is too busy to look at its timers. Only in builds with the `raft` feature, which no release enables. |
-| `felix_broker_raft_tail_cache_bytes` | gauge | - | Record bytes the Raft logs on the broker hold in memory so replication reads the newest entries without the segments, across the shard groups (the metadata group's log is not counted). Bounded, softly, by `RuntimeConfig::tail_cache_bytes` (256 MiB by default). With several runtimes in one process, the last to report wins. A read the cache cannot serve goes to the segments, so a value at the cap costs reads, not correctness. Only in builds with the `raft` feature, which no release enables. |
+| `felix_broker_raft_tail_cache_bytes` | gauge | - | Record bytes the Raft logs on the broker hold in memory so replication and apply read the newest entries without the segments, across the shard groups (the metadata group's log is not counted). Bounded, softly, by `RuntimeConfig::tail_cache_bytes` (256 MiB by default). With several runtimes in one process, the last to report wins. A read the cache cannot serve goes to the segments, so a value at the cap costs reads, not correctness. Only in builds with the `raft` feature, which no release enables. |
 | `felix_broker_raft_membership_converging` | gauge | - | Per-shard Raft groups this broker leads whose membership is on the way to the control plane's target: a step is being written, or the leader is waiting for one to commit or for a new member to catch up. Only in builds with the `raft` feature, which no release enables. |
 | `felix_broker_raft_membership_stuck` | gauge | - | Per-shard Raft groups this broker leads where no membership step has gone through after repeated tries, or where a step was refused outright. The group keeps serving with the membership it has. A value that stays above zero means a target cannot be reached. Only in builds with the `raft` feature, which no release enables. |
 | `felix_broker_raft_membership_steps_total` | counter | `step` | Membership steps this broker wrote as a group's leader: `add_learner`, `change`, `stamp`, `leave_joint`, `transfer`, or `placed_transfer` for a hand-over to placement's leader. Only in builds with the `raft` feature, which no release enables. |
@@ -329,13 +329,10 @@ Shard placement and moves, run by the instance holding the placement lease.
 | `felix_shards_under_replicated` | gauge | - | Shards with fewer copies on serving brokers than their replication factor. |
 | `felix_shards_zone_unspread` | gauge | - | Shards whose copies share a zone although live brokers in other zones could hold them. |
 | `felix_shard_replicas_missing` | gauge | - | Copies that under-replicated shards are missing between them. |
-| `felix_shard_replicas_halted` | gauge | - | Not reported on Raft: no Raft path fills it, so it stays 0. Watch `felix_broker_raft_shards_stopped_on_storage_error` for copies that stopped. |
 | `felix_shard_moves_waiting` | gauge | - | Moves that could not advance in the last pass. |
 | `felix_shards_on_internal_nodes` | gauge | - | Shards with a copy on an internal node and no live node to move it to, as of the last placement pass. |
-| `felix_shard_moves_timed_out_total` | counter | - | Moves and follower replacements given up because they did not get close enough to the leader within the move timeout. |
+| `felix_shard_moves_timed_out_total` | counter | - | Operator moves of a Raft shard's leader within its set that did not land in time and were given up. |
 | `felix_shard_move_steps_total` | counter | `step` | Move steps written, by step. |
-| `felix_shard_move_duration_seconds` | histogram | - | Seconds from the first step of a move to its cut-over. |
-| `felix_shard_move_fence_seconds` | histogram | - | Seconds from the fence to the cut-over: the window in which the shard is not served. |
 | `felix_shard_reconcile_failures_total` | counter | - | Passes that could not read the catalog at all. |
 
 ## Control plane: nodes and catalog
@@ -352,6 +349,7 @@ Broker membership and the stream, cache and tenant catalog.
 | `felix_node_changes_total` | counter | `op` | Membership changes published to the changefeed, by `op`. |
 | `felix_streams_total` | gauge | - | Streams in the catalog. |
 | `felix_stream_changes_total` | counter | `op` | Stream catalog changes, by `op`. |
+| `felix_stream_delete_fences_completed_total` | counter | | Stream deletes whose deleted Raft groups a majority of every voter set reported stopped. |
 | `felix_caches_total` | gauge | - | Caches in the catalog. |
 | `felix_cache_changes_total` | counter | `op` | Cache catalog changes, by `op`. |
 

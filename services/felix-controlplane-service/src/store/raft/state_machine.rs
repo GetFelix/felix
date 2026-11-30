@@ -120,6 +120,9 @@ pub(crate) type NodeReset = Box<dyn Fn(Option<&str>) + Send + Sync>;
 
 impl MetadataStateMachine {
     pub fn new(store: Arc<InMemoryStore>) -> Self {
+        // History starts at the first applied level-57 entry, the same index
+        // on every member.
+        store.without_target_history();
         Self {
             store,
             applied: tokio::sync::RwLock::new(AppliedIds::default()),
@@ -251,11 +254,13 @@ impl MetadataStateMachine {
                 incarnations,
                 unassign,
                 names,
+                fence,
             } => store
                 .apply_delete_tenant(
                     &tenant_id,
                     cleanup(take_shards, unassign),
                     decide(incarnations, names),
+                    fence,
                 )
                 .await
                 .map(|()| MetaResponse::Unit)
@@ -271,11 +276,13 @@ impl MetadataStateMachine {
                 incarnations,
                 unassign,
                 names,
+                fence,
             } => store
                 .apply_delete_namespace(
                     &key,
                     cleanup(take_shards, unassign),
                     decide(incarnations, names),
+                    fence,
                 )
                 .await
                 .map(|()| MetaResponse::Unit)
@@ -304,11 +311,13 @@ impl MetadataStateMachine {
                 incarnations,
                 unassign,
                 names,
+                fence,
             } => store
                 .apply_delete_stream(
                     &key,
                     cleanup(take_reports, unassign),
                     decide(incarnations, names),
+                    fence,
                 )
                 .await
                 .map(|()| MetaResponse::Unit)
@@ -337,11 +346,13 @@ impl MetadataStateMachine {
                 incarnations,
                 unassign,
                 names,
+                fence,
             } => store
                 .apply_delete_cache(
                     &key,
                     cleanup(take_reports, unassign),
                     decide(incarnations, names),
+                    fence,
                 )
                 .await
                 .map(|()| MetaResponse::Unit)
@@ -395,11 +406,13 @@ impl MetadataStateMachine {
                 .await
                 .map(|node| MetaResponse::Node { node })
                 .map_err(Into::into),
+            // `forget_reports` dropped stamps from the replica reports, which
+            // went with the hybrid.
             MetaCommand::DeleteNode {
                 node_id,
-                forget_reports,
+                forget_reports: _,
             } => {
-                store.apply_delete_node(&node_id, forget_reports).await?;
+                store.delete_node(&node_id).await?;
                 self.node_reset(Some(&node_id));
                 Ok(MetaResponse::Unit)
             }
@@ -512,19 +525,6 @@ impl MetadataStateMachine {
                     taken: lease.taken,
                 })
             }
-            MetaCommand::RecordReplicaReport {
-                report,
-                leader,
-                readmit,
-            } => store
-                .apply_replica_report(report, leader.as_deref(), readmit)
-                .await
-                .map(|written| match written {
-                    crate::store::ReportWrite::Stored => MetaResponse::Unit,
-                    crate::store::ReportWrite::Stale => MetaResponse::StaleReport,
-                    crate::store::ReportWrite::NotLeader => MetaResponse::NotLeaderReport,
-                })
-                .map_err(Into::into),
             MetaCommand::RecordClusterIdentity {
                 group_id,
                 shard_engine,
@@ -561,6 +561,16 @@ impl MetadataStateMachine {
                 .await
                 .map(|assignment| MetaResponse::Assignment { assignment })
                 .map_err(Into::into),
+            MetaCommand::RecordStreamStopped {
+                node_id,
+                kind,
+                key,
+                incarnation,
+            } => Ok(MetaResponse::StreamStopped {
+                fenced: store
+                    .apply_record_stream_stopped(&node_id, kind, &key, incarnation)
+                    .await,
+            }),
             MetaCommand::AbandonRaftEpoch { key, start } => store
                 .apply_abandon_raft_epoch(&key, &start)
                 .await
@@ -901,9 +911,13 @@ impl AppStateMachine for MetadataStateMachine {
                 // Raised whether or not the command succeeds: a member that
                 // cannot decode it diverges either way.
                 if level > RELEASED_LEVEL {
-                    self.levels_used
+                    let before = self
+                        .levels_used
                         .fetch_max(level, std::sync::atomic::Ordering::SeqCst);
                     self.raise_floor(level);
+                    if before < super::STREAM_FENCE_LEVEL && level >= super::STREAM_FENCE_LEVEL {
+                        self.store.start_target_history().await;
+                    }
                 }
                 self.dispatch(command).await
             }
@@ -963,6 +977,11 @@ impl AppStateMachine for MetadataStateMachine {
         *self.applied.write().await = applied;
         self.levels_used
             .store(levels_used, std::sync::atomic::Ordering::SeqCst);
+        // A snapshot from before the level holds no history, and the members
+        // that applied the log since recorded none either.
+        self.store
+            .record_targets(levels_used >= super::STREAM_FENCE_LEVEL)
+            .await;
         self.recompute_floor().await;
         self.node_reset(None);
     }
@@ -1035,6 +1054,11 @@ fn finalized_level(feature: String) -> u16 {
     .version()
 }
 
+/// Snapshot state fields retired with the hybrid. Accepted on load and
+/// ignored: `replica_reports` held the hybrid leaders' reports, which nothing
+/// reads now.
+const RETIRED_STATE_FIELDS: &[&str] = &["replica_reports"];
+
 /// Panics if the snapshot carries fields this build would drop.
 ///
 /// A snapshot from a newer build (a member rolled back past a level already
@@ -1046,7 +1070,18 @@ fn refuse_unknown_fields(
     applied: &AppliedIds,
     levels_used: u16,
 ) {
-    let original: serde_json::Value = serde_json::from_slice(raw).expect("snapshot is JSON");
+    let mut original: serde_json::Value = serde_json::from_slice(raw).expect("snapshot is JSON");
+    // A retired field is known, not new: an older snapshot may carry it, and
+    // it is read as nothing.
+    let state_object = match original.get_mut("state") {
+        Some(state) => state.as_object_mut(),
+        None => original.as_object_mut(),
+    };
+    if let Some(state_object) = state_object {
+        for field in RETIRED_STATE_FIELDS {
+            state_object.remove(*field);
+        }
+    }
     // Compared in whichever of the two shapes it arrived in.
     let decoded = if original.get("state").is_some() {
         let mut decoded = serde_json::json!({ "state": state, "applied": applied });

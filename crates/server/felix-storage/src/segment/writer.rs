@@ -795,7 +795,7 @@ impl StagedAppend {
     /// Write the batch, in one syscall: syscall count is what scales with
     /// batch size otherwise, and it dominates at small payloads.
     pub(crate) fn write(&self) -> std::io::Result<()> {
-        crate::io::write_all(&self.file, &self.bytes)
+        crate::io::write_all_at(crate::io::WriteSite::Segment, &self.file, &self.bytes)
     }
 }
 

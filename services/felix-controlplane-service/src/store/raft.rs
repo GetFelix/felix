@@ -22,6 +22,7 @@ pub mod command;
 mod identity;
 mod soft_state;
 pub mod state_machine;
+mod target_history;
 
 use std::sync::Arc;
 
@@ -33,9 +34,8 @@ use crate::auth::rbac::policy_store::{GroupingRule, PolicyRule};
 use crate::auth::refresh_token::{RefreshToken, RefreshTokenTake};
 use crate::model::{
     Cache, CacheChange, CacheKey, CachePatchRequest, Namespace, NamespaceChange, NamespaceKey,
-    Node, NodeChange, NodeLifecycle, NodePatchRequest, ReplicaReport, ShardAssignment,
-    ShardAssignmentChange, ShardKey, Stream, StreamChange, StreamKey, StreamPatchRequest, Tenant,
-    TenantChange,
+    Node, NodeChange, NodeLifecycle, NodePatchRequest, ShardAssignment, ShardAssignmentChange,
+    ShardKey, Stream, StreamChange, StreamKey, StreamPatchRequest, Tenant, TenantChange,
 };
 use crate::raft::{AskLeaderError, RaftHandle};
 
@@ -50,16 +50,8 @@ const BARRIER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// identities a replica report names.
 const STORAGE_IDENTITY_LEVEL: u16 = 12;
 
-/// The metadata level whose members store which node made a replica report
-/// and the incarnations it was taken at.
-const REPORT_STAMP_LEVEL: u16 = 13;
-
 /// The metadata level whose members store a cache's incarnation.
 const CACHE_INCARNATION_LEVEL: u16 = 14;
-
-/// The metadata level whose members store that a replica report's leader
-/// gave the shard up.
-const GIVEN_UP_LEVEL: u16 = 15;
 
 /// The metadata level whose members store the storage identities a
 /// promotion's assignment hands the promoted leader's fence.
@@ -75,6 +67,10 @@ const SHARD_RENEWAL_LEVEL: u16 = 17;
 /// (#1447).
 const DELETED_NAMES_LEVEL: u16 = 18;
 
+/// The metadata level whose members hold a deleted durable stream's name
+/// until its Raft groups stopped (#3433).
+pub(crate) const STREAM_FENCE_LEVEL: u16 = 57;
+
 /// The metadata level whose members keep an explicit revocation's assertion
 /// cutoff (`RevokePrincipals::assertions`).
 const ASSERTION_CUTOFF_LEVEL: u16 = 53;
@@ -82,15 +78,6 @@ const ASSERTION_CUTOFF_LEVEL: u16 = 53;
 /// The metadata level whose members advance the placement token when a
 /// stream's consistency or durability changes (#1253).
 const PATCH_FENCE_LEVEL: u16 = 19;
-
-/// The metadata level whose members store the identities a replica report
-/// inherits from its leader's promotion (#1574).
-const INHERITED_STORAGE_LEVEL: u16 = 20;
-
-/// The metadata level whose members store a cut-over's pending set and the
-/// joint start a report names (#1009). Finalizing `replica_election` needs
-/// level 26.
-const PENDING_SET_LEVEL: u16 = 21;
 
 /// The metadata level whose members store the storage identity each member of
 /// a shard's set registered with, on the assignment (#1009 S8).
@@ -104,10 +91,6 @@ const LEARNER_LEVEL: u16 = 23;
 /// The metadata level whose members store a stream's MQTT mount (#1690).
 const MOUNT_LEVEL: u16 = 24;
 
-/// The metadata level whose members store the refusal a leader reports when
-/// its generation was promised to another node (#1730).
-const REFUSED_LEVEL: u16 = 25;
-
 /// The metadata level whose members store the ballot a leader's refusal
 /// carries and name it past that ballot (#1951).
 const REFUSED_BALLOT_LEVEL: u16 = 28;
@@ -115,11 +98,6 @@ const REFUSED_BALLOT_LEVEL: u16 = 28;
 /// The metadata level whose members record the generation a write past the
 /// next one replaced (#2024).
 const PREVIOUS_GENERATION_LEVEL: u16 = 29;
-
-/// The metadata level whose members record the replaced copies a leader's
-/// report shows caught up on a set that names them
-/// (`ShardAssignment::readmitted`).
-const READMITTED_LEVEL: u16 = 30;
 
 /// The metadata level whose members keep the record of every broker placed
 /// in a shard's epoch (`ShardAssignment::placed`).
@@ -223,7 +201,7 @@ use crate::store::raft::soft_state::{LeaderRequest, SoftState};
 use crate::store::raft::state_machine::MetadataStateMachine;
 use crate::store::{
     AssignmentWrite, AuthStore, ChangeSet, ControlPlaneStore, Page, PageRequest, PlacementLease,
-    ReportWrite, Snapshot, StoreError, StoreResult, TenantAuthSeed,
+    Snapshot, StoreError, StoreResult, TenantAuthSeed,
 };
 
 pub struct RaftStore {
@@ -376,27 +354,6 @@ impl RaftStore {
         assignment.raft_leader = None;
     }
 
-    /// Whether `report` shows caught up a learner the local assignment holds
-    /// no [`crate::model::Readmitted`] entry for.
-    async fn may_readmit(&self, report: &ReplicaReport) -> bool {
-        let Ok(local) = self.local() else {
-            return false;
-        };
-        let Ok(assignment) = local.get_shard_assignment(&report.key).await else {
-            return false;
-        };
-        assignment
-            .learners
-            .iter()
-            .filter(|node| report.caught_up.contains(*node))
-            .any(|node| {
-                !assignment.readmitted.iter().any(|held| {
-                    held.node == *node
-                        && assignment.member_storage_ids.get(node) == Some(&held.storage_id)
-                })
-            })
-    }
-
     /// Whether the fleet has finalized `joint_fence`.
     async fn joint_fence(&self) -> StoreResult<bool> {
         Ok(self
@@ -424,6 +381,7 @@ impl RaftStore {
             incarnations: false,
             unassign: false,
             names: false,
+            fence: false,
         }
         .version();
         level >= needs
@@ -531,6 +489,24 @@ impl RaftStore {
     }
 }
 
+/// The fences a leader answered with. A leader that predates the request
+/// leads a group below level 57, whose deletes were proposed without a fence,
+/// so there is none. At 57 or above no answer is refused: read locally, a
+/// lagging member would answer a delete it has not applied as done.
+fn fences_from(
+    answer: Option<MetaResponse>,
+    level: u16,
+) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
+    match answer {
+        Some(MetaResponse::DeleteFences { fences }) => Ok(fences),
+        Some(_) => Err(unexpected_shape("delete fences")),
+        None if level < STREAM_FENCE_LEVEL => Ok(Vec::new()),
+        None => Err(StoreError::Unexpected(anyhow::anyhow!(
+            "the metadata leader did not read the delete fences"
+        ))),
+    }
+}
+
 #[async_trait]
 impl ControlPlaneStore for RaftStore {
     async fn list_tenants(&self) -> StoreResult<Vec<Tenant>> {
@@ -558,6 +534,7 @@ impl ControlPlaneStore for RaftStore {
                 incarnations: Self::decides_at(level),
                 unassign: level >= SHARD_RENEWAL_LEVEL,
                 names: level >= DELETED_NAMES_LEVEL,
+                fence: level >= STREAM_FENCE_LEVEL,
             },
         )
         .await
@@ -604,6 +581,7 @@ impl ControlPlaneStore for RaftStore {
                 incarnations: Self::decides_at(level),
                 unassign: level >= SHARD_RENEWAL_LEVEL,
                 names: level >= DELETED_NAMES_LEVEL,
+                fence: level >= STREAM_FENCE_LEVEL,
             },
         )
         .await
@@ -698,6 +676,7 @@ impl ControlPlaneStore for RaftStore {
                 incarnations: Self::decides_at(level),
                 unassign: level >= SHARD_RENEWAL_LEVEL,
                 names: level >= DELETED_NAMES_LEVEL,
+                fence: level >= STREAM_FENCE_LEVEL,
             },
         )
         .await
@@ -706,6 +685,38 @@ impl ControlPlaneStore for RaftStore {
 
     async fn stream_snapshot(&self) -> StoreResult<Snapshot<Stream>> {
         self.local()?.stream_snapshot().await
+    }
+
+    async fn stream_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
+        self.local()?.stream_delete_fences().await
+    }
+
+    async fn confirmed_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
+        let answer = self.ask_leader(LeaderRequest::DeleteFences).await?;
+        let level = match answer {
+            None => self.group_level().await?,
+            Some(_) => STREAM_FENCE_LEVEL,
+        };
+        fences_from(answer, level)
+    }
+
+    async fn record_stream_stopped(
+        &self,
+        node_id: &str,
+        kind: crate::model::ShardKind,
+        key: &StreamKey,
+        incarnation: u64,
+    ) -> StoreResult<bool> {
+        let command = MetaCommand::RecordStreamStopped {
+            node_id: node_id.to_string(),
+            kind,
+            key: key.clone(),
+            incarnation,
+        };
+        match self.propose(command).await? {
+            MetaResponse::StreamStopped { fenced } => Ok(fenced),
+            _ => Err(unexpected_shape("stream stopped")),
+        }
     }
 
     async fn stream_tombstones(&self) -> StoreResult<Vec<crate::model::StreamTombstone>> {
@@ -782,6 +793,7 @@ impl ControlPlaneStore for RaftStore {
                 incarnations: Self::decides_at(level),
                 unassign: level >= SHARD_RENEWAL_LEVEL,
                 names: level >= DELETED_NAMES_LEVEL,
+                fence: level >= STREAM_FENCE_LEVEL,
             },
         )
         .await
@@ -1522,154 +1534,6 @@ impl ControlPlaneStore for RaftStore {
         // Not `local()`: a member still replaying wakes its waiters as it
         // catches up, and their reads then answer.
         self.machine.store().watch_shard_assignment_changes().await
-    }
-
-    async fn record_replica_report_with(
-        &self,
-        report: ReplicaReport,
-        leader: &str,
-        readmits: bool,
-    ) -> StoreResult<ReportWrite> {
-        let mut report = report;
-        let level = self.group_level().await?;
-        // Without it the leader is replaced only on its storage identity, and
-        // never reclaimed. Dropped first.
-        if report.given_up && level < GIVEN_UP_LEVEL {
-            report.given_up = false;
-        }
-        // Without them the report is read as before: from any leader, and a
-        // follower without an identity across its restarts. Dropped first.
-        if (report.leader.is_some() || !report.node_incarnations.is_empty())
-            && level < REPORT_STAMP_LEVEL
-        {
-            report.leader = None;
-            report.node_incarnations.clear();
-        }
-        // Without them every follower is judged by the report's age alone,
-        // as before identities existed. Dropped first, like `by_round`.
-        if !report.follower_storage.is_empty() && level < STORAGE_IDENTITY_LEVEL {
-            report.follower_storage.clear();
-        }
-        // Without them a member its leader had not reached is named by none,
-        // which refuses its fence answer, as before. Dropped first.
-        if !report.inherited_storage.is_empty() && level < INHERITED_STORAGE_LEVEL {
-            report.inherited_storage.clear();
-        }
-        // Without it the pending set stays pending, which is the safe side.
-        // Dropped first.
-        if report.joint_start_acked.is_some() && level < PENDING_SET_LEVEL {
-            report.joint_start_acked = None;
-        }
-        // Without it a replaced copy is never re-admitted, which is the safe
-        // side. Dropped first.
-        if !report.holds_start.is_empty() && level < LEARNER_LEVEL {
-            report.holds_start.clear();
-        }
-        // Without it the shard waits on the leader's silence, as before.
-        if report.refused.is_some() && level < REFUSED_LEVEL {
-            report.refused = None;
-        }
-        // Without it the leader is named one up, as before.
-        if let Some(refused) = report.refused.as_mut()
-            && refused.ballot != 0
-            && level < REFUSED_BALLOT_LEVEL
-        {
-            refused.ballot = 0;
-        }
-        // The API's own check still stands for a group that cannot apply
-        // the field.
-        if report.stream_incarnation.is_some()
-            && self.handle.cluster_version().await < INCARNATION_LEVEL
-        {
-            report.stream_incarnation = None;
-        }
-        // Without `by_round` placement waits the leader's lease out, which is
-        // safe, so a group that cannot apply it records the rest. Dropped
-        // first: the levels below are measured with it gone.
-        let by_round_level = MetaCommand::RecordReplicaReport {
-            report: ReplicaReport {
-                halted: Default::default(),
-                counter_offsets: Default::default(),
-                ..report.clone()
-            },
-            leader: None,
-            readmit: false,
-        }
-        .version();
-        if report.by_round && self.handle.cluster_version().await < by_round_level {
-            report.by_round = false;
-            report.leader_incarnation = None;
-        }
-        // Halts and counter positions are advisory: a group with a member that
-        // would drop them records the rest of the report, which placement
-        // needs.
-        let counters_level = MetaCommand::RecordReplicaReport {
-            report: ReplicaReport {
-                halted: Default::default(),
-                ..report.clone()
-            },
-            leader: None,
-            readmit: false,
-        }
-        .version();
-        if !report.counter_offsets.is_empty()
-            && self.handle.cluster_version().await < counters_level
-        {
-            report.counter_offsets.clear();
-        }
-        let halts_level = MetaCommand::RecordReplicaReport {
-            report: report.clone(),
-            leader: None,
-            readmit: false,
-        }
-        .version();
-        if !report.halted.is_empty() && self.handle.cluster_version().await < halts_level {
-            report.halted.clear();
-        }
-        let mut command = MetaCommand::RecordReplicaReport {
-            report,
-            leader: Some(leader.to_string()),
-            readmit: false,
-        };
-        // A member that predates the leadership check would apply the report
-        // unchecked while the others refuse it. Until every member has it,
-        // every member applies it unchecked.
-        if self.handle.cluster_version().await < command.version()
-            && let MetaCommand::RecordReplicaReport { leader, .. } = &mut command
-        {
-            *leader = None;
-        }
-        // Set last, so the levels above are measured without it, and only
-        // when the local copy says the report may record something: the flag
-        // raises the entry's level, and so the group's join floor. A lagging
-        // copy only delays the record to a later report. Below the level
-        // nothing is recorded, and a fence trusts a replaced copy only on
-        // what the copy itself says.
-        if let MetaCommand::RecordReplicaReport {
-            report,
-            leader: Some(_),
-            readmit,
-        } = &mut command
-            && readmits
-            && self.may_readmit(report).await
-            && level >= READMITTED_LEVEL
-        {
-            *readmit = true;
-        }
-        match self.propose_at(level, command).await? {
-            MetaResponse::Unit => Ok(ReportWrite::Stored),
-            MetaResponse::StaleReport => Ok(ReportWrite::Stale),
-            MetaResponse::NotLeaderReport => Ok(ReportWrite::NotLeader),
-            _ => Err(unexpected_shape("unit")),
-        }
-    }
-
-    async fn list_replica_reports(&self) -> StoreResult<Vec<ReplicaReport>> {
-        self.local()?.list_replica_reports().await
-    }
-
-    async fn get_replica_report(&self, key: &ShardKey) -> StoreResult<Option<ReplicaReport>> {
-        self.local()?.get_replica_report(key).await
     }
 
     async fn group_identity(&self) -> StoreResult<crate::store::identity::GroupIdentity> {

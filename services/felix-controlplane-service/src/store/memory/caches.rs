@@ -104,6 +104,7 @@ pub(super) async fn delete_cache(
     key: &CacheKey,
     cleanup: ShardCleanup,
     decide: Decide,
+    fence: bool,
 ) -> StoreResult<()> {
     let mut caches = store.caches.write().await;
     let Some(removed) = caches.remove(key) else {
@@ -111,6 +112,10 @@ pub(super) async fn delete_cache(
     };
     let nodes = store.nodes.read().await;
     let deleted_through = record_tombstone(store, &nodes, key, removed.incarnation, decide).await;
+    if fence {
+        let fenced = super::delete_fences::cache_key(key);
+        super::delete_fences::record(store, ShardKind::Cache, &fenced, removed.incarnation).await;
+    }
     store
         .drop_shard_assignments_for(
             ShardKind::Cache,
@@ -248,6 +253,10 @@ pub(super) async fn refuse_reused_name(
             &key.cache,
             felix_common::fleet::CACHE_INCARNATIONS,
         ));
+    }
+    let fenced = super::delete_fences::cache_key(key);
+    if super::delete_fences::holds(store, ShardKind::Cache, &fenced).await {
+        return Err(crate::store::still_deleting("cache", &key.cache));
     }
     Ok(())
 }
