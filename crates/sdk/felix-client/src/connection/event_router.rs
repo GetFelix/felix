@@ -65,13 +65,17 @@ pub(crate) async fn run_event_router(
     let mut frame_scratch = BytesMut::with_capacity(64 * 1024);
 
     // Both maps are capped by `max_pending` (a registration the server never
-    // answers, or a stream nobody registers for). Entries do not time out, so
-    // under that cap a stale one stays until the connection closes.
+    // answers, or a stream nobody registers for). A stream nobody registers
+    // for stays until the connection closes; a waiter whose subscribe gave up
+    // is dropped at the next registration.
     loop {
         tokio::select! {
             command = rx.recv() => {
                 match command {
                     Some(EventRouterCommand::Register { subscription_id, response }) => {
+                        // A subscribe that gave up on its stream leaves a
+                        // closed waiter behind; it should not hold a slot.
+                        pending_waiters.retain(|_, waiter| !waiter.is_closed());
                         if pending_waiters.len() + pending_streams.len() >= max_pending {
                             let _ = response.send(Err(anyhow::anyhow!(
                                 "event router pending limit reached ({max_pending}); refusing registration"
