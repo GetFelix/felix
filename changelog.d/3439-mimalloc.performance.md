@@ -1,1 +1,0 @@
-- The `felix-broker` binary uses mimalloc as its global allocator, behind the default-on `mimalloc` feature of `felix-broker-service`. Build with `--no-default-features --features raft` to get the system allocator.
