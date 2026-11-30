@@ -53,8 +53,8 @@ impl Default for Placement {
             led_min: Duration::from_secs(10),
             backoff: Duration::from_secs(30),
             backoff_cap: Duration::from_secs(600),
-            permits: 16,
-            starts_per_second: 50,
+            permits: 8,
+            starts_per_second: 20,
         }
     }
 }
