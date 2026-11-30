@@ -24,7 +24,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, VoteRequest};
+use openraft::raft::{AppendEntriesRequest, AppendError, VoteRequest};
 
 use felix_storage::raft_log::SnapshotId;
 
@@ -177,16 +177,11 @@ async fn append_entries(
         Ok(Ok(accepted)) if accepted != sent => {
             wire::AppendEntriesResponse::PartialSuccess(wire::log_id(&accepted))
         }
-        Ok(result) => match AppendEntriesResponse::from(result) {
-            AppendEntriesResponse::Success => wire::AppendEntriesResponse::Success,
-            AppendEntriesResponse::PartialSuccess(matched) => {
-                wire::AppendEntriesResponse::PartialSuccess(wire::log_id(&matched))
-            }
-            AppendEntriesResponse::Conflict => wire::AppendEntriesResponse::Conflict,
-            AppendEntriesResponse::HigherVote(vote) => {
-                wire::AppendEntriesResponse::HigherVote((&vote).into())
-            }
-        },
+        Ok(Ok(_)) => wire::AppendEntriesResponse::Success,
+        Ok(Err(AppendError::Conflict { .. })) => wire::AppendEntriesResponse::Conflict,
+        Ok(Err(AppendError::HigherVote(vote))) => {
+            wire::AppendEntriesResponse::HigherVote((&vote).into())
+        }
         Err(err) => return stopped(err),
     };
     Json(wire::Reply::Ok(response)).into_response()

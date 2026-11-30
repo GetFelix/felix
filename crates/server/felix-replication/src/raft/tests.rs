@@ -3175,11 +3175,16 @@ async fn a_leader_that_loses_its_appends_does_not_stall_the_next_election() {
     cluster.open(0).await;
     cluster.net.lose_appends.store(true, Relaxed);
     cluster.net.late_pre_vote_grants.store(true, Relaxed);
-    for runtime in cluster.runtimes() {
-        runtime
-            .initialize(&shard(0), members())
-            .await
-            .expect("initialize");
+    // All three at once, a first. Forming a group elects the member that
+    // forms it, and `initialize` returns only once the membership is
+    // flushed, so one at a time lets a's vote reach b or c before its own
+    // initialize. That member refuses it, and with every append lost it
+    // never learns the membership and never stands.
+    let (runtimes, key) = (cluster.runtimes(), shard(0));
+    let init = |n: usize| runtimes[n].initialize(&key, members());
+    let (a, b, c) = tokio::join!(init(0), init(1), init(2));
+    for result in [a, b, c] {
+        result.expect("initialize");
     }
     let leads = |cluster: &Cluster, above: u64| {
         let statuses = cluster.statuses(0).into_iter();
