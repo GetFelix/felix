@@ -3233,6 +3233,15 @@ impl Group {
         live && metrics.current_leader.is_some()
     }
 
+    /// [`GroupStatus::leader_hint`] and [`GroupStatus::term`], read from one
+    /// borrow of the metrics without cloning them.
+    pub(crate) fn leader_hint(&self) -> (Option<MemberId>, u64) {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        (metrics.current_leader.clone(), metrics.current_term)
+    }
+
     /// The committed log id, while this member leads its group.
     pub(crate) fn led_commit(&self) -> Option<LogPoint> {
         self.led_report().map(|(at, _)| at)

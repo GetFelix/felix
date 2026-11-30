@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 
 use crate::serving::quic::codec::FrameScratch;
 use anyhow::{Context, Result};
-use felix_authz::{Action, Namespace, StreamName, TenantId, stream_resource};
+use felix_authz::Action;
 use felix_broker::Broker;
 use felix_wire::Message;
 
@@ -179,16 +179,11 @@ pub(super) async fn run_uni_loop<S: FrameSource + ?Sized>(
                     tracing::debug!("closing uni stream after unauthenticated publish");
                     break;
                 };
-                if auth_ctx.tenant_id != tenant_id {
+                if auth_ctx.tenant_id() != tenant_id {
                     tracing::debug!("closing uni stream after tenant mismatch");
                     break;
                 }
-                let resource = stream_resource(
-                    &TenantId::new(tenant_id.as_str()),
-                    &Namespace::new(namespace.as_str()),
-                    &StreamName::new(stream.as_str()),
-                );
-                if !auth_ctx.matcher.allows(Action::StreamPublish, &resource) {
+                if !auth_ctx.allows_stream(Action::StreamPublish, &namespace, &stream) {
                     tracing::debug!("closing uni stream after unauthorized publish");
                     break;
                 }
@@ -221,16 +216,11 @@ pub(super) async fn run_uni_loop<S: FrameSource + ?Sized>(
                     tracing::debug!("closing uni stream after unauthenticated publish batch");
                     break;
                 };
-                if auth_ctx.tenant_id != tenant_id {
+                if auth_ctx.tenant_id() != tenant_id {
                     tracing::debug!("closing uni stream after tenant mismatch");
                     break;
                 }
-                let resource = stream_resource(
-                    &TenantId::new(tenant_id.as_str()),
-                    &Namespace::new(namespace.as_str()),
-                    &StreamName::new(stream.as_str()),
-                );
-                if !auth_ctx.matcher.allows(Action::StreamPublish, &resource) {
+                if !auth_ctx.allows_stream(Action::StreamPublish, &namespace, &stream) {
                     tracing::debug!("closing uni stream after unauthorized publish batch");
                     break;
                 }

@@ -198,12 +198,20 @@ dirties pages faster than the device takes them, so each log's appends run on
 a thread of their own, with the segment lock released during the `write` (see
 `docs/durable-storage.md`, "Where the append runs").
 
-The thread polls for its next append for 20 µs before it parks, and a caller
-whose append is the only one queued polls as long for its result, so
-back-to-back appends pay no wake-up on either side. The thread polls only
+The thread polls for its next append for 20 µs before it parks, so
+back-to-back appends pay no wake-up of the thread. The thread polls only
 while the last append was sent within those 20 µs of the one before it
 finishing. On a quiet log, where the next append comes a full fsync later, it
-parks at once instead of burning the window after every append. A flush with
+parks at once instead of burning the window after every append.
+
+Polling is capped across the process. Under four cores no thread polls,
+under eight one may poll at a time, and from eight up one per core. Each busy
+log polling on top of the runtime's worker per core would leave more runnable
+threads than cores, and on a small machine they preempt each other and the
+workers. From eight cores the cap is the core count, which is as many threads
+as could poll at once with no cap, so those hosts poll as much as before. A
+thread past the cap parks. The caller never polls for its result: it is on a
+runtime worker, and polling there holds up every other task on that worker. A flush with
 no append queued takes its bound on the caller instead of handing it to the
 thread, which saves the hand-off and the thread's poll after it.
 
@@ -326,8 +334,12 @@ graph LR
   publish is answered after its quorum wait, and under the `Block` queue
   policy the answer still follows the fanout, since that policy promises the
   publisher waits for every subscriber's queue. Idempotent, forwarded and
-  conditional publishes also answer after the fanout. A pipelining client
-  still gets its answers in request order (`AckOrder`).
+  conditional publishes also answer after the fanout. On a Raft leader
+  every batch, under any policy, is answered once it joins the stream's
+  commit hold, before its fanout; the hold's single release keeps delivery
+  in offset order, and past 1024 batches or 64 MiB in the hold the next
+  publish waits for room. A pipelining client still gets its answers in
+  request order (`AckOrder`).
 - Answering first takes the subscriber loop off the ack's path. Fanout wakes
   one feeder task per subscriber, and each of those drives a lane, a
   connection writer and a QUIC send. Answered after the fanout, the ack waited
@@ -553,6 +565,26 @@ the RF 3 cells of `gate-perf.yml`. It exists so a branch can be measured without
 the v0.7.2 release binary. The workflow that ran the hybrid and Raft side by side went with the
 hybrid. It is not a required check and does not block a PR: a shared runner is too noisy for
 that.
+
+## Transparent huge pages
+
+The broker's allocator is mimalloc, and it turns transparent huge pages off at start-up
+(`allocator::disable_transparent_huge_pages`). With them on, a broker holding many idle Raft
+members keeps each member's small, long-lived objects in separate 2 MiB pages, so resident
+memory grows with the member count. Set `MIMALLOC_ALLOW_THP=1` to put them back; any value
+of that variable is passed through untouched.
+
+Measured on one hosted runner, three brokers, one RF 3 stream, two trials per size, brokers
+averaged after the idle CPU settled:
+
+| Shards (members per broker) | RSS per broker, huge pages on | off | Idle CPU per broker, on | off |
+| --- | --- | --- | --- | --- |
+| 500 | 524 MB | 259 MB | 7.5% of a core | 7.7% |
+| 1,500 | 889 MB | 602 MB | 19.8% | 20.4% |
+
+Memory grows 0.37 MB per member with huge pages on and 0.34 MB with them off. The saving is
+mostly a lower fixed cost per broker. Instructions per message and the 1 KiB latency cells
+did not move beyond noise.
 
 ## Methodology notes
 

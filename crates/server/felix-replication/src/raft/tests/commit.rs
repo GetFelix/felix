@@ -701,12 +701,7 @@ async fn a_leader_opens_only_once_its_blank_entry_commits() {
     let (mut cluster, hosts) = hosted();
     cluster.open(0).await;
     cluster.net.lose_appends.store(true, Relaxed);
-    for runtime in cluster.runtimes() {
-        runtime
-            .initialize(&shard(0), members())
-            .await
-            .expect("initialize");
-    }
+    initialize_at_once(&cluster).await;
     eventually(|| leads(&cluster)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let opened: Vec<_> = hosts.values().flat_map(|told| told.all()).collect();
@@ -728,12 +723,7 @@ async fn leaders_that_commit_nothing_open_nothing() {
     let (mut cluster, hosts) = hosted();
     cluster.open(0).await;
     cluster.net.lose_appends.store(true, Relaxed);
-    for runtime in cluster.runtimes() {
-        runtime
-            .initialize(&shard(0), members())
-            .await
-            .expect("initialize");
-    }
+    initialize_at_once(&cluster).await;
     let elected = eventually(|| leads(&cluster)).await;
     // The first leader is cut off for the others to elect a later one. If
     // it stayed reachable it would answer their pre-votes with its own
@@ -757,6 +747,19 @@ async fn leaders_that_commit_nothing_open_nothing() {
     cluster.net.lose_appends.store(false, Relaxed);
     opens_at_its_term(&cluster, &hosts).await;
     cluster.stop().await;
+}
+
+/// Forms group 0 on all three members at once. `initialize` returns only
+/// once the membership is flushed, so one at a time lets the first member's
+/// vote reach another before that one has the membership, and with every
+/// append lost it never learns it.
+async fn initialize_at_once(cluster: &Cluster) {
+    let (runtimes, key) = (cluster.runtimes(), shard(0));
+    let init = |n: usize| runtimes[n].initialize(&key, members());
+    let (a, b, c) = tokio::join!(init(0), init(1), init(2));
+    for result in [a, b, c] {
+        result.expect("initialize");
+    }
 }
 
 /// The member of group 0 that leads the highest term now. Two can both
@@ -1204,12 +1207,7 @@ async fn a_term_closed_before_it_opened_is_not_waited_on() {
     let (mut cluster, hosts) = hosted();
     cluster.open(0).await;
     cluster.net.lose_appends.store(true, Relaxed);
-    for runtime in cluster.runtimes() {
-        runtime
-            .initialize(&shard(0), members())
-            .await
-            .expect("initialize");
-    }
+    initialize_at_once(&cluster).await;
     let leads = |cluster: &Cluster| {
         let statuses = cluster.statuses(0);
         let mut leaders = statuses

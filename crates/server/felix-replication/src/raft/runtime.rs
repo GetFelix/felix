@@ -123,7 +123,7 @@ pub struct RuntimeConfig {
     /// How many group threads run the groups' openraft tasks, a few groups
     /// to each, so wakes inside a group stay on one thread. `0` runs them
     /// on the runtime each group is opened on. Defaults to
-    /// one per four cores, at most 8, and none under four cores. See
+    /// one per four cores, at most 8, and none under eight cores. See
     /// docs/per-shard-raft.md, "Group threads".
     pub group_threads: usize,
     /// How long a leader holds an append that carries only a new commit
@@ -200,15 +200,16 @@ pub(super) const SNAPSHOT_PIECE_MILLIS: u64 = 10_000;
 
 /// One group thread per four cores the process may use, at most 8.
 ///
-/// Under four cores there are none: a group thread would take half the
-/// machine or more from the broker runtime, which already has only one or
-/// two workers for the wakes to cross.
+/// Under eight cores there are none. The broker runtime already runs a
+/// worker per core, so a group thread there is one more runnable thread
+/// than the machine has cores, and with so few workers there are few
+/// cross-worker wakes for it to save.
 pub(crate) fn default_group_threads() -> usize {
     group_threads_for(std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
 }
 
 pub(crate) fn group_threads_for(cores: usize) -> usize {
-    (cores / 4).min(8)
+    if cores < 8 { 0 } else { (cores / 4).min(8) }
 }
 
 /// `count` group threads, or none. A broker that cannot start them runs its
@@ -220,6 +221,23 @@ fn start_group_threads(count: usize) -> Option<GroupThreads> {
     GroupThreads::start(count)
         .inspect_err(|err| {
             tracing::warn!(error = %err, count, "could not start Raft group threads, so groups run on the broker runtime");
+        })
+        .ok()
+}
+
+/// Cache groups' own threads, as many as the stream groups have. Tenants
+/// size caches themselves, so they are not assumed few; separate pools keep
+/// a cache's core from queueing behind stream groups opened in bulk, which
+/// left lease reads waiting seconds (#3470). None when stream groups have
+/// none: every group then shares the work-stealing broker runtime, and a
+/// cache thread there would take back the cores the broker needs.
+fn start_cache_threads(group_threads: usize) -> Option<GroupThreads> {
+    if group_threads == 0 {
+        return None;
+    }
+    GroupThreads::start_named(group_threads, "felix-raft-group-cache")
+        .inspect_err(|err| {
+            tracing::warn!(error = %err, "could not start the Raft cache group threads, so cache groups share the stream groups' threads");
         })
         .ok()
 }
@@ -647,9 +665,23 @@ struct Inner {
     stands_after: OnceLock<CancellationToken>,
     /// See [`RuntimeConfig::group_threads`].
     threads: Option<GroupThreads>,
+    /// See [`start_cache_threads`].
+    cache_threads: Option<GroupThreads>,
     /// The runtime this one was started on: the broker's. Work that must
     /// not hold up a group thread runs here, such as follower fanout.
     home: Option<tokio::runtime::Handle>,
+}
+
+impl Inner {
+    /// A place for a new group of `kind`: cache groups on their own thread,
+    /// stream groups on theirs. `None` runs it on the broker runtime.
+    fn place(&self, kind: ShardKind) -> Option<super::executor::Placed> {
+        let threads = match kind {
+            ShardKind::Cache => self.cache_threads.as_ref().or(self.threads.as_ref()),
+            ShardKind::Stream => self.threads.as_ref(),
+        };
+        threads.map(GroupThreads::place)
+    }
 }
 
 /// A copy an open found stopped, which rejoins once a leader is heard
@@ -732,6 +764,7 @@ impl GroupRuntime {
                 stands_after: OnceLock::new(),
                 placement: config.placement,
                 threads: start_group_threads(config.group_threads),
+                cache_threads: start_cache_threads(config.group_threads),
                 home: tokio::runtime::Handle::try_current().ok(),
             }),
         })
@@ -1054,7 +1087,7 @@ impl GroupRuntime {
             acked: Arc::clone(&inner.acked),
             cache_changes: inner.cache_changes.get().cloned(),
             stands_after: inner.stands_after.get().cloned(),
-            thread: inner.threads.as_ref().map(GroupThreads::place),
+            thread: inner.place(group.shard.kind),
         };
         let raft = match group.shard.kind {
             ShardKind::Stream => &inner.raft,
@@ -1517,7 +1550,7 @@ impl GroupRuntime {
         }
         // Not left to Drop: a broker's leading host holds this runtime, so
         // Inner may never drop.
-        if let Some(threads) = &inner.threads {
+        for threads in [&inner.threads, &inner.cache_threads].into_iter().flatten() {
             threads.stop();
         }
     }
@@ -1619,6 +1652,13 @@ impl GroupRuntime {
         self.group(shard).map(|group| group.hears_leader())
     }
 
+    /// [`GroupStatus::leader_hint`] and [`GroupStatus::term`] of this
+    /// broker's member of `shard`, without building the status. `None` when
+    /// it holds none. For per-message paths such as routing a forward.
+    pub fn leader_hint(&self, shard: &ShardKey) -> Option<(Option<MemberId>, u64)> {
+        self.group(shard).map(|group| group.leader_hint())
+    }
+
     /// Whether this broker holds a member of `shard` that does not lead it
     /// now.
     pub fn follows(&self, shard: &ShardKey) -> bool {
@@ -1708,6 +1748,15 @@ impl GroupRuntime {
     pub(crate) fn group_thread_loads(&self) -> Vec<usize> {
         self.inner
             .threads
+            .as_ref()
+            .map_or_else(Vec::new, GroupThreads::placed)
+    }
+
+    /// How many groups run on each cache group thread. Empty without them.
+    #[cfg(test)]
+    pub(crate) fn cache_thread_loads(&self) -> Vec<usize> {
+        self.inner
+            .cache_threads
             .as_ref()
             .map_or_else(Vec::new, GroupThreads::placed)
     }

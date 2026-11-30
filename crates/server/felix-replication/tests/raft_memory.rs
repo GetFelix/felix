@@ -141,16 +141,17 @@ static ALLOCATOR: Counting = Counting;
 
 const BROKERS: [&str; 3] = ["a", "b", "c"];
 const GROUPS: u32 = 40;
-/// The design measured 180 KB for a leader and 145 KB for a follower, so
-/// about 157 KB a member with a third of them leading. The bound leaves room
-/// for a debug build. A member that costs more than this breaks the
+/// This test measures 115 KB a member at the pinned openraft rev, debug or
+/// release, with a third of them leading (235 KB on 0.10.1). The bound
+/// leaves room for drift. A member that costs more than this breaks the
 /// 5,000-member gate, and the design has to hear about it. See "The
 /// groups-per-broker gate" in the design.
-const MEMBER_BUDGET: usize = 256 * 1024;
-/// What the process may hold in allocations of [`RESERVATION`] or more.
-/// openraft's tables are 26 MiB. One such buffer in every member would add
-/// at least 15 MB, as the 8,192-slot responder queue once did (openraft#2323).
-const PROCESS_RESERVE: usize = 32 * 1024 * 1024;
+const MEMBER_BUDGET: usize = 160 * 1024;
+/// What the process may hold in allocations of [`RESERVATION`] or more:
+/// none at the pinned rev (25 MiB of histograms on 0.10.1). One such buffer
+/// in every member would add at least 15 MB, as the 8,192-slot responder
+/// queue once did (openraft#2323).
+const PROCESS_RESERVE: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
 struct Net {

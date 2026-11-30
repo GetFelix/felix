@@ -1036,7 +1036,7 @@ async fn publish_as(
 async fn the_client_chain_goes_only_to_an_owner_that_offered_to_read_it() {
     let chain: Arc<[Bytes]> = vec![Bytes::from_static(b"leaf"), Bytes::from_static(b"ca")].into();
     let certified = ForwardCredential {
-        token: "token".to_string(),
+        token: "token".into(),
         client_chain: Some(Arc::clone(&chain)),
     };
     use felix_wire::internal::Kind;

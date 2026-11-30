@@ -493,10 +493,23 @@ async fn a_plain_publish_into_a_first_term_hand_over_lands_once() {
         return;
     }
     const SHARDS: u32 = 12;
+    // One hand-over in flight per broker, two a second: at the default
+    // budget a stream's hand-overs are all done within a few hundred
+    // milliseconds, before its publishers reach every shard.
     let cluster = Cluster::start(ClusterConfig {
         nodes: 3,
         streams: Vec::new(),
-        broker_env: vec![engine("raft")],
+        broker_env: vec![
+            engine("raft"),
+            (
+                "FELIX_TEST_RAFT_PLACED_PERMITS".to_string(),
+                "1".to_string(),
+            ),
+            (
+                "FELIX_TEST_RAFT_PLACED_STARTS_PER_SEC".to_string(),
+                "2".to_string(),
+            ),
+        ],
         ..Default::default()
     })
     .await

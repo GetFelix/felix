@@ -260,7 +260,8 @@ fn dispatch_overhead() {
 /// for them after every job would burn the window each time for nothing.
 #[tokio::test]
 async fn a_quiet_thread_parks_without_polling() {
-    let appender = LogThread::spinning("test-append", Duration::from_micros(200));
+    let appender =
+        LogThread::spinning("test-append", Duration::from_micros(200)).with_budget(budget(1));
     for _ in 0..20 {
         appender.run(|| Ok(())).await.expect("run");
         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -276,12 +277,38 @@ async fn a_quiet_thread_parks_without_polling() {
 /// log pays no wake-up between them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_busy_thread_polls_for_its_next_job() {
-    let appender = Arc::new(LogThread::spinning("test-append", Duration::from_millis(5)));
+    let appender = Arc::new(
+        LogThread::spinning("test-append", Duration::from_millis(5)).with_budget(budget(1)),
+    );
+    let (caught, polled) = queue_behind_a_held_job(&appender).await;
+    assert_eq!(caught, 16);
+    assert!(
+        polled >= 16,
+        "only {polled} of 16 queued jobs were polled for"
+    );
+}
+
+/// With every slot of the budget taken, a busy thread parks between jobs
+/// instead of polling, and every job still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_budget_keeps_a_busy_thread_from_polling() {
+    let appender = Arc::new(
+        LogThread::spinning("test-append", Duration::from_millis(5)).with_budget(budget(0)),
+    );
+    let (caught, polled) = queue_behind_a_held_job(&appender).await;
+    assert_eq!(caught, 16);
+    assert_eq!(polled, 0, "the thread polled with no budget");
+    assert!(appender.polls.refused.load(Ordering::Relaxed) >= 1);
+}
+
+/// Holds one job while 16 more queue behind it, then lets them all run.
+/// Returns how many ran and how many the thread polled for.
+async fn queue_behind_a_held_job(appender: &Arc<LogThread>) -> (usize, u64) {
     let caught = Arc::new(AtomicUsize::new(0));
     // A held job lets the others queue up, so they arrive back to back.
     let (release, held) = std::sync::mpsc::channel::<()>();
     let first = {
-        let appender = Arc::clone(&appender);
+        let appender = Arc::clone(appender);
         tokio::spawn(async move {
             appender
                 .run(move || {
@@ -293,7 +320,7 @@ async fn a_busy_thread_polls_for_its_next_job() {
     };
     let mut tasks = Vec::new();
     for _ in 0..16 {
-        let appender = Arc::clone(&appender);
+        let appender = Arc::clone(appender);
         let caught = Arc::clone(&caught);
         tasks.push(tokio::spawn(async move {
             appender
@@ -310,12 +337,94 @@ async fn a_busy_thread_polls_for_its_next_job() {
     for task in tasks {
         task.await.expect("join").expect("run");
     }
-    assert_eq!(caught.load(Ordering::Relaxed), 16);
-    let polled = appender.polls.caught.load(Ordering::Relaxed);
-    assert!(
-        polled >= 16,
-        "only {polled} of 16 queued jobs were polled for"
+    (
+        caught.load(Ordering::Relaxed),
+        appender.polls.caught.load(Ordering::Relaxed),
+    )
+}
+
+/// A caller waiting on a spinning thread yields its worker: another task on
+/// the only worker runs while the job is still in progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_caller_yields_its_worker_instead_of_polling() {
+    let appender = Arc::new(
+        LogThread::spinning("test-append", Duration::from_millis(500)).with_budget(budget(8)),
     );
+    let other_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let caller = {
+        let appender = Arc::clone(&appender);
+        let other_ran = Arc::clone(&other_ran);
+        tokio::spawn(async move {
+            appender
+                .run(move || {
+                    let deadline = Instant::now() + Duration::from_millis(200);
+                    while !other_ran.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(other_ran.load(Ordering::SeqCst))
+                })
+                .await
+        })
+    };
+    // Spawned once the caller is waiting, so it can only run on the worker
+    // if the caller gave it up.
+    while appender.pending.load(Ordering::SeqCst) == 0 {
+        std::thread::yield_now();
+    }
+    let other = {
+        let other_ran = Arc::clone(&other_ran);
+        tokio::spawn(async move { other_ran.store(true, Ordering::SeqCst) })
+    };
+    assert!(
+        caller.await.expect("join").expect("run"),
+        "the caller held its worker while the job ran"
+    );
+    other.await.expect("join");
+}
+
+/// Small hosts keep a small cap; from eight cores the cap is the core
+/// count, which is as many threads as could poll at once with no cap.
+#[test]
+fn the_spin_cap_is_small_on_small_hosts_and_never_below_the_cores_on_large_ones() {
+    for (cores, cap) in [
+        (1, 0),
+        (2, 0),
+        (3, 0),
+        (4, 1),
+        (7, 1),
+        (8, 8),
+        (9, 9),
+        (15, 15),
+        (16, 16),
+        (32, 32),
+        (64, 64),
+    ] {
+        assert_eq!(spin_cap(cores), cap, "{cores} cores");
+    }
+}
+
+#[test]
+fn the_budget_admits_up_to_its_cap_and_frees_a_slot_on_drop() {
+    let budget = SpinBudget::new(2);
+    let first = budget.enter().expect("first slot");
+    let second = budget.enter().expect("second slot");
+    assert!(budget.enter().is_none(), "a third spinner past a cap of 2");
+    assert_eq!(budget.spinning(), 2);
+    drop(first);
+    let third = budget.enter().expect("a freed slot");
+    assert!(budget.enter().is_none());
+    drop((second, third));
+    assert_eq!(budget.spinning(), 0);
+    assert!(
+        SpinBudget::new(0).enter().is_none(),
+        "a cap of 0 never spins"
+    );
+}
+
+/// A budget of a test's own, so tests running at once do not share the
+/// process's slots.
+fn budget(cap: usize) -> &'static SpinBudget {
+    Box::leak(Box::new(SpinBudget::new(cap)))
 }
 
 /// With nothing pending, work that only has to follow earlier jobs runs on

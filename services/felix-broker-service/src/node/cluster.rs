@@ -283,6 +283,12 @@ fn timers(settings: crate::config::RaftSettings) -> replication::raft::RuntimeCo
     if let Some(keep) = settings.cache_log_keep {
         timers.cache_log_keep = keep;
     }
+    if let Some(permits) = settings.placed_permits {
+        timers.placement.permits = permits;
+    }
+    if let Some(starts) = settings.placed_starts_per_second {
+        timers.placement.starts_per_second = u32::try_from(starts).unwrap_or(u32::MAX);
+    }
     timers
 }
 

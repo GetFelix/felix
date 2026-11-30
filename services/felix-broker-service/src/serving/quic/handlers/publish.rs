@@ -219,7 +219,7 @@ impl PublishContext {
     pub(crate) fn bind_identity(&mut self, auth: &crate::serving::auth::AuthContext) {
         self.identity = self
             .identity
-            .rebind(IdentityKey::new(&auth.tenant_id, &auth.subject));
+            .rebind(IdentityKey::new(auth.tenant_id(), &auth.subject));
     }
 
     /// Overflow policy for publishes that carry no ack (fire-and-forget).

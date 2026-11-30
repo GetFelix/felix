@@ -21,9 +21,11 @@ fn now() -> i64 {
 fn caller(perms: &[&str]) -> AuthContext {
     let perms: Vec<String> = perms.iter().map(|perm| (*perm).to_string()).collect();
     AuthContext {
-        tenant_id: "t1".to_string(),
-        matcher: PermissionMatcher::from_strings(&perms).expect("perms"),
-        token: "caller-token".to_string(),
+        scope: crate::serving::auth::Scope::new(
+            "t1".to_string(),
+            PermissionMatcher::from_strings(&perms).expect("perms"),
+        ),
+        token: "caller-token".into(),
         subject: "node-a".to_string(),
         actor: None,
         publisher: None,
