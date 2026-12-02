@@ -68,7 +68,8 @@ sleep "$settle"
 rss=
 for p in "${pids[@]}"; do
   v=$(awk '/^VmRSS:/ {print $2}' "/proc/$p/status")
-  rss+="broker $p$([ "$p" = "$profiled" ] && echo " (profiled)") rss_kb=$v"$'\n'
+  tag=; if [ "$p" = "$profiled" ]; then tag=" (profiled)"; fi
+  rss+="broker $p$tag rss_kb=$v"$'\n'
 done
 printf '%s' "$rss" | tee "$out/rss.txt"
 
