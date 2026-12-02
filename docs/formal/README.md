@@ -419,6 +419,19 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftGroupsTrackerAcrossTerms.cfg` | a member keeps its tracker across terms; two changes of leader | violate `RedrivenOwed`: a member leading again serves from a tracker that misses a redrive committed in between |
 | `FelixRaftGroupsHydrateBeforeApply.cfg` | the leader decides from a prefix of the committed log it has applied | violate `RedrivenOwed`: the tracker misses a committed redrive |
 | `FelixRaftGroupsUserOpsBeforeOwnApply.cfg` | hydrate, redrive and seek do not wait for the leader's own entries in flight | violate `RedrivenOwed`: a seek's tracker misses a redrive the leader proposed just before it |
+| `FelixRaftGroupsLeaderClaims.cfg` | claims on, setting `leader`: two members, two records, one change of leader, one refusal, seeks to 1 or 3, four entries | pass the five above and `OneHolderPerTerm`, `DurableExclusive`, `AttemptsKept`, `DeliveriesBounded` (21,615,052 distinct states, 48.3M generated, 34 minutes with coverage on a four-core CI runner) |
+| `FelixRaftGroupsDurableClaims.cfg` | the same with setting `durable` | pass the same (1,359,719 distinct states, 3.1M generated, 2.5 minutes with coverage) |
+| `FelixRaftGroupsDurableClaimsTwoChanges.cfg` | `durable`, two changes of leader, seek and delete only | pass the same (395,018 distinct states, 1 minute) |
+| `FelixRaftGroupsSwitchToLeader.cfg` | starts `durable`, switches to `leader` once, five entries | pass the same (296,513 distinct states, 24 seconds) |
+| `FelixRaftGroupsSwitchToDurable.cfg` | starts `leader`, switches to `durable` once | pass the same (292,324 distinct states, 28 seconds) |
+| `FelixRaftGroupsHandOverAttempts.cfg` | `leader`, one planned transfer that also writes the counts of records delivered and no longer held, two changes | pass the same (139,860 distinct states, 11 seconds) |
+| `FelixRaftGroupsHandOver.cfg` | the hand-over as the design states it: standing claims only | violate `DeliveriesBounded`: a first delivery lapses before the fence, the next leader delivers it as attempt 1 again, and the planned change is not counted |
+| `FelixRaftGroupsDropTrackerInTerm.cfg` | a refused proposal drops the tracker while the term lasts | violate `OneHolderPerTerm`: the next poll hydrates from a table that has none of its claims and hands a held record out again |
+| `FelixRaftGroupsNoUntrackOnSeek.cfg` | apply leaves the tracker alone when a seek answered unsettled lands | violate `OneHolderPerTerm`: it serves the old incarnation, its next write is dropped, and a fresh tracker hands out a record it still holds |
+| `FelixRaftGroupsAnswerBeforeClaim.cfg` | `durable` answers a poll before its claim applies | violate `DurableExclusive`: a change of leader drops the claim and the next leader hands the record out while the first claim stands |
+| `FelixRaftGroupsAttemptsFromEntriesOnly.cfg` | after a switch to `leader`, hydrate counts from attempts entries only | violate `AttemptsKept`: a retry counted in a durable claim is forgotten |
+| `FelixRaftGroupsFlushBeforeDrain.cfg` | the hand-over writes claims before the polls in flight are done | violate `DeliveriesBounded`: a poll hands a record out after the write and the next leader delivers it as attempt 1 again |
+| `FelixRaftGroupsUnfenceInMemory.cfg` | the leader holds claims in memory again after the fence times out | violate `DeliveriesBounded`: the transfer completes and the next leader delivers a record as attempt 1 again |
 | `FelixRaftStreamPurge.cfg` | `FelixRaftStreamPurge.tla`: three voters, four entries, two trims, one change of leader, one restart, one re-form; every rule on | pass `NoReadBelowFloor`, `NoAckedLoss`, `PurgeBelowFloor`, `AppliedCoversPurge`, `TablesAgree`, `HeadersAgree`, `OffsetNeverReused`, `CatchUpPossible`. Not registered, run by dispatch: over 80M distinct states and unfinished after 45 minutes on a build box |
 | `FelixRaftStreamPurgeSmall.cfg` | the same with three entries | pass the same (13,827,652 distinct states, 69.2M generated, 3.6 minutes with 10 workers on a shared 32-core box) |
 | `FelixRaftStreamPurgeLearner.cfg` | three voters and a learner, four entries, one change of leader, one restart, no re-form | pass the same. Not registered, run by dispatch: over 60M distinct states and unfinished after 45 minutes |
@@ -4530,7 +4543,7 @@ from feeding each other entries forever. That is a property of how the log
 grows, not of any one state, so a code test holds it instead: an idle group
 beside an active one, and the Raft log stops growing. How many reads a re-skip
 over many marks costs is a liveness bound and is tested in code too. Also left
-out: visibility timeouts (a lapse is a redelivery), attempt counts, discard,
+out: lease extensions, nacks and reclaim (a lapse stands for each), discard,
 snapshots and purge (the table travels in the stream snapshot once Raft logs
 are purged), and the hybrid's lease and round, which
 `FelixShardSessions.tla`'s `NoStaleGroupCommit` covers and Raft's term check

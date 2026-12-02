@@ -1151,6 +1151,7 @@ weights=(
   "FelixRaftSleepWake 9"
   "FelixRaftGroups 7"
   "FelixRaftGroupsTwoChanges 20"
+  "FelixRaftGroupsLeaderClaims 10"
 )
 
 # Minutes a configuration took on a pull request's runner, from the `Finished
