@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796254869365,
+  "lastUpdate": 1796255215543,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -77688,6 +77688,58 @@ window.BENCHMARK_DATA = {
             "range": "19425.04",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1300596.81\nmean: 1294812.04\nstdev: 19425.04\ncv: 1.50%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a17500b67f76e1f939293720f62db4fac0e7982d",
+          "message": "storage: a record batch is one frame on disk (#3359, step 2) (#3521)\n\n* storage: batch frame segment format, scan, reader and writer (WIP)\n\nA segment of batch frames: one frame per Raft entry with its index, base\noffset and record count. Not used by any log yet.\n\nSpec-Unaffected: storage-only format, nothing writes it yet; the batch entry is modelled in FelixRaft\n\n* storage: fuzz batch frames and frame segment scans\n\nSpec-Unaffected: tests and fuzzing only\n\n* docs: batch frame segments in the storage format, recovery and design docs\n\nSpec-Unaffected: docs only\n\n* storage: judge unverified frame headers, check index entries, refuse wrapping offsets\n\nA short header whose length comes from unverified kind bits is no longer\ncut as a torn write when a whole frame could be there. A loaded index entry\nis checked against the frame at its position before a read starts there.\nA frame whose offsets would run past u64::MAX is refused by the writer and\nis corruption to the scan.\n\nSpec-Unaffected: storage-only fixes; no log writes frames yet\n\n* docs: frame recovery rules for unverified headers, wrapping offsets and index entries\n\nSpec-Unaffected: docs only",
+          "timestamp": "2026-12-02T23:39:19Z",
+          "tree_id": "a8601dc1b05bcd05e060f612996475faeee80961",
+          "url": "https://github.com/GetFelix/felix/commit/a17500b67f76e1f939293720f62db4fac0e7982d"
+        },
+        "date": 1796255214971,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 493516.12,
+            "range": "47458.11",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 493516.12\nmean: 514664.46\nstdev: 47458.11\ncv: 9.22%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 493516.12,
+            "range": "47458.11",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 493516.12\nmean: 514664.46\nstdev: 47458.11\ncv: 9.22%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 124534.66,
+            "range": "1005.77",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 124534.66\nmean: 124760.19\nstdev: 1005.77\ncv: 0.81%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1245346.6,
+            "range": "10057.66",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1245346.60\nmean: 1247601.88\nstdev: 10057.66\ncv: 0.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
