@@ -116,6 +116,29 @@ fn every_kind_of_frame_round_trips() {
         kind: FrameKind::Cache,
         ..data(4, 19, 2)
     });
+    for conditional in [false, true] {
+        round_trip(&Frame {
+            kind: FrameKind::Piece(super::PieceTag {
+                producer_id: 77,
+                sequence: 1 << 40,
+                position: 2,
+                len: 3,
+                conditional,
+            }),
+            ..data(4, 19, 1)
+        });
+    }
+    let two = Frame {
+        kind: FrameKind::Piece(super::PieceTag {
+            producer_id: 77,
+            sequence: 1,
+            position: 0,
+            len: 2,
+            conditional: false,
+        }),
+        ..data(4, 19, 2)
+    };
+    assert!(two.check().is_err(), "a piece frame holds one record");
     round_trip(&blank(5, 21));
     for kind in [
         FrameKind::Membership,

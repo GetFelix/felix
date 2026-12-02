@@ -89,41 +89,79 @@ impl EntryCodec<Types> for Marked {
     }
 }
 
+/// The mark the frame for a command marked `mark` reads back with.
+fn mark_read_back(mark: RecordMark) -> io::Result<RecordMark> {
+    let frame = frame_from_entry::<Types, Marked>(&Marked(mark), &normal(1, 1, "x"), 1, 7)?;
+    let back = entry_from_frame::<Types, Marked>(&Marked(mark), frame.clone(), 1)?;
+    assert_eq!(back, normal(1, 1, "x"));
+    let record = record_of(frame.kind, frame.body, frame.index, 1, frame.generation)?;
+    Ok(record.mark)
+}
+
 #[test]
-fn a_mark_a_frame_has_no_place_for_is_refused() {
+fn every_mark_the_raft_path_writes_reads_back_the_same() {
     let batch = ProducerBatch {
         producer_id: 9,
         sequence: 4,
-        len: 2,
+        len: 3,
     };
     let piece = BatchPiece {
         producer_id: 9,
         sequence: 4,
-        position: 1,
-        len: 2,
+        position: 2,
+        len: 3,
     };
-    let cond = CondPiece {
-        position: 0,
-        len: 2,
-    };
-    for mark in [
-        RecordMark::Opens(batch),
-        RecordMark::Continues,
-        RecordMark::Piece(piece),
-        RecordMark::CondPiece(cond),
-        RecordMark::CounterDelta,
-    ] {
-        frame_from_entry::<Types, Marked>(&Marked(mark), &normal(1, 1, "x"), 1, 7)
-            .expect_err("no place for it");
-    }
-    // A producer's batch of one record keeps its producer, and so do the
-    // other marks a frame has a kind for.
+    // Every piece of a conditional batch keeps its place, so a reader still
+    // holds the batch back until its last piece is in.
+    let conds = (0..3).map(|position| RecordMark::CondPiece(CondPiece { position, len: 3 }));
     let single = RecordMark::Opens(ProducerBatch { len: 1, ..batch });
-    for mark in [single, RecordMark::Commit, RecordMark::Group] {
-        let codec = Marked(mark);
-        let entry = normal(1, 1, "x");
-        let frame = frame_from_entry::<Types, Marked>(&codec, &entry, 1, 7).expect("frame");
-        let back = entry_from_frame::<Types, Marked>(&codec, frame, 1).expect("entry");
-        assert_eq!(back, entry, "{mark:?}");
+    let marks = [
+        RecordMark::None,
+        RecordMark::Commit,
+        RecordMark::Group,
+        RecordMark::Trim { floor: 0 },
+        single,
+        RecordMark::Opens(batch),
+        RecordMark::Piece(piece),
+    ];
+    for mark in marks.into_iter().chain(conds) {
+        assert_eq!(mark_read_back(mark).expect("frame"), mark);
     }
+    let frame = frame_from_entry::<Types, Marked>(
+        &Marked(RecordMark::Piece(piece)),
+        &normal(1, 1, "x"),
+        1,
+        7,
+    )
+    .expect("frame");
+    assert!(matches!(frame.kind, FrameKind::Piece(_)));
+    assert_eq!(frame.count(), 1);
+}
+
+#[test]
+fn a_mark_nothing_writes_on_a_raft_log_is_refused() {
+    for mark in [
+        RecordMark::Continues,
+        RecordMark::CounterDelta,
+        RecordMark::CounterCheckpoint,
+    ] {
+        mark_read_back(mark).expect_err("no place for it");
+    }
+}
+
+#[test]
+fn a_piece_frame_outside_its_batch_is_refused() {
+    let frame = frame_from_entry::<Types, Codec>(&Codec, &normal(1, 1, "x"), 1, 7).expect("frame");
+    let piece = PieceTag {
+        producer_id: 9,
+        sequence: 4,
+        position: 3,
+        len: 3,
+        conditional: false,
+    };
+    let bad = Frame {
+        kind: FrameKind::Piece(piece),
+        ..frame
+    };
+    entry_from_frame::<Types, Codec>(&Codec, bad, 1).expect_err("past its batch");
 }

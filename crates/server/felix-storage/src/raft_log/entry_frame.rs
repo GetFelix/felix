@@ -15,14 +15,17 @@ use openraft::type_config::alias::CommittedLeaderIdOf;
 
 use super::codec::record_from_entry;
 use super::{EntryCodec, LogTypes, generation_of, invalid, log_id, term_of};
-use crate::log::{AppendRecord, LogRecord, Offset, ProducerBatch, RecordMark};
-use crate::segment::frame::{Frame, FrameBody, FrameKind, FrameRecord, ProducerTag};
+use crate::log::{
+    AppendRecord, BatchPiece, CondPiece, LogRecord, Offset, ProducerBatch, RecordMark,
+};
+use crate::segment::frame::{Frame, FrameBody, FrameKind, FrameRecord, PieceTag, ProducerTag};
 
 /// The frame that holds `entry` at `base_offset`.
 ///
-/// Refused for a record mark a frame has no place for: a piece of a batch
-/// split across entries, or a producer's batch of more than one record.
-/// Those go once a publish is one entry.
+/// A record of a batch stored as an entry per record (`Opens` of more than
+/// one record, `Piece`, `CondPiece`) goes in a piece frame that keeps its
+/// mark, so a reader still sees a conditional batch only once its last
+/// piece is in. Refused for a mark nothing writes on a Raft log.
 pub fn frame_from_entry<C, K>(
     codec: &K,
     entry: &C::Entry,
@@ -60,6 +63,36 @@ where
                 producer: Some(producer),
             };
             (kind, one(record))
+        }
+        RecordMark::Opens(batch) => {
+            let piece = PieceTag {
+                producer_id: batch.producer_id,
+                sequence: batch.sequence,
+                position: 0,
+                len: batch.len,
+                conditional: false,
+            };
+            (FrameKind::Piece(piece), one(record))
+        }
+        RecordMark::Piece(at) => {
+            let piece = PieceTag {
+                producer_id: at.producer_id,
+                sequence: at.sequence,
+                position: at.position,
+                len: at.len,
+                conditional: false,
+            };
+            (FrameKind::Piece(piece), one(record))
+        }
+        RecordMark::CondPiece(at) => {
+            let piece = PieceTag {
+                producer_id: 0,
+                sequence: 0,
+                position: at.position,
+                len: at.len,
+                conditional: true,
+            };
+            (FrameKind::Piece(piece), one(record))
         }
         mark => {
             return Err(invalid(format!(
@@ -142,6 +175,11 @@ fn record_of(
                     sequence: producer.first_sequence,
                     len: 1,
                 }),
+                FrameKind::Piece(piece) => mark_of(piece).ok_or_else(|| {
+                    invalid(format!(
+                        "the piece frame at index {index} has no place in its batch: {piece:?}"
+                    ))
+                })?,
                 kind => {
                     return Err(invalid(format!(
                         "the {kind:?} frame at index {index} is not an entry this log writes"
@@ -165,6 +203,33 @@ fn record_of(
         publisher: record.publisher,
         headers: record.headers.map(Box::new),
         generation: Some(generation),
+    })
+}
+
+/// The mark a piece frame was written from. `None` for a place no batch
+/// has.
+fn mark_of(piece: PieceTag) -> Option<RecordMark> {
+    if piece.position >= piece.len {
+        return None;
+    }
+    Some(if piece.conditional {
+        RecordMark::CondPiece(CondPiece {
+            position: piece.position,
+            len: piece.len,
+        })
+    } else if piece.position == 0 {
+        RecordMark::Opens(ProducerBatch {
+            producer_id: piece.producer_id,
+            sequence: piece.sequence,
+            len: piece.len,
+        })
+    } else {
+        RecordMark::Piece(BatchPiece {
+            producer_id: piece.producer_id,
+            sequence: piece.sequence,
+            position: piece.position,
+            len: piece.len,
+        })
     })
 }
 

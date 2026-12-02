@@ -36,6 +36,7 @@ pub const FRAME_RECORD_HEADER_LEN: u64 = 20;
 pub const MAX_FRAME_BYTES: u32 = MAX_PAYLOAD_BYTES;
 
 const KIND_SHIFT: u32 = 28;
+const PIECE_TAG_LEN: u64 = 28;
 const FLAG_PRODUCER: u32 = 1 << 27;
 /// The bits of a frame's first word that hold its length.
 pub(crate) const FRAME_LEN_MASK: u32 = FLAG_PRODUCER - 1;
@@ -141,6 +142,24 @@ pub enum FrameKind {
     Group,
     /// A conditional batch that did not land at `expected`.
     Refused { expected: Offset },
+    /// One record of a batch stored as an entry per record. Goes once a
+    /// publish is one entry; until then a reader puts the batch back
+    /// together from its pieces.
+    Piece(PieceTag),
+}
+
+/// Where a record sits in a batch stored as an entry per record: an
+/// idempotent producer's batch (`producer_id`, `sequence`) or, when
+/// `conditional` is set, a conditional batch with no producer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PieceTag {
+    pub producer_id: u64,
+    pub sequence: u64,
+    /// The record's place in the batch, from zero.
+    pub position: u32,
+    /// Records in the whole batch.
+    pub len: u32,
+    pub conditional: bool,
 }
 
 impl FrameKind {
@@ -154,6 +173,7 @@ impl FrameKind {
             Self::Trim { .. } => 6,
             Self::Group => 7,
             Self::Refused { .. } => 8,
+            Self::Piece(_) => 9,
         }
     }
 
@@ -163,6 +183,7 @@ impl FrameKind {
         match (code, producer) {
             (1, true) => Some(16),
             (6 | 8, false) => Some(8),
+            (9, false) => Some(PIECE_TAG_LEN),
             (1..=8, false) => Some(0),
             _ => None,
         }
@@ -172,6 +193,7 @@ impl FrameKind {
         match self {
             Self::Data { producer: Some(_) } => 16,
             Self::Trim { .. } | Self::Refused { .. } => 8,
+            Self::Piece(_) => PIECE_TAG_LEN,
             _ => 0,
         }
     }
@@ -186,6 +208,13 @@ impl FrameKind {
             }
             Self::Trim { floor: at } | Self::Refused { expected: at } => {
                 out.extend_from_slice(&at.to_be_bytes());
+            }
+            Self::Piece(piece) => {
+                out.extend_from_slice(&piece.producer_id.to_be_bytes());
+                out.extend_from_slice(&piece.sequence.to_be_bytes());
+                out.extend_from_slice(&piece.position.to_be_bytes());
+                out.extend_from_slice(&piece.len.to_be_bytes());
+                out.extend_from_slice(&u32::from(piece.conditional).to_be_bytes());
             }
             _ => {}
         }
@@ -208,6 +237,13 @@ impl FrameKind {
                 floor: read_u64(tag, 0),
             },
             7 => Self::Group,
+            9 => Self::Piece(PieceTag {
+                producer_id: read_u64(tag, 0),
+                sequence: read_u64(tag, 8),
+                position: read_u32(tag, 16),
+                len: read_u32(tag, 20),
+                conditional: read_u32(tag, 24) & 1 != 0,
+            }),
             _ => Self::Refused {
                 expected: read_u64(tag, 0),
             },
@@ -216,7 +252,10 @@ impl FrameKind {
 
     /// Whether a frame of this kind holds records rather than one opaque body.
     pub fn holds_records(self) -> bool {
-        matches!(self, Self::Data { .. } | Self::Commit | Self::Cache)
+        matches!(
+            self,
+            Self::Data { .. } | Self::Commit | Self::Cache | Self::Piece(_)
+        )
     }
 }
 
@@ -320,8 +359,8 @@ impl Frame {
                 if records.is_empty() {
                     return Err("a frame of records holds at least one");
                 }
-                if kind == FrameKind::Commit && records.len() != 1 {
-                    return Err("a commit frame holds exactly one record");
+                if matches!(kind, FrameKind::Commit | FrameKind::Piece(_)) && records.len() != 1 {
+                    return Err("a commit or piece frame holds exactly one record");
                 }
                 for record in records {
                     if record.body_len() > MAX_PAYLOAD_BYTES as usize {
@@ -504,7 +543,7 @@ pub fn decode_frame_header(buf: &[u8]) -> DecodeResult<FrameHeader> {
         return Err(shape("names a stream other than 0", u64::from(stream)));
     }
     let fits = match kind {
-        FrameKind::Commit => count == 1,
+        FrameKind::Commit | FrameKind::Piece(_) => count == 1,
         kind if kind.holds_records() => count >= 1,
         _ => count == 0,
     };
