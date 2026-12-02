@@ -90,13 +90,35 @@ impl RaftCache {
     /// Write `op` and return the entry it applied at.
     async fn write(&self, op: CacheOp) -> u64 {
         use felix_replication::raft::CacheReply;
+        // A removal's answer names the value it removed, not its own entry.
+        let removed = match &op {
+            CacheOp::Delete { key, .. } => Some(key.clone()),
+            _ => None,
+        };
+        let before = removed.as_ref().map(|_| self.edge());
         match self
             .raft()
             .write_cache(&cache_key(), op, None, TIMEOUT)
             .await
         {
             Ok(CacheReply::Written { version, .. }) => version,
-            Ok(CacheReply::Removed { .. }) => self.edge() - 1,
+            Ok(CacheReply::Removed { .. }) => {
+                // Other entries (a watch's mark) can land around the delete,
+                // so find its entry in the changes since `before`.
+                let key = removed.expect("a removal answers a delete");
+                let replay = self
+                    .raft()
+                    .cache_replay(&cache_key(), before.expect("read for a delete"), &|_| true)
+                    .await
+                    .expect("a cache group");
+                let changes = replay.changes.expect("changes since the delete");
+                let mut gone = changes
+                    .iter()
+                    .filter(|change| change.key == key && change.value.is_none());
+                let entry = gone.next().expect("the delete's change");
+                assert!(gone.next().is_none(), "one delete of {key}: {changes:?}");
+                entry.offset
+            }
             other => panic!("write: {other:?}"),
         }
     }
