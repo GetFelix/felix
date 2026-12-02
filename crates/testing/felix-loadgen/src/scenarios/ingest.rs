@@ -616,6 +616,19 @@ fn failure(err: &anyhow::Error, generation: u64) -> Failure {
 fn settle(tally: &mut Tally, done: Done, last_success: &mut Instant) -> Result<(), Failure> {
     match done.result {
         Ok(sent) => {
+            // diag: wall-clock timeline of slow acks.
+            if done.took >= Duration::from_millis(100) {
+                let now = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default();
+                let sent_at = now.saturating_sub(done.took);
+                eprintln!(
+                    "diag slow_ack sent_at={:.3} took_ms={} shard={}",
+                    sent_at.as_secs_f64(),
+                    done.took.as_millis(),
+                    done.shard
+                );
+            }
             tally.acked_one(sent, done.took, done.records, done.shard);
             *last_success = Instant::now();
             Ok(())

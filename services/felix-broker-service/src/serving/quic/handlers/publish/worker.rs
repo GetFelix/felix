@@ -641,6 +641,7 @@ impl LaneWork {
             headers: job.headers.take(),
         };
         felix_storage::hops::mark(felix_storage::hops::Stage::Handed);
+        let diag_handed = std::time::Instant::now();
         let timeout = self.quorum_timeout;
         let proposed = match raft {
             Some(raft) => self.engine.publish_to_raft(
@@ -684,6 +685,9 @@ impl LaneWork {
                 self.work.spawn(async move {
                     proposed
                         .complete_then(|result| {
+                            if diag_handed.elapsed() >= std::time::Duration::from_millis(100) {
+                                tracing::warn!(target: "diag", took_ms = diag_handed.elapsed().as_millis() as u64, ok = result.is_ok(), "diag raft publish answered slowly");
+                            }
                             settle_group(members, job.target.shard(), result.map_err(Into::into));
                         })
                         .await;

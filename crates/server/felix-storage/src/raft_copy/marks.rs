@@ -603,6 +603,9 @@ impl MarkLog {
                         }
                     }
                 };
+                if started.elapsed() >= std::time::Duration::from_millis(200) {
+                    tracing::warn!(target: "diag", took_ms = started.elapsed().as_millis() as u64, "diag mark log batch");
+                }
                 match result {
                     Ok(()) => {
                         marked_at = started;

@@ -1717,7 +1717,12 @@ impl Group {
             Request::Append(rpc) => {
                 self.lease.named(term_of(&rpc.vote));
                 let entries = !rpc.entries.is_empty();
+                let diag_n = rpc.entries.len();
+                let diag_began = std::time::Instant::now();
                 let answer = self.raft.append_entries(rpc).await;
+                if diag_began.elapsed() >= std::time::Duration::from_millis(100) {
+                    tracing::warn!(target: "diag", entries = diag_n, took_ms = diag_began.elapsed().as_millis() as u64, "diag follower append_entries slow");
+                }
                 // A member that took entries is no longer blank: a base it
                 // pulled must not replace them.
                 if entries && matches!(answer, Ok(Ok(_))) {

@@ -151,6 +151,7 @@ where
         crate::hops::mark(crate::hops::Stage::AppendBegin);
         let shared = &self.shared;
         let mut timed = shared.slow.time(shared.log.label(), "append");
+        let diag_began = std::time::Instant::now();
         // A batched log mark that stopped moving would let the log run ahead
         // of it without bound: the append waits while the mark is too far
         // behind, and fails once a mark write failed. Exact marks fail each
@@ -158,6 +159,7 @@ where
         if let Some(marking) = shared.marking.get().filter(|marking| !marking.exact) {
             marking.marks.mark_log().caught_up().await?;
         }
+        let diag_caught_up = diag_began.elapsed();
         let log = &shared.log;
         let now = now_micros();
         // The log writes a batch into one segment whole, so the entries go
@@ -290,9 +292,11 @@ where
         // the write and a later raise would leave a counted entry above the
         // synced reservation. A failed raise fails the append and the
         // callback never fires.
+        let diag_reserve_began = std::time::Instant::now();
         if let Some(last) = last {
             shared.reserve_through(last.index).await?;
         }
+        let diag_reserve = diag_reserve_began.elapsed();
         if earlier
             .iter()
             .chain([&batch])
@@ -336,6 +340,14 @@ where
             pending = Some(appended);
         }
         timed.write(WriteTimes::of(write_began.elapsed(), &clock, backed_off));
+        if diag_began.elapsed() >= Duration::from_millis(50) {
+            let w = WriteTimes::of(write_began.elapsed(), &clock, backed_off);
+            tracing::warn!(target: "diag", log = %log.label(), total_ms = diag_began.elapsed().as_millis() as u64,
+                caught_up_ms = diag_caught_up.as_millis() as u64, reserve_ms = diag_reserve.as_millis() as u64,
+                write_ms = write_began.elapsed().as_millis() as u64, started_after_ms = w.started_after.as_millis() as u64,
+                wrote_ms = w.wrote.as_millis() as u64, polled_late_ms = w.polled_late().as_millis() as u64,
+                "diag slow raft append");
+        }
         // Written, not yet on disk: the signal an acknowledgement that does
         // not wait for the fsync goes by.
         shared.positions.send_modify(|at| at.written = last);

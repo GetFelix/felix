@@ -223,7 +223,9 @@ impl SegmentSet {
         self.check_open()?;
         // Synced before the next segment exists: recovery reads every segment
         // but the newest as sealed, so a torn tail here would be fatal.
+        let diag_t0 = std::time::Instant::now();
         let descriptor = self.active.seal()?;
+        let diag_seal = diag_t0.elapsed();
         let tail = self.active.next_offset();
         let id = self.next_segment_id.fetch_add(1, Ordering::AcqRel);
         let base_offset = past_gap.unwrap_or(tail);
@@ -241,6 +243,7 @@ impl SegmentSet {
                 self.config.index_spacing_bytes,
             ),
         )?;
+        let diag_create = diag_t0.elapsed();
         replacement.continue_generations(self.active.last_generation());
         let retired = std::mem::replace(&mut self.active, replacement);
         self.active_reader = Arc::new(SegmentReader::open(
@@ -249,6 +252,7 @@ impl SegmentSet {
             base_offset,
         )?);
         self.bump_next_segment_id(id + 1);
+        let diag_reader = diag_t0.elapsed();
 
         // A sealed segment holding no records would break the `last_offset`
         // invariant `SealedEntry` relies on. Rather than list it, delete it:
@@ -272,6 +276,9 @@ impl SegmentSet {
 
         metrics::counter!(metrics_names::SEGMENT_ROLL_TOTAL).increment(1);
         metrics::gauge!(metrics_names::SEGMENT_COUNT).set((self.sealed.len() + 1) as f64);
+        let us = |d: std::time::Duration| d.as_micros() as u64;
+        tracing::warn!(target: "diag", dir = %self.dir.display(), seal_us = us(diag_seal), create_us = us(diag_create - diag_seal),
+            reader_us = us(diag_reader - diag_create), push_sealed_us = us(diag_t0.elapsed() - diag_reader), total_us = us(diag_t0.elapsed()), "diag roll steps");
         Ok(())
     }
 

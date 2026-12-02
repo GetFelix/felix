@@ -164,13 +164,17 @@ impl SegmentWriter {
         (reserve_limit_bytes, index_spacing_bytes): (u64, u64),
         entry: DirEntry,
     ) -> Result<Self> {
+        let diag_t0 = std::time::Instant::now();
         let created =
             BlankSegment::create(dir, id, reserve_limit_bytes, index_spacing_bytes, entry)?
                 .activate_with(header)
                 .and_then(|mut writer| {
+                    let diag_act = diag_t0.elapsed();
                     // The header must be durable before any record claims to live
                     // here.
                     sync_data(&writer.file)?;
+                    tracing::warn!(target: "diag", segment = id, blank_and_activate_us = diag_act.as_micros() as u64,
+                        header_sync_us = (diag_t0.elapsed() - diag_act).as_micros() as u64, "diag create steps");
                     writer.mark_synced(SEGMENT_HEADER_LEN);
                     Ok(writer)
                 });
@@ -648,14 +652,32 @@ impl SegmentWriter {
     /// Takes `&mut self` rather than consuming, so the caller can keep the
     /// sealed writer around to serve reads until it swaps in a replacement.
     pub fn seal(&mut self) -> Result<SegmentDescriptor> {
+        let t0 = std::time::Instant::now();
+        let dirty = self.size_bytes.saturating_sub(self.synced_bytes);
+        let alloc = std::fs::metadata(&self.path)
+            .map(|m| {
+                use std::os::unix::fs::MetadataExt;
+                m.blocks() * 512
+            })
+            .unwrap_or(0);
         self.sync()?;
+        let t_data = t0.elapsed();
         self.index.sync()?;
+        let t_index = t0.elapsed();
         self.reservation.close();
         self.file.set_len(self.size_bytes)?;
+        let t_trunc = t0.elapsed();
         if let Err(err) = sync_data(&self.file) {
             self.poison_after_failed_sync();
             return Err(StorageError::SyncFailed(err.to_string()));
         }
+        let t_trunc_sync = t0.elapsed();
+        let us = |d: std::time::Duration| d.as_micros() as u64;
+        tracing::warn!(target: "diag", segment = self.id, size = self.size_bytes, dirty_bytes = dirty, allocated_bytes = alloc,
+            data_sync_us = us(t_data), index_sync_us = us(t_index - t_data), truncate_us = us(t_trunc - t_index),
+            truncate_sync_us = us(t_trunc_sync - t_trunc), "diag seal steps");
+        let diag_known = std::time::Instant::now();
+        let _diag_guard = DiagOnDrop(diag_known, self.id);
         // Spares the next open a walk of the segment to find its generations.
         // Written once the records are durable, and derived, so a failure
         // costs only that walk.
@@ -853,10 +875,15 @@ impl BlankSegment {
             .create_new(true)
             .open(&path)?;
         let reserve = Reservation::initial_bytes(reserve_limit_bytes);
-        let created = preallocate(&file, 0, reserve).and_then(|()| match entry {
+        let t0 = std::time::Instant::now();
+        let pre = preallocate(&file, 0, reserve);
+        let t_pre = t0.elapsed();
+        let created = pre.and_then(|()| match entry {
             DirEntry::Sync => sync_dir(dir),
             DirEntry::Deferred => Ok(()),
         });
+        tracing::warn!(target: "diag", segment = id, reserve, preallocate_us = t_pre.as_micros() as u64,
+            dir_sync_us = (t0.elapsed() - t_pre).as_micros() as u64, "diag blank segment create");
         if let Err(err) = created {
             // On a full disk the reservation is what fails. A file left behind
             // would be a log's only segment with no header.
@@ -1026,3 +1053,10 @@ pub(crate) fn check_sizes(records: &[AppendRecord]) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+struct DiagOnDrop(std::time::Instant, SegmentId);
+impl Drop for DiagOnDrop {
+    fn drop(&mut self) {
+        tracing::warn!(target: "diag", segment = self.1, known_persist_us = self.0.elapsed().as_micros() as u64, "diag known persist");
+    }
+}
