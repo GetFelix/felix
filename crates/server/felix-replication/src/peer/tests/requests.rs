@@ -426,6 +426,50 @@ async fn appends_past_the_budget_wait_for_a_slow_peer_instead_of_shedding() {
     stop.cancel();
 }
 
+/// An append that finds no room before half its sender's deadline is
+/// refused as busy, so the sender hears that before its own timeout, which
+/// would count the peer as lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_that_waits_past_half_its_deadline_is_busy() {
+    let config = PeerTransportConfig {
+        max_inflight_per_peer: 1,
+        request_timeout: Duration::from_secs(10),
+        ..config()
+    };
+    let (addr, stop) = raft_listener(&config).await;
+    let pool = pool(config);
+
+    let mut stalled = Vec::new();
+    for group in 1..=crate::peer::RAFT_APPEND_WINDOW {
+        let pool = Arc::clone(&pool);
+        stalled.push(tokio::spawn(async move {
+            let append = raft_call(raft_body(
+                crate::peer::RAFT_APPEND_ENTRIES,
+                10_000,
+                group as u8,
+            ));
+            pool.request(PEER, addr, append).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let started = tokio::time::Instant::now();
+    let append = raft_call(raft_body(crate::peer::RAFT_APPEND_ENTRIES, 400, 9));
+    let busy = pool.request(PEER, addr, append).await.expect_err("no room");
+    assert!(matches!(busy, PeerError::Busy { .. }), "{busy:?}");
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(150) && waited < Duration::from_millis(350),
+        "waited {waited:?}"
+    );
+
+    pool.shutdown().await;
+    stop.cancel();
+    for task in stalled {
+        task.abort();
+    }
+}
+
 /// Appends that carry entries reach the part of their handler that must be
 /// in order in the order the stream carried them, though the first one's
 /// task gets there last.

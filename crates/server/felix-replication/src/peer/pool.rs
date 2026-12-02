@@ -348,7 +348,13 @@ impl PeerPool {
         let permit = match Arc::clone(budget).try_acquire_owned() {
             Ok(permit) => Some(permit),
             Err(_) if raft_entries => {
-                let wait = request_timeout(&self.config, &message);
+                // Half the sender's deadline, so the refusal reaches it
+                // before its own timeout, which would count the peer lost.
+                let deadline = match &message {
+                    InternalMessage::Raft(call) => super::raft_deadline(&call.body),
+                    _ => super::RAFT_MAX_DEADLINE,
+                };
+                let wait = (deadline / 2).min(request_timeout(&self.config, &message));
                 tokio::select! {
                     permit = tokio::time::timeout(wait, Arc::clone(budget).acquire_owned()) => {
                         permit.ok().and_then(Result::ok)
