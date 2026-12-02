@@ -307,9 +307,10 @@ fn a_hole_between_segments_fails_the_open() {
     let mut log = filled(dir.path(), 20);
     log.sync().expect("sync");
     drop(log);
+    // At the derived offset, so only the index jumps.
     let start = LogStart {
         index: 41,
-        offset: 41,
+        offset: 21,
     };
     create_segment(dir.path(), &config(), start).expect("create");
     // No purge covers the entries between them.
@@ -362,9 +363,43 @@ fn a_torn_tail_in_a_sealed_segment_fails_the_open() {
     log.sync().expect("sync");
     let firsts = segment_files(dir.path());
     drop(log);
-    cut_segment(dir.path(), firsts[0], 2);
+    let path = segment_path(dir.path(), firsts[0]);
+    let whole = std::fs::read(&path).expect("read");
+    // Cut inside its last frame, which also leaves a hole before the next
+    // segment, and bytes past its last frame, which do not.
+    let cut = whole[..whole.len() - 2].to_vec();
+    let mut longer = whole.clone();
+    longer.extend_from_slice(&[0xAB; 3]);
+    for damaged in [cut, longer] {
+        std::fs::write(&path, &damaged).expect("damage");
+        let err = open(dir.path(), None).expect_err("sealed segments are synced whole");
+        assert!(matches!(err, StorageError::Corruption(_)), "{err}");
+    }
+}
 
-    let err = open(dir.path(), None).expect_err("sealed segments are synced whole");
+#[test]
+fn a_sealed_segment_is_checked_after_its_last_index_entry_and_on_reads() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 20);
+    log.sync().expect("sync");
+    let firsts = segment_files(dir.path());
+    drop(log);
+    // Without its index a sealed segment is scanned, and its index rebuilt.
+    std::fs::remove_file(index_path(dir.path(), firsts[0])).expect("remove");
+    let log = open(dir.path(), None).expect("reopen");
+    assert_eq!(entries(&log, 1, 21), history(1, 20));
+    drop(log);
+    assert!(index_path(dir.path(), firsts[0]).exists());
+
+    // Rot in a sealed segment's first frame, before its last index entry, is
+    // found by the read that reaches it.
+    let path = segment_path(dir.path(), firsts[0]);
+    let mut bytes = std::fs::read(&path).expect("read");
+    let at = FRAME_SEGMENT_HEADER_LEN as usize + 46;
+    bytes[at] ^= 0xFF;
+    std::fs::write(&path, &bytes).expect("rot");
+    let log = open(dir.path(), None).expect("opens without reading it");
+    let err = log.read_range(1, 2).expect_err("the read checks it");
     assert!(matches!(err, StorageError::Corruption(_)), "{err}");
 }
 

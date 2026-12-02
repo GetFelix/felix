@@ -134,21 +134,11 @@ impl FrameLog {
         let mut last: Option<FrameHeader> = None;
         let mut expected: Option<(u64, Offset)> = None;
         for &first in older {
-            let scan = scan_segment(dir, label, &config, first, false)?;
-            if let Some(tail) = &scan.torn_tail {
-                // Rollover syncs a segment before creating the next, so a
-                // sealed segment's tail was never unfinished.
-                return Err(corrupt(label, first, tail.position, tail.cause.clone()));
-            }
-            follows(label, first, &scan.header, expected)?;
-            expected = Some(next_of(&scan)?);
-            last = scan.last_header.or(last);
-            sealed.push(Sealed {
-                header: scan.header,
-                index: scan.index,
-                end: scan.valid_bytes,
-                next_index: scan.next_index,
-            });
+            let (segment, tail) = open_sealed(dir, label, &config, first)?;
+            follows(label, first, &segment.header, expected)?;
+            expected = Some((segment.next_index, derived(&tail)?));
+            last = Some(tail);
+            sealed.push(segment);
         }
         let scan = scan_segment(dir, label, &config, last_first, config.repair_checksum_tail)?;
         follows(label, last_first, &scan.header, expected)?;
@@ -622,13 +612,60 @@ fn sealed_from(writer: &FrameWriter) -> Sealed {
     }
 }
 
-/// The next index and the derived next offset after a scanned segment.
-fn next_of(scan: &FrameScan) -> Result<(u64, Offset)> {
-    let offset = match &scan.last_header {
-        Some(header) => derived(header)?,
-        None => scan.header.base_offset,
+/// A sealed segment and its last frame. As for record segments, only the
+/// frames after its last index entry are checked here, and every read checks
+/// the frames it returns. A missing or stale index, or a tail that does not
+/// check out, costs a full scan, which decides whether the segment is sound.
+fn open_sealed(
+    dir: &Path,
+    label: &str,
+    config: &FrameLogConfig,
+    first: u64,
+) -> Result<(Sealed, FrameHeader)> {
+    let path = segment_path(dir, first);
+    let end = crate::fs::metadata(&path)?.len();
+    let reader = FrameReader::open(&path, first, label)?;
+    let header = *reader.header();
+    if header.first_index == first
+        && let Some(index) = FrameIndex::load(&index_path(dir, first), &header, end)
+        && let Some(tail) = reader.check_tail(&index, end)?
+    {
+        let segment = Sealed {
+            header,
+            index,
+            end,
+            next_index: tail.last.index + 1,
+        };
+        return Ok((segment, tail.last));
+    }
+    drop(reader);
+    let scan = scan_segment(dir, label, config, first, false)?;
+    if let Some(tail) = &scan.torn_tail {
+        // Rollover syncs a segment before creating the next, so a sealed
+        // segment's tail was never unfinished.
+        return Err(corrupt(label, first, tail.position, tail.cause.clone()));
+    }
+    let Some(last) = scan.last_header else {
+        return Err(corrupt(
+            label,
+            first,
+            scan.valid_bytes,
+            CorruptionKind::Truncated {
+                needed: 1,
+                available: 0,
+            },
+        ));
     };
-    Ok((scan.next_index, offset))
+    if let Err(err) = scan.index.persist(&index_path(dir, first), &scan.header) {
+        tracing::warn!(log = label, segment = first, %err, "could not rewrite a frame index");
+    }
+    let segment = Sealed {
+        header: scan.header,
+        index: scan.index,
+        end: scan.valid_bytes,
+        next_index: scan.next_index,
+    };
+    Ok((segment, last))
 }
 
 fn last_entry(header: FrameHeader) -> LastEntry {
