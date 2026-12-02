@@ -3859,7 +3859,10 @@ async fn a_leaderless_member_placement_moved_off_routes_by_placement() {
 /// is kept.
 #[test]
 fn a_raft_log_rolls_in_the_background_unless_the_broker_says_otherwise() {
-    let default = LogConfig::default().rollover_threshold_percent;
-    assert!(super::raft_rollover_threshold(default) < 100);
-    assert_eq!(super::raft_rollover_threshold(60), 60);
+    assert!(super::raft_rollover_threshold(&LogConfig::default()) < 100);
+    let set = LogConfig {
+        rollover_threshold_percent: 60,
+        ..LogConfig::default()
+    };
+    assert_eq!(super::raft_rollover_threshold(&set), 60);
 }

@@ -2019,21 +2019,6 @@ impl DiskLog {
         self.inner.commit_path_writes.load(Ordering::SeqCst)
     }
 
-    /// Park the next background roll just before it seals the segment it
-    /// retired. Sending on, or dropping, the returned sender lets it go.
-    pub(crate) fn park_next_seal(&self) -> std::sync::mpsc::Sender<()> {
-        let (release, held) = std::sync::mpsc::channel();
-        *self.inner.hold_next_seal.lock() = Some(held);
-        release
-    }
-
-    /// Whether a background roll has installed its segment and is parked
-    /// before (or busy) sealing the one it retired.
-    pub(crate) fn roll_is_sealing(&self) -> bool {
-        self.inner.hold_next_seal.lock().is_none()
-            && self.inner.roll_state.load(Ordering::Acquire) == RollState::Sealing as u8
-    }
-
     /// Replica-state writes made so far.
     pub(crate) fn replica_writes(&self) -> u64 {
         self.inner.replica_writes.load(Ordering::SeqCst)
@@ -3297,3 +3282,22 @@ fn now_micros() -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+/// Hooks for the background-roll tests outside this module.
+#[cfg(test)]
+impl DiskLog {
+    /// Park the next background roll just before it seals the segment it
+    /// retired. Sending on, or dropping, the returned sender lets it go.
+    pub(crate) fn park_next_seal(&self) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel();
+        *self.inner.hold_next_seal.lock() = Some(held);
+        release
+    }
+
+    /// Whether a background roll has installed its segment and is parked
+    /// before (or busy) sealing the one it retired.
+    pub(crate) fn roll_is_sealing(&self) -> bool {
+        self.inner.hold_next_seal.lock().is_none()
+            && self.inner.roll_state.load(Ordering::Acquire) == RollState::Sealing as u8
+    }
+}
