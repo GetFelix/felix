@@ -803,8 +803,14 @@ member, and `FELIX_RAFT_TLS_REVOKED` lists SHA-256 fingerprints of certificates
 refused on inbound requests and, on the client side, on the server a member
 connects to. The list is read at startup only. The voter record holds no
 member incarnation, so one certificate per incarnation plus revocation
-approximates it. The client checks that the server certificate names some
-member of this cluster, not that it names the member it meant to reach (#2912).
+approximates it. The client checks that the server certificate names the
+member it meant to reach: every outbound peer client is built for one member
+id, its verifier refuses a certificate naming any other, and its connection
+pool is its own, so a connection checked against one member is never reused
+for another. Every outbound request knows its target id: Raft RPCs, the
+first-start probes and forming records, the floor and catch-up queries, the
+version probes and forwarding to a leader. A forward whose refusal names a
+leader address but no leader id is not sent.
 
 The network layer resolves a member's address from `FELIX_RAFT_PEERS` by
 id before falling back to the address recorded in the membership, so moving

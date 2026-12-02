@@ -26,11 +26,12 @@ use std::sync::Arc;
 use felix_storage::raft_log::transfer;
 
 use super::hold::Hold;
+use super::peer::PeerClients;
 use super::types::{LogId, Snapshot, TypeConfig, Vote};
 use super::{NodeId, PeerSecurity, wire};
 
 pub(super) struct HttpNetworkFactory {
-    client: reqwest::Client,
+    clients: PeerClients,
     scheme: &'static str,
     peer_addrs: BTreeMap<NodeId, String>,
     heartbeat: Duration,
@@ -44,13 +45,14 @@ impl HttpNetworkFactory {
         heartbeat: Duration,
         hold: Arc<Hold>,
     ) -> anyhow::Result<Self> {
-        // One client, shared by every peer connection: reqwest pools per
-        // host underneath. The timeout bounds a peer that accepts and then
-        // hangs — an unanswered RPC must become an error openraft can react
-        // to, not a stuck replication task.
-        let client = security.client(std::time::Duration::from_secs(10))?;
+        // One client per member, each with its own pool, so a connection
+        // checked against one member never carries another's RPCs. The
+        // timeout bounds a peer that accepts and then hangs: an unanswered
+        // RPC must become an error openraft can react to, not a stuck
+        // replication task.
+        let clients = PeerClients::new(security, std::time::Duration::from_secs(10))?;
         Ok(Self {
-            client,
+            clients,
             scheme: security.scheme(),
             peer_addrs,
             heartbeat,
@@ -72,7 +74,7 @@ impl RaftNetworkFactory<TypeConfig> for HttpNetworkFactory {
         // change.
         let addr = self.peer_addrs.get(&target).unwrap_or(&node.addr);
         HttpNetwork {
-            client: self.client.clone(),
+            client: self.clients.to(target).map_err(|err| format!("{err:#}")),
             target,
             base: format!("{}://{addr}", self.scheme),
             heartbeat: self.heartbeat,
@@ -83,7 +85,9 @@ impl RaftNetworkFactory<TypeConfig> for HttpNetworkFactory {
 }
 
 pub(super) struct HttpNetwork {
-    client: reqwest::Client,
+    /// Only ever accepts `target`'s certificate. An error when it could not
+    /// be built, and every RPC then reads as unreachable.
+    client: Result<reqwest::Client, String>,
     target: u64,
     base: String,
     heartbeat: Duration,
@@ -156,16 +160,22 @@ impl HttpNetwork {
     #[cfg(test)]
     pub(super) fn for_tests_as(target: NodeId, addr: &str, hold: Arc<Hold>) -> Self {
         Self {
-            client: reqwest::Client::builder()
+            client: Ok(reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
                 .build()
-                .expect("client"),
+                .expect("client")),
             target,
             base: format!("http://{addr}"),
             heartbeat: Duration::from_millis(150),
             hold,
             acknowledged: None,
         }
+    }
+
+    fn client(&self) -> Result<&reqwest::Client, Unreachable<TypeConfig>> {
+        self.client
+            .as_ref()
+            .map_err(|why| Unreachable::new(&std::io::Error::other(why.clone())))
     }
 
     /// The peer's answer, its refusal included.
@@ -179,7 +189,8 @@ impl HttpNetwork {
         Resp: serde::de::DeserializeOwned,
     {
         let url = format!("{}{}", self.base, super::peer_route(path));
-        self.answer(self.client.post(url).json(request)).await
+        let client = self.client().map_err(RPCError::Unreachable)?;
+        self.answer(client.post(url).json(request)).await
     }
 
     async fn answer<Resp>(
@@ -248,8 +259,11 @@ impl HttpNetwork {
     /// Settle a fresh mark with a probe of this member alone, off the send
     /// path.
     fn ask(&self) {
+        let Ok(client) = self.client.clone() else {
+            return;
+        };
         let hold = Arc::clone(&self.hold);
-        let (client, base, target) = (self.client.clone(), self.base.clone(), self.target);
+        let (base, target) = (self.base.clone(), self.target);
         tokio::spawn(async move { hold.ask(target, &client, &base).await });
     }
 
@@ -418,7 +432,7 @@ impl RaftNetworkV2<TypeConfig> for HttpNetwork {
         let body = snapshot_body(&head, snapshot.snapshot, progress.clone());
         let url = format!("{}{}", self.base, super::peer_route("install-snapshot"));
         let request = self
-            .client
+            .client()?
             .post(url)
             .timeout(NO_TOTAL_LIMIT)
             .body(reqwest::Body::wrap_stream(body));
