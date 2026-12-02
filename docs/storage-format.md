@@ -984,7 +984,11 @@ A piece frame holds one record of a batch the Raft path still stores as an
 entry per record: an idempotent producer's batch of more than one record,
 or a conditional batch. It keeps the record's place in its batch, so a
 reader still treats a conditional batch as data only once its last piece is
-in. It goes once a publish is one entry, before format v9 freezes.
+in. It goes once a publish is one entry, before format v9 freezes. The tag
+has one encoding: a flag bit other than bit 0, a position outside the
+batch, a producer or sequence on a conditional piece, or a producer's batch
+of one record (which is a data frame) is refused when written and when
+read.
 
 Each record in a frame is a 20-byte header and its body:
 
@@ -1093,6 +1097,10 @@ named `<first index, 20 digits>.frames` with the index beside it as
   whose log ends at or below the purged id restarts it at the start the
   caller gives (the snapshot's), so a crash before the restart began does
   not leave a log that refuses the next entry.
+- **A read by offset returns a conditional batch only whole.** A read that
+  starts inside one goes back to its first piece, one that ends inside one
+  reads on to its last, a batch cut short by a leader change is never
+  returned, and one whose last piece is not in the log yet is held back.
 - **A newest segment whose creation never finished is removed.** A
   segment's header is synced before any frame goes after it, so a newest
   file shorter than a header, or exactly a header that does not decode,
