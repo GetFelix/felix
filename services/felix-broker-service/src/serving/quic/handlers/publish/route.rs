@@ -152,6 +152,7 @@ pub(crate) async fn resolve_route(
             stream,
             "publish refused: this broker no longer holds a lease on the shards it led",
         );
+        count_publish("unroutable");
         return PublishRoute::Refused(ClientError::fenced(
             "this broker no longer holds a lease on the shards it led",
         ));
@@ -216,6 +217,7 @@ pub(crate) enum PublishRoute {
     /// Another broker owns it.
     Forward(ForwardTarget),
     /// Nobody can take it right now, or the stream does not resolve, and why.
+    /// The router has already counted the refusal, so callers do not.
     Refused(ClientError),
 }
 
@@ -227,7 +229,10 @@ impl PublishRoute {
                 generation,
                 fenced,
             },
-            None => Self::Refused(ClientError::not_found("stream does not resolve")),
+            None => {
+                count_publish("error");
+                Self::Refused(ClientError::not_found("stream does not resolve"))
+            }
         }
     }
 }

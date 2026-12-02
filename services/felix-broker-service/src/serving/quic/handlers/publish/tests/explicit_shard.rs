@@ -151,3 +151,71 @@ async fn a_stream_not_routed_yet_is_retryable_not_out_of_range() {
         0
     );
 }
+
+/// One refused publish is one request: the router's reason is the only label
+/// it moves.
+#[tokio::test]
+async fn a_refused_batch_is_counted_once_under_its_reason() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
+
+    let broker = Broker::new(EphemeralCache::new().into());
+    let (mut publish_ctx, mut rx, _tx) = make_publish_context(1);
+    publish_ctx.ingress = Some(Arc::new(ingress_with_routing(4, ShardRouting::Modulo)));
+    let mut cache = HashMap::default();
+    let mut key = String::new();
+    let (out_ack_tx, mut out_ack_rx) = mpsc::channel(4);
+    let out_ack_depth = Arc::new(AtomicUsize::new(0));
+    let (ack_throttle_tx, _ack_throttle_rx) = watch::channel(false);
+    let (cancel_tx, _cancel_rx) = watch::channel(false);
+    let ack_timeout_state = Arc::new(parking_lot::Mutex::new(
+        AckTimeoutState::new(Instant::now()),
+    ));
+    handle_publish_batch_message(
+        &broker,
+        &publish_ctx,
+        None,
+        &mut cache,
+        &mut key,
+        false,
+        false,
+        AckEncoding::Json,
+        &out_ack_tx,
+        &out_ack_depth,
+        &ack_throttle_tx,
+        &ack_timeout_state,
+        &cancel_tx,
+        &CommitAcks::detached(Arc::new(Semaphore::new(1))),
+        "t1".to_string(),
+        "ns".to_string(),
+        "just-created".to_string(),
+        vec![Bytes::from_static(b"payload")],
+        None,
+        None,
+        Some(3),
+        Some(7),
+        Some(felix_wire::AckMode::PerBatch),
+        false,
+        String::new(),
+        None,
+    )
+    .await
+    .expect("handled");
+    assert!(
+        out_ack_rx.recv().await.is_some(),
+        "the refusal was not answered"
+    );
+    assert!(rx.try_recv().is_err(), "a refused publish was queued");
+
+    let rendered = handle.render();
+    let counted: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("felix_publish_requests_total"))
+        .collect();
+    assert_eq!(
+        counted,
+        [r#"felix_publish_requests_total{result="unroutable"} 1"#],
+        "{rendered}"
+    );
+}

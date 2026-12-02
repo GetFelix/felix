@@ -305,8 +305,8 @@ pub(crate) async fn handle_publish_batch_message(
         let quorum = needs_quorum(&target);
         let durable = targets_durable(&target);
         let on_raft = targets_raft(publish_ctx, &target);
+        // The router counted the refusal.
         let Some(target) = target else {
-            count_publish("error");
             if ack_mode != felix_wire::AckMode::None {
                 let request_id = request_id.expect("request id checked");
                 handle_ack_enqueue_result(

@@ -94,7 +94,7 @@ pub(crate) async fn handle_binary_publish_batch_uni(
         felix_wire::internal::AckMode::None,
         &auth_ctx.forward_credential(),
     ) else {
-        count_publish("error");
+        // The router counted the refusal.
         return Ok(true);
     };
     // No reply channel on a uni stream: refused headers drop the batch.
@@ -197,7 +197,7 @@ pub(crate) async fn handle_publish_message_uni(
         felix_wire::internal::AckMode::None,
         &credential,
     ) else {
-        count_publish("error");
+        // The router counted the refusal.
         return Ok(true);
     };
 
@@ -294,7 +294,7 @@ pub(crate) async fn handle_publish_batch_message_uni(
         felix_wire::internal::AckMode::None,
         &credential,
     ) else {
-        count_publish("error");
+        // The router counted the refusal.
         return Ok(true);
     };
     let payloads = payloads.into_iter().map(Bytes::from).collect::<Vec<_>>();
