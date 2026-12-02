@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use super::network::{RaftReply, RaftRequest, RaftTransport, Refused, send_each};
 use super::runtime::GroupRuntime;
 use super::wire;
-use crate::peer::{PeerRequester, RaftHandler};
+use crate::peer::{PeerError, PeerRequester, RaftHandler};
 
 /// Where each broker's internal listener is.
 pub trait PeerAddresses: Send + Sync + 'static {
@@ -130,9 +130,23 @@ where
             correlation_id: 0,
             body,
         });
+        // Busy, on this broker or the peer's listener, is not a lost peer:
+        // marked down, a healthy follower would be backed off from.
+        let busy = || {
+            Refused::Slow(Box::new(super::network::Addressee {
+                group: request.group().clone(),
+                to: request.to().clone(),
+            }))
+        };
         match self.requester.request(&broker, addr, call).await {
             Ok(InternalMessage::RaftAnswer(answer)) => wire::decode_reply(answer.body)
                 .map_err(|err| unreachable(format!("its answer does not read: {err}")))?,
+            Ok(InternalMessage::ReplicateError(refusal))
+                if refusal.code == felix_wire::internal::ErrorCode::Overload =>
+            {
+                Err(busy())
+            }
+            Err(PeerError::Busy { .. }) => Err(busy()),
             // Overloaded, or a refusal from a build that does not know the
             // kind. Raft sends again later either way.
             Ok(other) => Err(unreachable(format!("it answered {:?}", other.kind()))),

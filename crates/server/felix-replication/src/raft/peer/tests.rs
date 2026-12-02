@@ -267,6 +267,80 @@ impl crate::peer::PeerRequester for Counting {
     }
 }
 
+/// A requester whose peer offers Raft and whose every request ends as
+/// `answer` says.
+struct Answering(Answer);
+
+type Answer = fn(&str) -> Result<InternalMessage, PeerError>;
+
+impl crate::peer::PeerRequester for Answering {
+    async fn request(
+        &self,
+        node_id: &str,
+        _addr: SocketAddr,
+        _message: InternalMessage,
+    ) -> Result<InternalMessage, PeerError> {
+        (self.0)(node_id)
+    }
+
+    async fn capabilities(
+        &self,
+        _node_id: &str,
+        _addr: SocketAddr,
+    ) -> Result<PeerCapabilities, PeerError> {
+        Ok(PeerCapabilities::RAFT)
+    }
+
+    async fn raft_offer(
+        &self,
+        _node_id: &str,
+        _addr: SocketAddr,
+    ) -> Result<crate::peer::RaftOffer, PeerError> {
+        Ok(crate::peer::RaftOffer {
+            capabilities: PeerCapabilities::RAFT,
+            layouts: Some(wire::LAYOUTS),
+        })
+    }
+}
+
+/// A full in-flight budget, on this broker or at the peer's listener, says
+/// the peer is busy, not gone. Refused as unreachable, it would mark a
+/// healthy follower down and back its leader off from it.
+#[tokio::test]
+async fn a_full_budget_is_slow_not_unreachable() {
+    let book = Book::default();
+    book.lock()
+        .insert("b".into(), "127.0.0.1:1".parse().expect("addr"));
+    let busy: [Answer; 2] = [
+        |node_id| {
+            Err(PeerError::Busy {
+                node_id: node_id.into(),
+                detail: "full".into(),
+            })
+        },
+        |_| {
+            Ok(InternalMessage::ReplicateError(
+                felix_wire::internal::ReplicateError {
+                    correlation_id: 0,
+                    code: felix_wire::internal::ErrorCode::Overload,
+                    expected_offset: 0,
+                    detail: "full".into(),
+                    reason: None,
+                },
+            ))
+        },
+    ];
+    for answer in busy {
+        let transport = PeerTransport::new(Arc::new(Answering(answer)), self::book(&book));
+        let refused = transport
+            .send(vote_for(GroupId::new(shard(), 0), MemberId::new("b", 1)))
+            .await
+            .err()
+            .expect("refused");
+        assert!(matches!(refused, Refused::Slow(_)), "{refused}");
+    }
+}
+
 #[tokio::test]
 async fn a_peer_that_has_not_offered_raft_is_never_sent_one() {
     let book = Book::default();

@@ -478,3 +478,105 @@ async fn a_held_commit_only_append_is_replaced_by_the_next_append() {
     drop(tx);
     task.await.unwrap();
 }
+
+/// A follower that writes an append, answers it once synced, and can crash:
+/// appends written and not yet synced are lost, and those in flight get no
+/// answer.
+#[derive(Default)]
+struct Crashing {
+    /// The last entry written, and the last synced.
+    log: Mutex<(u64, u64)>,
+    /// Syncs waiting, by the entry they make durable.
+    syncing: Mutex<Vec<(u64, oneshot::Sender<()>)>>,
+}
+
+impl Crashing {
+    /// Syncs everything written up to `upto`.
+    fn sync(&self, upto: u64) {
+        let mut log = self.log.lock().unwrap();
+        log.1 = log.1.max(upto);
+        let mut syncing = self.syncing.lock().unwrap();
+        for (_, tx) in syncing.extract_if(.., |(last, _)| *last <= upto) {
+            tx.send(()).ok();
+        }
+    }
+
+    /// Drops what is not synced and every sync waiting.
+    fn crash(&self) {
+        let mut log = self.log.lock().unwrap();
+        log.0 = log.1;
+        self.syncing.lock().unwrap().clear();
+    }
+}
+
+impl Appender for Crashing {
+    async fn append(&self, rpc: Append, _: RPCOption) -> Answer {
+        let (_, prev, last, _) = shape(&rpc);
+        let synced = {
+            let mut log = self.log.lock().unwrap();
+            if prev > log.0 {
+                return refused(shape(&rpc));
+            }
+            log.0 = last;
+            let (tx, rx) = oneshot::channel();
+            self.syncing.lock().unwrap().push((last, tx));
+            rx
+        };
+        match synced.await {
+            Ok(()) => Ok(Ok(Some(log_id(last)))),
+            Err(_) => unreachable(shape(&rpc)),
+        }
+    }
+}
+
+/// **A follower that crashes with a window in flight loses only entries it
+/// never acknowledged, and the leader hears of none of them.** The answers
+/// cut off by the crash end the stream quietly behind the acknowledgement,
+/// and the next stream starts from it and fills the lost tail.
+#[tokio::test(start_paused = true)]
+async fn a_crash_mid_window_loses_only_what_was_never_acknowledged() {
+    let follower = Arc::new(Crashing::default());
+    follower.log.lock().unwrap().0 = 5;
+    follower.log.lock().unwrap().1 = 5;
+    let (tx, rx) = mpsc::unbounded();
+    for n in 0..3 {
+        tx.unbounded_send(append(2, 5 + n, 6 + n, 5)).unwrap();
+    }
+    let answers = stream_append(Arc::clone(&follower), rx, option(), HOLD, WINDOW)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>();
+    let crash = async {
+        settle().await;
+        // All three are written; only the first is synced and answered.
+        assert_eq!(follower.log.lock().unwrap().0, 8);
+        follower.sync(6);
+        settle().await;
+        follower.crash();
+    };
+    let (answers, ()) = tokio::join!(answers, crash);
+    let acked: Vec<_> = answers
+        .iter()
+        .map(|answer| answer.as_ref().ok().cloned())
+        .collect();
+    assert_eq!(acked, [Some(Ok(Some(log_id(6))))]);
+    assert_eq!(*follower.log.lock().unwrap(), (6, 6));
+    drop(tx);
+
+    // openraft's next stream sends again from what was acknowledged.
+    let (tx, rx) = mpsc::unbounded();
+    tx.unbounded_send(append(2, 6, 8, 5)).unwrap();
+    drop(tx);
+    let answers = stream_append(Arc::clone(&follower), rx, option(), HOLD, WINDOW)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>();
+    let sync = async {
+        settle().await;
+        follower.sync(8);
+    };
+    let (answers, ()) = tokio::join!(answers, sync);
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].as_ref().unwrap(), &Ok(Some(log_id(8))));
+    assert_eq!(*follower.log.lock().unwrap(), (8, 8));
+}

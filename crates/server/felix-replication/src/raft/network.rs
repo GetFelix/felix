@@ -231,9 +231,10 @@ pub enum Refused {
     /// one would purge records it was never sent. No member takes one.
     #[error("{0} takes no snapshot: a shard's records are only in its log")]
     NoSnapshots(Box<Addressee>),
-    /// Sent with other groups' heartbeats, the member had not answered by
-    /// the time the others had. Its broker is up; the member may be busy.
-    #[error("{0} did not answer while the other heartbeats sent with it did")]
+    /// Its broker is up but the message got no answer: sent with other
+    /// groups' heartbeats, the member had not answered by the time the
+    /// others had, or a full in-flight budget on either broker held it back.
+    #[error("{0} did not answer, though its broker is up")]
     Slow(Box<Addressee>),
 }
 

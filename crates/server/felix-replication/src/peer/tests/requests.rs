@@ -375,6 +375,57 @@ async fn stalled_appends_do_not_take_the_budget_heartbeats_need() {
     }
 }
 
+/// A slow but healthy follower fills the appends' budget whenever its
+/// leaders keep a window in flight. The appends past it wait for room
+/// instead of being shed, which the Raft transport would take for a lost
+/// peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn appends_past_the_budget_wait_for_a_slow_peer_instead_of_shedding() {
+    struct SlowEcho;
+    #[async_trait::async_trait]
+    impl crate::peer::RaftHandler for SlowEcho {
+        async fn answer(&self, _from: Option<Arc<str>>, body: bytes::Bytes) -> bytes::Bytes {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            body
+        }
+
+        fn layouts(&self) -> felix_wire::internal::RaftLayouts {
+            felix_wire::internal::RaftLayouts::new(6, 6).expect("layouts")
+        }
+    }
+    let config = PeerTransportConfig {
+        max_inflight_per_peer: 1,
+        request_timeout: Duration::from_secs(10),
+        ..config()
+    };
+    let server = Listener::bind_with_retry(PEER, Arc::new(CountingHandler::default()), &config)
+        .await
+        .with_raft(Arc::new(SlowEcho));
+    let addr = server.local_addr().expect("addr");
+    let stop = CancellationToken::new();
+    tokio::spawn(server.serve(stop.clone()));
+    let pool = pool(config);
+
+    // Two full windows' worth, for two groups.
+    let budget = crate::peer::RAFT_APPEND_WINDOW;
+    let appends = (0..2 * budget).map(|i| {
+        let pool = Arc::clone(&pool);
+        async move {
+            let body = raft_body(crate::peer::RAFT_APPEND_ENTRIES, 10_000, (i % 2) as u8);
+            pool.request(PEER, addr, raft_call(body)).await
+        }
+    });
+    for answer in futures::future::join_all(appends).await {
+        match answer {
+            Ok(InternalMessage::RaftAnswer(_)) => {}
+            other => panic!("an append to a healthy peer was not answered: {other:?}"),
+        }
+    }
+
+    pool.shutdown().await;
+    stop.cancel();
+}
+
 /// Appends that carry entries reach the part of their handler that must be
 /// in order in the order the stream carried them, though the first one's
 /// task gets there last.

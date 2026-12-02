@@ -88,8 +88,23 @@ checks: a follower that takes an append it cannot place
 (`FelixRaftPipelineEveryConflict`), and a follower that answers before its
 sync (`FelixRaftPipelineCrashAckUnsynced`).
 
+The window changes when an append is sent, not when it is answered. Each
+append is answered at the point it would be alone: after its fsync under
+`OnCommit`, or at the write on a written-commit log under `Periodic`, whose
+loss on a power cut that mode already accepts (see per-shard Raft,
+"Proposal: commit on a written majority on relaxed brokers"). So pipelining
+adds no loss under any ack level or fsync mode.
+
+A leader change mid-window ends the stream: the new leader's appends carry a
+newer vote, the follower opens a new openraft stream for it, and the old
+leader's appends still on their way are refused for their older vote.
+
 What it costs: each append in flight takes a request slot on the peer link.
 The leader's budget for appends that carry entries, and the follower's for
 Raft messages on one stream, are three times the usual one, so a busy group's
-window is not shed for its size. A follower learns a commit carried by a
-held-back append up to one round trip later.
+window is not shed for its size. A slow follower can still fill them when
+many groups lead toward it. Then an append waits on the leader's broker for
+a free slot, as it would have waited for the answer before it, and a full
+budget on either side is answered as a slow member, not a lost broker: it
+neither marks the follower down nor backs its leader off. A follower learns
+a commit carried by a held-back append up to one round trip later.
