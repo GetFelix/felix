@@ -21,7 +21,7 @@ use crate::segment::frame::index::FrameIndex;
 use crate::segment::frame::reader::FrameReader;
 use crate::segment::frame::scan::{FrameScan, scan_frames};
 use crate::segment::frame::writer::FrameWriter;
-use crate::segment::frame::{Frame, FrameHeader, FrameSegmentHeader};
+use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, Frame, FrameHeader, FrameSegmentHeader};
 use crate::segment::scan::TailRepair;
 use crate::{Corruption, CorruptionKind, Result, StorageError};
 
@@ -103,15 +103,21 @@ struct Sealed {
 }
 
 impl FrameLog {
-    /// Open the log in `dir`, recovering it, or start one at `start` when
-    /// `dir` holds no segment.
+    /// Open the log in `dir`, recovering it.
     ///
     /// `purged` is the caller's purged id, which it stores before asking for
-    /// a purge. Segments whose every entry is at or below it are removed
-    /// first, finishing a purge or a restart a crash interrupted. Then
-    /// every segment is scanned. Only the active one may have a torn tail,
-    /// which is cut; a damaged sealed segment, or segments that do not
-    /// follow each other in both index and derived offset, fail the open.
+    /// a purge. `start` is where the log continues when it holds no entry
+    /// after `purged`: a new log's first entry, or after a purge past the
+    /// end, the snapshot's next index and next offset.
+    ///
+    /// A newest segment whose creation never finished (no whole header, no
+    /// frame) is removed. Segments whose every entry is at or below `purged`
+    /// are removed, finishing an interrupted purge. Only the active segment
+    /// may have a torn tail, which is cut; a damaged sealed segment, or
+    /// segments that do not follow each other in both index and derived
+    /// offset, fail the open. Last, a log that ends at or below `purged`
+    /// restarts at `start`, finishing a restart a crash interrupted or never
+    /// began.
     pub fn open(
         dir: &Path,
         label: &str,
@@ -120,6 +126,17 @@ impl FrameLog {
         purged: Option<u64>,
     ) -> Result<Self> {
         let mut firsts = segment_firsts(dir)?;
+        if let Some(&newest) = firsts.last()
+            && unfinished(dir, newest)?
+        {
+            tracing::warn!(
+                log = label,
+                segment = newest,
+                "discarding a segment whose creation never finished"
+            );
+            remove_segment(dir, newest)?;
+            firsts.pop();
+        }
         if let Some(purged) = purged {
             while firsts.len() > 1 && firsts[1] <= purged.saturating_add(1) {
                 remove_segment(dir, firsts[0])?;
@@ -130,6 +147,21 @@ impl FrameLog {
             let active = create_segment(dir, &config, start)?;
             return Ok(Self::with(dir, label, config, Vec::new(), active, purged));
         };
+        let mut log = Self::recover(dir, label, config, last_first, older, purged)?;
+        if purged.is_some_and(|purged| purged >= log.next_index()) {
+            log.restart_at(start)?;
+        }
+        Ok(log)
+    }
+
+    fn recover(
+        dir: &Path,
+        label: &str,
+        config: FrameLogConfig,
+        last_first: u64,
+        older: &[u64],
+        purged: Option<u64>,
+    ) -> Result<Self> {
         let mut sealed = Vec::with_capacity(older.len());
         let mut last: Option<FrameHeader> = None;
         let mut expected: Option<(u64, Offset)> = None;
@@ -610,6 +642,20 @@ fn sealed_from(writer: &FrameWriter) -> Sealed {
         end: writer.size_bytes(),
         next_index: writer.next_index(),
     }
+}
+
+/// Whether the segment at `first` was created but its header never reached
+/// the disk whole: shorter than a header, or exactly a header's length
+/// that does not decode. Either way it holds no frame, since nothing is
+/// written after a header before the header is synced.
+fn unfinished(dir: &Path, first: u64) -> Result<bool> {
+    let path = segment_path(dir, first);
+    let len = crate::fs::metadata(&path)?.len();
+    if len > FRAME_SEGMENT_HEADER_LEN {
+        return Ok(false);
+    }
+    let bytes = crate::fs::read(&path)?;
+    Ok(len < FRAME_SEGMENT_HEADER_LEN || FrameSegmentHeader::decode(&bytes).is_err())
 }
 
 /// A sealed segment and its last frame. As for record segments, only the

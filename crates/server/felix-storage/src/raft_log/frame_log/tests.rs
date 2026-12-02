@@ -7,6 +7,15 @@ use crate::raft_log::entry_frame::{entry_from_frame, frame_from_entry};
 use crate::raft_log::tests::{Codec, TestEntry, Types, blank, membership, normal};
 use crate::segment::frame::FRAME_SEGMENT_HEADER_LEN;
 
+fn segment_header(first_index: u64, base_offset: u64) -> [u8; FRAME_SEGMENT_HEADER_LEN as usize] {
+    FrameSegmentHeader {
+        base_offset,
+        first_index,
+        created_at_micros: 0,
+    }
+    .encode()
+}
+
 const LABEL: &str = "t/ns/raft/0";
 
 /// Small segments, so a log of a dozen entries spans several.
@@ -26,6 +35,15 @@ const START: LogStart = LogStart {
 
 fn open(dir: &Path, purged: Option<u64>) -> Result<FrameLog> {
     FrameLog::open(dir, LABEL, config(), START, purged)
+}
+
+fn open_at(dir: &Path, purged: Option<u64>, start: LogStart) -> Result<FrameLog> {
+    FrameLog::open(dir, LABEL, config(), start, purged)
+}
+
+/// A segment at `first` as a crash during its creation leaves it.
+fn unfinished_segment(dir: &Path, first: u64, bytes: &[u8]) {
+    std::fs::write(segment_path(dir, first), bytes).expect("write");
 }
 
 /// Append `entries`, each at the base offset the log derives, as a leader
@@ -299,6 +317,60 @@ fn a_crash_between_a_restart_and_its_removals_leaves_only_the_restart() {
     let log = open(dir.path(), Some(40)).expect("reopen");
     assert_eq!(segment_files(dir.path()), vec![41]);
     assert_eq!((log.next_index(), log.next_offset()), (41, 41));
+}
+
+#[test]
+fn an_open_restarts_a_log_whose_purge_passed_its_end() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 30);
+    log.sync().expect("sync");
+    // The snapshot through 50 is installed and purged, and the power goes
+    // before the restart.
+    log.purge_through(50).expect("purge");
+    drop(log);
+    let start = LogStart {
+        index: 51,
+        offset: 51,
+    };
+    open(dir.path(), Some(50)).expect_err("no snapshot to restart at");
+    let mut log = open_at(dir.path(), Some(50), start).expect("reopen");
+    assert_eq!((log.next_index(), log.next_offset()), (51, 51));
+    assert_eq!(segment_files(dir.path()), vec![51]);
+    append(&mut log, &history(51, 52)).expect("the next entry");
+}
+
+#[test]
+fn a_newest_segment_whose_creation_never_finished_is_removed() {
+    let short = segment_header(0, 0);
+    for bytes in [&[][..], &short[..10], &[0u8; 36][..]] {
+        let dir = new_dir();
+        let mut log = filled(dir.path(), 20);
+        log.sync().expect("sync");
+        let next = log.next_index();
+        drop(log);
+        unfinished_segment(dir.path(), next, bytes);
+
+        let mut log = open(dir.path(), None).expect("reopen");
+        assert!(!segment_path(dir.path(), next).exists());
+        assert_eq!((log.next_index(), log.next_offset()), (next, next));
+        append(&mut log, &history(next, next + 2)).expect("append");
+    }
+    // The first segment of a new log.
+    let dir = new_dir();
+    unfinished_segment(dir.path(), 1, &short[..10]);
+    let log = open(dir.path(), None).expect("open");
+    assert_eq!(log.next_index(), 1);
+}
+
+#[test]
+fn an_unfinished_segment_below_the_newest_fails_the_open() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 20);
+    log.sync().expect("sync");
+    let firsts = segment_files(dir.path());
+    drop(log);
+    unfinished_segment(dir.path(), firsts[1], &segment_header(0, 0)[..10]);
+    open(dir.path(), None).expect_err("only the newest can be unfinished");
 }
 
 #[test]

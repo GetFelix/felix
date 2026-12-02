@@ -120,3 +120,52 @@ fn a_cut_after_a_restart_starts_at_the_snapshot() {
         assert_eq!(segment_files(&sim.dir()), vec![51], "seed {seed}");
     }
 }
+
+#[test]
+fn a_cut_between_a_purge_past_the_end_and_its_restart_restarts_on_open() {
+    for seed in 0..SEEDS {
+        let sim = Sim::new("purge-restart", seed);
+        let mut log = open(&sim.dir(), None).expect("open");
+        append(&mut log, &history(1, 30)).expect("append");
+        log.sync().expect("sync");
+        log.purge_through(50).expect("purge");
+        drop(log);
+        sim_fs::crash(&sim.0, seed).expect("crash");
+
+        let start = LogStart {
+            index: 51,
+            offset: 51,
+        };
+        let mut log = open_at(&sim.dir(), Some(50), start).expect("reopen");
+        assert_eq!(
+            (log.next_index(), log.next_offset()),
+            (51, 51),
+            "seed {seed}"
+        );
+        append(&mut log, &history(51, 52)).expect("the next entry");
+    }
+}
+
+#[test]
+fn a_cut_while_a_segment_is_created_leaves_the_log_before_it() {
+    for seed in 0..SEEDS {
+        let sim = Sim::new("create", seed);
+        let mut log = open(&sim.dir(), None).expect("open");
+        append(&mut log, &history(1, 20)).expect("append");
+        log.sync().expect("sync");
+        let next = log.next_index();
+        drop(log);
+        // A roll's creation up to its header write, before the sync.
+        let file = crate::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(segment_path(&sim.dir(), next))
+            .expect("create");
+        crate::io::write_at(&file, &segment_header(next, next), 0).expect("header");
+        drop(file);
+        sim_fs::crash(&sim.0, seed).expect("crash");
+
+        recover(&sim, None, 20, 20, &format!("seed {seed}"));
+    }
+}
