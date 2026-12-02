@@ -235,6 +235,7 @@ fn a_publish_batch_with_headers_is_these_bytes() {
         None,
         None,
         None,
+        None,
         "t",
         "n",
         "s",
@@ -255,6 +256,7 @@ fn a_publish_batch_with_headers_is_these_bytes() {
 fn a_keyed_publish_batch_with_headers_round_trips() {
     let payloads = vec![Bytes::from_static(b"p1")];
     let bytes = binary::encode_publish_batch_bytes_with_headers(
+        None,
         None,
         None,
         Some(b"k"),
@@ -284,7 +286,7 @@ fn a_batch_whose_headers_are_all_none_is_the_plain_frame() {
             binary::encode_publish_batch_bytes_with_stats_keyed(key, "t", "n", "s", &payloads)
                 .expect("plain");
         let with = binary::encode_publish_batch_bytes_with_headers(
-            None, None, key, "t", "n", "s", &payloads, &none,
+            None, None, None, key, "t", "n", "s", &payloads, &none,
         )
         .expect("with headers");
         assert_eq!(with, plain);
@@ -304,7 +306,7 @@ fn headers_that_do_not_line_up_with_the_payloads_are_refused() {
     let payloads = vec![b"p1".to_vec(), b"p2".to_vec()];
     let encode = |headers: &[Option<Bytes>]| {
         binary::encode_publish_batch_bytes_with_headers(
-            None, None, None, "t", "n", "s", &payloads, headers,
+            None, None, None, None, "t", "n", "s", &payloads, headers,
         )
     };
     assert!(matches!(encode(&[Some(block())]), Err(Error::Incomplete)));
@@ -346,7 +348,7 @@ fn an_extension_word_of_zero_is_refused() {
 #[test]
 fn an_unknown_extension_bit_is_refused() {
     let body = &golden_headers_frame()[FrameHeader::LEN + 4..];
-    for ext in [0x2, 0x8000_0000, 0x3] {
+    for ext in [0x4, 0x8000_0000, 0x5] {
         assert!(
             matches!(
                 binary::decode_publish_batch(&extended(ext, body)),
@@ -448,6 +450,7 @@ fn a_block_the_decoder_would_refuse_is_not_encoded() {
     ] {
         assert!(matches!(
             binary::encode_publish_batch_bytes_with_headers(
+                None,
                 None,
                 None,
                 None,

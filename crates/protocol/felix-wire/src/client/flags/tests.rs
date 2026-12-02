@@ -45,9 +45,13 @@ fn the_extended_flag_is_the_last_bit_and_not_a_known_flag() {
 }
 
 #[test]
-fn record_headers_is_the_first_extension_bit() {
+fn the_extension_bits_are_record_headers_then_a_named_shard() {
     assert_eq!(EXT_RECORD_HEADERS, 0x0000_0001);
-    assert_eq!(KNOWN_EXT_FLAGS, EXT_RECORD_HEADERS);
+    assert_eq!(crate::EXT_PUBLISH_SHARD, 0x0000_0002);
+    assert_eq!(
+        KNOWN_EXT_FLAGS,
+        EXT_RECORD_HEADERS | crate::EXT_PUBLISH_SHARD
+    );
 }
 
 #[test]

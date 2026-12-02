@@ -320,6 +320,7 @@ fn a_damaged_frame_with_record_headers_never_panics_or_returns_a_bad_block() {
         binary::encode_publish_batch_bytes_with_headers(
             None,
             None,
+            None,
             Some(b"k"),
             "t",
             "n",
@@ -330,6 +331,7 @@ fn a_damaged_frame_with_record_headers_never_panics_or_returns_a_bad_block() {
         .expect("publish"),
         binary::encode_publish_batch_bytes_with_headers(
             Some((5, AckMode::PerBatch)),
+            None,
             None,
             None,
             "t",

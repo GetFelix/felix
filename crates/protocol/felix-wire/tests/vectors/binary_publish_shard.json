@@ -1,0 +1,14 @@
+{
+  "name": "binary_publish_shard",
+  "kind": "binary_publish_batch_shard",
+  "flags": 32769,
+  "tenant_id": "t",
+  "namespace": "n",
+  "stream": "s",
+  "shard": 3,
+  "payloads_utf8": [
+    "p1"
+  ],
+  "payload_hex": "000000020000000300017400016e00017300000001000000027031",
+  "frame_hex": "464c5831000180010000001b000000020000000300017400016e00017300000001000000027031"
+}

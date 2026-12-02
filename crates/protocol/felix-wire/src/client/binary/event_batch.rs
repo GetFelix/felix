@@ -7,7 +7,7 @@ use super::{
     checked_payload_count, min_record_len, present_blocks, take_extension, take_record_block,
 };
 use crate::client::flags::{
-    EXT_RECORD_HEADERS, FLAG_BINARY_EVENT_BATCH, FLAG_BINARY_EVENT_BATCH_SHARED,
+    EXT_PUBLISH_SHARD, EXT_RECORD_HEADERS, FLAG_BINARY_EVENT_BATCH, FLAG_BINARY_EVENT_BATCH_SHARED,
     FLAG_EVENT_BATCH_OFFSETS, FLAG_EVENT_BATCH_PUBLISHER, FLAG_EVENT_BATCH_SKIPPED,
     FLAG_EVENT_BATCH_TIMESTAMPS, FLAG_EXTENDED,
 };
@@ -523,11 +523,20 @@ fn take_publisher(buf: &mut Bytes, present: bool) -> Result<Option<Bytes>> {
     Ok(Some(buf.split_to(len)))
 }
 
+// An event batch's extension word: a named shard is a publish-only layout.
+fn take_event_extension(flags: u16, buf: &mut Bytes) -> Result<u32> {
+    let ext = take_extension(flags, buf)?;
+    if ext & EXT_PUBLISH_SHARD != 0 {
+        return Err(Error::UnknownExtension(ext));
+    }
+    Ok(ext)
+}
+
 /// Decode binary event batch frame into its structured form.
 pub fn decode_event_batch(frame: &Frame) -> Result<EventBatch> {
     let mut buf = frame.payload.clone();
     let fields = meta_fields(frame.header.flags)?;
-    let ext = take_extension(frame.header.flags, &mut buf)?;
+    let ext = take_event_extension(frame.header.flags, &mut buf)?;
     let fixed = 8 + if fields.offsets { 8 } else { 0 } + if fields.skip { 8 } else { 0 };
     if buf.remaining() < fixed {
         return Err(Error::Incomplete);
@@ -552,7 +561,7 @@ pub fn decode_event_batch(frame: &Frame) -> Result<EventBatch> {
 pub fn decode_shared_event_batch(frame: &Frame) -> Result<SharedEventBatch> {
     let mut buf = frame.payload.clone();
     let fields = meta_fields(frame.header.flags)?;
-    let ext = take_extension(frame.header.flags, &mut buf)?;
+    let ext = take_event_extension(frame.header.flags, &mut buf)?;
     let fixed = if fields.offsets { 8 } else { 0 } + if fields.skip { 8 } else { 0 };
     if buf.remaining() < fixed {
         return Err(Error::Incomplete);
