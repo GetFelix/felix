@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796251490960,
+  "lastUpdate": 1796254869365,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -77636,6 +77636,58 @@ window.BENCHMARK_DATA = {
             "range": "65668.27",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 952038.08\nmean: 922447.00\nstdev: 65668.27\ncv: 7.12%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "36b5aa84594688ebde26fce2408a9f8efa20fae8",
+          "message": "fix(test): broker restart tests close the old broker's logs before reopening (#3514) (#3518)\n\n* fix(test): a record-header restart closes the old broker's logs before reopening (#3514)\n\nThe fixture's stop only aborted the accept loop. The connections that loop\nspawned keep the broker, and so its logs, until their clients go, and the\nnext start reopened the same directory right after. Since every log open\ntakes the directory lock (#3259), a connection that had not wound down yet\nmade that reopen fail with \"locked by another open\". Stop now calls\nBroker::shutdown_storage, as the broker's own stop does.\n\nA new test restarts with a client still connected: without the close the\nreopen is refused every time, and with it the old broker's late publish is\nrefused and nothing it holds reaches the reopened log.\n\nSpec-Unaffected: test fixture and docs only; no broker or storage behaviour changes.\n\n* fix(test): the counters fixture closes its logs on stop, so a restart can reopen them (#3514)\n\nSpec-Unaffected: test fixture only.",
+          "timestamp": "2026-12-02T23:34:07Z",
+          "tree_id": "ba1eb7fa3dfae0ecfa538b10eaab7e08b94c3449",
+          "url": "https://github.com/GetFelix/felix/commit/36b5aa84594688ebde26fce2408a9f8efa20fae8"
+        },
+        "date": 1796254868583,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 529092.1,
+            "range": "13447.10",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 529092.10\nmean: 520153.08\nstdev: 13447.10\ncv: 2.59%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 529092.1,
+            "range": "13447.10",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 529092.10\nmean: 520153.08\nstdev: 13447.10\ncv: 2.59%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 130059.68,
+            "range": "1942.51",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 130059.68\nmean: 129481.20\nstdev: 1942.51\ncv: 1.50%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1300596.81,
+            "range": "19425.04",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1300596.81\nmean: 1294812.04\nstdev: 19425.04\ncv: 1.50%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
