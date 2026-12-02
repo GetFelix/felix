@@ -216,6 +216,9 @@ installs snapshots.
   (`raft_log/memory.rs` `trim`). Waiting for openraft's purge would mean
   building a snapshot every time the ring fills. openraft's own purge still
   works and is a no-op below what the log already dropped.
+  openraft never learns of entries the log dropped on its own, so a read
+  that reaches them is an error. A second member would be replicated from
+  there, and failing loudly is safer than a short read.
 - **Snapshot.** The state machine's snapshot holds the idempotent producer
   table and the last applied id. Nothing ever installs one, because a memory
   group never has a second member, and the log's own purge means none has to
@@ -224,8 +227,9 @@ installs snapshots.
 `MemLog` runs openraft's storage suite as `RaftLog` does
 (`raft_log/tests/suite.rs:49` `RaftLogStorage`,
 `raft_log/tests/memory.rs` `a_memory_log_passes_the_whole_storage_suite`).
-An empty one holds 160 bytes on a 64-bit build and no entry buffer, and a buffer grown by a
-burst shrinks once its entries are applied and dropped.
+An empty one holds 184 bytes on a 64-bit build and no entry buffer
+(`an_empty_memory_log_holds_no_entry_buffer` pins the figure), and a buffer
+grown by a burst shrinks once its entries are applied and dropped.
 
 ### A vote lost on restart
 

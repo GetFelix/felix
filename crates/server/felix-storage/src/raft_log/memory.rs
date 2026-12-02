@@ -10,6 +10,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::num::NonZeroUsize;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
@@ -27,6 +28,11 @@ use parking_lot::Mutex;
 /// dropped as [`MemLog::applied`] or an append passes them, without waiting
 /// for openraft to purge: openraft purges only what a snapshot covers, and a
 /// memory group should not build a snapshot each time its ring fills.
+///
+/// It serves exactly one voter. openraft reads the log state only at
+/// startup, so it never learns what was dropped, and a follower would be
+/// sent from there. A read that reaches into dropped entries is an error,
+/// so Raft stops loudly rather than spinning or leaving a hole.
 pub(crate) struct MemLog<C: RaftTypeConfig> {
     inner: Arc<Mutex<Inner<C>>>,
 }
@@ -35,8 +41,15 @@ struct Inner<C: RaftTypeConfig> {
     /// Contiguous, and above `purged`.
     entries: VecDeque<C::Entry>,
     purged: Option<LogIdOf<C>>,
+    /// The highest purged index openraft has been told of, by its own purge
+    /// or by the log state. Entries between it and `purged` went without it
+    /// knowing.
+    told: Option<u64>,
     applied: Option<u64>,
     keep: usize,
+    /// openraft's suite appends into an empty log at any index; a group's
+    /// first append is always at index 0.
+    any_first: bool,
     vote: Option<VoteOf<C>>,
     committed: Option<LogIdOf<C>>,
 }
@@ -55,13 +68,26 @@ where
     C::Entry: Clone,
 {
     /// An empty log that keeps at most `keep` entries once they are applied.
-    pub(crate) fn new(keep: usize) -> Self {
+    pub(crate) fn new(keep: NonZeroUsize) -> Self {
+        Self::with_first(keep, false)
+    }
+
+    /// A log whose first append may be at any index, as openraft's storage
+    /// suite writes them.
+    #[cfg(test)]
+    pub(crate) fn for_suite(keep: NonZeroUsize) -> Self {
+        Self::with_first(keep, true)
+    }
+
+    fn with_first(keep: NonZeroUsize, any_first: bool) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 entries: VecDeque::new(),
                 purged: None,
+                told: None,
                 applied: None,
-                keep,
+                keep: keep.get(),
+                any_first,
                 vote: None,
                 committed: None,
             })),
@@ -69,7 +95,9 @@ where
     }
 
     /// The state machine has applied every entry up to `index`, so entries
-    /// at or below it may go once more than `keep` are held.
+    /// at or below it may go once more than `keep` are held. Call it only
+    /// after `RaftStateMachine::apply` has returned for that entry: the apply
+    /// reads it from this log.
     pub(crate) fn applied(&self, index: u64) {
         let mut inner = self.inner.lock();
         if inner.applied.is_none_or(|applied| applied < index) {
@@ -88,6 +116,13 @@ where
             + size_of::<Mutex<Inner<C>>>()
             + inner.entries.capacity() * size_of::<C::Entry>()
     }
+
+    /// The indexes held, read without the dropped-entry check.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> Vec<u64> {
+        let inner = self.inner.lock();
+        inner.entries.iter().map(|entry| entry.index()).collect()
+    }
 }
 
 impl<C> Inner<C>
@@ -96,12 +131,13 @@ where
     C::Entry: Clone,
 {
     /// Whether an entry at `index` may be appended: the next one after the
-    /// last, or anything past what was purged when nothing is held.
+    /// last, or after what was purged when nothing is held.
     fn follows(&self, index: u64) -> bool {
         match (self.entries.back(), &self.purged) {
             (Some(last), _) => index == last.index() + 1,
-            (None, Some(purged)) => index > purged.index(),
-            (None, None) => true,
+            (None, Some(purged)) if self.any_first => index > purged.index(),
+            (None, Some(purged)) => index == purged.index() + 1,
+            (None, None) => self.any_first || index == 0,
         }
     }
 
@@ -141,18 +177,27 @@ where
         }
     }
 
-    fn read(&self, start: u64, end: u64) -> Vec<C::Entry> {
+    fn read(&self, start: u64, end: u64) -> io::Result<Vec<C::Entry>> {
+        if let Some(purged) = self.purged.as_ref().map(|id| id.index()) {
+            let unknown_from = self.told.map_or(0, |told| told + 1);
+            if start <= purged && end > unknown_from && unknown_from <= purged {
+                return Err(io::Error::other(format!(
+                    "memory log: read of {start}..{end} reaches entries dropped up to \
+                     {purged}; a memory log serves one voter"
+                )));
+            }
+        }
         let Some(first) = self.entries.front().map(|entry| entry.index()) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let from = start.saturating_sub(first);
         let to = end.saturating_sub(first);
         let len = self.entries.len() as u64;
         let (from, to) = (from.min(len) as usize, to.min(len) as usize);
         if from >= to {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        self.entries.range(from..to).cloned().collect()
+        Ok(self.entries.range(from..to).cloned().collect())
     }
 }
 
@@ -161,7 +206,8 @@ where
     C: RaftTypeConfig,
     C::Entry: Clone,
 {
-    /// The entries held in `range`. Entries already dropped are not returned.
+    /// The entries held in `range`. A range that reaches entries dropped
+    /// without openraft being told is an error.
     async fn try_get_log_entries<RB>(&mut self, range: RB) -> io::Result<Vec<C::Entry>>
     where
         RB: RangeBounds<u64> + Clone + std::fmt::Debug + OptionalSend,
@@ -176,7 +222,7 @@ where
             Bound::Excluded(end) => *end,
             Bound::Unbounded => u64::MAX,
         };
-        Ok(self.inner.lock().read(start, end))
+        self.inner.lock().read(start, end)
     }
 
     async fn read_vote(&mut self) -> io::Result<Option<VoteOf<C>>> {
@@ -192,7 +238,8 @@ where
     type LogReader = Self;
 
     async fn get_log_state(&mut self) -> io::Result<LogState<C>> {
-        let inner = self.inner.lock();
+        let mut inner = self.inner.lock();
+        inner.told = inner.purged.as_ref().map(|id| id.index());
         Ok(LogState {
             last_purged_log_id: inner.purged.clone(),
             last_log_id: inner.last_log_id(),
@@ -260,6 +307,9 @@ where
 
     async fn purge(&mut self, log_id: LogIdOf<C>) -> io::Result<()> {
         let mut inner = self.inner.lock();
+        if inner.told.is_none_or(|told| told < log_id.index()) {
+            inner.told = Some(log_id.index());
+        }
         if inner
             .purged
             .as_ref()
