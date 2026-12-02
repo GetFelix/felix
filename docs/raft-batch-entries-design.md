@@ -1,6 +1,9 @@
 # Raft entries as record batches: design
 
-Status: decided. The storage frame (step 2) is built; nothing writes it yet.
+Status: decided. The storage frame (step 2) is built. Of step 3, the log of
+frame segments and the entry-to-frame mapping are built
+(`raft_log::frame_log`, `raft_log::entry_frame`); the Raft log does not
+use them yet.
 Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk
@@ -493,7 +496,11 @@ its index, so index bounds still cover offsets.
    position (read bound, publish answer, a conditional's comparison, cache
    versions and watch offsets, trim and retention floors, delivery) moves
    to offset-typed calls here, while offset and index are still equal, so
-   the next step changes values and not call sites.
+   the next step changes values and not call sites. Open question for the
+   switch: a frame has no place for `Opens` of more than one record,
+   `Piece` or `CondPiece`, which the Raft path writes until step 7, so
+   either the frame gains a kind for them until step 8 or a multi-record
+   idempotent or conditional publish waits for step 7.
 4. **Offsets leave indexes.** One PR, never split: count-0 entries stop
    taking offsets, every member decides a conditional from its own derived
    base, and the models swap (`FelixRaftReads`, `FelixRaftWritten`,

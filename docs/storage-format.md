@@ -1052,6 +1052,38 @@ file to the last whole frame and syncs before anything is appended. No byte
 before that point is changed, and no frame's index or offsets are
 rewritten.
 
+### A Raft log of frames
+
+`raft_log::frame_log` keeps a Raft log as a directory of frame segments,
+named `<first index, 20 digits>.frames` with the index beside it as
+`.fidx`. The Raft log does not use it yet; it still writes records.
+
+- **Every base offset is derived.** An entry's base offset is the previous
+  entry's base plus its record count, or plus one when it holds no record,
+  so offsets still equal indexes. An append stamped with any other base is
+  refused before anything is written, and a segment whose header does not
+  start at the previous segment's next index and derived offset fails the
+  open. Only an empty log's start and a restart after a snapshot set a base
+  that is not derived.
+- **A segment is synced before the next is created.** So only the newest
+  segment can have a torn tail. A sealed segment with one fails the open.
+- **Sealed segments open by their tail.** Their index is loaded and only
+  the frames after its last entry are checked, as for record segments; a
+  missing or stale index, or a tail that does not check out, costs a full
+  scan.
+- **Truncation goes from the end.** Segments wholly past the cut are
+  removed newest first, each removal synced, then the segment holding the
+  cut is cut at a frame boundary and synced. A crash leaves a prefix,
+  never a hole, and nothing removed comes back.
+- **Purge goes from the front.** The caller stores its purged id first.
+  Sealed segments whose every entry is at or below it are removed oldest
+  first, each removal synced; frames at or below it left in a kept segment
+  are never read. The open finishes an interrupted purge the same way.
+- **A restart follows a purge past the end.** The new segment, at the
+  snapshot's next index and next offset, is created and synced before the
+  old ones go, and it must not start below the log's next offset. A gap
+  between segments is accepted only when the purged id covers it.
+
 ## Known-generations file
 
 `<id>.gen` names where a sealed v9 segment's first and last known
