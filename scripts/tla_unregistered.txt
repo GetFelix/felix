@@ -47,9 +47,9 @@ FelixRaftWrittenReformReplaced  past a pull request's time, never run to the end
 FelixRaftWrittenReformReplacedFull  past a pull request's time, never run to the end; re-form bounds in #2729
 FelixRaftWrittenTerms  measuring in dispatch 44384289786
 FelixRaftCondBatchThreeTerms  measuring by dispatch, run id in the lane's PR
-FelixRaftPipelineWide  past three hours on a CI runner, no violation at 293M distinct (dispatch 46938681057)
-FelixRaftPipeline  past three hours on a CI runner, no violation at 379M distinct (dispatch 46938681057); PipelineSmall is its bounded twin
-FelixRaftPipelineCrash  past three hours on a CI runner, no violation at 230M distinct (dispatch 46938681057); PipelineCrashSmall is its bounded twin
+FelixRaftPipelineWide  past three hours on a CI runner, no violation at 293M distinct (dispatch 46938681057); checked nightly
+FelixRaftPipeline  past three hours on a CI runner, no violation at 379M distinct (dispatch 46938681057); PipelineSmall is its bounded twin; checked nightly
+FelixRaftPipelineCrash  past three hours on a CI runner, no violation at 230M distinct (dispatch 46938681057); PipelineCrashSmall is its bounded twin; checked nightly
 FelixRaftReformBatchKeptTwoReforms  past three hours on a CI runner, no violation at 196M distinct (dispatch 46104122614)
 FelixRaftReformBatchKeptTwoReformsNoEarlier  past three hours on a CI runner, no violation at 123M distinct (dispatch 46104122614)
 FelixRaftReformBatchKeptOldKept  past three hours on a CI runner, no violation at 165M distinct (dispatch 46104122614)

@@ -335,15 +335,18 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftElectLive.cfg` | `FelixRaftElect.tla`: three voters, one crash or cut, one timeout while a round is open, five terms, under weak fairness (`LiveSpec`, no symmetry) | pass `ElectionSettles` and `EventuallyServes` (33k distinct states, seconds) |
 | `FelixRaftElectLiveFaults.cfg` | the same with two faults and eight terms. At six it fails on the bound: a pre-vote that passed before a new leader's heartbeat arrived stands anyway, deposes that leader, and the last term goes to a candidate with the shorter log | pass the same and `TermsLeft` (587k distinct states, about a minute) |
 | `FelixRaftElectLiveSlack.cfg` | `FelixRaftElectLive.cfg` with six terms | pass the same and `TermsLeft`, no member reaches the sixth term (the same 33k states) |
-| `FelixRaftPipeline.cfg` | `FelixRaftPipeline.tla`: three brokers, two terms, two writes, two appends in flight per lane, four sends, a network that loses, duplicates and reorders | pass `OneLeaderPerTerm`, `LogMatching`, `LeaderCompleteness`, `StateMachineSafety`, `AckedSurvive`, `MatchTrue`, `ConflictAboveMatch` (no violation in three hours, 379M distinct; not run on pull requests) |
+| `FelixRaftPipeline.cfg` | `FelixRaftPipeline.tla`: three brokers, two terms, two writes, two appends in flight per lane, four sends, a network that loses, duplicates and reorders | pass `OneLeaderPerTerm`, `LogMatching`, `LeaderCompleteness`, `StateMachineSafety`, `AckedSurvive`, `MatchTrue`, `ConflictAboveMatch` (no violation in three hours, 379M distinct; checked nightly, not on pull requests) |
 | `FelixRaftPipelineSmall.cfg` | the same with one write and three sends | pass the same |
-| `FelixRaftPipelineWide.cfg` | the same with three in flight and six sends | no violation in three hours, 293M distinct; not run on pull requests |
+| `FelixRaftPipelineSmallAcceptGap.cfg` | `FelixRaftPipelineSmall.cfg` with a follower that takes an append it cannot place | violate `LogMatching` |
+| `FelixRaftPipelineSmallEveryConflict.cfg` | `FelixRaftPipelineSmall.cfg` with a client that passes every refusal on | violate `ConflictAboveMatch` |
+| `FelixRaftPipelineWide.cfg` | the same with three in flight and six sends | no violation in three hours, 293M distinct; checked nightly, not on pull requests |
 | `FelixRaftPipelineAcceptGap.cfg` | a follower takes an append whose previous entry it does not hold | violate `LogMatching` |
 | `FelixRaftPipelineEveryConflict.cfg` | the client passes on a refusal behind an acknowledgement | violate `ConflictAboveMatch` |
 | `FelixRaftPipelineReachTwo.cfg` | reachability: two appends in flight on one lane | violate `NeverTwoInFlight` |
 | `FelixRaftPipelineReachQuiet.cfg` | reachability: a session ends on a refusal that openraft is not given | violate `NeverQuietEnd` |
-| `FelixRaftPipelineCrash.cfg` | one write, four sends and one crash that drops a broker's unsynced entries and the answers waiting on them | pass the same as `FelixRaftPipeline.cfg` (no violation in three hours, 230M distinct; not run on pull requests) |
+| `FelixRaftPipelineCrash.cfg` | one write, four sends and one crash that drops a broker's unsynced entries and the answers waiting on them | pass the same as `FelixRaftPipeline.cfg` (no violation in three hours, 230M distinct; checked nightly, not on pull requests) |
 | `FelixRaftPipelineCrashSmall.cfg` | the crash configuration with three sends | pass the same |
+| `FelixRaftPipelineCrashSmallAckUnsynced.cfg` | `FelixRaftPipelineCrashSmall.cfg` with a follower that answers before its sync | violate `AckedSurvive` |
 | `FelixRaftPipelineCrashAckUnsynced.cfg` | a follower answers an append before its sync, and a crash drops the entry | violate `AckedSurvive` |
 | `FelixRaftElectLiveFaultsSlack.cfg` | `FelixRaftElectLiveFaults.cfg` with nine terms | pass the same and `TermsLeft` (the same 587k states) |
 | `FelixRaftElectLiveSplits.cfg` | no faults, three terms, timeouts not staggered (`Staggered = FALSE`) | violate `ElectionSettles` (7k distinct states): all three pass their pre-vote before any stands, stand in one term, and do it again until no term is left |
