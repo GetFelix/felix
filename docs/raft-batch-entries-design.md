@@ -496,11 +496,14 @@ its index, so index bounds still cover offsets.
    position (read bound, publish answer, a conditional's comparison, cache
    versions and watch offsets, trim and retention floors, delivery) moves
    to offset-typed calls here, while offset and index are still equal, so
-   the next step changes values and not call sites. Open question for the
-   switch: a frame has no place for `Opens` of more than one record,
-   `Piece` or `CondPiece`, which the Raft path writes until step 7, so
-   either the frame gains a kind for them until step 8 or a multi-record
-   idempotent or conditional publish waits for step 7.
+   the next step changes values and not call sites. Decided: the Raft path
+   writes `Opens` of more than one record, `Piece` and `CondPiece` until
+   step 7, so the frame gains a temporary piece kind that holds one record
+   and its place in the batch, and step 8 deletes it. A plain frame per
+   piece would be unsafe: a reader could see part of a conditional batch,
+   and an idempotent batch's dedupe would change after a prefix commit.
+   The steps cannot be reordered, and v9 freezes only after step 9, so
+   the kind never reaches a frozen format.
 4. **Offsets leave indexes.** One PR, never split: count-0 entries stop
    taking offsets, every member decides a conditional from its own derived
    base, and the models swap (`FelixRaftReads`, `FelixRaftWritten`,
@@ -531,7 +534,8 @@ its index, so index bounds still cover offsets.
 7. **Propose batches.** A publish is one entry; idempotent dedupe per
    batch.
    `FelixRaftBatch`, `FelixRaftIdempotent`. Needs steps 5 and 6 on main.
-8. **Delete the piece machinery** listed in "What goes away", and retire
+8. **Delete the piece machinery** listed in "What goes away", the piece
+   frame kind with it, and retire
    `FelixRaftCond`.
 9. **Cache shards batch writes per entry.** Versions are already offsets
    from step 4.

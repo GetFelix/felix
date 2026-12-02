@@ -978,6 +978,13 @@ written. Damage to it is always an error.
 | 6 | trim | 0 | 8 bytes: the floor, an offset |
 | 7 | group | 0 | none |
 | 8 | refused | 0 | 8 bytes: the conditional batch's expected offset |
+| 9 | piece | exactly 1 | 28 bytes: producer id, sequence, position (u32), length (u32), flags (u32, bit 0 conditional) |
+
+A piece frame holds one record of a batch the Raft path still stores as an
+entry per record: an idempotent producer's batch of more than one record,
+or a conditional batch. It keeps the record's place in its batch, so a
+reader still treats a conditional batch as data only once its last piece is
+in. It goes once a publish is one entry, before format v9 freezes.
 
 Each record in a frame is a 20-byte header and its body:
 
@@ -1082,7 +1089,14 @@ named `<first index, 20 digits>.frames` with the index beside it as
 - **A restart follows a purge past the end.** The new segment, at the
   snapshot's next index and next offset, is created and synced before the
   old ones go, and it must not start below the log's next offset. A gap
-  between segments is accepted only when the purged id covers it.
+  between segments is accepted only when the purged id covers it. An open
+  whose log ends at or below the purged id restarts it at the start the
+  caller gives (the snapshot's), so a crash before the restart began does
+  not leave a log that refuses the next entry.
+- **A newest segment whose creation never finished is removed.** A
+  segment's header is synced before any frame goes after it, so a newest
+  file shorter than a header, or exactly a header that does not decode,
+  holds no frame. Any other segment like it fails the open.
 
 ## Known-generations file
 
