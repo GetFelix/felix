@@ -90,7 +90,7 @@ edition = "2024"
 # This line is not the whole bump: intra-workspace path dependencies also pin a
 # `version`, which Cargo requires to match, so they move with it. The standalone
 # demos under demos/ keep their own literal version and are independent.
-version = "0.8.0-preview.2"
+version = "0.8.0-preview.3"
 # Fail-closed default: a new crate inherits the *restrictive* licence unless it
 # deliberately opts into Apache-2.0. The permissive crates (felix-wire,
 # felix-common, felix-transport, felix-client, felix-conformance) set
@@ -116,6 +116,8 @@ mod_module_files = "warn"
 
 [workspace.dependencies]
 anyhow = "1"
+mimalloc = { version = "0.1", default-features = false }
+libmimalloc-sys = { version = "0.1", default-features = false }
 # Test-time key generation for the control plane auth tests; the same crate rustls uses.
 aws-lc-rs = "1"
 thiserror = "2"
@@ -131,16 +133,19 @@ bytes = "1"
 # and crash-point tests re-run, never a lockfile refresh. See
 # docs/replication-engine.md, "openraft version".
 #
-# The 0.10.1 release. It carries `Trigger::tick()`, which the node ticker
-# needs, the queue changes that keep an idle member's memory small
-# (openraft#2313, #2314, #2324, #2400), conditional batch writes
-# (`client_write_many` with a `WriteOption`, openraft#2321), and election and
-# heartbeat deadlines in place of openraft's ticker (openraft#2343, #2378).
-openraft = { version = "=0.10.1", default-features = false }
+# The 0.10.2 release. 0.10.1 brought `Trigger::tick()`, which the node ticker
+# needs, the queue changes for idle members (openraft#2313, #2314, #2324,
+# #2400), `client_write_many` with a `WriteOption` (openraft#2321), and election
+# and heartbeat deadlines in place of openraft's ticker (openraft#2343, #2378).
+# 0.10.2 adds the idle-member memory fixes: no runtime-stats histograms with the
+# feature off (openraft#2487, #2467), engine and responder queues that start
+# empty (#2440), and boxed rare channel messages (#2493, #2494, #2495). All
+# three crates move together.
+openraft = { version = "=0.10.2", default-features = false }
 # One shared router for every group's messages. Same version as `openraft`.
-openraft-multi = { version = "=0.10.1" }
+openraft-multi = { version = "=0.10.2" }
 # The tokio runtime the shard groups wrap. Same version as `openraft`.
-openraft-rt-tokio = { version = "=0.10.1" }
+openraft-rt-tokio = { version = "=0.10.2" }
 uuid = { version = "1", features = ["v4", "serde"] }
 # `test-util` (paused time) is a dev-dependency feature, added per member.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }

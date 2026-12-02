@@ -283,6 +283,12 @@ fn timers(settings: crate::config::RaftSettings) -> replication::raft::RuntimeCo
     if let Some(keep) = settings.cache_log_keep {
         timers.cache_log_keep = keep;
     }
+    if let Some(permits) = settings.placed_permits {
+        timers.placement.permits = permits;
+    }
+    if let Some(starts) = settings.placed_starts_per_second {
+        timers.placement.starts_per_second = u32::try_from(starts).unwrap_or(u32::MAX);
+    }
     timers
 }
 
@@ -522,6 +528,22 @@ pub(super) fn report_raft_copy_ids<L: ControlPlaneLink>(
         registration,
         stop,
     ));
+}
+
+/// Answer the stream fences heartbeats carry with the Raft members this
+/// broker has stopped. Only a broker that runs Raft shards holds any.
+#[cfg(feature = "raft")]
+pub(super) fn answer_stream_fences(
+    shards: &RaftShards,
+    slot: &crate::cluster::membership::RootSequenceSlot,
+) {
+    let Some(members) = shards.members.clone() else {
+        return;
+    };
+    slot.set_stop_check(Arc::new(move |fences| {
+        let members = Arc::clone(&members);
+        Box::pin(async move { members.stopped(fences).await })
+    }));
 }
 
 /// Answer the control plane's re-form surveys about the Raft copies held

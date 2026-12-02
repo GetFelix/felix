@@ -8,10 +8,11 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
-use bytes::Bytes;
 use felix_storage::StorageId;
 use felix_transport::QuicConnection;
-use felix_wire::internal::{ErrorCode, Hello, InternalMessage, PeerCapabilities, RaftLayouts};
+use felix_wire::internal::{
+    EncodedFrame, ErrorCode, Hello, InternalMessage, PeerCapabilities, RaftLayouts,
+};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -64,7 +65,7 @@ impl Lane {
 
 /// The QUIC stream a lane currently writes to.
 pub(super) struct LaneStream {
-    tx: mpsc::Sender<Bytes>,
+    tx: mpsc::Sender<EncodedFrame>,
     /// Timeouts since this stream last carried an answer.
     unanswered: AtomicU32,
     /// Set when either half has ended; nothing sent on it can be answered.
@@ -84,7 +85,7 @@ async fn open_stream(
     pending: &Arc<Mutex<Pending>>,
 ) -> Result<(Arc<LaneStream>, [tokio::task::JoinHandle<()>; 2])> {
     let (mut send, mut recv) = connection.open_bi().await.context("open peer stream")?;
-    let (tx, mut rx) = mpsc::channel::<Bytes>(64);
+    let (tx, mut rx) = mpsc::channel::<EncodedFrame>(64);
     let stream = Arc::new(LaneStream {
         tx,
         unanswered: AtomicU32::new(0),
@@ -96,7 +97,12 @@ async fn open_stream(
     let ended = Arc::downgrade(&stream);
     let writer = connection.spawn_pump(async move {
         while let Some(frame) = rx.recv().await {
-            if send.write_all(&frame).await.is_err() {
+            // Chunks, so a Raft append's body goes to quinn uncopied.
+            if send
+                .write_all_chunks(&mut frame.into_chunks())
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -344,7 +350,7 @@ impl PeerConnection {
             _ => self.next_correlation.fetch_add(1, Ordering::Relaxed),
         };
         let message = with_correlation(message, correlation_id);
-        let frame = message.encode().map_err(|err| PeerError::Handshake {
+        let frame = message.encode_frame().map_err(|err| PeerError::Handshake {
             node_id: self.node_id.clone(),
             detail: err.to_string(),
         })?;

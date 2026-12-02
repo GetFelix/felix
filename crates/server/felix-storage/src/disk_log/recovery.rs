@@ -533,7 +533,7 @@ fn rewrite_from(path: &Path, from: u64) -> Result<u64> {
         .open(path)?;
     let len = file.metadata()?.len();
     let mut at = from;
-    let mut buf = vec![0u8; 1 << 20];
+    let mut buf = vec![0u8; len.saturating_sub(from).min(1 << 20) as usize];
     while at < len {
         let want = usize::try_from(len - at).map_or(buf.len(), |left| left.min(buf.len()));
         let read = crate::io::read_at(&file, &mut buf[..want], at)?;

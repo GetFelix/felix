@@ -1917,9 +1917,9 @@ impl<F: std::future::Future> std::future::Future for Counted<F> {
 }
 
 /// **A publish answered at its commit wakes its publisher at the write and
-/// at the commit, not for the flush in between, and is fanned out before
-/// its answer.** The commit covers the flush, so waiting on both is one
-/// more wake per publish.
+/// at the commit, not for the flush in between, and is fanned out in order
+/// after its answer.** The commit covers the flush, so waiting on both is
+/// one more wake per publish.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_publish_answered_at_its_commit_does_not_wait_for_the_flush_too() {
     let mut cluster = Cluster::new(true);
@@ -1948,7 +1948,7 @@ async fn a_publish_answered_at_its_commit_does_not_wait_for_the_flush_too() {
             .expect("committed")
             .offsets
             .expect("offsets");
-        let envelope = receiver.try_recv().expect("delivered before the answer");
+        let envelope = next(&mut receiver).await;
         assert_eq!(envelope.base_offset(), Some(first));
         assert!(last.is_none_or(|last| first == last + 1), "out of order");
         last = Some(first);

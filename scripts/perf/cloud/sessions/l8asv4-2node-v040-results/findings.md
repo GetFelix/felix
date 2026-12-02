@@ -1,5 +1,10 @@
 # Two-broker session, v0.4.0, L8as_v4 + local NVMe
 
+Forwarded: the load generators ran without `--cluster`, so every publish entered
+through broker-0 and was forwarded to the owning broker (55,822 forwards,
+broker-1 did all the appends). These numbers are bound by the entry broker and
+the owner, not by owner-direct clients. See #3463.
+
 ## Generator sweep (stream perf-durable, OnCommit, 16 publishers per generator)
 
 | generators | publishers | aggregate MB/s | msg/s |

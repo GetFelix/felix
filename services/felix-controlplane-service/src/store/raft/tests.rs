@@ -2574,7 +2574,7 @@ async fn an_older_member_is_refused_after_a_flagged_delete() {
     assert!(
         matches!(&refused, Err(err) if err.to_string().contains(&format!(
             "the group is at {}",
-            super::DELETED_NAMES_LEVEL
+            super::STREAM_FENCE_LEVEL
         ))),
         "{refused:?}"
     );
@@ -2591,9 +2591,9 @@ async fn an_older_member_is_refused_after_a_flagged_delete() {
 
 /// A member already in the group that comes back on an older build (a wiped
 /// volume, the same id) answers the next append with a conflict below what
-/// it acknowledged. The leader asks its level again and sends it nothing
-/// while it is below the floor, then feeds it again once it reports the
-/// floor.
+/// it acknowledged. The leader asks its level again and sends it no entry
+/// and no commit index while it is below the floor, then feeds it again
+/// once it reports the floor.
 #[tokio::test]
 async fn the_leader_holds_a_member_below_the_floor_until_it_reports_it() {
     use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
@@ -2622,8 +2622,13 @@ async fn the_leader_holds_a_member_below_the_floor_until_it_reports_it() {
         axum::Router::new()
             .route(
                 &crate::raft::peer_route("append-entries"),
-                axum::routing::post(move || {
-                    appends.fetch_add(1, Ordering::SeqCst);
+                axum::routing::post(move |body: axum::Json<serde_json::Value>| {
+                    // A heartbeat without the commit index feeds nothing, and
+                    // openraft goes on sending those to a held member.
+                    let entries = body["entries"].as_array().is_some_and(|e| !e.is_empty());
+                    if entries || !body["leader_commit"].is_null() {
+                        appends.fetch_add(1, Ordering::SeqCst);
+                    }
                     let reply = if conflict.load(Ordering::SeqCst) {
                         "Conflict"
                     } else {
@@ -2937,7 +2942,7 @@ async fn cache_entries_are_flagged_only_once_every_member_is_at_14() {
     store.delete_cache(&key).await.expect("delete");
     assert_eq!(
         store.machine.levels_used(),
-        super::DELETED_NAMES_LEVEL,
+        super::STREAM_FENCE_LEVEL,
         "the delete was not flagged"
     );
 }
@@ -4221,5 +4226,27 @@ async fn a_self_reform_is_refused_below_level_55() {
     assert!(
         matches!(&refused, Err(StoreError::Conflict(why)) if why.contains("below metadata version 55")),
         "{refused:?}"
+    );
+}
+
+/// **A leader that cannot read delete fences answers "none" only below
+/// level 57** (#3433). Below it every delete was proposed without a fence,
+/// so there is none to wait on; from 57 a delete must not be answered from
+/// a guess.
+#[test]
+fn a_leader_without_the_fence_read_means_no_fence_only_below_57() {
+    assert!(
+        super::fences_from(None, super::STREAM_FENCE_LEVEL - 1)
+            .expect("an older leader")
+            .is_empty()
+    );
+    assert!(super::fences_from(None, super::STREAM_FENCE_LEVEL).is_err());
+    assert!(
+        super::fences_from(
+            Some(MetaResponse::DeleteFences { fences: Vec::new() }),
+            super::STREAM_FENCE_LEVEL
+        )
+        .expect("answered")
+        .is_empty()
     );
 }

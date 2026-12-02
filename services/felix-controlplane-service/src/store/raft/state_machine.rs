@@ -120,6 +120,9 @@ pub(crate) type NodeReset = Box<dyn Fn(Option<&str>) + Send + Sync>;
 
 impl MetadataStateMachine {
     pub fn new(store: Arc<InMemoryStore>) -> Self {
+        // History starts at the first applied level-57 entry, the same index
+        // on every member.
+        store.without_target_history();
         Self {
             store,
             applied: tokio::sync::RwLock::new(AppliedIds::default()),
@@ -251,11 +254,13 @@ impl MetadataStateMachine {
                 incarnations,
                 unassign,
                 names,
+                fence,
             } => store
                 .apply_delete_tenant(
                     &tenant_id,
                     cleanup(take_shards, unassign),
                     decide(incarnations, names),
+                    fence,
                 )
                 .await
                 .map(|()| MetaResponse::Unit)
@@ -271,11 +276,13 @@ impl MetadataStateMachine {
                 incarnations,
                 unassign,
                 names,
+                fence,
             } => store
                 .apply_delete_namespace(
                     &key,
                     cleanup(take_shards, unassign),
                     decide(incarnations, names),
+                    fence,
                 )
                 .await
                 .map(|()| MetaResponse::Unit)
@@ -304,11 +311,13 @@ impl MetadataStateMachine {
                 incarnations,
                 unassign,
                 names,
+                fence,
             } => store
                 .apply_delete_stream(
                     &key,
                     cleanup(take_reports, unassign),
                     decide(incarnations, names),
+                    fence,
                 )
                 .await
                 .map(|()| MetaResponse::Unit)
@@ -337,11 +346,13 @@ impl MetadataStateMachine {
                 incarnations,
                 unassign,
                 names,
+                fence,
             } => store
                 .apply_delete_cache(
                     &key,
                     cleanup(take_reports, unassign),
                     decide(incarnations, names),
+                    fence,
                 )
                 .await
                 .map(|()| MetaResponse::Unit)
@@ -550,6 +561,16 @@ impl MetadataStateMachine {
                 .await
                 .map(|assignment| MetaResponse::Assignment { assignment })
                 .map_err(Into::into),
+            MetaCommand::RecordStreamStopped {
+                node_id,
+                kind,
+                key,
+                incarnation,
+            } => Ok(MetaResponse::StreamStopped {
+                fenced: store
+                    .apply_record_stream_stopped(&node_id, kind, &key, incarnation)
+                    .await,
+            }),
             MetaCommand::AbandonRaftEpoch { key, start } => store
                 .apply_abandon_raft_epoch(&key, &start)
                 .await
@@ -890,9 +911,13 @@ impl AppStateMachine for MetadataStateMachine {
                 // Raised whether or not the command succeeds: a member that
                 // cannot decode it diverges either way.
                 if level > RELEASED_LEVEL {
-                    self.levels_used
+                    let before = self
+                        .levels_used
                         .fetch_max(level, std::sync::atomic::Ordering::SeqCst);
                     self.raise_floor(level);
+                    if before < super::STREAM_FENCE_LEVEL && level >= super::STREAM_FENCE_LEVEL {
+                        self.store.start_target_history().await;
+                    }
                 }
                 self.dispatch(command).await
             }
@@ -952,6 +977,11 @@ impl AppStateMachine for MetadataStateMachine {
         *self.applied.write().await = applied;
         self.levels_used
             .store(levels_used, std::sync::atomic::Ordering::SeqCst);
+        // A snapshot from before the level holds no history, and the members
+        // that applied the log since recorded none either.
+        self.store
+            .record_targets(levels_used >= super::STREAM_FENCE_LEVEL)
+            .await;
         self.recompute_floor().await;
         self.node_reset(None);
     }

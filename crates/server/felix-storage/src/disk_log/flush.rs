@@ -271,6 +271,18 @@ impl LogInner {
         synced && self.pending_seal.lock().is_none() && self.durability.durable_upto() >= tail
     }
 
+    /// [`Self::fully_durable`] without waiting on a lock: `None` when one is
+    /// held, as across an inline roll's fsync. For the sweeper, which must
+    /// not stall one log's deadline behind another's.
+    pub(super) fn fully_durable_now(&self) -> Option<bool> {
+        let (synced, tail) = {
+            let segments = self.segments.try_read()?;
+            (segments.active().is_synced(), segments.tail_offset())
+        };
+        let sealed = self.pending_seal.try_lock()?.is_none();
+        Some(synced && sealed && self.durability.durable_upto() >= tail)
+    }
+
     /// Wait until every offset below `target` is durable, flushing if needed.
     pub(super) async fn ensure_durable(self: &Arc<Self>, target: Offset) -> Result<()> {
         self.durability

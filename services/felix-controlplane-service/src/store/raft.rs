@@ -22,6 +22,7 @@ pub mod command;
 mod identity;
 mod soft_state;
 pub mod state_machine;
+mod target_history;
 
 use std::sync::Arc;
 
@@ -65,6 +66,10 @@ const SHARD_RENEWAL_LEVEL: u16 = 17;
 /// and refuse to create one again before its incarnations are finalized
 /// (#1447).
 const DELETED_NAMES_LEVEL: u16 = 18;
+
+/// The metadata level whose members hold a deleted durable stream's name
+/// until its Raft groups stopped (#3433).
+pub(crate) const STREAM_FENCE_LEVEL: u16 = 57;
 
 /// The metadata level whose members keep an explicit revocation's assertion
 /// cutoff (`RevokePrincipals::assertions`).
@@ -376,6 +381,7 @@ impl RaftStore {
             incarnations: false,
             unassign: false,
             names: false,
+            fence: false,
         }
         .version();
         level >= needs
@@ -483,6 +489,24 @@ impl RaftStore {
     }
 }
 
+/// The fences a leader answered with. A leader that predates the request
+/// leads a group below level 57, whose deletes were proposed without a fence,
+/// so there is none. At 57 or above no answer is refused: read locally, a
+/// lagging member would answer a delete it has not applied as done.
+fn fences_from(
+    answer: Option<MetaResponse>,
+    level: u16,
+) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
+    match answer {
+        Some(MetaResponse::DeleteFences { fences }) => Ok(fences),
+        Some(_) => Err(unexpected_shape("delete fences")),
+        None if level < STREAM_FENCE_LEVEL => Ok(Vec::new()),
+        None => Err(StoreError::Unexpected(anyhow::anyhow!(
+            "the metadata leader did not read the delete fences"
+        ))),
+    }
+}
+
 #[async_trait]
 impl ControlPlaneStore for RaftStore {
     async fn list_tenants(&self) -> StoreResult<Vec<Tenant>> {
@@ -510,6 +534,7 @@ impl ControlPlaneStore for RaftStore {
                 incarnations: Self::decides_at(level),
                 unassign: level >= SHARD_RENEWAL_LEVEL,
                 names: level >= DELETED_NAMES_LEVEL,
+                fence: level >= STREAM_FENCE_LEVEL,
             },
         )
         .await
@@ -556,6 +581,7 @@ impl ControlPlaneStore for RaftStore {
                 incarnations: Self::decides_at(level),
                 unassign: level >= SHARD_RENEWAL_LEVEL,
                 names: level >= DELETED_NAMES_LEVEL,
+                fence: level >= STREAM_FENCE_LEVEL,
             },
         )
         .await
@@ -650,6 +676,7 @@ impl ControlPlaneStore for RaftStore {
                 incarnations: Self::decides_at(level),
                 unassign: level >= SHARD_RENEWAL_LEVEL,
                 names: level >= DELETED_NAMES_LEVEL,
+                fence: level >= STREAM_FENCE_LEVEL,
             },
         )
         .await
@@ -658,6 +685,38 @@ impl ControlPlaneStore for RaftStore {
 
     async fn stream_snapshot(&self) -> StoreResult<Snapshot<Stream>> {
         self.local()?.stream_snapshot().await
+    }
+
+    async fn stream_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
+        self.local()?.stream_delete_fences().await
+    }
+
+    async fn confirmed_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
+        let answer = self.ask_leader(LeaderRequest::DeleteFences).await?;
+        let level = match answer {
+            None => self.group_level().await?,
+            Some(_) => STREAM_FENCE_LEVEL,
+        };
+        fences_from(answer, level)
+    }
+
+    async fn record_stream_stopped(
+        &self,
+        node_id: &str,
+        kind: crate::model::ShardKind,
+        key: &StreamKey,
+        incarnation: u64,
+    ) -> StoreResult<bool> {
+        let command = MetaCommand::RecordStreamStopped {
+            node_id: node_id.to_string(),
+            kind,
+            key: key.clone(),
+            incarnation,
+        };
+        match self.propose(command).await? {
+            MetaResponse::StreamStopped { fenced } => Ok(fenced),
+            _ => Err(unexpected_shape("stream stopped")),
+        }
     }
 
     async fn stream_tombstones(&self) -> StoreResult<Vec<crate::model::StreamTombstone>> {
@@ -734,6 +793,7 @@ impl ControlPlaneStore for RaftStore {
                 incarnations: Self::decides_at(level),
                 unassign: level >= SHARD_RENEWAL_LEVEL,
                 names: level >= DELETED_NAMES_LEVEL,
+                fence: level >= STREAM_FENCE_LEVEL,
             },
         )
         .await

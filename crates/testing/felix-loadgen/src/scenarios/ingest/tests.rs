@@ -6,7 +6,10 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use super::{Sent, Tally, failure, pace_interval, reconnect_with, retry_reason, spread_keys};
+use super::{
+    KeyPlan, Sent, Tally, failure, pace_interval, reconnect_with, retry_reason, spread_keys,
+    warmup_keys,
+};
 
 fn per_shard(keys: &[String], shards: u32, routing: ShardRouting) -> BTreeMap<u32, usize> {
     let mut counts = BTreeMap::new();
@@ -204,4 +207,40 @@ fn retries_are_tallied_by_reason() {
     assert_eq!(one.retries, 4);
     assert_eq!(one.retry_reasons.get("a"), Some(&3));
     assert_eq!(one.retry_reasons.get("b"), Some(&1));
+}
+
+#[test]
+fn ingest_is_a_cluster_client_unless_asked_for_direct() {
+    assert!(!super::IngestOptions::default().direct);
+}
+
+#[test]
+fn warmup_sends_one_key_per_shard() {
+    let names = spread_keys(48, 12, ShardRouting::Modulo);
+    let shards = names
+        .iter()
+        .map(|k| shard_for_routing(ShardRouting::Modulo, 12, Some(k.as_bytes())))
+        .collect();
+    let plan = KeyPlan {
+        names,
+        shards,
+        count: 12,
+        routing: ShardRouting::Modulo,
+    };
+    let keys = warmup_keys(&plan);
+    assert_eq!(keys.len(), 12);
+    let covered: std::collections::BTreeSet<u32> =
+        keys.iter().map(|k| plan.shard_of(k.as_deref())).collect();
+    assert_eq!(covered.len(), 12);
+}
+
+#[test]
+fn warmup_without_keys_sends_one_unkeyed() {
+    let plan = KeyPlan {
+        names: Vec::new(),
+        shards: Vec::new(),
+        count: 1,
+        routing: ShardRouting::Modulo,
+    };
+    assert_eq!(warmup_keys(&plan), vec![None]);
 }

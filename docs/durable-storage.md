@@ -205,11 +205,12 @@ reaches a subscriber.
 | `Periodic { interval }` | background timer | bytes reach the page cache | one interval |
 | `OnCommit` | the append itself | bytes reach the device | none |
 
-Every open log has its own `Periodic` timer, and a tick with nothing to flush
-does not flush: no unsynced bytes, no retired segment awaiting its seal, and the
-durable offset already at the tail. A broker with hundreds of idle shard logs
-therefore issues no fsyncs, and `felix_storage_sync_total` tracks the logs being
-written rather than the number open.
+Every open log keeps its own `Periodic` schedule, and a tick with nothing to
+flush does not flush: no unsynced bytes, no retired segment awaiting its seal,
+and the durable offset already at the tail. A broker with hundreds of idle shard
+logs therefore issues no fsyncs, and `felix_storage_sync_total` tracks the logs
+being written rather than the number open. See [Periodic timers](#periodic-timers)
+for how the schedules run.
 
 `None` is not "no durability": the data survives a *process* crash, because the
 page cache belongs to the kernel. It does not survive a machine crash or power
@@ -279,6 +280,46 @@ thread cannot be started, the flush falls back to the blocking pool.
 [storage-performance.md](storage-performance.md#9-each-log-flushes-on-its-own-thread)
 has the measurements.
 
+### Periodic timers
+
+The `Periodic` flush and the retention pass do not get a task per log. Each
+Tokio runtime that opens logs has one sweeper: a heap of per-log deadlines and
+one task that sleeps until the earliest. When a log's deadline comes, the
+sweeper asks it whether there is anything to do. An idle log answers no and
+goes back on the heap one interval later, so it costs no task, no future and no
+fsync. A log with work gets a task of its own for that one flush or sweep.
+
+That keeps the `Periodic` promise per log:
+
+- **A write is flushed within one interval of being written, plus the flush
+  itself.** A log's next deadline is one interval after its last one fired.
+- **A slow fsync delays only its own log.** The sweeper never waits for a
+  flush; it starts it and moves on to the next deadline. The fsync itself runs
+  on the log's flush thread, as above.
+- **A tick that overruns its interval runs again as soon as it ends**, then
+  keeps the interval from there: one late flush, never a burst.
+- **One flush at a time per log.** A log is back on the heap only once its
+  flush has ended. The flush lock it takes is the one group commit uses, so a
+  periodic flush and an appender's flush still coalesce.
+- **The first tick is one interval after open**, never at open. For retention
+  this matters: a sweep racing `open` could delete records before the caller
+  has read anything. `enforce_retention_now` is the immediate pass.
+- **Shutdown takes the log off and waits out a flush in flight**, then flushes
+  once more. Retention does no final pass.
+
+The idle check must not wait on the log's locks, since the sweeper would then
+wait too. When a lock is held, as across an inline roll's fsync, the check
+answers "maybe" and the flush task looks properly.
+
+One log cannot stop the others. If asking a log for its work panics, the
+sweeper logs it and puts that log back on the heap for its next interval, as it
+does when the work itself panics. A runtime that shuts down drops its sweeper
+with it, even if the sweeper never got to run.
+
+None of this changes what an acknowledgement means. Under `Periodic` an append
+is acknowledged when its bytes reach the page cache, and a `Quorum` write is
+acknowledged once a majority has written it, before any fsync, as before.
+
 ### Where the append runs
 
 A `write` into the page cache normally takes microseconds, but once a process
@@ -286,12 +327,36 @@ dirties pages faster than the device takes them, Linux throttles it inside
 `write()` for up to hundreds of milliseconds. A reactor thread caught there
 stalls every task scheduled on it. So each log also has an append thread, with
 the same lifecycle as its flush thread, and every append runs there in
-submission order, which is offset order. The publisher awaits the result. The
-thread polls for its next append for 20 µs before it parks, and a caller alone
-in the queue polls as long for its result, so back-to-back appends do not pay a
-wake-up on either side. The thread polls only while appends keep arriving within
-that window, so a quiet log parks straight away. The caller hears its result
-before the thread writes any index entries, and frees its batch itself.
+submission order, which is offset order. The publisher awaits the result
+without polling, since it runs on a runtime worker. The thread polls for its
+next append for 20 µs before it parks, so back-to-back appends do not pay its
+wake-up. It polls only while appends keep arriving within that window, so a
+quiet log parks straight away, and only while the process has a spin slot free.
+There are none under four cores, one under eight, and one per core from eight
+up. On a small host a poller takes a core from a runtime worker, so few may
+poll. From eight cores, one per core is as many as could poll at once before
+there was a cap. Past that the thread parks. The caller hears its result before the thread writes any index entries,
+and frees its batch itself.
+
+On a Raft log, an append of up to 128 KiB of records that finds nothing queued
+or running on the append thread writes on the caller's thread instead. At one
+publish in flight the thread has parked between appends, and waking it and
+hearing back cost more than the write. Every job holds the thread's turn for
+its whole run, index entries included, and the caller takes that turn only
+when it is free and no job is counted as queued, so an inline append cannot
+pass one submitted before it, and one submitted meanwhile waits for it. The
+caller also gives up and hands over to the thread, having changed nothing, if
+any lock it needs is held or the batch needs a roll, whose seal is an fsync.
+The size bound keeps the blocking `write` on a runtime worker to one small
+copy into the page cache. A throttled `write` would still hold the worker, so
+after any append `write` slower than 10 ms the log keeps its appends on the
+thread for a second (`a_slow_write_keeps_appends_on_the_thread`). `block_in_place` is not used: it panics on a
+current-thread runtime and costs more than the write it would wrap. Hybrid
+logs keep the hand-off.
+
+> `an_append_never_passes_one_queued_before_it` and
+> `a_burst_mixing_inline_and_queued_appends_keeps_their_order` check the
+> order; `the_inline_turn_waits_for_a_jobs_trailing_work` checks the turn.
 
 The batch is encoded and given its place under the segment lock, written with
 the lock released, and made visible under the lock again. A reader or a flush
@@ -322,7 +387,10 @@ is holding. When no append is queued or running there is nothing to wait
 behind, and the flush takes its bound on the caller without waking the thread.
 
 An append whose caller gives up before the append thread starts on it is
-skipped and spends no offsets. Once started, the batch is written and kept
+skipped and spends no offsets. An inline append runs to the end within one
+poll, so its caller cannot give up partway, and an append behind a skipped one
+still waits for the thread to skip it
+(`an_append_behind_a_cancelled_one_waits_for_the_thread_to_skip_it`). Once started, the batch is written and kept
 whatever the caller does, as it was when the write ran in the caller's own
 poll: cutting it back would free the blocks preallocated past it, and a flush
 may already have covered it. A caller that orders batches by offset, such as
@@ -1140,6 +1208,60 @@ operator. A control plane that no broker registers with (brokers without
 ("Deleted names" in `docs/control-plane.md`). It starts at offset 0 with
 no records, no idempotent producer state, no consumer-group positions and no
 dead letters, on every broker, including one that was down for the delete.
+
+**A delete answers once the old groups cannot commit.** Each broker closes
+its Raft member of a deleted stream only when it applies the delete, and until
+a majority of a group has, the group keeps leading and acknowledging writes,
+which then go with the deleted data. So `DELETE` on a durable stream or a
+cache (or the namespace or tenant holding one) records a fence: for each
+shard, every voter set its group could be running. Those are the placed
+brokers, the voters a leader last reported committed, and every target the
+control plane stored for the shard at that incarnation, including ones it
+replaced before the group reached them. A leader changes voters only to a
+stored target, one step at a time, through a joint configuration, so every
+configuration a group can commit under is one of these. The history starts
+at the first applied entry that needs metadata level 57, which the leader
+proposes once every member is there, so every control-plane member keeps the
+same one. That entry seeds each shard's history with its current target and
+the voters a leader last reported committed. A target stored and replaced
+before the control plane reached level 57 is not in it. A new control plane
+of this release reaches the level within seconds of forming, so in practice
+the gap is only on a group upgraded from an earlier preview build. Nothing is dropped from it
+within an incarnation, since a stale leader or a lagging member may still run
+an older target, so it grows by one entry per distinct target the shard had. Each broker's heartbeat answer lists
+the fences naming it; the broker reports one stopped on its next beat once its
+marker records the deleted incarnation and no member of it is open. Both
+outlive a restart: the marker refuses a registration of the incarnation, and a
+member opens only for a registered one. A shard is fenced once a majority of
+each of its sets has reported, since Raft commits only with a majority of its
+configuration, and of both halves of a joint one. A broker whose data
+directory an operator declared dead (`POST /v1/nodes/{node_id}/declare-dead`)
+counts as stopped, which lets a delete finish without it. Declaring dead a
+node that is only marked down, because it lost the control plane, while it
+may still be running, is the operator's word that it will not vote again:
+the same assertion as abandoning a lost group. Deleting a node
+record does not, since it stops nothing on the broker, so `DELETE
+/v1/nodes/{node_id}` answers `409` for a node a fence still waits on until
+it is declared dead. A node whose record went before the fence named it can
+be registered again with `POST /v1/nodes` and then declared dead. The delete
+reads the fence from the control-plane leader, so one answered by a member
+that has not applied the delete yet still waits. Only then does the delete
+answer `204`, so no write to the deleted incarnation is acknowledged after
+it, at any ack level or fsync mode. A minority member still open cannot win an
+election or commit, as both need votes or acknowledgements from the stopped
+majority.
+
+If the fence is not complete within 20 seconds the delete answers `503`
+`deleting`. The stream is deleted, but its name is held: a create of it
+answers `503` `deleting` too, and a retried delete waits on the same fence
+instead of answering `404`. The fence is replicated control-plane state, so a
+control-plane leader change mid-delete keeps it. A stream in memory runs no
+group and has no fence, and neither does a shard whose group never formed: a
+broker forms a group only on a target the control plane stored, so a shard
+with no target now or in its history, no reported voters and no epoch record
+has no member that could commit. A cache is held the same way, under its own
+name. Below metadata level 57 a delete records none, as
+before.
 
 **Each creation has its own directories.** After the finalize the control
 plane gives every stream it creates an incarnation, higher than any earlier
@@ -2102,7 +2224,9 @@ These properties are worth knowing, because each rules out a class of surprise:
   conservative end: a segment survives until everything in it has expired.
 - **It runs on its own timer, never on an append.** Retention is bulk file
   deletion; putting it on the publish path would trade a bounded disk for an
-  unbounded p999.
+  unbounded p999. The timer is a deadline on the runtime's sweeper (see
+  [Periodic timers](#periodic-timers)), and each due sweep runs on a task of
+  its own, so one slow sweep does not hold back another log's.
 - **A power loss mid-sweep leaves a longer log, never a gap.** Segments are
   unlinked oldest first, and the directory is synced after each unlink.
   Without the syncs the device could keep a newer unlink and lose an older one.

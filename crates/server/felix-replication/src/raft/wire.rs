@@ -213,8 +213,25 @@ pub(crate) fn fit(request: &mut RaftRequest) {
     rpc.entries.truncate(keep);
 }
 
+/// Room for everything in a request but its entries and snapshot data.
+const REQUEST_HEAD_BYTES: usize = 256;
+
+/// What [`encode_request`] reserves, so a large append is written into one
+/// buffer instead of one regrown from empty.
+fn request_capacity(request: &RaftRequest) -> usize {
+    let shard = &*request.group.shard;
+    let names = shard.tenant_id.len() + shard.namespace.len() + shard.stream.len();
+    REQUEST_HEAD_BYTES
+        + names
+        + match &request.body {
+            Request::Append(rpc) => rpc.entries.iter().map(entry_bytes).sum(),
+            Request::Snapshot { data, .. } => data.len(),
+            _ => 0,
+        }
+}
+
 pub(crate) fn encode_request(request: &RaftRequest) -> io::Result<Bytes> {
-    let mut buf = BytesMut::new();
+    let mut buf = BytesMut::with_capacity(request_capacity(request));
     buf.put_u8(LAYOUT);
     buf.put_u8(match &request.body {
         Request::Append(rpc) if rpc.entries.is_empty() => APPEND,
@@ -624,7 +641,12 @@ pub(crate) fn encode_beats(beats: &[RaftRequest], wait: Duration) -> io::Result<
         .map(|beat| beat.deadline)
         .max()
         .unwrap_or_default();
-    let mut buf = BytesMut::new();
+    let mut buf = BytesMut::with_capacity(
+        16 + beats
+            .iter()
+            .map(|beat| 4 + request_capacity(beat))
+            .sum::<usize>(),
+    );
     buf.put_u8(LAYOUT);
     buf.put_u8(BEATS);
     buf.put_u32(u32::try_from(deadline.as_millis()).unwrap_or(u32::MAX));

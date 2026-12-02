@@ -127,6 +127,14 @@ jobs:
           set -euo pipefail
           results=/tmp/felix-raft-pr/results.jsonl
           : > "$results"
+          # Ingest goes straight to shard leaders. Both sides are built from this
+          # repository, so a side without the flag is a mistake, not a fallback.
+          for side in baseline head; do
+            scripts/ci/loadgen-supports-cluster.sh /tmp/felix-raft-pr/$side/felix-loadgen \
+              || { echo "::error::the $side felix-loadgen has no --cluster"; exit 1; }
+          done
+          export CLUSTER=on
+          echo "Ingest cluster mode: on" | tee -a "$GITHUB_STEP_SUMMARY"
           failures=0
           # name, fsync mode, payload bytes, batch. All RF 3, all Raft. gate_perf.py
           # reads a -b1 suffix as a latency cell.

@@ -1208,6 +1208,7 @@ the field itself, on every member alike, or refuses the command:
 | A node registering with the label `felix.dev/node-storage=none`, or an import carrying one | 54 | a broker without durable storage registers only once every member can apply it, and is refused with 409 before, so no leader below the level places a durable stream's or a cache's shard on it (#3067) |
 | `start_alone_epoch`, and finalizing `raft_alone_reform` | 55 | a group of one's self re-form (#3001): the broker holding its only copy asks for its next epoch, and the apply checks in the same step as the epoch compare and swap that the group is alone on it. The proposer refuses it with 409 below 55 and so does the leader, and finalizing the feature raises the floor to 55, since a member below it would refuse the entry and keep the old epoch while the others start the next one |
 | `abandon_raft_epoch` | 56 | an operator's abandon of a Raft shard whose every placed broker is declared dead (#3096). The proposer refuses it with 409 below 56 and so does the leader, since a member below it would refuse the entry and keep the lost epoch while the others start the next one. The apply decides it from the shard record and the command alone |
+| `record_stream_stopped`, and `fence` on `delete_stream`, `delete_cache`, `delete_namespace` and `delete_tenant`, and the snapshot's `issued_targets` | 57 | a deleted durable stream's or cache's name is held until a majority of every voter set of its Raft groups reported the member stopped (#3433). Below 57 a delete is proposed without `fence`, as before, and holds nothing. The fence is in the snapshot, so a new leader keeps holding the name |
 
 **A member refuses what it would drop.** From level 3 on, a member that
 decodes an entry carrying a non-empty field it does not know answers
@@ -1480,7 +1481,7 @@ member neither reads a 0.9 member's store nor talks to it. What follows is
 how that step was made safe.
 
 The workspace pins openraft 0.10 exactly, and the control plane runs that
-pin: today one commit just past 0.10.0, and `=0.10.1` once that is released
+pin: one upstream commit past 0.10.1, until a release carries its memory fixes
 ([`replication-engine.md`](replication-engine.md), "openraft version"). It
 moved first, still on redb and still with its leader id (a term and a node
 id), so the library change and the store change are separate steps.

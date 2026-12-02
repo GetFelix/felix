@@ -147,14 +147,15 @@ tlc() {
   # 124 from `timeout` is a walk that spent its budget.
   local limit=()
   if [ "$mode" = simulate ]; then limit=(timeout "${TLA_SIM_MINUTES:-25}m"); fi
+  # The JVM default heap is a quarter of RAM; big placement configurations slow about 3x once it fills.
   local status=0
   if command -v java >/dev/null 2>&1 && java -version >/dev/null 2>&1; then
-    (cd "$SPEC_DIR" && ${limit[@]+"${limit[@]}"} java -XX:+UseParallelGC -jar "../../$JAR" \
+    (cd "$SPEC_DIR" && ${limit[@]+"${limit[@]}"} java -XX:+UseParallelGC "-XX:MaxRAMPercentage=${TLC_HEAP_PERCENT:-70}" -jar "../../$JAR" \
       -metadir "$scratch" "${flags[@]}") || status=$?
   elif engine="$(scripts/container_engine.sh)" && [ -n "$engine" ]; then
     "$engine" run --rm \
       -v "$PWD/$SPEC_DIR:/spec" -v "$PWD/$JAR:/tla2tools.jar" -v "$scratch:/scratch" \
-      -w /spec docker.io/library/eclipse-temurin:21-jre ${limit[@]+"${limit[@]}"} java -XX:+UseParallelGC -jar /tla2tools.jar \
+      -w /spec docker.io/library/eclipse-temurin:21-jre ${limit[@]+"${limit[@]}"} java -XX:+UseParallelGC "-XX:MaxRAMPercentage=${TLC_HEAP_PERCENT:-70}" -jar /tla2tools.jar \
       -metadir /scratch "${flags[@]}" || status=$?
   else
     echo "check_tla.sh needs java, docker or podman" >&2
@@ -587,6 +588,8 @@ expectations=(
   "FelixRaftReformKeptTermsT violates NeverVouchesByT"
   "FelixRaftReformKeptCampaign pass"
   "FelixRaftReformKeptCampaignLoneVote violates KeptLossBound"
+  "FelixRaftReformKeptPurgeHappens violates NeverPurgeHidesEntry"
+  "FelixRaftReformKeptPurgeLogOnly violates NeverHidesMembership"
   "FelixRaftReformReplacedDiskByBroker violates OffsetNeverReused"
   "FelixRaftReformReplacedDiskLost violates OffsetNeverReused"
   "FelixRaftReformEpochNotChecked pass"
@@ -600,6 +603,8 @@ expectations=(
   "FelixRaftReformBatchAloneIndexOne pass"
   "FelixRaftReformBatchAloneTwoCuts pass"
   "FelixRaftReformBatchKept pass"
+  "FelixRaftReformBatchKeptEarlierOneDeadNoEarlier pass"
+  "FelixRaftReformBatchKeptEarlierAllDead pass"
   "FelixRaftReformBatchAbandon pass"
   "FelixRaftReformOneReplicaLearner pass"
   "FelixRaftReformDead pass"
@@ -641,6 +646,7 @@ expectations=(
   "FelixRaftReformBatchAloneIndexReuse violates OffsetNeverReused"
   "FelixRaftReformBatchAloneLostNotReported violates LossReported"
   "FelixRaftReformBatchAbandonNoEarlier violates OffsetNeverReused"
+  "FelixRaftReformBatchKeptEarlierAllDeadNoEarlier violates StartAboveEarlier"
   "FelixRaftReformTwoRotatedOneVoter violates NeverOneVoterCommits"
   "FelixRaftReformTwoRotatedOffsetsPads violates NeverPads"
   "FelixRaftReformRejoinHappens violates NeverRetiredRejoins"
@@ -674,9 +680,12 @@ expectations=(
   "FelixRaftRestoreRepeatedBatchStartsFull violates OffsetNeverReused"
   "FelixRaftRestoreRepeatedBatchStartsEmpty violates OffsetNeverReused"
   "FelixRaftRestoreRepeatedBatchIssueBeforeRaise violates ReservedCovers"
+  "FelixRaftRestoreRepeatedBatchIssueBeforeRaiseReused violates OffsetNeverReused"
   "FelixRaftRestoreRepeatedBatchSkew pass"
   "FelixRaftRestoreRepeatedBatchSkewShort violates OffsetNeverReused"
   "FelixRaftRestoreRepeatedBatchSkewStep violates OffsetNeverReused"
+  "FelixRaftRestoreRepeatedBatchSkewBucket pass"
+  "FelixRaftRestoreRepeatedBatchSkewBucketShort violates OffsetNeverReused"
   "FelixRaftRestoreRepeatedBatchRaiseFromNext violates ReservedCovers"
   "FelixRaftSwitchGenZeroFull pass"
   "FelixRaftMembershipTerms pass"
@@ -839,6 +848,8 @@ expectations=(
   "FelixRaftCacheTrimReachRetryAfterRetire violates NeverRetryAfterRetire"
   "FelixRaftCacheTrimReachInstalledFloor violates NeverInstalledFloor"
   "FelixRaftCacheFull pass"
+  "FelixRaftCacheFullCr0 pass"
+  "FelixRaftCacheFullSn0 pass"
   "FelixRaftCacheFullSnapshot pass"
   "FelixRaftCacheFullNotRecorded violates FullFinal"
   "FelixRaftCacheFullSnapshotRawSize violates MembersAgree"
@@ -906,6 +917,8 @@ fi
 # nightly. JointDead and JointDeadOneSet run there as well, reported only
 # (tla-walk.yml, #2729); FelixRaftWrittenCommitsReformJointDeadOneSetDirected
 # reaches JointDeadOneSet's violation in seconds and is registered.
+# FelixRaftReformKeptPurgeSmall passes in 1 h 49 min and runs nightly
+# (tla-walk.yml); FelixRaftReformKeptPurge runs past four hours.
 # FelixRaftReformKeptTerms passes in 56 minutes and
 # FelixRaftReformTwoReformsOldRestore in 4 h 16 min on a CI runner, past a
 # pull request's hour, so they are not registered and run nightly
@@ -916,7 +929,8 @@ fi
 # (191M distinct states) in 90 minutes on 16 cores, about ten hours on a CI
 # runner by its siblings' times, past the nightly job's six. Run it on a
 # build box.
-# FelixRaftPlacementFull (160 minutes on a CI runner) and
+# FelixRaftPlacementFullC1 (52 minutes), the same with one change of term,
+# runs nightly beside FelixRaftPlacementFull (160 minutes on a CI runner) and
 # FelixRaftPlacementRewindSpare (176 minutes) run nightly (tla-walk.yml).
 # FelixRaftPlacementMoveWipeFull did not finish in three hours and
 # FelixRaftPlacementTransferMoveFull, TransferMove with a write, not in six,
@@ -931,6 +945,15 @@ fi
 # FelixHeadTrim is not registered: its dispatch (run 43870273108) passed 29 of
 # 30 shards and shard 0 hit the six hour limit at depth 34 with no violation
 # (1.75B states, 244M distinct).
+# FelixRaftReformBatchKept{TwoReforms,OldKept} and their NoEarlier twins are
+# not registered: none finished in three hours on a CI runner (run
+# 46104122614), with no violation at 196M, 165M, 123M and 185M distinct
+# states and queues of 52M to 90M left. Each is registered once a run gives
+# it an outcome.
+# FelixRaftReformBatchKeptEarlier* answer the same question at a scope that
+# ends (#3423). In run 46177863342 AllDeadNoEarlier violates in 14 s,
+# OneDeadNoEarlier passes in 9 min (5.1M distinct) and AllDead in 14 min
+# (11.9M distinct).
 
 # Minutes each of the longer configurations takes on a four-core CI runner,
 # from the `Finished in` lines of a CI run (a new one is a guess until it has
@@ -940,9 +963,13 @@ fi
 # A configuration missing here weighs one, so it is never left to
 # `--plan-heavy`: give a new heavy one its weight.
 weights=(
+  "FelixRaftCacheFullCr0 8"
+  "FelixRaftCacheFullSn0 2"
   "FelixRaftReformKeptOldKept 29"
   "FelixRaftReformKeptOldKeptCap 6"
   "FelixRaftReformKeptCampaign 5"
+  "FelixRaftReformKeptPurgeHappens 8"
+  "FelixRaftReformKeptPurgeLogOnly 2"
   "FelixShardMoveGiveUpKeep 22"
   "FelixShardMoveGiveUpKeepLive 22"
   "FelixShardMoveGiveUpFailoverLive 13"
@@ -969,9 +996,13 @@ weights=(
   "FelixRaftReformBatchAlone 7"
   "FelixRaftReformBatchAloneTwoCuts 7"
   "FelixRaftReformBatchKept 48"
+  "FelixRaftReformBatchKeptEarlierOneDeadNoEarlier 10"
+  "FelixRaftReformBatchKeptEarlierAllDead 15"
+  "FelixRaftReformBatchKeptEarlierAllDeadNoEarlier 2"
   "FelixRaftReformBatchAbandon 43"
   "FelixRaftEntriesSnapshotCrash 25"
   "FelixRaftRestoreRepeatedBatch 11"
+  "FelixRaftRestoreRepeatedBatchSkewBucket 7"
   "FelixRaftFourTerms 110"
   "FelixRaftTermsFull 59"
   "FelixRaftOffsetsFull 20"

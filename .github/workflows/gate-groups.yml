@@ -1,12 +1,21 @@
 name: Gate - groups per broker
 
-# Criterion 6 of the no-regression gate (docs/replication-engine.md, "The
-# no-regression gate", and "How many groups a broker carries"): 5,000 idle
-# members on one broker, idle CPU near zero, Raft resident memory under 1 GB.
+# Cell 10 of docs/release-gate.md, "Groups per broker": three brokers, RF 3, one
+# stream of N shards, so every broker is a member of N Raft groups. The last v0.7.x
+# release and this commit run the same shards one after the other on one runner.
+# Resident memory and CPU come from /proc per broker, after the groups settle:
 #
-# A stub until the per-shard Raft engine exists. The numbers below are the
-# gate's; the measuring job is added with the engine, behind the `measure`
-# placeholder, so this workflow's inputs and artifact do not change shape.
+# Two times are recorded, counted the same way on both sides (`felix-cluster up --census`):
+# every group is served by some broker, and every group is served by the broker its assignment
+# names (Raft elects first and hands over; v0.7 has no hand-over). A side whose CPU did not
+# settle, or a census that saw fewer groups than were created, decides nothing.
+#
+# - small size (1,500): memory at most 250 MB over v0.7 per broker, idle CPU under 2%.
+# - large size (5,000): idle CPU under 5%, total memory reported, and with one broker
+#   killed under load the survivors' peak memory adds under 1 GB over v0.7's idle.
+#
+# 10,000 members are not run: three brokers of them do not fit one hosted runner.
+# A check that was not measured is `unavailable` in result.json, never `pass`.
 
 on:
   workflow_dispatch:
@@ -16,64 +25,212 @@ on:
         type: choice
         options: [raft]
         default: raft
+      baseline_ref:
+        description: "Baseline tag or commit (the last v0.7.x release)"
+        type: string
+        default: "v0.7.3"
+      small_members:
+        description: "Members per broker for the memory-over-v0.7 check"
+        type: string
+        default: "1500"
       members:
-        description: "Idle Raft members on one broker"
+        description: "Members per broker for the large check"
         type: string
         default: "5000"
       max_idle_cpu_percent:
-        description: "Idle CPU of the broker, percent of one core"
+        description: "Idle CPU per broker at the large size, percent of one core"
         type: string
         default: "5"
+      max_small_idle_cpu_percent:
+        description: "Idle CPU per broker at the small size, percent of one core"
+        type: string
+        default: "2"
       max_raft_rss_mb:
-        description: "Resident memory the Raft state may use"
+        description: "Resident memory Raft may add per broker at the large size, one broker killed under load"
         type: string
         default: "1024"
+      max_small_rss_over_baseline_mb:
+        description: "Resident memory Raft may add over the baseline per broker at the small size"
+        type: string
+        default: "250"
+      settle_secs:
+        description: "Cap on the settle: seconds after the cluster is up, until per-broker CPU stops falling, before the idle window"
+        type: string
+        default: "600"
+      window_secs:
+        description: "Seconds of idle CPU sampling"
+        type: string
+        default: "60"
   workflow_call:
     inputs:
       engine: { type: string, default: raft }
+      baseline_ref: { type: string, default: "v0.7.3" }
+      small_members: { type: string, default: "1500" }
       members: { type: string, default: "5000" }
       max_idle_cpu_percent: { type: string, default: "5" }
+      max_small_idle_cpu_percent: { type: string, default: "2" }
       max_raft_rss_mb: { type: string, default: "1024" }
+      max_small_rss_over_baseline_mb: { type: string, default: "250" }
+      settle_secs: { type: string, default: "600" }
+      window_secs: { type: string, default: "60" }
 
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR_BASELINE: /tmp/felix-gate-target-baseline
+  CARGO_TARGET_DIR_HEAD: /tmp/felix-gate-target-head
+
 jobs:
   measure:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: ${{ vars.FELIX_LARGE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 300
     steps:
-      - name: Write the result
+      - name: Check the inputs
         env:
           ENGINE: ${{ inputs.engine }}
-          MEMBERS: ${{ inputs.members }}
-          CPU: ${{ inputs.max_idle_cpu_percent }}
-          RSS: ${{ inputs.max_raft_rss_mb }}
+          BASELINE: ${{ inputs.baseline_ref }}
+          NUMBERS: ${{ inputs.small_members }} ${{ inputs.members }} ${{ inputs.max_idle_cpu_percent }} ${{ inputs.max_small_idle_cpu_percent }} ${{ inputs.max_raft_rss_mb }} ${{ inputs.max_small_rss_over_baseline_mb }} ${{ inputs.window_secs }}
+          SETTLE: ${{ inputs.settle_secs }}
         run: |
           set -euo pipefail
-          for value in "$MEMBERS" "$CPU" "$RSS"; do
+          for value in $NUMBERS; do
             [[ "$value" =~ ^[1-9][0-9]{0,6}$ ]] || { echo "not a positive number: $value"; exit 1; }
           done
-          out=gate-groups
-          mkdir -p "$out"
-          if [ "$ENGINE" = hybrid ]; then
-            # The hybrid keeps no Raft groups; the criterion is the Raft engine's.
-            jq -cn '{part: "groups", engine: "hybrid", status: "n/a", summary: "applies to the Raft engine only"}' > "$out/result.json"
-            echo "### 6. Groups per broker: applies to the Raft engine only." > "$out/section.md"
-            cat "$out/section.md" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+          [[ "$SETTLE" =~ ^[0-9]{1,4}$ ]] || { echo "settle_secs is not a number"; exit 1; }
+          [[ "$BASELINE" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$ ]] || { echo "bad baseline ref"; exit 1; }
+          [ "${NUMBERS%% *}" != "$(cut -d' ' -f2 <<<"$NUMBERS")" ] || { echo "small_members and members must differ"; exit 1; }
+          case "$ENGINE" in raft|hybrid) ;; *) echo "engine must be raft"; exit 1 ;; esac
+
+      - name: Not applicable to the hybrid
+        if: inputs.engine == 'hybrid'
+        run: |
+          mkdir -p gate-groups
+          jq -cn '{part: "groups", engine: "hybrid", status: "n/a", summary: "applies to the Raft engine only"}' > gate-groups/result.json
+          echo "### 6. Groups per broker: applies to the Raft engine only." | tee gate-groups/section.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v7
+        if: inputs.engine == 'raft'
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Setup Rust
+        if: inputs.engine == 'raft'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.0"
+
+      - name: Rust cache
+        if: inputs.engine == 'raft'
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> /tmp/felix-gate-target-baseline
+            . -> /tmp/felix-gate-target-head
+
+      - name: Build both sides
+        if: inputs.engine == 'raft'
+        env:
+          BASELINE: ${{ inputs.baseline_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --quiet origin
+          git worktree add /tmp/felix-gate-baseline "$BASELINE"
+          echo "Baseline $BASELINE is $(git -C /tmp/felix-gate-baseline rev-parse --short HEAD); head is $(git rev-parse --short HEAD)." | tee -a "$GITHUB_STEP_SUMMARY"
+          # Releases before `up` took --stream, --shards and --replication-factor get them from a patch.
+          if ! grep -q -- '--replication-factor' /tmp/felix-gate-baseline/crates/testing/felix-cluster/src/bin/felix-cluster/lifecycle.rs; then
+            git -C /tmp/felix-gate-baseline apply "$GITHUB_WORKSPACE/scripts/ci/gate-baseline-up-flags.patch"
           fi
-          jq -cn --arg e "$ENGINE" \
-            '{part: "groups", engine: $e, status: "unavailable", summary: "needs the per-shard Raft engine"}' > "$out/result.json"
-          {
-            echo "### 6. Groups per broker: not measured"
-            echo
-            echo "Needs the per-shard Raft engine. The gate asks for $MEMBERS idle members on one broker, idle CPU at most $CPU% of a core, and Raft resident memory under $RSS MB."
-          } > "$out/section.md"
-          cat "$out/section.md" >> "$GITHUB_STEP_SUMMARY"
+          # The census that times both sides the same way (`up --census`) is head's own source,
+          # wired into the baseline's harness by a patch made against the up flags above. A ref
+          # that already has the census needs nothing, and one that has the up flags natively
+          # takes the patch without the step above.
+          census_dir=crates/testing/felix-cluster/src/bin/felix-cluster
+          if ! grep -q -- '--census' "/tmp/felix-gate-baseline/$census_dir/lifecycle.rs"; then
+            cp "$census_dir/census.rs" "/tmp/felix-gate-baseline/$census_dir/census.rs"
+            mkdir -p "/tmp/felix-gate-baseline/$census_dir/census"
+            cp scripts/ci/gate-baseline-census-seat.rs "/tmp/felix-gate-baseline/$census_dir/census/seat.rs"
+            git -C /tmp/felix-gate-baseline apply "$GITHUB_WORKSPACE/scripts/ci/gate-baseline-census.patch"
+          fi
+          (cd /tmp/felix-gate-baseline && CARGO_TARGET_DIR="$CARGO_TARGET_DIR_BASELINE" \
+            cargo build --locked --release -p felix-broker-service --bin felix-broker \
+            -p felix-cluster --bin felix-cluster -p felix-loadgen --bin felix-loadgen)
+          CARGO_TARGET_DIR="$CARGO_TARGET_DIR_HEAD" cargo build --locked --release \
+            -p felix-broker-service --bin felix-broker \
+            -p felix-cluster --bin felix-cluster \
+            -p felix-loadgen --bin felix-loadgen
+          # Each side brings its own harness: the cluster finds felix-broker next to its own executable.
+          for side in baseline head; do
+            dir=$(echo "$side" | tr a-z A-Z); target=CARGO_TARGET_DIR_$dir
+            mkdir -p /tmp/felix-gate/$side
+            cp "${!target}/release/felix-cluster" "${!target}/release/felix-loadgen" "${!target}/release/felix-broker" /tmp/felix-gate/$side/
+          done
+
+      - name: Measure the groups
+        if: inputs.engine == 'raft'
+        env:
+          SMALL: ${{ inputs.small_members }}
+          LARGE: ${{ inputs.members }}
+          SETTLE: ${{ inputs.settle_secs }}
+          WINDOW: ${{ inputs.window_secs }}
+          UP_LOG_DIR: /tmp/felix-gate/up-logs
+        run: |
+          set -uo pipefail
+          # A member holds six open files and the hybrid five, per broker, and the
+          # hosted default hard limit is 65,536. Raised for this shell and its children.
+          sudo prlimit --pid $$ --nofile=1048576:1048576
+          ulimit -n 1048576
+          # The harness waits 60 s for every group to have its placed leader and 30 s for the
+          # first publish. Thousands of groups take longer, so these are scaled to 10 minutes
+          # and 5. Past that the trial fails and its time is the result (felix-cluster's wait module).
+          export FELIX_TEST_TIMEOUT_SCALE=10
+          echo "open files limit: $(ulimit -n); memory: $(awk '/MemTotal/ {print $2 / 1024 " MB"}' /proc/meminfo); cpus: $(nproc)"
+          mkdir -p cells
+          # One trial at a time: three brokers of 5,000 members use most of the runner.
+          # A trial that fails leaves no file, and the judge reads that. The baseline
+          # runs first at each size so a head failure does not hide it. The kill phase
+          # runs on the head at the large size only.
+          for size in "$SMALL" "$LARGE"; do
+            kill=0; [ "$size" = "$LARGE" ] && kill=1
+            ENGINE= scripts/ci/gate-groups-cell.sh /tmp/felix-gate/baseline baseline "$size" "$SETTLE" "$WINDOW" 0 "cells/baseline-$size.json" \
+              || echo "::warning::the baseline trial at $size members failed"
+            ENGINE=raft scripts/ci/gate-groups-cell.sh /tmp/felix-gate/head head "$size" "$SETTLE" "$WINDOW" "$kill" "cells/head-$size.json" \
+              || echo "::warning::the head trial at $size members failed"
+          done
+          ls -l cells
+
+      - name: Judge
+        if: inputs.engine == 'raft' && always()
+        env:
+          ENGINE: ${{ inputs.engine }}
+          SMALL: ${{ inputs.small_members }}
+          LARGE: ${{ inputs.members }}
+          SMALL_CPU: ${{ inputs.max_small_idle_cpu_percent }}
+          LARGE_CPU: ${{ inputs.max_idle_cpu_percent }}
+          OVER: ${{ inputs.max_small_rss_over_baseline_mb }}
+          KILL_ADD: ${{ inputs.max_raft_rss_mb }}
+        run: |
+          set -euo pipefail
+          mkdir -p cells
+          python3 scripts/ci/gate_groups.py cells gate-groups --engine "$ENGINE" \
+            --small "$SMALL" --large "$LARGE" --small-cpu "$SMALL_CPU" --large-cpu "$LARGE_CPU" \
+            --over-baseline-mb "$OVER" --kill-add-mb "$KILL_ADD"
+          cat gate-groups/section.md >> "$GITHUB_STEP_SUMMARY"
+          cp cells/*.json gate-groups/ 2>/dev/null || true
 
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
           name: gate-result-groups-${{ inputs.engine }}
           path: gate-groups
           retention-days: 30
+
+      - uses: actions/upload-artifact@v7
+        if: always() && inputs.engine == 'raft'
+        with:
+          name: gate-groups-up-logs
+          path: /tmp/felix-gate/up-logs
+          if-no-files-found: ignore
+          retention-days: 7

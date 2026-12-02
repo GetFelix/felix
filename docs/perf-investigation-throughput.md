@@ -73,7 +73,7 @@ tokio runtime, which is worth remembering when reading CPU numbers.
 ## The measurement flaw (finding 1)
 
 `felix-transport` defaults `send_window` to 64 MiB
-(`crates/protocol/felix-transport/src/config.rs:14`). Any run whose total payload volume is
+(`crates/protocol/felix-transport/src/config.rs:14` `DEFAULT_SEND_WINDOW`). Any run whose total payload volume is
 below that is absorbed by buffers before backpressure appears, and
 `latency-demo` stops its clock when the last event arrives.
 
@@ -220,9 +220,9 @@ target is "user-space scheduling and synchronization."
 Recorded deliberately, because several are plausible enough to be re-proposed.
 
 1. **The redundant payload copy is not the bottleneck.** `decode_publish_batch`
-   does `bytes.to_vec()` per payload (`crates/protocol/felix-wire/src/client/binary/publish.rs:317`) and
+   does `bytes.to_vec()` per payload (`crates/protocol/felix-wire/src/client/binary/publish.rs:267` `decode_publish_batch`) and
    every caller immediately converts back with `Bytes::from(vec)`
-   (`handlers/publish/uni.rs:82`, the control-stream publish path), a genuine
+   (`handlers/publish/uni.rs:300` `Bytes::from`, the control-stream publish path), a genuine
    `Bytes`→`Vec`→`Bytes` round trip caused only by `PublishBatch.payloads` being
    `Vec<Vec<u8>>`. Measured: **6.8 µs per 64 × 4 KiB frame (38.3 GB/s)** versus
    0.2 µs for a refcount clone. At 73 MB/s that is ~0.2% of one core. Worth
@@ -237,7 +237,7 @@ Recorded deliberately, because several are plausible enough to be re-proposed.
    It reuses correctly.
    This no longer holds by design: decoded records now share the frame's
    buffer, so each frame gets its own exactly-sized allocation (#902).
-3. **Replay-ring retention is not the cause.** `latency_demo.rs:679` sizes the
+3. **Replay-ring retention is not the cause.** `latency_demo.rs:733` `log_capacity` sizes the
    ring to the whole run (`warmup + total + 1`) instead of the production
    default of 1024 (`DEFAULT_LOG_CAPACITY` in `crates/server/felix-broker/src/broker.rs`), and RSS climbs
    13 → 410 MB during a run without plateauing. A/B against a 1024-entry ring:
@@ -478,7 +478,7 @@ not necessarily the ideal width for a standalone broker.
 Static analysis (correctly) identified that `event_batch_max_bytes` defaults to
 64 KiB (`services/felix-broker-service/src/config.rs`), that
 `handlers/subscribe/feeder.rs` splits a 256 KiB envelope into four separately
-encoded 64 KiB lane frames, and that `_lane_flush_hints` in `handlers/subscribe/feeder.rs:72-76` is
+encoded 64 KiB lane frames, and that `_lane_flush_hints` in `handlers/subscribe/feeder.rs:67-71` `_lane_flush_hints` is
 a dead binding: `flush_max_items`, `flush_max_delay` and `max_bytes_per_write`
 are captured and never used. **All three verified in the code.**
 
@@ -563,7 +563,7 @@ removing 2 hops cannot recover anything either.
 - **Removing the client publisher round trip.** Same argument: it is per-batch,
   and batch rate varies 4× across payload sizes with no change in byte rate.
 - **Flow control.** Checked: the client's event stream window is already 64 MiB
-  and its connection window 256 MiB (`crates/sdk/felix-client/src/config.rs:27-29`).
+  and its connection window 256 MiB (`crates/sdk/felix-client/src/config.rs:174-175` `DEFAULT_EVENT_STREAM_RECV_WINDOW`).
   At 73 MB/s that is 0.86 s of buffering, so not window-limited.
 
 ## Where this leaves it
@@ -729,7 +729,7 @@ with the direct writer are the natural place to start.
    show it directly. This is the highest-value next step.
 5. **Set runtime width deliberately.** Worth ~20–33% and already measurable, but
    validate against a standalone broker before changing any default.
-6. **Fix `_lane_flush_hints`** (`handlers/subscribe/feeder.rs:72-76`): the configured flush delay
+6. **Fix `_lane_flush_hints`** (`handlers/subscribe/feeder.rs:67-71` `_lane_flush_hints`): the configured flush delay
    is silently ignored. A correctness/config-honesty bug, not a throughput fix,
    though it may interact with the bimodality above since coalescing is exactly
    what the dead hints were meant to control.

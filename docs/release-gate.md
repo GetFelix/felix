@@ -190,6 +190,20 @@ The bridge candidate runs the release A/B twice: on Raft, which a new
 cluster gets, and on the hybrid, which an upgraded cluster keeps until its
 operator switches. Both must pass. The 0.8.0 candidate has one engine.
 
+**Where the load goes.** Ingest cells send each publish straight to the shard's leader
+(the load generator's default, `--cluster` on older builds), as a real client does. The
+`cluster` input is `on` by default. With it on, a side whose load generator cannot do this
+fails the run and names the side and ref. A trial that still forwarded sends is a finding
+(#3474), not a reason to drop it: when forwarded sends are over 1% of acked sends the trial
+fails and leaves no row, otherwise it keeps its row and the cell prints a warning with the
+side, round, forwarded and acked counts and the share. Forwarded sends with no acked sends
+fail. The load generator learns every shard's owner before timing starts, and reports those
+warm-up forwards as `warmup_forwarded_sends`, outside the 1% rule.
+`cluster=off` runs both sides through plain connections that a non-owner forwards, and the
+summary and result section say so. The result table lists the mode, the forwarded sends and the forwarded share
+per side. The pubsub cells have no such flag: batches enter at the first broker, and single
+publishes already go to the owner.
+
 **The paired rule.** The sides alternate trial by trial on one runner and
 the side that goes first flips each round, so each round is a pair. Each
 round gives one ratio, candidate over baseline. The figure for a cell is the
@@ -288,6 +302,42 @@ limit for 2,000 members, under 2% of one core. A ratio would not work for
 either: v0.7's idle CPU is close to zero, and a small base makes a ratio
 of memory swing.
 
+`gate-groups.yml` measures it: the v0.7 release and the candidate each start
+three brokers with one RF 3 stream of N shards, one after the other in the
+same job. The job records two times, counted from the start of the cluster and
+the same way on both sides (`felix-cluster up --census`: each broker is asked
+for its own view of every shard). Availability is when every group is served
+by some broker. Balance is when every group is served by the broker its
+assignment names, which the Raft engine reaches by a hand-over after its
+first election and the hybrid never needs. The census polls for at most ten
+minutes, runs one task per broker, and records how long its slowest sweep
+took. A group counts as led only by the leader at the highest Raft term any broker
+reports, and only if that broker names itself leader. The census total is the
+groups at least one broker answered for; fewer than were created, including a
+census that reached no broker, fails. The job then
+settles until the busiest broker's CPU holds within 10% across two 30 s
+windows (ten minutes at most) and reads every broker's resident memory and CPU
+from `/proc` over a 60 s idle window. A side that did not settle in time
+decides nothing: its memory and CPU checks are `unavailable`. At 5,000
+shards the candidate then takes ingest load, one broker is killed ten
+seconds in, and the survivors' peak memory minus v0.7's idle mean is the
+figure held under 1 GB. If availability is reached and balance is not, the
+memory and CPU figures are still read, and the part fails on balance. A
+candidate in which some group is served by nobody after ten minutes fails.
+
+The memory limits are absolute. Availability is judged against v0.7 measured
+in the same job: the candidate fails when it is more than twice v0.7's.
+Idle CPU passes only under the bound (2% at 1,500, 5% at 5,000). Over it, the
+check fails when the candidate's busiest broker is more than 1.25 times v0.7's
+in the same job. When it is not, the runner was not idle (v0.7 itself sat at 55 to 111% of a core on
+a hosted runner) and the check is `unavailable`, to be decided on a dedicated
+runner. The absolute numbers are always reported. The hosted run screens for
+gross failures. The deciding numbers come from a dedicated runner, where
+`scripts/ci/gate-groups-cell.sh` runs as it is (plain bash, inputs from
+arguments and the environment). Anything the job could not run is
+`unavailable` in the report, never a pass. 10,000 members are not run on a
+hosted runner: three brokers of them do not fit.
+
 The 0.95 of cells 7, 8 and 12 covers the failure-detection timer, which
 quantizes an outage. Cells 7 to 9 also follow the failover rule: a cost
 blocks the release when its cause can be isolated and fixed, and a cost
@@ -310,7 +360,7 @@ once per release for the write-up. They do not gate.
 | TLA+ | The registered configs | Walks | Every `FelixRaft` config and twin that the pull requests name, including #2244, #2266 and #2267 |
 | Perf | The fast subset, advisory. Cells 1 and 2 as an engine A/B on pull requests that touch replication or storage | Cells 1, 2 and 4 as a release A/B, six rounds. A fail opens an issue | Every cell of section 3, both comparisons |
 | Failover | Cluster tests | Scale run with a killed leader | Cells 7 and 8 |
-| Groups per broker | No | 2,000 members | 1,500 and 5,000 members. 10,000 reported |
+| Groups per broker | No | 2,000 members | 1,500 and 5,000 members. 10,000 is not run on a hosted runner |
 | Upgrade and rollback (rows 16 to 18, 21) | No | On main, with main as the candidate, every night. On the bridge branch, weekly | On each release candidate |
 
 The nightly upgrade run on main is what keeps the member start from a
@@ -363,8 +413,8 @@ upgrade test (#2257) and the groups-per-broker run (#2243).
 | `gate.yml` | The report. It calls the four parts with `engine: raft`, the only engine, and each part runs | Matrix 16 to 18 and 21. The stall comparison between engines |
 
 `gate-perf.yml` and `gate-failover.yml` measure the head commit, which runs
-Raft, against the baseline tag (`v0.7.1` by default, the hybrid's last
-release). The hybrid was removed from the head, so the baseline is the only
+Raft, against the baseline tag (`v0.7.3` by default, the latest release of
+the 0.7 line, which runs the hybrid). The hybrid was removed from the head, so the baseline is the only
 build that still runs it.
 
 Changes the workflows need, in the order the gate needs them:

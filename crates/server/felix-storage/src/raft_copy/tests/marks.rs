@@ -576,3 +576,92 @@ async fn an_exact_mark_is_refused_once_the_copy_is_closed() {
     );
     assert_eq!(log.marks(SHARD).expect("marks").log, Some(point(2, 9)));
 }
+
+/// A thread of its own running a runtime of its own, as a Raft group thread
+/// does, and a way to keep it busy.
+struct BusyThread {
+    handle: tokio::runtime::Handle,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BusyThread {
+    fn start() -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let handle = runtime.handle().clone();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || drop(runtime.block_on(stopped)));
+        Self {
+            handle,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+
+    /// Keep the thread busy until the returned sender drops.
+    async fn hold(&self) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, holding) = tokio::sync::oneshot::channel();
+        drop(self.handle.spawn(async move {
+            let _ = started.send(());
+            let _ = held.recv();
+        }));
+        holding.await.expect("held");
+        release
+    }
+}
+
+impl Drop for BusyThread {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A write runs on the runtime the log was told to use, not on the thread of
+/// the member that asked for it. A member whose thread is busy once its write
+/// is under way does not hold the writer, so another member's mark is synced
+/// meanwhile (#3503).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_does_not_wait_on_the_thread_that_asked_for_it() {
+    const OTHER: &str = "t/ns/leases/0/Cache";
+    let root = Root::new();
+    let log = open(&root);
+    log.run_on(tokio::runtime::Handle::current());
+    log.fresh(Arc::from(SHARD), 1).await.expect("fresh");
+    log.fresh(Arc::from(OTHER), 1).await.expect("fresh");
+    let busy = BusyThread::start();
+
+    let stalled = log.stall_writes().await;
+    let taken = log.writes_taken();
+    let first = {
+        let marks = log.for_copy(Arc::from(SHARD), 1);
+        busy.handle
+            .spawn(async move { marks.log(Some(point(1, 5))).await })
+    };
+    while log.writes_taken() == taken {
+        tokio::task::yield_now().await;
+    }
+    let held = busy.hold().await;
+    drop(stalled);
+
+    let other = log.for_copy(Arc::from(OTHER), 1);
+    let marked = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        other.log(Some(point(1, 3))),
+    )
+    .await;
+    assert!(
+        matches!(marked, Ok(Ok(()))),
+        "the mark waited on the busy thread: {marked:?}"
+    );
+    assert_eq!(log.marks(OTHER).expect("marks").log, Some(point(1, 3)));
+    drop(held);
+    first.await.expect("task").expect("first");
+    assert_eq!(log.marks(SHARD).expect("marks").log, Some(point(1, 5)));
+}

@@ -576,7 +576,9 @@ pub(crate) async fn run<M: Member>(
         let pass = tokio::select! {
             biased;
             () = stop.cancelled() => break,
-            pass = driver.pass(goal.as_ref()) => pass,
+            // Boxed: a pass is most of this future's size, and the future
+            // lives as long as the group while a pass runs only now and then.
+            pass = Box::pin(driver.pass(goal.as_ref())) => pass,
         };
         if let Pass::Broken(broken) = &pass {
             tracing::error!(member = %driver.member.me(), %broken, "a group's membership is no longer driven in this term");

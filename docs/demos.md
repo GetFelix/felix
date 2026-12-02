@@ -294,12 +294,12 @@ cargo run --release -p felix-broker-service --features demo --bin latency-demo -
     --warmup 500
 
 # Fairness A/B knobs for throughput-mode cliffs
-cargo run --release -p felix-broker-service --bin latency-demo --all-features -- \
+cargo run --release -p felix-broker-service --bin latency-demo --features demo -- \
     --warmup 200 --total 5000 --payload 256 --fanout 1 --batch 64 \
     --pub-conns 4 --pub-streams-per-conn 2 --pub-stream-count 1 \
     --pub-yield-every-batches 1
 
-cargo run --release -p felix-broker-service --bin latency-demo --all-features -- \
+cargo run --release -p felix-broker-service --bin latency-demo --features demo -- \
     --warmup 200 --total 5000 --payload 256 --fanout 1 --batch 64 \
     --pub-conns 4 --pub-streams-per-conn 2 --pub-stream-count 1 \
     --sub-dedicated-thread

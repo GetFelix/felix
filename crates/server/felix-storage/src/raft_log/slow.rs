@@ -28,6 +28,7 @@ impl SlowCalls {
             label,
             call,
             began: Instant::now(),
+            write: None,
         }
     }
 }
@@ -37,6 +38,51 @@ pub(super) struct Timed<'a> {
     label: &'a str,
     call: &'static str,
     began: Instant,
+    write: Option<WriteTimes>,
+}
+
+/// Where an append's write went, for its warning. Each field is this
+/// append's own, summed over its batches and tries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WriteTimes {
+    /// From the first try to the last answer, polled.
+    pub(super) waited: Duration,
+    /// Waiting for the append thread (or a blocking-pool thread) to start.
+    /// Near zero for a write made on the caller's thread.
+    pub(super) started_after: Duration,
+    /// Writing, on that thread.
+    pub(super) wrote: Duration,
+    /// Sleeping between tries of a write the log refused.
+    pub(super) backed_off: Duration,
+}
+
+impl WriteTimes {
+    pub(super) fn of(
+        waited: Duration,
+        clock: &crate::disk_log::WriteClock,
+        backed_off: Duration,
+    ) -> Self {
+        let (started_after, wrote) = clock.read();
+        Self {
+            waited,
+            started_after,
+            wrote,
+            backed_off,
+        }
+    }
+
+    /// What is left of `waited` once the rest is taken out: answers that
+    /// were in but not yet polled, so the caller's thread was busy.
+    pub(super) fn polled_late(&self) -> Duration {
+        self.waited
+            .saturating_sub(self.started_after + self.wrote + self.backed_off)
+    }
+}
+
+impl Timed<'_> {
+    pub(super) fn write(&mut self, times: WriteTimes) {
+        self.write = Some(times);
+    }
 }
 
 impl Drop for Timed<'_> {
@@ -56,12 +102,28 @@ impl Drop for Timed<'_> {
         }
         *warned = Some(Instant::now());
         drop(warned);
-        tracing::warn!(
-            shard = %self.label,
-            call = self.call,
-            ?took,
-            ?threshold,
-            "a Raft log call held the Raft core for longer than a heartbeat"
-        );
+        match self.write {
+            // Split so a write the kernel held, a busy append thread and a
+            // group thread too busy to poll the answer read apart.
+            Some(write) => tracing::warn!(
+                shard = %self.label,
+                call = self.call,
+                ?took,
+                ?threshold,
+                write_waited = ?write.waited,
+                started_after = ?write.started_after,
+                wrote = ?write.wrote,
+                backed_off = ?write.backed_off,
+                polled_late = ?write.polled_late(),
+                "a Raft log call held the Raft core for longer than a heartbeat"
+            ),
+            None => tracing::warn!(
+                shard = %self.label,
+                call = self.call,
+                ?took,
+                ?threshold,
+                "a Raft log call held the Raft core for longer than a heartbeat"
+            ),
+        }
     }
 }

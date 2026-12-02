@@ -17,10 +17,10 @@ publish = false
 async-trait = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
-felix-common = { path = "../felix-common", version = "0.8.0-preview.2", features = ["wall-sleep"] }
-felix-authz = { path = "../felix-authz", version = "0.8.0-preview.2" }
-felix-mqtt-wire = { path = "../../protocol/felix-mqtt-wire", version = "0.8.0-preview.2" }
-felix-wire = { path = "../../protocol/felix-wire", version = "0.8.0-preview.2" }
+felix-common = { path = "../felix-common", version = "0.8.0-preview.3", features = ["wall-sleep"] }
+felix-authz = { path = "../felix-authz", version = "0.8.0-preview.3" }
+felix-mqtt-wire = { path = "../../protocol/felix-mqtt-wire", version = "0.8.0-preview.3" }
+felix-wire = { path = "../../protocol/felix-wire", version = "0.8.0-preview.3" }
 metrics = { workspace = true }
 sha1 = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "rt", "sync", "time", "macros"] }

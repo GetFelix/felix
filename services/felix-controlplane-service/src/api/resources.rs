@@ -187,6 +187,9 @@ pub(crate) async fn create_resources(
             Err(ref err) if let Some(refusal) = crate::store::reused_name_refusal(err) => {
                 return Err(api_conflict("conflict", refusal));
             }
+            Err(ref err) if let Some(refusal) = crate::store::still_deleting_refusal(err) => {
+                return Err(crate::api::delete_fence::deleting(refusal));
+            }
             // Something in the batch was created after it was looked at.
             // Nothing was written; look again.
             Err(ref err)
