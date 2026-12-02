@@ -118,7 +118,8 @@
 (*                       was answered under `durable` stands, in any term. *)
 (*   AttemptsKept     -- a record whose latest delivery was a retry is     *)
 (*                       counted at least that high by the leader's        *)
-(*                       tracker, across terms and switches.               *)
+(*                       tracker of the same incarnation, across terms and *)
+(*                       switches.                                         *)
 (*   DeliveriesBounded -- since its last seek, redrive or settle, a record *)
 (*                       is delivered at most MaxAttempts + C times, C     *)
 (*                       being the unplanned changes of leader while its   *)
@@ -291,7 +292,7 @@ Range(L) == {L[i] : i \in 1..Len(L)}
 Round(o) == Cardinality({i \in 1..Len(Full) : Full[i].kind = "redrive" /\ Full[i].o = o})
 
 NoCounts == [o \in Records |-> 0]
-Fresh == [d |-> 0, l |-> 0, c |-> 0]
+Fresh == [d |-> 0, l |-> 0, c |-> 0, cre |-> NoCre]
 NoXfer == [st |-> "none", late |-> FALSE]
 
 ----------------------------------------------------------------------------
@@ -441,7 +442,7 @@ Busy == \/ \E p \in polls : p.t = changes
 \* The claim of poll `p` in `held`.
 Mine(x, p) == ~x.r /\ ~x.ans /\ x.t = p.t /\ x.a = p.a /\ x.cre = p.cre
 
-Delivered(s, o, a) == [s EXCEPT ![o].d = @ + 1, ![o].l = a]
+Delivered(s, o, a, c) == [s EXCEPT ![o].d = @ + 1, ![o].l = a, ![o].cre = c]
 
 ----------------------------------------------------------------------------
 
@@ -535,7 +536,7 @@ HandOut(o) ==
                 THEN polls \cup {[o |-> o, t |-> changes, a |-> a, cre |-> t.cre,
                                   es |-> wait, own |-> own]}
                 ELSE polls
-    /\ seen' = IF Claims /\ now THEN Delivered(seen, o, a) ELSE seen
+    /\ seen' = IF Claims /\ now THEN Delivered(seen, o, a, t.cre) ELSE seen
     /\ served' = Max2(served, t.hyd)
     /\ reissued' = (reissued \/ \E x \in answered : x.o = o /\ x.cre = t.cre)
     /\ UNCHANGED <<log, tail, leader, acks, badIfNew, changes, waiting, answered,
@@ -551,7 +552,7 @@ AnswerPoll(p) ==
                    [i \in 1..Len(s) |-> IF Mine(s[i], p)
                                         THEN [s[i] EXCEPT !.ans = TRUE]
                                         ELSE s[i]]]
-    /\ seen' = Delivered(seen, p.o, p.a)
+    /\ seen' = Delivered(seen, p.o, p.a, p.cre)
     /\ UNCHANGED <<log, tail, pend, leader, trk, acks, served, badIfNew, changes,
                    hist, xfer, spent>>
 
@@ -996,7 +997,8 @@ DurableExclusive ==
 AttemptsKept ==
     ~Lead.none =>
         \A o \in Records :
-            (seen[o].l >= 2 /\ Unsettled(Lead, o)) => Lead.att[o] >= seen[o].l
+            (seen[o].l >= 2 /\ seen[o].cre = Lead.cre /\ Unsettled(Lead, o))
+                => Lead.att[o] >= seen[o].l
 
 \* Witness: a redriven record's next round writes its count.
 NeverSecondRound ==
