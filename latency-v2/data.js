@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796254865628,
+  "lastUpdate": 1796255211367,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -98670,6 +98670,72 @@ window.BENCHMARK_DATA = {
             "range": "212.67",
             "unit": "us",
             "extra": "trials: 5\nmedian: 261.00\nmean: 351.20\nstdev: 212.67\ncv: 60.56%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a17500b67f76e1f939293720f62db4fac0e7982d",
+          "message": "storage: a record batch is one frame on disk (#3359, step 2) (#3521)\n\n* storage: batch frame segment format, scan, reader and writer (WIP)\n\nA segment of batch frames: one frame per Raft entry with its index, base\noffset and record count. Not used by any log yet.\n\nSpec-Unaffected: storage-only format, nothing writes it yet; the batch entry is modelled in FelixRaft\n\n* storage: fuzz batch frames and frame segment scans\n\nSpec-Unaffected: tests and fuzzing only\n\n* docs: batch frame segments in the storage format, recovery and design docs\n\nSpec-Unaffected: docs only\n\n* storage: judge unverified frame headers, check index entries, refuse wrapping offsets\n\nA short header whose length comes from unverified kind bits is no longer\ncut as a torn write when a whole frame could be there. A loaded index entry\nis checked against the frame at its position before a read starts there.\nA frame whose offsets would run past u64::MAX is refused by the writer and\nis corruption to the scan.\n\nSpec-Unaffected: storage-only fixes; no log writes frames yet\n\n* docs: frame recovery rules for unverified headers, wrapping offsets and index entries\n\nSpec-Unaffected: docs only",
+          "timestamp": "2026-12-02T23:39:19Z",
+          "tree_id": "a8601dc1b05bcd05e060f612996475faeee80961",
+          "url": "https://github.com/GetFelix/felix/commit/a17500b67f76e1f939293720f62db4fac0e7982d"
+        },
+        "date": 1796255181103,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 89,
+            "range": "2.51",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 89.00\nmean: 89.60\nstdev: 2.51\ncv: 2.80%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 128,
+            "range": "52.99",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 128.00\nmean: 150.00\nstdev: 52.99\ncv: 35.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 202,
+            "range": "58.11",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 202.00\nmean: 223.20\nstdev: 58.11\ncv: 26.03%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 120,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 120.00\nmean: 120.40\nstdev: 0.55\ncv: 0.45%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 250,
+            "range": "6.80",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 250.00\nmean: 252.60\nstdev: 6.80\ncv: 2.69%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 576,
+            "range": "549.24",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 576.00\nmean: 713.40\nstdev: 549.24\ncv: 76.99%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
