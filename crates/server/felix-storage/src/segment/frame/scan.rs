@@ -85,6 +85,8 @@ pub fn scan_frames(
             judge(scan, &file, err, claimed, file_len, repair)?.map_err(|err| fail(err, position))
         };
         let word = cursor.slice_at(position, 4)?;
+        // Less than the smallest frame (FRAME_HEADER_LEN) remains, so this
+        // is no whole frame.
         if word.len() < 4 {
             return Ok(scan.torn(file_len, truncated(4, word.len())));
         }
@@ -99,7 +101,18 @@ pub fn scan_frames(
         let header_bytes = cursor.slice_at(position, header_len as usize)?;
         if (header_bytes.len() as u64) < header_len {
             let available = header_bytes.len();
-            return Ok(scan.torn(file_len, truncated(header_len, available)));
+            // The kind bits that set `header_len` are not verified yet, so
+            // a short header may be a rotted kind on a whole frame. Only
+            // when less than the smallest frame remains can no whole frame,
+            // and so no acknowledged one, be there.
+            if (available as u64) < FRAME_HEADER_LEN {
+                return Ok(scan.torn(file_len, truncated(header_len, available)));
+            }
+            let err = Corruption::new(CorruptionKind::FrameHeaderCut {
+                needed: header_len,
+                available: available as u64,
+            });
+            return damaged(err, None, scan);
         }
         let frame = match decode_frame_header(header_bytes) {
             Ok(frame) => frame,
@@ -136,6 +149,13 @@ pub fn scan_frames(
             });
             return damaged(err, Some(total), scan);
         }
+        let Some(end_offset) = frame.end_offset() else {
+            let err = Corruption::new(CorruptionKind::OffsetOverflow {
+                base_offset: frame.base_offset,
+                count: frame.count,
+            });
+            return damaged(err, Some(total), scan);
+        };
         if let Some(previous) = scan.last_generation
             && frame.generation < previous
         {
@@ -155,7 +175,7 @@ pub fn scan_frames(
         }
         scan.valid_bytes += total;
         scan.next_index = frame.index + 1;
-        scan.next_offset = frame.end_offset();
+        scan.next_offset = end_offset;
         scan.frame_count += 1;
         scan.last_generation = Some(frame.generation);
     }
@@ -217,11 +237,15 @@ fn repairable(
         CorruptionKind::FrameKind { .. } | CorruptionKind::FrameHeaderChecksum { .. } => {
             checksum_tail && reaches_end(FRAME_HEADER_LEN)
         }
+        // The file ends inside the header its unverified kind bits ask for,
+        // so it is the last thing in the file either way.
+        CorruptionKind::FrameHeaderCut { .. } => checksum_tail,
         // The frame is all there and does not verify: rot, unless it is the
         // last frame and the operator chose to repair such a tail.
         CorruptionKind::FrameChecksum { .. }
         | CorruptionKind::IndexOutOfOrder { .. }
-        | CorruptionKind::OffsetOutOfOrder { .. } => {
+        | CorruptionKind::OffsetOutOfOrder { .. }
+        | CorruptionKind::OffsetOverflow { .. } => {
             checksum_tail && claimed.is_some_and(reaches_end)
         }
         CorruptionKind::FrameTooLarge { .. } => {

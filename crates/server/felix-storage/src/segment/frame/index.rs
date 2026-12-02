@@ -68,10 +68,12 @@ impl FrameIndex {
         }
     }
 
-    /// Load an index file for `segment`. `None` when it is missing, belongs
-    /// to another segment or is not a frame index; the caller rebuilds it
-    /// with a scan.
-    pub fn load(path: &Path, segment: &FrameSegmentHeader) -> Option<Self> {
+    /// Load an index file for `segment`, whose whole frames end at
+    /// `valid_end`. `None` when it is missing, belongs to another segment or
+    /// is not a frame index; the caller rebuilds it with a scan. Entries at
+    /// or past `valid_end` are dropped. The rest may still be rotted, so the
+    /// reader checks the frame at an entry before it starts there.
+    pub fn load(path: &Path, segment: &FrameSegmentHeader, valid_end: u64) -> Option<Self> {
         let mut buf = Vec::new();
         File::open(path).ok()?.read_to_end(&mut buf).ok()?;
         if (buf.len() as u64) < INDEX_HEADER_LEN || buf[0..24] != Self::file_header(segment) {
@@ -82,7 +84,10 @@ impl FrameIndex {
         let (entries, _) =
             buf[INDEX_HEADER_LEN as usize..].as_chunks::<{ FRAME_INDEX_ENTRY_LEN as usize }>();
         for entry in entries {
-            index.push(FrameIndexEntry::decode(entry));
+            let entry = FrameIndexEntry::decode(entry);
+            if entry.position < valid_end {
+                index.push(entry);
+            }
         }
         Some(index)
     }
@@ -126,23 +131,19 @@ impl FrameIndex {
         self.entries.push(entry);
     }
 
-    /// Where to start walking frames to find Raft index `index`.
-    pub fn seek_index(&self, index: u64) -> u64 {
+    /// The last entry at or below Raft index `index`: where to start
+    /// walking frames to find it. `None` means the segment's first frame.
+    pub fn seek_index(&self, index: u64) -> Option<FrameIndexEntry> {
         let at = self.entries.partition_point(|e| e.index <= index);
-        self.position_before(at)
+        at.checked_sub(1).map(|at| self.entries[at])
     }
 
-    /// Where to start walking frames to find the frame holding `offset`.
-    /// Every frame after the one holding it starts above it, so the last
-    /// entry at or below it is never past that frame.
-    pub fn seek_offset(&self, offset: Offset) -> u64 {
+    /// The last entry at or below `offset`: where to start walking frames to
+    /// find the frame holding it. Every frame after that one starts above
+    /// `offset`, so this entry is never past it.
+    pub fn seek_offset(&self, offset: Offset) -> Option<FrameIndexEntry> {
         let at = self.entries.partition_point(|e| e.base_offset <= offset);
-        self.position_before(at)
-    }
-
-    fn position_before(&self, at: usize) -> u64 {
-        at.checked_sub(1)
-            .map_or(FRAME_SEGMENT_HEADER_LEN, |at| self.entries[at].position)
+        at.checked_sub(1).map(|at| self.entries[at])
     }
 
     /// Write the whole index, replacing the file, and sync it.

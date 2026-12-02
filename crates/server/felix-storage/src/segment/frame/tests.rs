@@ -9,7 +9,7 @@ use crate::segment::scan::TailRepair;
 
 pub(super) fn record(i: u64) -> FrameRecord {
     FrameRecord {
-        timestamp_micros: 1_000 + i,
+        timestamp_micros: i.wrapping_add(1_000),
         payload: Bytes::from(format!("payload-{i}")),
         headers: (i % 3 == 1).then(|| Bytes::from(format!("h{i}"))),
         publisher: (i % 2 == 1).then(|| Bytes::from_static(b"alice")),
@@ -22,7 +22,11 @@ pub(super) fn data(index: u64, base_offset: Offset, count: u64) -> Frame {
         index,
         generation: 2,
         base_offset,
-        body: FrameBody::Records((0..count).map(|i| record(base_offset + i)).collect()),
+        body: FrameBody::Records(
+            (0..count)
+                .map(|i| record(base_offset.wrapping_add(i)))
+                .collect(),
+        ),
     }
 }
 
@@ -144,7 +148,7 @@ fn records_keep_their_parts_and_take_their_offsets_from_the_frame() {
         ..data(1, 100, 0)
     };
     round_trip(&frame);
-    assert_eq!(frame.end_offset(), 103);
+    assert_eq!(frame.end_offset(), Some(103));
     assert_eq!(frame.records_from(101), &frame.records()[1..]);
     assert_eq!(frame.records_from(99), frame.records());
     assert!(frame.records_from(103).is_empty());
@@ -214,7 +218,7 @@ fn a_changed_byte_anywhere_is_refused() {
 
 /// Re-stamp both checksums, so a test can build a frame that verifies but
 /// was written wrong.
-fn reseal(bytes: &mut [u8]) {
+pub(super) fn reseal(bytes: &mut [u8]) {
     let header_len = header_len_of(read_u32(bytes, 0)).expect("kind") as usize;
     let crc = crc32(&[&bytes[..header_len - 8]]);
     bytes[header_len - 8..header_len - 4].copy_from_slice(&crc.to_be_bytes());

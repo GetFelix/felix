@@ -102,7 +102,26 @@ fn reopening_after_a_torn_batch_cuts_it_and_appends_after_the_last_whole_one() {
     );
     assert_eq!(scan.valid_bytes, writer.size_bytes());
     assert_eq!(
-        FrameIndex::load(&index_path, &scan.header).expect("index"),
+        FrameIndex::load(&index_path, &scan.header, scan.valid_bytes).expect("index"),
         scan.index
     );
+}
+
+#[test]
+fn a_frame_whose_offsets_would_wrap_is_refused() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("a.log");
+    let mut writer = FrameWriter::create(
+        &path,
+        &dir.path().join("a.index"),
+        segment_header(1, 0),
+        0,
+        64,
+    )
+    .expect("create");
+    assert!(writer.append(&[data(1, u64::MAX - 1, 3)]).is_err());
+    assert_eq!(writer.size_bytes(), FRAME_SEGMENT_HEADER_LEN);
+    // Ending exactly at the largest offset does not wrap.
+    writer.append(&[data(1, u64::MAX - 2, 2)]).expect("fits");
+    assert_eq!(writer.next_offset(), u64::MAX);
 }

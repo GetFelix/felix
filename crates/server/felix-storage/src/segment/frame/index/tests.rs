@@ -40,13 +40,48 @@ fn seeks_land_on_the_last_entry_at_or_below_the_target() {
     index.push(entry(14, 112, 400));
     index.push(entry(15, 112, 450));
     index.push(entry(20, 130, 900));
-    assert_eq!(index.seek_index(9), FRAME_SEGMENT_HEADER_LEN);
-    assert_eq!(index.seek_index(13), 36);
-    assert_eq!(index.seek_index(15), 450);
-    assert_eq!(index.seek_offset(111), 36);
-    assert_eq!(index.seek_offset(112), 450);
-    assert_eq!(index.seek_offset(129), 450);
-    assert_eq!(index.seek_offset(5_000), 900);
+    assert_eq!(
+        index
+            .seek_index(9)
+            .map_or(FRAME_SEGMENT_HEADER_LEN, |e| e.position),
+        FRAME_SEGMENT_HEADER_LEN
+    );
+    assert_eq!(
+        index
+            .seek_index(13)
+            .map_or(FRAME_SEGMENT_HEADER_LEN, |e| e.position),
+        36
+    );
+    assert_eq!(
+        index
+            .seek_index(15)
+            .map_or(FRAME_SEGMENT_HEADER_LEN, |e| e.position),
+        450
+    );
+    assert_eq!(
+        index
+            .seek_offset(111)
+            .map_or(FRAME_SEGMENT_HEADER_LEN, |e| e.position),
+        36
+    );
+    assert_eq!(
+        index
+            .seek_offset(112)
+            .map_or(FRAME_SEGMENT_HEADER_LEN, |e| e.position),
+        450
+    );
+    assert_eq!(
+        index
+            .seek_offset(129)
+            .map_or(FRAME_SEGMENT_HEADER_LEN, |e| e.position),
+        450
+    );
+    assert_eq!(
+        index
+            .seek_offset(5_000)
+            .map_or(FRAME_SEGMENT_HEADER_LEN, |e| e.position),
+        900
+    );
 }
 
 #[test]
@@ -61,5 +96,8 @@ fn a_torn_last_entry_is_ignored_on_load() {
     let mut bytes = std::fs::read(&path).expect("read");
     bytes.extend_from_slice(&entry(13, 110, 400).encode()[..10]);
     std::fs::write(&path, &bytes).expect("write");
-    assert_eq!(FrameIndex::load(&path, &header), Some(index));
+    assert_eq!(FrameIndex::load(&path, &header, 1_000), Some(index.clone()));
+    // Entries at or past the segment's valid end are not loaded.
+    let short = FrameIndex::load(&path, &header, 300).expect("load");
+    assert_eq!(short.entries(), &index.entries()[..1]);
 }

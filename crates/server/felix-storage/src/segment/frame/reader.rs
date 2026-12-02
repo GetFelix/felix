@@ -11,7 +11,7 @@ use std::path::Path;
 use crate::fs::File;
 use crate::log::{Offset, SegmentId};
 use crate::segment::cursor::SegmentCursor;
-use crate::segment::frame::index::FrameIndex;
+use crate::segment::frame::index::{FrameIndex, FrameIndexEntry};
 use crate::segment::frame::{
     FRAME_SEGMENT_HEADER_LEN, Frame, FrameHeader, FrameSegmentHeader, decode_frame_after,
     decode_frame_header,
@@ -57,7 +57,7 @@ impl FrameReader {
         end: u64,
     ) -> Result<Option<Frame>> {
         let mut cursor = SegmentCursor::ending_at(&self.file, end);
-        let mut position = index.seek_index(raft_index);
+        let mut position = self.start(&mut cursor, index.seek_index(raft_index), end);
         while position < end {
             let header = self.header_at(&mut cursor, position)?;
             if header.index == raft_index {
@@ -83,18 +83,40 @@ impl FrameReader {
         max_bytes: u64,
     ) -> Result<Vec<Frame>> {
         let mut cursor = SegmentCursor::ending_at(&self.file, end);
-        let mut position = index.seek_offset(offset);
+        let mut position = self.start(&mut cursor, index.seek_offset(offset), end);
         let mut frames = Vec::new();
         let mut bytes = 0u64;
         while position < end && (frames.is_empty() || bytes < max_bytes) {
             let header = self.header_at(&mut cursor, position)?;
-            if header.count > 0 && header.end_offset() > offset {
+            if header.count > 0 && header.end_offset().is_none_or(|end| end > offset) {
                 frames.push(self.body_at(&mut cursor, header, position)?);
                 bytes += header.total_len;
             }
             position += header.total_len;
         }
         Ok(frames)
+    }
+
+    /// Where a walk starts: at `entry` when a frame with its index and base
+    /// offset is there, else at the first frame. An index is never trusted,
+    /// so a rotted entry costs a longer walk, never a wrong answer.
+    fn start(
+        &self,
+        cursor: &mut SegmentCursor<'_>,
+        entry: Option<FrameIndexEntry>,
+        end: u64,
+    ) -> u64 {
+        let Some(entry) = entry.filter(|entry| entry.position < end) else {
+            return FRAME_SEGMENT_HEADER_LEN;
+        };
+        match self.header_at(cursor, entry.position) {
+            Ok(header)
+                if header.index == entry.index && header.base_offset == entry.base_offset =>
+            {
+                entry.position
+            }
+            _ => FRAME_SEGMENT_HEADER_LEN,
+        }
     }
 
     /// Bytes below `end` were validated, so any failure here is corruption,

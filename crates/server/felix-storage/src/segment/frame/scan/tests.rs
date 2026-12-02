@@ -1,7 +1,7 @@
 use tempfile::tempdir;
 
 use super::*;
-use crate::segment::frame::tests::{blank, data, scan, segment_header, write_segment};
+use crate::segment::frame::tests::{blank, data, reseal, scan, segment_header, write_segment};
 use crate::segment::frame::{Frame, FrameKind, encode_frame};
 
 /// Three frames: a batch, a blank, and a batch of five records whose bytes
@@ -228,12 +228,12 @@ fn the_index_is_rebuilt_from_the_frames() {
     writer.append(&frames).expect("append");
     writer.sync().expect("sync");
     assert_eq!(writer.index(), &scan.index);
-    let loaded = FrameIndex::load(&index_path, &scan.header).expect("load");
+    let loaded = FrameIndex::load(&index_path, &scan.header, scan.valid_bytes).expect("load");
     assert_eq!(loaded, scan.index);
 
     // An index for another segment is not used.
-    assert!(FrameIndex::load(&index_path, &segment_header(10, 201)).is_none());
-    assert!(FrameIndex::load(&index_path, &segment_header(11, 200)).is_none());
+    assert!(FrameIndex::load(&index_path, &segment_header(10, 201), u64::MAX).is_none());
+    assert!(FrameIndex::load(&index_path, &segment_header(11, 200), u64::MAX).is_none());
 }
 
 #[test]
@@ -246,4 +246,59 @@ fn a_record_segment_is_not_scanned_as_frames() {
     encode_frame(&mut bytes, &data(1, 0, 1));
     std::fs::write(&path, &bytes).expect("write");
     assert!(scan(&path, true).is_err());
+}
+
+#[test]
+fn a_rotted_kind_in_the_last_whole_frame_is_not_taken_for_a_torn_header() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("a.log");
+    // The last frame is a whole, synced 44-byte blank.
+    let frames = vec![data(7, 100, 2), blank(8, 102)];
+    let (mut bytes, spans) = write_segment(&path, segment_header(7, 100), &frames);
+    let (start, end) = spans[1];
+    assert_eq!(end - start, FRAME_HEADER_LEN);
+    // Bit 29 rots: the kind reads as a trim, whose header is 52 bytes, and
+    // only 44 remain.
+    bytes[start as usize] ^= 0x20;
+    std::fs::write(&path, &bytes).expect("write");
+
+    let err = scan(&path, false).expect_err("rot is not a torn write");
+    let StorageError::Corruption(err) = err else {
+        panic!("{err}");
+    };
+    assert!(matches!(err.kind, CorruptionKind::FrameHeaderCut { .. }));
+    assert_eq!(err.site.position, Some(start));
+    let repaired = scan(&path, true).expect("operator chose repair");
+    assert_eq!((repaired.valid_bytes, repaired.next_index), (start, 8));
+}
+
+#[test]
+fn a_frame_whose_offsets_would_wrap_is_corruption() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("a.log");
+    // The writer refuses such a frame, so stamp the base offset by hand.
+    let mut wraps = Vec::new();
+    encode_frame(&mut wraps, &data(2, 1, 3));
+    wraps[20..28].copy_from_slice(&(u64::MAX - 1).to_be_bytes());
+    reseal(&mut wraps);
+    let mut bytes = segment_header(1, 0).encode().to_vec();
+    encode_frame(&mut bytes, &data(1, 0, 1));
+    let start = bytes.len() as u64;
+    bytes.extend_from_slice(&wraps);
+    let last_only = bytes.clone();
+    encode_frame(&mut bytes, &data(3, 5, 1));
+
+    std::fs::write(&path, &bytes).expect("write");
+    for checksum_tail in [false, true] {
+        let err = scan(&path, checksum_tail).expect_err("wraps");
+        let StorageError::Corruption(err) = err else {
+            panic!("{err}");
+        };
+        assert!(matches!(err.kind, CorruptionKind::OffsetOverflow { .. }));
+    }
+
+    // As the last frame it is repaired only when the operator allows it.
+    std::fs::write(&path, &last_only).expect("write");
+    assert!(scan(&path, false).is_err());
+    assert_eq!(scan(&path, true).expect("repair").valid_bytes, start);
 }

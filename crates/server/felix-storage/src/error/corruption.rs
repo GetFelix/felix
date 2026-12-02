@@ -159,6 +159,13 @@ pub enum CorruptionKind {
     FrameKind {
         found: u32,
     },
+    /// The file ends inside the header a frame's kind bits ask for, with at
+    /// least a whole smallest frame left. The kind bits are not verified, so
+    /// this is a torn write or a rotted kind on a whole frame.
+    FrameHeaderCut {
+        needed: u64,
+        available: u64,
+    },
     /// A batch frame header did not verify, so its length cannot be trusted.
     FrameHeaderChecksum {
         expected: u32,
@@ -180,6 +187,12 @@ pub enum CorruptionKind {
     FrameShape {
         detail: &'static str,
         found: u64,
+    },
+    /// A frame whose records run past the largest offset. Kept, it would
+    /// wrap the next offset back to a low one.
+    OffsetOverflow {
+        base_offset: u64,
+        count: u32,
     },
     /// Raft indexes must rise by exactly one from frame to frame.
     IndexOutOfOrder {
@@ -290,6 +303,10 @@ impl fmt::Display for CorruptionKind {
             CorruptionKind::FrameKind { found } => {
                 write!(f, "unknown batch frame kind in {found:#010x}")
             }
+            CorruptionKind::FrameHeaderCut { needed, available } => write!(
+                f,
+                "file ends inside a batch frame header: its unverified kind asks for {needed} bytes, {available} remain"
+            ),
             CorruptionKind::FrameHeaderChecksum { expected, found } => write!(
                 f,
                 "batch frame header checksum mismatch (expected {expected:#010x}, found {found:#010x})"
@@ -304,6 +321,10 @@ impl fmt::Display for CorruptionKind {
             CorruptionKind::FrameShape { detail, found } => {
                 write!(f, "batch frame {detail} ({found})")
             }
+            CorruptionKind::OffsetOverflow { base_offset, count } => write!(
+                f,
+                "batch frame of {count} records at offset {base_offset} runs past the largest offset"
+            ),
             CorruptionKind::IndexOutOfOrder { expected, found } => {
                 write!(
                     f,

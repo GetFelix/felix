@@ -573,7 +573,7 @@ fn build_frame_segment(rng: &mut Rng, count: usize) -> Vec<u8> {
                 FrameBody::Records(records)
             },
         };
-        offset = frame.end_offset();
+        offset = frame.end_offset().expect("end");
         encode_frame(&mut bytes, &frame);
     }
     bytes

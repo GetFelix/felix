@@ -277,9 +277,10 @@ impl Frame {
         }
     }
 
-    /// One past the frame's last offset.
-    pub fn end_offset(&self) -> Offset {
-        self.base_offset + u64::from(self.count())
+    /// One past the frame's last offset, or `None` when that is past
+    /// `u64::MAX`: such a frame would wrap and give low offsets out again.
+    pub fn end_offset(&self) -> Option<Offset> {
+        self.base_offset.checked_add(u64::from(self.count()))
     }
 
     pub fn records(&self) -> &[FrameRecord] {
@@ -338,6 +339,9 @@ impl Frame {
             (FrameBody::Opaque(_), kind) if !kind.holds_records() => {}
             _ => return Err("frame body does not match its kind"),
         }
+        if self.end_offset().is_none() {
+            return Err("frame offsets run past the largest offset");
+        }
         if self.encoded_len() - 4 > u64::from(MAX_FRAME_BYTES) {
             return Err("frame exceeds the maximum supported size");
         }
@@ -360,9 +364,10 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
-    /// One past the frame's last offset.
-    pub fn end_offset(&self) -> Offset {
-        self.base_offset + u64::from(self.count)
+    /// One past the frame's last offset, or `None` when that is past
+    /// `u64::MAX`.
+    pub fn end_offset(&self) -> Option<Offset> {
+        self.base_offset.checked_add(u64::from(self.count))
     }
 
     fn header_len(&self) -> u64 {
