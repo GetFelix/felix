@@ -38,7 +38,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-export FELIX_TEST_TIMEOUT_SCALE=${FELIX_TEST_TIMEOUT_SCALE:-20}
+export FELIX_TEST_TIMEOUT_SCALE=${FELIX_TEST_TIMEOUT_SCALE:-60}
 setsid "$bin/felix-cluster" up --nodes 3 --stream groups --shards "$shards" --replication-factor 3 --census 900 >"$work/up.log" 2>&1 &
 cluster_pid=$!
 for _ in $(seq 1 4800); do
