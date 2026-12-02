@@ -113,7 +113,7 @@ and every shard `MemoryShards` serves
 (`shards/lifecycle.rs:981` `watch_leadership`). Publishes are also shed at
 admission when the lease looks lapsed
 (`publish/route.rs:142-144` `looks_valid`), or wait when it is about to run
-out (`handlers/publish.rs:250` `must_wait_for_write`). Reads are refused on a
+out (`handlers/publish.rs:248` `must_wait_for_write`). Reads are refused on a
 lapse (`handlers/redirect.rs:170` `lease_valid`).
 
 The control plane places an in-memory shard with its own step: one owner from

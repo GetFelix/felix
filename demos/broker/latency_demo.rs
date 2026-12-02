@@ -135,12 +135,6 @@ struct TimingSummary {
     client_binary_encode_p50: Option<Duration>,
     client_binary_encode_p99: Option<Duration>,
     client_binary_encode_p999: Option<Duration>,
-    client_text_encode_p50: Option<Duration>,
-    client_text_encode_p99: Option<Duration>,
-    client_text_encode_p999: Option<Duration>,
-    client_text_batch_build_p50: Option<Duration>,
-    client_text_batch_build_p99: Option<Duration>,
-    client_text_batch_build_p999: Option<Duration>,
     client_write_p50: Option<Duration>,
     client_write_p99: Option<Duration>,
     client_send_await_p50: Option<Duration>,
@@ -1726,7 +1720,7 @@ fn print_timing_summary(summary: Option<TimingSummary>) {
         return;
     };
     println!(
-        "  timings: client_pub_enqueue_wait p50={} p99={} p999={} client_encode p50={} p99={} client_binary_encode p50={} p99={} p999={} client_text_encode p50={} p99={} p999={} client_text_batch_build p50={} p99={} p999={} client_write p50={} p99={} client_send_await p50={} p99={} p999={} client_sub_read p50={} p99={} client_sub_read_await p50={} p99={} client_sub_poll_gap p50={} p99={} p999={} client_sub_queue_wait p50={} p99={} client_sub_time_in_queue p50={} p99={} p999={} client_sub_runtime_gap p50={} p99={} p999={} client_sub_delivery_chan_wait p50={} p99={} p999={} client_sub_decode p50={} p99={} client_sub_dispatch p50={} p99={} client_sub_consumer_gap p50={} p99={} p999={} client_e2e_latency p50={} p99={} p999={} client_ack_read p50={} p99={} client_ack_decode p50={} p99={} broker_decode p50={} p99={} broker_ingress_enqueue p50={} p99={} broker_ack_write p50={} p99={} broker_quic_write p50={} p99={} broker_sub_queue_wait p50={} p99={} broker_sub_prefix_build p50={} p99={} broker_sub_write p50={} p99={} broker_sub_write_await p50={} p99={} broker_sub_delivery p50={} p99={} p999={} broker_publish_lookup p50={} p99={} broker_publish_append p50={} p99={} broker_publish_fanout p50={} p99={} broker_publish_enqueue p50={} p99={} broker_publish_send p50={} p99={}",
+        "  timings: client_pub_enqueue_wait p50={} p99={} p999={} client_encode p50={} p99={} client_binary_encode p50={} p99={} p999={} client_write p50={} p99={} client_send_await p50={} p99={} p999={} client_sub_read p50={} p99={} client_sub_read_await p50={} p99={} client_sub_poll_gap p50={} p99={} p999={} client_sub_queue_wait p50={} p99={} client_sub_time_in_queue p50={} p99={} p999={} client_sub_runtime_gap p50={} p99={} p999={} client_sub_delivery_chan_wait p50={} p99={} p999={} client_sub_decode p50={} p99={} client_sub_dispatch p50={} p99={} client_sub_consumer_gap p50={} p99={} p999={} client_e2e_latency p50={} p99={} p999={} client_ack_read p50={} p99={} client_ack_decode p50={} p99={} broker_decode p50={} p99={} broker_ingress_enqueue p50={} p99={} broker_ack_write p50={} p99={} broker_quic_write p50={} p99={} broker_sub_queue_wait p50={} p99={} broker_sub_prefix_build p50={} p99={} broker_sub_write p50={} p99={} broker_sub_write_await p50={} p99={} broker_sub_delivery p50={} p99={} p999={} broker_publish_lookup p50={} p99={} broker_publish_append p50={} p99={} broker_publish_fanout p50={} p99={} broker_publish_enqueue p50={} p99={} broker_publish_send p50={} p99={}",
         format_optional_duration(summary.client_pub_enqueue_wait_p50),
         format_optional_duration(summary.client_pub_enqueue_wait_p99),
         format_optional_duration(summary.client_pub_enqueue_wait_p999),
@@ -1735,12 +1729,6 @@ fn print_timing_summary(summary: Option<TimingSummary>) {
         format_optional_duration(summary.client_binary_encode_p50),
         format_optional_duration(summary.client_binary_encode_p99),
         format_optional_duration(summary.client_binary_encode_p999),
-        format_optional_duration(summary.client_text_encode_p50),
-        format_optional_duration(summary.client_text_encode_p99),
-        format_optional_duration(summary.client_text_encode_p999),
-        format_optional_duration(summary.client_text_batch_build_p50),
-        format_optional_duration(summary.client_text_batch_build_p99),
-        format_optional_duration(summary.client_text_batch_build_p999),
         format_optional_duration(summary.client_write_p50),
         format_optional_duration(summary.client_write_p99),
         format_optional_duration(summary.client_send_await_p50),
@@ -1821,7 +1809,7 @@ fn print_frame_counters() -> (
     let broker = felix_broker_service::serving::quic::frame_counters_snapshot();
     let client = felix_client::frame_counters_snapshot();
     println!(
-        "  frame_counters: client frames_in_ok={} frames_in_err={} frames_out_ok={} bytes_in={} bytes_out={} pub_out_ok={} pub_out_err={} pub_items_out_ok={} pub_items_out_err={} pub_batches_out_ok={} pub_batches_out_err={} sub_in_ok={} sub_items_in_ok={} sub_batches_in_ok={} ack_in_ok={} ack_items_in_ok={} binary_encode_reallocs={} text_encode_reallocs={}",
+        "  frame_counters: client frames_in_ok={} frames_in_err={} frames_out_ok={} bytes_in={} bytes_out={} pub_out_ok={} pub_out_err={} pub_items_out_ok={} pub_items_out_err={} pub_batches_out_ok={} pub_batches_out_err={} sub_in_ok={} sub_items_in_ok={} sub_batches_in_ok={} ack_in_ok={} ack_items_in_ok={} binary_encode_reallocs={}",
         client.frames_in_ok,
         client.frames_in_err,
         client.frames_out_ok,
@@ -1838,8 +1826,7 @@ fn print_frame_counters() -> (
         client.sub_batches_in_ok,
         client.ack_frames_in_ok,
         client.ack_items_in_ok,
-        client.binary_encode_reallocs,
-        client.text_encode_reallocs
+        client.binary_encode_reallocs
     );
     println!(
         "  frame_counters: broker frames_in_ok={} frames_in_err={} frames_out_ok={} bytes_in={} bytes_out={} pub_in_ok={} pub_in_err={} pub_items_in_ok={} pub_items_in_err={} pub_batches_in_ok={} pub_batches_in_err={} ack_out_ok={} ack_items_out_ok={} sub_out_ok={} sub_items_out_ok={} sub_batches_out_ok={}",
@@ -1979,8 +1966,6 @@ fn build_timing_summary(
         mut client_pub_enqueue_wait,
         mut client_encode,
         mut client_binary_encode,
-        mut client_text_encode,
-        mut client_text_batch_build,
         mut client_write,
         mut client_send_await,
         mut client_sub_read,
@@ -1998,8 +1983,6 @@ fn build_timing_summary(
         mut client_ack_decode,
     ) = client_samples.unwrap_or_else(|| {
         (
-            Vec::new(),
-            Vec::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -2060,12 +2043,6 @@ fn build_timing_summary(
         client_binary_encode_p50: percentile_ns(&mut client_binary_encode, 0.50),
         client_binary_encode_p99: percentile_ns(&mut client_binary_encode, 0.99),
         client_binary_encode_p999: percentile_ns(&mut client_binary_encode, 0.999),
-        client_text_encode_p50: percentile_ns(&mut client_text_encode, 0.50),
-        client_text_encode_p99: percentile_ns(&mut client_text_encode, 0.99),
-        client_text_encode_p999: percentile_ns(&mut client_text_encode, 0.999),
-        client_text_batch_build_p50: percentile_ns(&mut client_text_batch_build, 0.50),
-        client_text_batch_build_p99: percentile_ns(&mut client_text_batch_build, 0.99),
-        client_text_batch_build_p999: percentile_ns(&mut client_text_batch_build, 0.999),
         client_write_p50: percentile_ns(&mut client_write, 0.50),
         client_write_p99: percentile_ns(&mut client_write, 0.99),
         client_send_await_p50: percentile_ns(&mut client_send_await, 0.50),
@@ -2929,7 +2906,6 @@ mod tests {
                 sub_batches_in_ok: 0,
                 ack_items_in_ok: 0,
                 binary_encode_reallocs: 0,
-                text_encode_reallocs: 0,
             };
             let broker = felix_broker_service::serving::quic::FrameCountersSnapshot {
                 frames_in_ok: 0,
