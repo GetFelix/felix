@@ -18,8 +18,9 @@
 (* are written by Raft itself and do not, so a membership entry can land  *)
 (* between a publish's arrival and its append. That is why the leader     *)
 (* cannot decide `kept` from its guess of the next index. The queue is     *)
-(* modelled only for that guess: when members decide at write time a      *)
-(* publish is appended as it arrives, which changes no outcome.            *)
+(* modelled for that guess and for the precondition (Pre below), which   *)
+(* RaftCore checks when a write leaves the queue; with neither, a publish  *)
+(* is appended as it arrives, which changes no outcome.                    *)
 (*                                                                         *)
 (* The leader answers a client once the client's entry is committed:       *)
 (* "ok at i" when it is kept, "mismatch" otherwise (the code reports the   *)
@@ -69,6 +70,12 @@
 (*                         committed and kept, and a reader sees them all. *)
 (*   ReadsStable        -- (property) a member's read bound never falls,   *)
 (*                         and what a reader sees below it never changes.  *)
+(*   RefusedNeverAppended -- a batch the precondition refused is in no     *)
+(*                         member's log, ever.                             *)
+(*   MismatchCommitted  -- a refusal is answered "mismatch" only once the  *)
+(*                         refusing member's commit index has reached the  *)
+(*                         end of the log it checked, while it still led   *)
+(*                         the term it refused in.                         *)
 (*                                                                         *)
 (* The knobs:                                                              *)
 (*                                                                         *)
@@ -80,6 +87,26 @@
 (*                           one index on, and it is kept there. It is     *)
 (*                           checked with one-record publishes only: it    *)
 (*                           decides a batch from its first piece's guess. *)
+(*                                                                         *)
+(*   Pre = "on"     -- RaftCore's precondition (#3498): a conditional      *)
+(*                     batch waits in the leader's queue, and when it      *)
+(*                     reaches the head it is appended at once if the      *)
+(*                     leader's log ends at index Expected - 1 in its own  *)
+(*                     term, and otherwise dropped with nothing appended.  *)
+(*                     The refusal is answered "mismatch" once the         *)
+(*                     refusing leader has committed up to the end of the  *)
+(*                     log it was checked against, in the same term.       *)
+(*                     Blanks and membership entries still bypass the      *)
+(*                     queue, as openraft writes them.                     *)
+(*   Pre = "merged" -- the same, but a plain entry queued just ahead of a  *)
+(*                     conditional batch is appended with it in one write, *)
+(*                     checked before the plain entry (broken).            *)
+(*   Pre = "early"  -- the same, answered "mismatch" at the refusal        *)
+(*                     (broken).                                           *)
+(*   Pre = "off"    -- no precondition.                                    *)
+(*   Backstop = TRUE  -- members decide `kept` from the index, as above.   *)
+(*   Backstop = FALSE -- a stored conditional entry is kept wherever it    *)
+(*                       lands, so only the precondition places it.        *)
 (*                                                                         *)
 (*   Hide = "whole" -- the read rule above.                                *)
 (*   Hide = "kept"  -- the bound above, but a kept piece is a record when  *)
@@ -112,7 +139,9 @@ CONSTANTS
     Expected,      \* Expected[c] is the offset client c names
     CondLen,       \* CondLen[c] is how many records client c's batch holds
     LeaderDecides,
-    Hide
+    Hide,
+    Pre,           \* "off", "on", "merged" or "early"
+    Backstop
 
 ASSUME
     /\ MaxTerm \in Nat /\ MaxLog \in Nat /\ MaxPlain \in Nat /\ MaxMembers \in Nat
@@ -121,6 +150,10 @@ ASSUME
     /\ \A c \in DOMAIN CondLen : CondLen[c] \in Nat \ {0}
     /\ LeaderDecides \in BOOLEAN
     /\ Hide \in {"whole", "kept", "bound", "none"}
+    /\ Pre \in {"off", "on", "merged", "early"}
+    /\ Backstop \in BOOLEAN
+    /\ ~Backstop => Pre # "off"
+    /\ Pre # "off" => ~LeaderDecides
     /\ Nobody \notin Servers
 
 VARIABLES
@@ -133,9 +166,10 @@ VARIABLES
     queue,      \* per member: publishes it took as leader and has not appended
     sent,       \* clients whose publish a leader took
     answer,     \* per client: the answer, once given
-    used        \* budgets spent
+    used,       \* budgets spent
+    refused     \* per client: refused by the precondition, where and by whom
 
-vars == <<term, role, votedFor, granted, log, commit, queue, sent, answer, used>>
+vars == <<term, role, votedFor, granted, log, commit, queue, sent, answer, used, refused>>
 
 Symm == Permutations(Servers)
 
@@ -145,7 +179,10 @@ Min(a, b) == IF a <= b THEN a ELSE b
 MaxOf(S) == CHOOSE x \in S : \A y \in S : y <= x
 Quorum(Q) == 2 * Cardinality(Q) > Cardinality(Servers)
 
-NoAnswer == [r |-> "none", at |-> 0]
+\* An answer records the answering member's commit index and term.
+NoAnswer == [r |-> "none", at |-> 0, commit |-> 0, term |-> 0]
+
+NotRefused == [r |-> FALSE, at |-> 0, term |-> 0, by |-> Nobody]
 
 Entry(t, k, c) == [term |-> t, kind |-> k, id |-> c, pos |-> 0, len |-> 1, kept |-> FALSE]
 
@@ -157,7 +194,8 @@ LastTerm(s) == IF log[s] = <<>> THEN 0 ELSE log[s][Len(log[s])].term
 \* The entry a member stores at index i. With the rule on, a conditional
 \* entry is decided here, from the entry and i alone.
 Store(e, i) ==
-    IF e.kind = "cond" /\ ~LeaderDecides THEN [e EXCEPT !.kept = (i = Expected[e.id] + e.pos)]
+    IF e.kind = "cond" /\ ~LeaderDecides
+    THEN [e EXCEPT !.kept = (Backstop => i = Expected[e.id] + e.pos)]
     ELSE e
 
 \* How far two logs agree. Equal terms at an index mean equal prefixes up to
@@ -179,6 +217,7 @@ Init ==
     /\ sent = {}
     /\ answer = [c \in Clients |-> NoAnswer]
     /\ used = [plain |-> 0, members |-> 0]
+    /\ refused = [c \in Clients |-> NotRefused]
 
 \* A member that sees a higher term takes it and follows. What it queued as
 \* leader is dropped unanswered.
@@ -196,7 +235,7 @@ Campaign(c) ==
     /\ role' = [role EXCEPT ![c] = "candidate"]
     /\ votedFor' = [votedFor EXCEPT ![c] = c]
     /\ granted' = [granted EXCEPT ![c] = {c}]
-    /\ UNCHANGED <<log, commit, queue, sent, answer, used>>
+    /\ UNCHANGED <<refused, log, commit, queue, sent, answer, used>>
 
 \* A vote request and its answer in one step. A voter of a lower term takes
 \* the candidate's term first.
@@ -214,7 +253,7 @@ GrantVote(s, c) ==
     /\ granted' = [granted EXCEPT ![c] = @ \cup {s},
                                   ![s] = IF term[s] < term[c] THEN {} ELSE @]
     /\ queue' = [queue EXCEPT ![s] = IF term[s] < term[c] THEN <<>> ELSE @]
-    /\ UNCHANGED <<log, commit, sent, answer, used>>
+    /\ UNCHANGED <<refused, log, commit, sent, answer, used>>
 
 \* The winner appends its blank entry.
 BecomeLeader(c) ==
@@ -223,22 +262,23 @@ BecomeLeader(c) ==
     /\ Len(log[c]) < MaxLog
     /\ role' = [role EXCEPT ![c] = "leader"]
     /\ log' = [log EXCEPT ![c] = Append(@, Entry(term[c], "blank", 0))]
-    /\ UNCHANGED <<term, votedFor, granted, commit, queue, sent, answer, used>>
+    /\ UNCHANGED <<refused, term, votedFor, granted, commit, queue, sent, answer, used>>
 
 \* A member of a higher term tells another of it.
 LearnTerm(i, j) ==
     /\ term[i] > term[j]
     /\ StepDown(j, term[i])
-    /\ UNCHANGED <<log, commit, sent, answer, used>>
+    /\ UNCHANGED <<refused, log, commit, sent, answer, used>>
 
-\* The leader takes a publish, a sequence of entries. With LeaderDecides it
+\* The leader takes a publish, a sequence of entries. With LeaderDecides or
+\* a precondition it
 \* goes into the queue, and a conditional one is decided now, from the index
 \* the leader expects it to get: past its log and everything queued ahead
 \* of it. With the rule on, nothing can see a publish between its arrival
 \* and its append, so it is appended at once, every entry of a batch in one
 \* step at consecutive indexes (one write bound to the leader's term).
 Take(i, es) ==
-    IF LeaderDecides
+    IF LeaderDecides \/ Pre # "off"
     THEN /\ queue' = [queue EXCEPT ![i] = @ \o es]
          /\ UNCHANGED log
     ELSE /\ Len(log[i]) + Len(es) <= MaxLog
@@ -253,23 +293,85 @@ TakeCond(i, c) ==
        IN Take(i, [p \in 1..CondLen[c] |->
                      [Piece(term[i], c, p - 1) EXCEPT !.kept = LeaderDecides /\ guess = Expected[c]]])
     /\ sent' = sent \cup {c}
-    /\ UNCHANGED <<term, role, votedFor, granted, commit, answer, used>>
+    /\ UNCHANGED <<refused, term, role, votedFor, granted, commit, answer, used>>
 
 TakePlain(i) ==
     /\ role[i] = "leader"
     /\ used.plain < MaxPlain
     /\ Take(i, <<Entry(term[i], "plain", 0)>>)
     /\ used' = [used EXCEPT !.plain = @ + 1]
-    /\ UNCHANGED <<term, role, votedFor, granted, commit, sent, answer>>
+    /\ UNCHANGED <<refused, term, role, votedFor, granted, commit, sent, answer>>
 
 \* The head of the queue goes into the leader's log.
 AppendQueued(i) ==
     /\ role[i] = "leader"
     /\ queue[i] # <<>>
+    /\ Pre = "off" \/ Head(queue[i]).kind # "cond"
     /\ Len(log[i]) < MaxLog
     /\ log' = [log EXCEPT ![i] = Append(@, Store(Head(queue[i]), Len(@) + 1))]
     /\ queue' = [queue EXCEPT ![i] = Tail(@)]
-    /\ UNCHANGED <<term, role, votedFor, granted, commit, sent, answer, used>>
+    /\ UNCHANGED <<refused, term, role, votedFor, granted, commit, sent, answer, used>>
+
+\* RaftCore's precondition for client c's batch on leader i: its log ends
+\* right before the batch's expected offset, in its own term.
+Matches(i, c) == Len(log[i]) = Expected[c] - 1 /\ LastTerm(i) = term[i]
+
+\* Drop the write of n entries at the head of i's queue, client c's
+\* conditional batch among them, with nothing appended.
+Refuse(i, c, n) ==
+    /\ queue' = [queue EXCEPT ![i] = SubSeq(@, n + 1, Len(@))]
+    /\ refused' = [refused EXCEPT ![c] =
+          [r |-> TRUE, at |-> Len(log[i]), term |-> term[i], by |-> i]]
+    /\ answer' = IF Pre = "early"
+                 THEN [answer EXCEPT ![c] = [r |-> "mismatch", at |-> Len(log[i]),
+                                             commit |-> commit[i], term |-> term[i]]]
+                 ELSE answer
+    /\ UNCHANGED log
+
+\* The write `es`, n entries from the head of i's queue, checked against
+\* client c's precondition: appended at once, or refused.
+AppendChecked(i, c, n) ==
+    IF Matches(i, c)
+    THEN /\ Len(log[i]) + n <= MaxLog
+         /\ log' = [log EXCEPT ![i] =
+                @ \o [p \in 1..n |-> Store(queue[i][p], Len(log[i]) + p)]]
+         /\ queue' = [queue EXCEPT ![i] = SubSeq(@, n + 1, Len(@))]
+         /\ UNCHANGED <<refused, answer>>
+    ELSE Refuse(i, c, n)
+
+\* A conditional batch at the head of the queue is its own write.
+AppendIf(i) ==
+    /\ role[i] = "leader"
+    /\ Pre # "off"
+    /\ queue[i] # <<>>
+    /\ Head(queue[i]).kind = "cond"
+    /\ AppendChecked(i, Head(queue[i]).id, CondLen[Head(queue[i]).id])
+    /\ UNCHANGED <<term, role, votedFor, granted, commit, sent, used>>
+
+\* Broken: a plain entry queued just ahead of a conditional batch shares its
+\* write, and the precondition is checked before the plain entry.
+MergedAppend(i) ==
+    /\ role[i] = "leader"
+    /\ Pre = "merged"
+    /\ Len(queue[i]) >= 2
+    /\ queue[i][1].kind # "cond"
+    /\ queue[i][2].kind = "cond"
+    /\ AppendChecked(i, queue[i][2].id, CondLen[queue[i][2].id] + 1)
+    /\ UNCHANGED <<term, role, votedFor, granted, commit, sent, used>>
+
+\* A refusal is answered once the refusing leader, still in the term it
+\* refused in, has committed the log it checked against.
+AnswerRefused(i, c) ==
+    /\ Pre \in {"on", "merged"}
+    /\ answer[c] = NoAnswer
+    /\ refused[c].r
+    /\ refused[c].by = i
+    /\ role[i] = "leader"
+    /\ term[i] = refused[c].term
+    /\ commit[i] >= refused[c].at
+    /\ answer' = [answer EXCEPT ![c] = [r |-> "mismatch", at |-> refused[c].at,
+                                         commit |-> commit[i], term |-> term[i]]]
+    /\ UNCHANGED <<refused, term, role, votedFor, granted, log, commit, queue, sent, used>>
 
 \* A membership entry takes an index and holds no record. The voter set is
 \* left as it is: only the index matters here.
@@ -279,7 +381,7 @@ AppendMember(i) ==
     /\ Len(log[i]) < MaxLog
     /\ log' = [log EXCEPT ![i] = Append(@, Entry(term[i], "member", 0))]
     /\ used' = [used EXCEPT !.members = @ + 1]
-    /\ UNCHANGED <<term, role, votedFor, granted, commit, queue, sent, answer>>
+    /\ UNCHANGED <<refused, term, role, votedFor, granted, commit, queue, sent, answer>>
 
 \* AppendEntries with one entry past the common prefix. A follower holding
 \* something else there cuts it off first.
@@ -291,7 +393,7 @@ Replicate(i, j) ==
        /\ p < Len(log[i])
        /\ log' = [log EXCEPT ![j] = Append(SubSeq(@, 1, p), Store(log[i][p + 1], p + 1))]
     /\ role' = [role EXCEPT ![j] = "follower"]
-    /\ UNCHANGED <<term, votedFor, granted, commit, queue, sent, answer, used>>
+    /\ UNCHANGED <<refused, term, votedFor, granted, commit, queue, sent, answer, used>>
 
 \* An entry of the leader's own term held by a majority commits it and
 \* everything before it.
@@ -303,7 +405,7 @@ AdvanceCommit(i) ==
           /\ log[i][k].term = term[i]
           /\ Quorum(Agree(i, k))
           /\ commit' = [commit EXCEPT ![i] = k]
-    /\ UNCHANGED <<term, role, votedFor, granted, log, queue, sent, answer, used>>
+    /\ UNCHANGED <<refused, term, role, votedFor, granted, log, queue, sent, answer, used>>
 
 \* A follower commits up to the leader's commit index, as far as its log
 \* matches the leader's.
@@ -314,7 +416,7 @@ LearnCommit(i, j) ==
     /\ LET k == Min(Common(i, j), commit[i]) IN
        /\ k > commit[j]
        /\ commit' = [commit EXCEPT ![j] = k]
-    /\ UNCHANGED <<term, role, votedFor, granted, log, queue, sent, answer, used>>
+    /\ UNCHANGED <<refused, term, role, votedFor, granted, log, queue, sent, answer, used>>
 
 \* A leader answers a client whose first entry it holds committed: "ok" once
 \* the last one is committed too, "mismatch" when the first is a blank.
@@ -332,8 +434,9 @@ Answer(i, c) ==
                     /\ log[i][j].id = c
                     /\ log[i][j].kept
           /\ answer' = [answer EXCEPT ![c] =
-                [r |-> IF log[i][k].kept THEN "ok" ELSE "mismatch", at |-> k]]
-    /\ UNCHANGED <<term, role, votedFor, granted, log, commit, queue, sent, used>>
+                [r |-> IF log[i][k].kept THEN "ok" ELSE "mismatch", at |-> k,
+                 commit |-> commit[i], term |-> term[i]]]
+    /\ UNCHANGED <<refused, term, role, votedFor, granted, log, commit, queue, sent, used>>
 
 Next ==
     \/ \E s \in Servers : Campaign(s)
@@ -348,6 +451,9 @@ Next ==
     \/ \E i \in Servers : AdvanceCommit(i)
     \/ \E i, j \in Servers : LearnCommit(i, j)
     \/ \E i \in Servers, c \in Clients : Answer(i, c)
+    \/ \E i \in Servers : AppendIf(i)
+    \/ \E i \in Servers : MergedAppend(i)
+    \/ \E i \in Servers, c \in Clients : AnswerRefused(i, c)
 
 Spec == Init /\ [][Next]_vars
 
@@ -368,7 +474,10 @@ TypeOK ==
           /\ commit[s] <= Len(log[s])
           /\ \A k \in 1..Len(queue[s]) : queue[s][k] \in Entries
     /\ sent \subseteq Clients
-    /\ answer \in [Clients -> [r : {"none", "ok", "mismatch"}, at : 0..MaxLog]]
+    /\ answer \in [Clients -> [r : {"none", "ok", "mismatch"}, at : 0..MaxLog,
+                               commit : 0..MaxLog, term : 0..MaxTerm]]
+    /\ refused \in [Clients -> [r : BOOLEAN, at : 0..MaxLog, term : 0..MaxTerm,
+                                by : Servers \cup {Nobody}]]
 
 \* Index k is committed on member s.
 Committed(s, k) == k \in 1..commit[s]
@@ -405,6 +514,16 @@ AnswersHold ==
         /\ answer[c].r = "mismatch" =>
               \A s \in Servers : \A k \in 1..commit[s] :
                   ~(KeptCond(s, k) /\ log[s][k].id = c)
+
+RefusedNeverAppended ==
+    \A c \in Clients : refused[c].r =>
+        \A s \in Servers : \A k \in 1..Len(log[s]) :
+            ~(log[s][k].kind = "cond" /\ log[s][k].id = c)
+
+MismatchCommitted ==
+    \A c \in Clients : (answer[c].r = "mismatch" /\ refused[c].r) =>
+        /\ answer[c].commit >= refused[c].at
+        /\ answer[c].term = refused[c].term
 
 \* The index of the last piece of the batch whose kept piece is at k, from
 \* the piece's own mark.
@@ -479,6 +598,10 @@ NeverCutCommitted ==
 NeverEarlyCut ==
     ~\E s \in Servers : \E k \in 1..commit[s] :
         KeptCond(s, k) /\ LastAt(s, k) > commit[s] /\ k <= ReadBound(s)
+
+\* A refusal by the precondition is answered.
+NeverRefusalAnswered ==
+    ~\E c \in Clients : answer[c].r = "mismatch" /\ refused[c].r
 
 \* A reader sees a record of a batch of more than one.
 NeverReadsBatch ==
