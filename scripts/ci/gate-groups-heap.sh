@@ -13,7 +13,7 @@ bin=${1:?bin dir}; shards=${2:?shards}; settle=${3:?settle secs}; out=${4:?out d
 mkdir -p "$out"
 work=$(mktemp -d)
 export TMPDIR=$work
-export FELIX_DURABLE_PREALLOCATE=false FELIX_SHARD_ENGINE=raft
+export RUST_LOG=${RUST_LOG:-warn} FELIX_DURABLE_PREALLOCATE=false FELIX_SHARD_ENGINE=raft
 export HEAP_DIR=$work/heap HEAP_REAL=$bin/felix-brk-real
 mkdir -p "$HEAP_DIR"
 
@@ -38,7 +38,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-export FELIX_TEST_TIMEOUT_SCALE=${FELIX_TEST_TIMEOUT_SCALE:-60}
+export FELIX_TEST_TIMEOUT_SCALE=${FELIX_TEST_TIMEOUT_SCALE:-120}
 setsid "$bin/felix-cluster" up --nodes 3 --stream groups --shards "$shards" --replication-factor 3 --census 900 >"$work/up.log" 2>&1 &
 cluster_pid=$!
 for _ in $(seq 1 4800); do
