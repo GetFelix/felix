@@ -7,3 +7,7 @@
   interval longer. A write still unanswered two seconds after the close is refused
   at its answer. The operator move API and `felix_shard_move_steps_total` report
   the release as `owner_released`.
+  A broker on an older release never sends that report, so a new control plane
+  leaves its drained in-memory shards unavailable until it is marked down: during a
+  mixed-version roll, upgrade brokers before the control plane, or stop an older
+  broker rather than drain it.
