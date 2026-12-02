@@ -6,7 +6,7 @@
 #
 #   gate-groups-heap.sh <bin dir> <shards> <settle secs> <out dir>
 #
-# <bin dir> holds felix-cluster and the broker as felix-broker.real (built without mimalloc,
+# <bin dir> holds felix-cluster and the broker as felix-brk-real (built without mimalloc,
 # so heaptrack sees the allocations, with symbols).
 set -euo pipefail
 bin=${1:?bin dir}; shards=${2:?shards}; settle=${3:?settle secs}; out=${4:?out dir}
@@ -14,7 +14,7 @@ mkdir -p "$out"
 work=$(mktemp -d)
 export TMPDIR=$work
 export FELIX_DURABLE_PREALLOCATE=false FELIX_SHARD_ENGINE=raft
-export HEAP_DIR=$work/heap HEAP_REAL=$bin/felix-broker.real
+export HEAP_DIR=$work/heap HEAP_REAL=$bin/felix-brk-real
 mkdir -p "$HEAP_DIR"
 
 cat >"$bin/felix-broker" <<'WRAP'
@@ -54,7 +54,7 @@ done
 grep '^census' "$work/up.log" | tail -2
 
 # The brokers, by which one carries the heaptrack preload.
-pids=($(pgrep -x felix-broker.real | sort -n))
+pids=($(pgrep -x felix-brk-real | sort -n))
 [ "${#pids[@]}" -eq 3 ] || { echo "expected 3 brokers, found ${#pids[@]}" >&2; exit 1; }
 profiled=
 for p in "${pids[@]}"; do grep -q heaptrack "/proc/$p/maps" 2>/dev/null && profiled=$p; done

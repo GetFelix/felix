@@ -108,7 +108,7 @@ jobs:
           cargo build --locked --release -p felix-broker-service --bin felix-broker --no-default-features --features raft
           cargo build --locked --release -p felix-cluster --bin felix-cluster
           mkdir -p /tmp/felix-heap
-          cp target/release/felix-broker /tmp/felix-heap/felix-broker.real
+          cp target/release/felix-broker /tmp/felix-heap/felix-brk-real
           cp target/release/felix-cluster /tmp/felix-heap/
       - name: Profile
         env:
