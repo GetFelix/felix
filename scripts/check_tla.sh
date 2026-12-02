@@ -107,6 +107,7 @@ module_of() {
     FelixRaftFormedSet*) echo FelixRaftFormedSet ;;
     FelixRaftPlacement*) echo FelixRaftPlacement ;;
     FelixRaftReform*) echo FelixRaftReform ;;
+    FelixRaftReplace*) echo FelixRaftReplace ;;
     FelixRaftRestoreRepeated*) echo FelixRaftRestoreRepeated ;;
     FelixRaftRestore*) echo FelixRaftRestore ;;
     FelixRaftLease*) echo FelixRaftLease ;;
@@ -846,6 +847,13 @@ expectations=(
   "FelixRaftCacheFullNotRecorded violates FullFinal"
   "FelixRaftCacheFullSnapshotRawSize violates MembersAgree"
   "FelixRaftCacheFullReachFull violates NeverFull"
+  "FelixRaftReplace pass"
+  "FelixRaftReplaceNoReport violates AtMostOneAdmitting"
+  "FelixRaftReplaceIgnoresLease violates AtMostOneAdmitting"
+  "FelixRaftReplaceNoAnswerCheck violates AtMostOneAdmitting"
+  "FelixRaftReplaceAnswerNoLease violates AtMostOneAdmitting"
+  "FelixRaftReplaceClockStops violates AtMostOneAdmitting"
+  "FelixRaftReplaceReachMove violates NeverMoves"
 )
 
 # The long random walks, for `--simulate`: configurations too big to check
