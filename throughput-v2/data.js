@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796242326954,
+  "lastUpdate": 1796242739712,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -77428,6 +77428,58 @@ window.BENCHMARK_DATA = {
             "range": "89968.84",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1297222.48\nmean: 1261452.10\nstdev: 89968.84\ncv: 7.13%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b3dc5f0b773f3b5cd020da6460519af31172ccc5",
+          "message": "build(deps): bump otel/opentelemetry-collector-contrib (#3512)\n\nBumps the base-images group in /docker with 1 update: otel/opentelemetry-collector-contrib.\n\n\nUpdates `otel/opentelemetry-collector-contrib` from 0.165.0 to 0.166.0\n\n---\nupdated-dependencies:\n- dependency-name: otel/opentelemetry-collector-contrib\n  dependency-version: 0.166.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n  dependency-group: base-images\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-02T20:09:48Z",
+          "tree_id": "e8b1535825cdede2e19f3369ac3676239bed7014",
+          "url": "https://github.com/GetFelix/felix/commit/b3dc5f0b773f3b5cd020da6460519af31172ccc5"
+        },
+        "date": 1796242738930,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 740409.55,
+            "range": "58174.77",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 740409.55\nmean: 770532.65\nstdev: 58174.77\ncv: 7.55%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 740409.55,
+            "range": "58174.77",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 740409.55\nmean: 770532.65\nstdev: 58174.77\ncv: 7.55%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 169766.85,
+            "range": "6673.72",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 169766.85\nmean: 169042.54\nstdev: 6673.72\ncv: 3.95%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1697668.53,
+            "range": "66737.23",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1697668.53\nmean: 1690425.38\nstdev: 66737.23\ncv: 3.95%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
