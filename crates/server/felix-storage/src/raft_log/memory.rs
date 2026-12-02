@@ -113,7 +113,24 @@ where
     }
 
     /// Drop applied entries from the front while more than `keep` are held.
-    fn trim(&mut self) {}
+    fn trim(&mut self) {
+        let Some(applied) = self.applied else {
+            return;
+        };
+        let mut dropped = None;
+        while self.entries.len() > self.keep
+            && self
+                .entries
+                .front()
+                .is_some_and(|front| front.index() <= applied)
+        {
+            dropped = self.entries.pop_front();
+        }
+        if let Some(last) = dropped {
+            self.purged = Some(last.log_id());
+            self.shrink();
+        }
+    }
 
     /// Give back a buffer left large by a burst, but not on every drop.
     fn shrink(&mut self) {

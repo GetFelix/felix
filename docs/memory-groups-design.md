@@ -1,6 +1,7 @@
 # In-memory stream shards as single-voter Raft groups: design
 
-Status: decided, not built. Tracks
+Status: decided. `MemLog` (step 2 of the pull request sequence) is built;
+nothing uses it yet. Tracks
 [#3361](https://github.com/GetFelix/felix/issues/3361), one of the four core
 0.8 items with [#3359](https://github.com/GetFelix/felix/issues/3359),
 [#3360](https://github.com/GetFelix/felix/issues/3360) and
@@ -178,7 +179,7 @@ tests for the move:
 ### What exists
 
 Nothing openraft can use. `RaftLog` is a `DiskLog` read as an openraft log
-(`raft_log.rs:124` `RaftLog`, `raft_log.rs:182` `DiskLog`). The
+(`raft_log.rs:130` `RaftLog`, `raft_log.rs:188` `DiskLog`). The
 `AppendOnlyLog` trait has one implementation, the disk log
 (`felix-storage/src/log.rs:28` `AppendOnlyLog`), and `RaftLog` holds the
 concrete type, not the trait.
@@ -209,16 +210,22 @@ installs snapshots.
   process, which is all the contract can mean here: the vote only has to
   survive as long as the member that cast it, and a memory member dies with
   the process.
-- **Purge** drops entries from the front. It is driven by the ring's
-  capacity, the same newest-records bound in-memory streams keep today, and
-  only below the applied index.
+- **Purge** drops entries from the front. The log does it itself, bounded by
+  the ring's capacity, the same newest-records bound in-memory streams keep
+  today, and only at or below the index the state machine reports applied
+  (`raft_log/memory.rs` `trim`). Waiting for openraft's purge would mean
+  building a snapshot every time the ring fills. openraft's own purge still
+  works and is a no-op below what the log already dropped.
 - **Snapshot.** The state machine's snapshot holds the idempotent producer
   table and the last applied id. Nothing ever installs one, because a memory
-  group never has a second member, but openraft's purge policy needs one to
-  exist.
+  group never has a second member, and the log's own purge means none has to
+  be built to bound memory.
 
 `MemLog` runs openraft's storage suite as `RaftLog` does
-(`raft_log/tests/suite.rs:49` `RaftLogStorage`).
+(`raft_log/tests/suite.rs:49` `RaftLogStorage`,
+`raft_log/tests/memory.rs` `a_memory_log_passes_the_whole_storage_suite`).
+An empty one holds 160 bytes on a 64-bit build and no entry buffer, and a buffer grown by a
+burst shrinks once its entries are applied and dropped.
 
 ### A vote lost on restart
 
