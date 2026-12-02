@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796245145813,
+  "lastUpdate": 1796251490960,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -77584,6 +77584,58 @@ window.BENCHMARK_DATA = {
             "range": "8486.78",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1286995.42\nmean: 1290828.38\nstdev: 8486.78\ncv: 0.66%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ba346054d08b0d2b66e68e541dba86ac21f947cf",
+          "message": "fix(placement): release a live in-memory owner before placing its successor (#3526) (#3532)\n\n* WIP: release a live owner's in-memory shard before naming its successor (#3526)\n\nSpec-Unaffected: no TLA model covers in-memory shards yet\n\n* Release a live owner's in-memory shard before naming its successor (#3526)\n\nA drain, an internal label, a region change or an operator move placed an\nin-memory shard on its new owner in one write, so the old owner kept taking\nwrites until its own feed caught up. Placement now writes a release\n(Draining, the chosen broker as successor), the old owner closes the shard\nand lists it in the heartbeat's released_shards, and the control plane names\nthe successor only on that beat or once the old owner is down. Writes still\nunanswered when the close's wait ends are refused at their answer.\n\nSpec-Unaffected: no TLA model covers in-memory shards; FelixRaftReplace is planned, not written\n\n* docs: an older broker never reports a release; upgrade brokers first or stop rather than drain (#3526)\n\nSpec-Unaffected: docs only\n\n* docs: fix a stale line citation\n\nSpec-Unaffected: docs only",
+          "timestamp": "2026-12-02T22:36:09Z",
+          "tree_id": "b7f2933eadf244d5882da813b91a3d53571e5e2a",
+          "url": "https://github.com/GetFelix/felix/commit/ba346054d08b0d2b66e68e541dba86ac21f947cf"
+        },
+        "date": 1796251489934,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 397819.48,
+            "range": "9819.01",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 397819.48\nmean: 395820.34\nstdev: 9819.01\ncv: 2.48%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 397819.48,
+            "range": "9819.01",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 397819.48\nmean: 395820.34\nstdev: 9819.01\ncv: 2.48%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 95203.81,
+            "range": "6566.83",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 95203.81\nmean: 92244.70\nstdev: 6566.83\ncv: 7.12%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 952038.08,
+            "range": "65668.27",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 952038.08\nmean: 922447.00\nstdev: 65668.27\ncv: 7.12%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
