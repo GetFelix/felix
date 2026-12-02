@@ -537,6 +537,27 @@ work actually did buy: measuring it exposed an `fsync` of a freshly created
 improved the **default** inline path from 5.12ms to 3.98ms median p999 (-22%)
 and 61.8ms to 47.0ms max (-24%).
 
+### Raft logs roll in the background
+
+The measurement above is for a log whose appends only wait on each other. A
+Raft log's append runs inside openraft's core, so an inline roll there stops
+more than appends: the group sends no heartbeat, no entry and no commit until
+the seal's fsync returns. Every member rolls at the same index, so all of them
+stop together and no majority is left to commit.
+
+On a hosted runner with three brokers on one disk, the rf3-64k-b1 cell writes
+about 80 MB/s per broker and rolls a 256 MiB segment every few seconds. Behind a
+busy disk the seal's fsync took 0.5 to 3 s, and the publishes waiting on the
+group took as long. That is the bimodal p99 this cell showed against v0.7.3.
+With the roll in the background those stalls are gone:
+
+RESULTS_TABLE
+
+So a Raft log rolls in the background by default (75% full); the broker's
+`FELIX_DURABLE_ROLLOVER_THRESHOLD_PERCENT`, if set below 100, still wins. The
+retired segment is synced by the next flush before the active one, so this
+changes when the fsync runs, not what an acknowledgement waits for.
+
 ### Operating envelope
 
 | If you need | Choose | Expect |

@@ -263,6 +263,25 @@ fn raft_fsync_mode(broker: FsyncMode, written_commit: bool, dir: &Path) -> Fsync
     }
 }
 
+/// How full a Raft log's segment gets before its successor is built off
+/// the append path, unless the broker names its own threshold.
+const RAFT_ROLLOVER_THRESHOLD_PERCENT: u8 = 75;
+
+/// The early-roll threshold of a Raft log: the broker's, or
+/// [`RAFT_ROLLOVER_THRESHOLD_PERCENT`] where the broker's is the default of
+/// never rolling early. An inline roll seals the full segment with an fsync
+/// inside openraft's append, which stops the group's heartbeats, sends and
+/// commits for as long. Every member rolls at the same index, so all of
+/// them stop at once. See `docs/storage-performance.md`, "Raft logs roll in
+/// the background".
+fn raft_rollover_threshold(broker: u8) -> u8 {
+    if broker >= 100 {
+        RAFT_ROLLOVER_THRESHOLD_PERCENT
+    } else {
+        broker
+    }
+}
+
 /// A shard's set and stored target as the feed last carried them, for a
 /// form to check it still forms what placement wants.
 #[derive(Debug, PartialEq, Eq)]
@@ -817,6 +836,9 @@ impl RaftShards {
             let config = LogConfig {
                 raft_log: true,
                 fsync_mode: raft_fsync_mode(storage.config().fsync_mode, written_commit, &dir),
+                rollover_threshold_percent: raft_rollover_threshold(
+                    storage.config().rollover_threshold_percent,
+                ),
                 // A Raft log refuses retention bounds, so the broker-wide
                 // ones are left off it: its leader enforces the stream's
                 // with head trims (`retention`).

@@ -71,7 +71,11 @@ impl Sim {
     }
 
     pub(super) fn open(&self) -> RaftLog<Types, Codec> {
-        let log = DiskLog::open(self.0.join("log"), "t/ns/raft/0", config()).expect("open");
+        self.open_with(config())
+    }
+
+    fn open_with(&self, config: LogConfig) -> RaftLog<Types, Codec> {
+        let log = DiskLog::open(self.0.join("log"), "t/ns/raft/0", config).expect("open");
         RaftLog::new(log, Codec).expect("a Raft log")
     }
 }
@@ -622,4 +626,106 @@ async fn a_failed_unlink_behind_a_purge_stops_the_log_before_a_reset() {
         "the next purge removed what the failed one left"
     );
     raft.disk_log().shutdown().await.expect("shutdown");
+}
+
+const PARKED_SEAL_SEEDS: u64 = 64;
+
+/// A log that rolls in the background, as a broker's Raft logs do.
+fn rolling_in_the_background() -> LogConfig {
+    LogConfig {
+        rollover_threshold_percent: 60,
+        max_overshoot_percent: 200,
+        ..config()
+    }
+}
+
+/// Appends to `raft`, whose flushes the caller holds, until a background
+/// roll has installed a new segment, is parked before it seals the one it
+/// retired, and three more appends have landed in the new segment. Returns
+/// the entries written and their pending callbacks.
+async fn fill_past_a_parked_seal(
+    raft: &mut RaftLog<Types, Codec>,
+    from: &[TestEntry],
+) -> (
+    Vec<TestEntry>,
+    Vec<std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>>>,
+) {
+    let log = raft.disk_log().clone();
+    let mut waiting = Vec::new();
+    let mut next = 0;
+    let mut past_it = 0;
+    while past_it < 3 {
+        assert!(next + 2 <= from.len(), "the roll never reached its seal");
+        waiting.push(append(raft, &from[next..next + 2]).await.expect("append"));
+        next += 2;
+        if log.roll_is_sealing() {
+            past_it += 1;
+        } else {
+            // Room for the roll, which runs on a blocking thread.
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    }
+    let segments = log.segments();
+    let [.., retired, active] = segments.as_slice() else {
+        panic!("the roll installed no segment");
+    };
+    assert!(active.base_offset > retired.base_offset);
+    assert!(
+        log.durable_offset() < active.base_offset,
+        "the retired segment's tail must still be unsynced"
+    );
+    (from[..next].to_vec(), waiting)
+}
+
+/// The cut lands while a background roll's seal is parked, with appends in
+/// the new segment and the retired segment's tail never synced. Nothing
+/// past the last flush was answered, so recovery may cut the retired
+/// segment back and drop the new one, but it must start and keep every
+/// flushed entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_while_a_background_seal_is_parked_keeps_what_was_flushed() {
+    // More seeds than the others: only some crashes keep the new segment
+    // while tearing the retired one, which is the case this is for.
+    for seed in 0..PARKED_SEAL_SEEDS {
+        let sim = Sim::new("parked-seal", seed);
+        let mut raft = sim.open_with(rolling_in_the_background());
+        let written = entries(0..400);
+        append_flushed(&mut raft, &written[..4]).await;
+        let log = raft.disk_log().clone();
+        let release = log.park_next_seal();
+        let held = log.hold_flushes().await;
+        let (more, _waiting) = fill_past_a_parked_seal(&mut raft, &written[4..]).await;
+        sim_fs::crash(&sim.0, seed).expect("crash");
+        drop(held);
+        let written = &written[..4 + more.len()];
+        recover(&sim, 4, written, &format!("seed {seed}")).await;
+        drop(release);
+    }
+}
+
+/// The same window, but a flush answers the appends in the new segment
+/// before the cut. A flush syncs the retired segment before the active
+/// one, so an answered entry in the new segment never sits behind a
+/// retired tail that a cut could take.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_for_the_new_segment_covers_the_retired_one_while_its_seal_is_parked() {
+    for seed in 0..SEEDS {
+        let sim = Sim::new("parked-seal-answered", seed);
+        let mut raft = sim.open_with(rolling_in_the_background());
+        let written = entries(0..400);
+        append_flushed(&mut raft, &written[..4]).await;
+        let log = raft.disk_log().clone();
+        let release = log.park_next_seal();
+        let held = log.hold_flushes().await;
+        let (more, waiting) = fill_past_a_parked_seal(&mut raft, &written[4..]).await;
+        drop(held);
+        for flushed in waiting {
+            flushed.await.expect("flush");
+        }
+        sim_fs::crash(&sim.0, seed).expect("crash");
+        let written = &written[..4 + more.len()];
+        let kept = recover(&sim, written.len(), written, &format!("seed {seed}")).await;
+        assert_eq!(kept, written.len());
+        drop(release);
+    }
 }

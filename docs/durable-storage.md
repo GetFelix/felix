@@ -466,6 +466,19 @@ Rules that recovery depends on:
   path, each time the records pass half of it, up to the segment size. A
   failed extension never fails an append. See section 5 of
   [storage-performance.md](storage-performance.md).
+- A Raft log rolls in the background, at 75% full, unless the broker sets
+  `FELIX_DURABLE_ROLLOVER_THRESHOLD_PERCENT` below 100. Other logs roll inline
+  by default. An inline roll seals the full segment inside openraft's append,
+  which would stop the group's heartbeats and commits for the length of that
+  fsync. A background roll installs the new segment first and seals the old one
+  off the append lock. Every flush syncs the retired segment before the active
+  one, so an append in the new segment is never reported flushed while the
+  retired segment can still lose bytes, and recovery cuts back an unfinished
+  seal (`docs/storage-format.md`, "An unfinished background roll").
+
+  > `a_cut_while_a_background_seal_is_parked_keeps_what_was_flushed` and
+  > `an_answer_for_the_new_segment_covers_the_retired_one_while_its_seal_is_parked`
+  > cut the power on a Raft log while a seal is parked.
 
 ## Reads
 
