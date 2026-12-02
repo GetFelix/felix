@@ -153,6 +153,9 @@ fn an_in_place_write_below_the_captured_length_is_captured_and_can_tear() {
         .write(true)
         .open(root.path().join("marks"))
         .expect("create");
+    // The mark log's file is created durably. Without this, a seed may drop
+    // the unsynced name and the crash image has no file to look at.
+    crate::io::sync_dir(root.path()).expect("sync the directory");
     let len = WHOLE_FILE_UP_TO as usize * 2;
     crate::io::write_at(&file, &bytes(len, 0), 0).expect("zeros");
     crate::io::sync_data(&file).expect("sync");
