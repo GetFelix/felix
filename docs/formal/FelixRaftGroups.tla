@@ -279,6 +279,11 @@ Cre(i, by) == [term |-> changes, at |-> i, by |-> by]
 Full == log \o tail
 Range(L) == {L[i] : i \in 1..Len(L)}
 
+\* Redrives of `o` so far. A redriven record counts its attempts from 1 again,
+\* so its entries carry this to stay distinct from the last round's: the
+\* real poll waits for its own proposal's index, not for an equal entry.
+Round(o) == Cardinality({i \in 1..Len(Full) : Full[i].kind = "redrive" /\ Full[i].o = o})
+
 NoCounts == [o \in Records |-> 0]
 Fresh == [d |-> 0, l |-> 0, c |-> 0]
 NoXfer == [st |-> "none", late |-> FALSE]
@@ -499,9 +504,11 @@ HandOut(o) ==
         c1 == {[o |-> o, a |-> a]}
         own == IF ~Claims THEN {}
                ELSE IF dur
-               THEN {[kind |-> "claim", cs |-> c1, hyd |-> t.hyd, cre |-> t.cre]}
+               THEN {[kind |-> "claim", cs |-> c1, n |-> Round(o), hyd |-> t.hyd,
+                      cre |-> t.cre]}
                ELSE IF a >= 2
-               THEN {[kind |-> "attempts", cs |-> c1, hyd |-> t.hyd, cre |-> t.cre]}
+               THEN {[kind |-> "attempts", cs |-> c1, n |-> Round(o), hyd |-> t.hyd,
+                      cre |-> t.cre]}
                ELSE {}
         cr == [kind |-> "advance", to |-> t.pos, hyd |-> t.hyd, cre |-> t.cre]
         mk == IF t.made THEN t.mk ELSE {cr}
@@ -771,7 +778,7 @@ Switch ==
         cur == Fold(Full).dur
         cs == IF t.none THEN {} ELSE {[o |-> o, a |-> Max2(t.att[o], 1)] : o \in t.out}
         fl == IF cur \/ cs = {} THEN <<>>
-              ELSE <<[kind |-> "claim", cs |-> cs, hyd |-> t.hyd, cre |-> t.cre]>>
+              ELSE <<[kind |-> "claim", cs |-> cs, n |-> 0, hyd |-> t.hyd, cre |-> t.cre]>>
         es == fl \o <<[kind |-> "configure", dur |-> ~cur]>>
     IN
     /\ spent.sw < MaxSwitches
@@ -804,9 +811,10 @@ Flush ==
         gone == IF t.none \/ Durable \/ ~HandOverAttempts THEN {}
                 ELSE {o \in Records : o \notin t.out /\ t.att[o] > 0 /\ Unsettled(t, o)}
         es == (IF cs = {} THEN <<>>
-               ELSE <<[kind |-> "claim", cs |-> cs, hyd |-> t.hyd, cre |-> t.cre]>>)
+               ELSE <<[kind |-> "claim", cs |-> cs, n |-> 0, hyd |-> t.hyd, cre |-> t.cre]>>)
               \o (IF gone = {} THEN <<>>
-                  ELSE <<[kind |-> "attempts", cs |-> {[o |-> o, a |-> t.att[o]] : o \in gone},
+                  ELSE <<[kind |-> "attempts", n |-> 0,
+                          cs |-> {[o |-> o, a |-> t.att[o]] : o \in gone},
                           hyd |-> t.hyd, cre |-> t.cre]>>)
     IN
     /\ xfer.st = "fenced"
