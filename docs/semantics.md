@@ -84,8 +84,8 @@ The suite's faults do not reach one interleaving: a leader that acknowledges and
 dies before its next report, leaving a fresh report that names a replica without
 the record. The leader closes it by ordering: it waits for the report naming who
 holds a record to land before moving the quorum mark that releases the
-acknowledgement (#268). The model check (`FelixShard.cfg`) verifies that design,
-and `FelixShardNoReportOrder.cfg` shows the loss without the ordering. See
+acknowledgement (#268). The hybrid's model check verified that design and showed the loss without the
+ordering (deleted with the engine; the v0.7.0 tag holds it). See
 `docs/replication-design.md` under "Who may be promoted". The guarantee rests on
 "landed" meaning the control plane recorded the report; it now answers each
 shard's report on its own merits rather than success for the whole batch, so a

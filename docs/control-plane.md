@@ -2351,8 +2351,7 @@ again from a fresh read if either moved first. So a start is held to the
 same limits as placement's own moves across instances. A cancel
 that races a cut-over therefore finds nothing to cancel, rather than handing
 the shard back to a leader missing writes the new one acknowledged
-(`FelixShardCancelStalePlanner.cfg` in `docs/formal/` is that race without
-the check). Either way a cancelled move keeps its start time, so placement
+(the hybrid's model showed that race without the check). Either way a cancelled move keeps its start time, so placement
 puts the shard behind others for its next move.
 
 **Abandoning a log** is for a durable shard that placement is holding unplaced

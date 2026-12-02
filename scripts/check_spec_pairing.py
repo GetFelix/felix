@@ -33,14 +33,11 @@ import re
 import subprocess
 import sys
 
-# The implementation of what the models still kept for the hybrid engine
-# describe: FelixShardReads and FelixShardSessions (the serving path),
-# FelixShardMoveGiveUp and FelixPlacementPacing (the control plane's
-# placement), and FelixAtomicCommit and FelixGroups (the commit record and the
-# views that apply it, the dead-letter and cursor logs, and the cache index).
-# The lease, fence, promotion, ballot and storage-identity paths are not
-# listed: their model, FelixShard, is deleted and hybrid is frozen. The Raft
-# engine's models are paired separately.
+# The implementation of what the kept models describe: FelixRaftReads and
+# FelixRaftSessions (the serving path), FelixPlacementPacing (the control
+# plane's placement), and FelixAtomicCommit and FelixGroups (the commit record
+# and the views that apply it, the dead-letter and cursor logs, and the cache
+# index). The rest of the Raft engine's models are paired separately.
 MODELLED = (
     "services/felix-broker-service/src/serving",
     "services/felix-controlplane-service/src/cluster/placement",
