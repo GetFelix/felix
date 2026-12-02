@@ -910,11 +910,14 @@ impl MarkLog {
             } else {
                 // Not held across the write: an append after the removal
                 // goes to the unlinked file and puts nothing back.
+                let step = || crate::disk_log::crash_point::reached(&root);
                 still_under(&root, id)
+                    .and_then(|()| step())
                     .and_then(|()| io::Seek::seek(&mut &file, io::SeekFrom::Start(at)))
                     .and_then(|_| {
                         crate::io::write_all_at(crate::io::WriteSite::Mark, &file, &frame)
                     })
+                    .and_then(|()| step())
                     .and_then(|()| crate::io::sync_data(&file))
             };
             if result.is_ok() {

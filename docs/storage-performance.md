@@ -321,8 +321,9 @@ directory sync. The two that run every second change format instead:
 Neither change moves a sync later. Each write still returns only after its
 sync, so what is durable before a vote, a commit save or a mark is answered
 is unchanged. `a_crash_at_each_step_of_a_slot_write_keeps_the_old_state_or_the_new`
-and `a_returned_mark_write_survives_a_power_cut` cut the power at each step
-and fail if the sync is dropped.
+and `a_power_cut_at_each_step_of_a_mark_write_keeps_the_old_marks_or_the_new`
+cut the power before, inside and after each write and fail if the sync is
+dropped.
 
 ## Where the time goes
 

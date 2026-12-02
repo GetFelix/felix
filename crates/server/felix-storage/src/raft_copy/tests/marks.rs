@@ -703,6 +703,83 @@ async fn a_write_does_not_wait_on_the_thread_that_asked_for_it() {
     assert_eq!(log.marks(SHARD).expect("marks").log, Some(point(1, 5)));
 }
 
+/// A power cut before, inside or after a mark write, whether the write grew
+/// the file or landed on the zeros ahead of the frames. A write that
+/// returned is kept; one cut short reads back as the marks before it or the
+/// new ones, and the zeros read as the end. On the simulator's filesystem;
+/// built with `sim`.
+#[cfg(feature = "sim")]
+#[tokio::test]
+async fn a_power_cut_at_each_step_of_a_mark_write_keeps_the_old_marks_or_the_new() {
+    use crate::disk_log::crash_point;
+
+    // `before` writes ahead of the one cut: the first after `fresh` grows
+    // the file, later ones land on its zeros.
+    async fn setup(root: &Path, before: u64) -> (MarkLog, StorageId) {
+        crate::sim_fs::register_root(root);
+        let (id, _) = storage_identity::load_or_create(root, || [1; 16]).expect("storage id");
+        let log = MarkLog::open(root, id, None).expect("open");
+        log.fresh(Arc::from(SHARD), 7).await.expect("fresh");
+        for term in 2..2 + before {
+            log.for_copy(Arc::from(SHARD), 7)
+                .vote(vote(term, "a#7", false))
+                .await
+                .expect("vote");
+        }
+        (log, id)
+    }
+
+    for before in 0..4u64 {
+        let new = vote(2 + before, "a#7", false);
+        let steps = {
+            let root = std::env::temp_dir().join(format!(
+                "felix-simfs-marks-steps-{}-{before}",
+                std::process::id()
+            ));
+            let (log, _) = setup(&root, before).await;
+            crash_point::watch(&root, None);
+            log.for_copy(Arc::from(SHARD), 7)
+                .vote(new.clone())
+                .await
+                .expect("vote");
+            let steps = crash_point::unwatch(&root);
+            drop(log);
+            crate::sim_fs::unregister_root(&root);
+            steps
+        };
+        assert!(steps >= 2, "only {steps} steps");
+        for stop in 0..=steps {
+            for seed in 0..8 {
+                let root = std::env::temp_dir().join(format!(
+                    "felix-simfs-marks-{}-{before}-{stop}-{seed}",
+                    std::process::id()
+                ));
+                let (log, id) = setup(&root, before).await;
+                let old = log.marks(SHARD).expect("marks").vote;
+                crash_point::watch(&root, Some(stop));
+                let saved = log
+                    .for_copy(Arc::from(SHARD), 7)
+                    .vote(new.clone())
+                    .await
+                    .is_ok();
+                crash_point::unwatch(&root);
+                let at = format!("{before} before, stopped at step {stop} of {steps}, seed {seed}");
+                assert_eq!(saved, stop == steps, "{at}");
+                crate::sim_fs::crash(&root, seed).expect("crash");
+                let reopened = MarkLog::open(&root, id, None).expect("reopen");
+                let found = reopened.marks(SHARD).expect("marks").vote;
+                if saved {
+                    assert_eq!(found, new, "{at}: a returned write was lost");
+                } else {
+                    assert!(found == old || found == new, "{at}: read back {found:?}");
+                }
+                drop((log, reopened));
+                crate::sim_fs::unregister_root(&root);
+            }
+        }
+    }
+}
+
 /// A power cut after a mark write returns keeps it, whether the write grew
 /// the file or landed on the zeros ahead of the frames, and the zeros read
 /// back as the end. On the simulator's filesystem; built with `sim`.
