@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796242739712,
+  "lastUpdate": 1796243044757,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -77480,6 +77480,58 @@ window.BENCHMARK_DATA = {
             "range": "66737.23",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1697668.53\nmean: 1690425.38\nstdev: 66737.23\ncv: 3.95%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b640a099c5abb6ca09ecd755fb6335bc23db864e",
+          "message": "build(deps): bump the out-of-workspace-crates group across 5 directories with 3 updates (#3513)\n\nBumps the out-of-workspace-crates group with 3 updates in the /crates/sdk/felix-python directory: [anyhow](https://github.com/dtolnay/anyhow), [ahash](https://github.com/tkaitchuck/ahash) and [crc32fast](https://github.com/srijs/rust-crc32fast).\nBumps the out-of-workspace-crates group with 3 updates in the /demos/cross_tenant_isolation directory: [anyhow](https://github.com/dtolnay/anyhow), [ahash](https://github.com/tkaitchuck/ahash) and [crc32fast](https://github.com/srijs/rust-crc32fast).\nBumps the out-of-workspace-crates group with 3 updates in the /demos/rbac-live directory: [anyhow](https://github.com/dtolnay/anyhow), [ahash](https://github.com/tkaitchuck/ahash) and [crc32fast](https://github.com/srijs/rust-crc32fast).\nBumps the out-of-workspace-crates group with 3 updates in the /demos/slow-consumer directory: [anyhow](https://github.com/dtolnay/anyhow), [ahash](https://github.com/tkaitchuck/ahash) and [crc32fast](https://github.com/srijs/rust-crc32fast).\nBumps the out-of-workspace-crates group with 3 updates in the /demos/state-divergence directory: [anyhow](https://github.com/dtolnay/anyhow), [ahash](https://github.com/tkaitchuck/ahash) and [crc32fast](https://github.com/srijs/rust-crc32fast).\n\n\nUpdates `anyhow` from 1.0.104 to 1.0.105\n- [Release notes](https://github.com/dtolnay/anyhow/releases)\n- [Commits](https://github.com/dtolnay/anyhow/compare/1.0.104...1.0.105)\n\nUpdates `ahash` from 0.8.12 to 0.8.15\n- [Release notes](https://github.com/tkaitchuck/ahash/releases)\n- [Commits](https://github.com/tkaitchuck/ahash/compare/v0.8.12...v0.8.15)\n\nUpdates `crc32fast` from 1.5.5 to 1.5.6\n- [Commits](https://github.com/srijs/rust-crc32fast/compare/v1.5.5...v1.5.6)\n\nUpdates `anyhow` from 1.0.104 to 1.0.105\n- [Release notes](https://github.com/dtolnay/anyhow/releases)\n- [Commits](https://github.com/dtolnay/anyhow/compare/1.0.104...1.0.105)\n\nUpdates `ahash` from 0.8.12 to 0.8.15\n- [Release notes](https://github.com/tkaitchuck/ahash/releases)\n- [Commits](https://github.com/tkaitchuck/ahash/compare/v0.8.12...v0.8.15)\n\nUpdates `crc32fast` from 1.5.5 to 1.5.6\n- [Commits](https://github.com/srijs/rust-crc32fast/compare/v1.5.5...v1.5.6)\n\nUpdates `anyhow` from 1.0.104 to 1.0.105\n- [Release notes](https://github.com/dtolnay/anyhow/releases)\n- [Commits](https://github.com/dtolnay/anyhow/compare/1.0.104...1.0.105)\n\nUpdates `ahash` from 0.8.12 to 0.8.15\n- [Release notes](https://github.com/tkaitchuck/ahash/releases)\n- [Commits](https://github.com/tkaitchuck/ahash/compare/v0.8.12...v0.8.15)\n\nUpdates `crc32fast` from 1.5.5 to 1.5.6\n- [Commits](https://github.com/srijs/rust-crc32fast/compare/v1.5.5...v1.5.6)\n\nUpdates `anyhow` from 1.0.104 to 1.0.105\n- [Release notes](https://github.com/dtolnay/anyhow/releases)\n- [Commits](https://github.com/dtolnay/anyhow/compare/1.0.104...1.0.105)\n\nUpdates `ahash` from 0.8.12 to 0.8.15\n- [Release notes](https://github.com/tkaitchuck/ahash/releases)\n- [Commits](https://github.com/tkaitchuck/ahash/compare/v0.8.12...v0.8.15)\n\nUpdates `crc32fast` from 1.5.5 to 1.5.6\n- [Commits](https://github.com/srijs/rust-crc32fast/compare/v1.5.5...v1.5.6)\n\nUpdates `anyhow` from 1.0.104 to 1.0.105\n- [Release notes](https://github.com/dtolnay/anyhow/releases)\n- [Commits](https://github.com/dtolnay/anyhow/compare/1.0.104...1.0.105)\n\nUpdates `ahash` from 0.8.12 to 0.8.15\n- [Release notes](https://github.com/tkaitchuck/ahash/releases)\n- [Commits](https://github.com/tkaitchuck/ahash/compare/v0.8.12...v0.8.15)\n\nUpdates `crc32fast` from 1.5.5 to 1.5.6\n- [Commits](https://github.com/srijs/rust-crc32fast/compare/v1.5.5...v1.5.6)\n\n---\nupdated-dependencies:\n- dependency-name: anyhow\n  dependency-version: 1.0.105\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: out-of-workspace-crates\n- dependency-name: ahash\n  dependency-version: 0.8.15\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: out-of-workspace-crates\n- dependency-name: crc32fast\n  dependency-version: 1.5.6\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: out-of-workspace-crates\n- dependency-name: anyhow\n  dependency-version: 1.0.105\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: out-of-workspace-crates\n- dependency-name: ahash\n  dependency-version: 0.8.15\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: out-of-workspace-crates\n- dependency-name: crc32fast\n  dependency-version: 1.5.6\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: out-of-workspace-crates\n- dependency-name: anyhow\n  dependency-version: 1.0.105\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: out-of-workspace-crates\n- dependency-name: ahash\n  dependency-version: 0.8.15\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: out-of-workspace-crates\n- dependency-name: crc32fast\n  dependency-version: 1.5.6\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: out-of-workspace-crates\n- dependency-name: anyhow\n  dependency-version: 1.0.105\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: out-of-workspace-crates\n- dependency-name: ahash\n  dependency-version: 0.8.15\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: out-of-workspace-crates\n- dependency-name: crc32fast\n  dependency-version: 1.5.6\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: out-of-workspace-crates\n- dependency-name: anyhow\n  dependency-version: 1.0.105\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: out-of-workspace-crates\n- dependency-name: ahash\n  dependency-version: 0.8.15\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: out-of-workspace-crates\n- dependency-name: crc32fast\n  dependency-version: 1.5.6\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: out-of-workspace-crates\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-02T20:13:12Z",
+          "tree_id": "7df9712cb35bdcba0fdd8efe1e9110edf3b37cda",
+          "url": "https://github.com/GetFelix/felix/commit/b640a099c5abb6ca09ecd755fb6335bc23db864e"
+        },
+        "date": 1796243044118,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 640717.61,
+            "range": "30740.66",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 640717.61\nmean: 654379.06\nstdev: 30740.66\ncv: 4.70%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 640717.61,
+            "range": "30740.66",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 640717.61\nmean: 654379.06\nstdev: 30740.66\ncv: 4.70%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 159239.41,
+            "range": "4853.98",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 159239.41\nmean: 157522.46\nstdev: 4853.98\ncv: 3.08%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1592394.09,
+            "range": "48539.78",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1592394.09\nmean: 1575224.56\nstdev: 48539.78\ncv: 3.08%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
