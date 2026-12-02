@@ -645,7 +645,11 @@ impl LogInner {
         let durable_target = segments.tail_offset();
         let prepare_roll = segments.should_prepare_roll();
         let extension = segments.active_mut().reservation_due();
+        let writeback = self.writeback_due(segments.active());
         drop(segments);
+        if let Some((file, from, len)) = writeback {
+            felix_common::blocking::spawn(move || crate::io::start_writeback(&file, from, len));
+        }
 
         let pending = PendingAppend {
             result: AppendResult {
@@ -802,6 +806,25 @@ impl LogInner {
     /// Not awaited by anyone, so it holds the log only weakly, and a close
     /// waits for it through `extending`: it must neither keep the directory
     /// locked after the last handle goes nor reserve after a close returns.
+    /// The range of the active segment to start writing back, once
+    /// [`WRITEBACK_STEP_BYTES`] more have been written to it. Without this
+    /// a full segment's dirty bytes all land on the fsync that seals it,
+    /// which an inline roll takes under the append lock; on a Raft log that
+    /// is inside openraft's append, so the group stops for as long.
+    fn writeback_due(&self, active: &SegmentWriter) -> Option<(Arc<crate::fs::File>, u64, u64)> {
+        let size = active.size_bytes();
+        let mut at = self.written_back.lock();
+        if at.0 != active.id() {
+            *at = (active.id(), 0);
+        }
+        if size < at.1 + WRITEBACK_STEP_BYTES {
+            return None;
+        }
+        let from = at.1;
+        at.1 = size;
+        Some((active.sync_handle(), from, size - from))
+    }
+
     fn extend_reservation(self: Arc<Self>, extension: Extension) {
         let weak = Arc::downgrade(&self);
         drop(self);
@@ -1227,3 +1250,7 @@ impl RollState {
         }
     }
 }
+
+/// How many bytes are written to the active segment between two requests
+/// to start their writeback.
+const WRITEBACK_STEP_BYTES: u64 = 8 * 1024 * 1024;
