@@ -1225,7 +1225,7 @@ export declare class Client {
    * Publish `payloads` (at least one) as one batch to the named shard, rather
    * than the shard a key would hash to. A shard the stream does not have is
    * refused with `invalid_request` and nothing is written; a broker that does
-   * not advertise explicit shards rejects the call without sending anything.
+   * not answer `EXT_PUBLISH_SHARD` rejects the call without sending anything.
    * Resolves to the batch's first log offset, or `null` as `publish` does.
    */
   publishOnShard(
