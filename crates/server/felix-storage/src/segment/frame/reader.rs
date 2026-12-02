@@ -71,6 +71,54 @@ impl FrameReader {
         Ok(None)
     }
 
+    /// The frames with Raft indexes in `from..until`, in order, looking no
+    /// further than byte `end`.
+    pub fn read_index_range(
+        &self,
+        index: &FrameIndex,
+        from: u64,
+        until: u64,
+        end: u64,
+    ) -> Result<Vec<Frame>> {
+        let mut cursor = SegmentCursor::ending_at(&self.file, end);
+        let mut position = self.start(&mut cursor, index.seek_index(from), end);
+        let mut frames = Vec::new();
+        while position < end {
+            let header = self.header_at(&mut cursor, position)?;
+            if header.index >= until {
+                break;
+            }
+            if header.index >= from {
+                frames.push(self.body_at(&mut cursor, header, position)?);
+            }
+            position += header.total_len;
+        }
+        Ok(frames)
+    }
+
+    /// Where the frame with Raft index `raft_index` starts, or `None` when
+    /// no frame below byte `end` has it.
+    pub fn position_of(
+        &self,
+        index: &FrameIndex,
+        raft_index: u64,
+        end: u64,
+    ) -> Result<Option<u64>> {
+        let mut cursor = SegmentCursor::ending_at(&self.file, end);
+        let mut position = self.start(&mut cursor, index.seek_index(raft_index), end);
+        while position < end {
+            let header = self.header_at(&mut cursor, position)?;
+            if header.index == raft_index {
+                return Ok(Some(position));
+            }
+            if header.index > raft_index {
+                break;
+            }
+            position += header.total_len;
+        }
+        Ok(None)
+    }
+
     /// Frames holding records at `offset` and after, up to about `max_bytes`
     /// and always at least one when there is one. The first frame may start
     /// before `offset`; [`Frame::records_from`] gives its records from there.
