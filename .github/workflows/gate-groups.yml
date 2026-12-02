@@ -99,7 +99,7 @@ jobs:
         with:
           toolchain: "1.100.0"
       - name: Install heaptrack
-        run: sudo apt-get update -q && sudo apt-get install -y -q heaptrack
+        run: sudo apt-get update -q && sudo apt-get install -y -q heaptrack zstd
       - name: Build
         run: |
           set -euo pipefail

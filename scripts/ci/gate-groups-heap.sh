@@ -74,18 +74,25 @@ done
 printf '%s' "$rss" | tee "$out/rss.txt"
 
 kill -KILL "$profiled"
-# The interpreter finishes the file once the broker is gone.
-for _ in $(seq 1 90); do
-  pgrep -f heaptrack_interpret >/dev/null || break
-  sleep 2
+# heaptrack symbolizes while the broker runs and finishes the file after the broker is gone.
+# Wait until the zstd stream is whole and has stopped growing.
+raw=
+last=-1
+for _ in $(seq 1 900); do
+  sleep 4
+  raw=$(find "$HEAP_DIR" -maxdepth 1 -name 'broker.*' \( -name '*.zst' -o -name '*.gz' \) | head -1)
+  [ -n "$raw" ] || continue
+  size=$(stat -c %s "$raw")
+  if [ "$size" = "$last" ] && ! pgrep -f 'heaptrack' >/dev/null && zstd -tq "$raw" 2>/dev/null; then break; fi
+  last=$size
 done
-sleep 3
-raw=$(find "$HEAP_DIR" -maxdepth 1 -name 'broker.*' \( -name '*.zst' -o -name '*.gz' \) | head -1)
 [ -n "$raw" ] || { ls -l "$HEAP_DIR"; echo "no heaptrack output" >&2; exit 1; }
+zstd -tq "$raw" || { echo "heaptrack output is not a whole stream" >&2; exit 1; }
 cp "$raw" "$out/"
 # -n: entries per section; -s: stack depth shown; leaked = live at the kill.
 heaptrack_print -f "$raw" --print-leaks -n 40 -a 0 -T 0 -s 12 >"$out/heaptrack.txt" 2>"$out/heaptrack.err" || true
 # The same leaked list, one line per allocation site (the top frame), for quick reading.
 heaptrack_print -f "$raw" --print-leaks -n 60 -a 0 -T 0 -s 1 >"$out/heaptrack-flat.txt" 2>/dev/null || true
 heaptrack_print -f "$raw" -n 30 -s 10 >"$out/heaptrack-default.txt" 2>/dev/null || true
+heaptrack_print -f "$raw" -F "$out/leaked.folded" --flamegraph-cost-type leaked >/dev/null 2>&1 || true
 ls -l "$out"
