@@ -161,12 +161,33 @@ precondition. RaftCore handles them one after the other: the first matches
 and appends at `X`, which moves the last log id, so the second fails with
 `actual = (T, X)`. Exactly one lands.
 
-**The commit hold and group commit.** Neither changes. A refused write never
-had an offset, so it takes the existing "refused before append" path: it is
-answered before its turn in the commit hold and holds nothing up behind it
-(`crates/server/felix-broker/src/broker/publish/proposed.rs:826` `refuse`,
-`crates/server/felix-replication/src/raft/deliver.rs:925` `NotAppended`).
-Group commit and fsync batching see one less entry.
+**The commit hold and the replay ring.** A refused write never had an
+offset, and the existing paths would treat it wrongly in two places, so both
+change:
+
+- `settled` sends only `NotAppended` to `ProposalFailed::refused`
+  (`crates/server/felix-replication/src/raft/deliver.rs:925` `NotAppended`).
+  An `OffsetMismatch` with no written end would fall to `unwritten` and be
+  answered after its turn, behind earlier batches. It gets its own arm next
+  to `NotAppended`, so it is answered before its turn
+  (`crates/server/felix-broker/src/broker/publish/proposed.rs:826` `refuse`).
+- `finish` holds every failed batch as a gap
+  (`crates/server/felix-broker/src/broker/publish/proposed.rs:889` `gap`),
+  and releasing a gap restarts the replay ring
+  (`crates/server/felix-broker/src/broker/publish/completion.rs:704` `restart_ring`,
+  `crates/server/felix-broker/src/stream/state.rs:334` `clear`). A gap is
+  for an unknown outcome. Today a mismatch is held as a blank, which keeps
+  the ring
+  (`crates/server/felix-broker/src/stream/committed.rs:444` `blank`). Held
+  as a gap, every refused `publish_if` among writers racing for one tail
+  would empty the ring and send every resuming reader to the log.
+
+So a known refusal gets a held kind of its own, `HeldBatch::refused`: it
+holds no record and no offset, its release does nothing (the ring stays and
+the stream's next offset does not move), and `finish` picks it for a failed
+batch whose error is a known refusal with no written end. It still takes its
+turn, so the settle order is unchanged, but it was answered before the turn
+and nothing waits on it. Group commit and fsync batching see one less entry.
 
 **What isolating costs.** A conditional write never shares a `write_many`
 call, so where most writes are conditional each one is its own RaftCore
@@ -192,6 +213,7 @@ wire:
 | --- | --- | --- | --- |
 | last log id not `(T, X - 1)` | `OffsetMismatch { tail }` | `publish_refused`, `offset_mismatch` with `tail` | no: re-read, then write at `tail` |
 | not leading `T`, or lease lapsed | `NotAppended` | `shard_unavailable` / `not_leader` | yes |
+| refused, but `actual` did not commit before the deadline | `NotAppended` | `shard_unavailable` | yes |
 | appended, then lost or timed out | `LeadershipLost`, `TimedOut` | `unacknowledged` | no: read at `X` to learn |
 
 **When the refusal is answered.** `actual` can be an uncommitted entry that a
@@ -203,6 +225,18 @@ in term `T`, with `tail = actual.index + 1`. If it stops leading `T` first,
 the answer is `NotAppended`, which is still true: nothing was written. The
 refused publisher waits for the entries ahead of it to commit, as it does
 today, but for no entry of its own.
+
+The wait can also end in neither outcome: a leader cut off from its
+majority keeps term `T` and never commits `actual`. The publish's deadline
+(`answer_within`,
+`crates/server/felix-replication/src/raft/deliver.rs:321` `answer_within`)
+would then answer `TimedOut`, which the client reads as "maybe appended",
+and that is false for a write RaftCore refused. So the engine marks the
+batch refused the moment RaftCore refuses it, and a deadline that fires
+while the batch is marked answers `NotAppended` instead of `TimedOut`. A
+refusal is therefore always answered with a known outcome: `offset_mismatch`
+or `NotAppended`, both of which say nothing was written, and never
+"unknown".
 
 ```mermaid
 sequenceDiagram
@@ -317,9 +351,13 @@ leader decides from a guess (`LeaderDecides`, a broken twin). Add a third:
   with `i` still leading the term it refused in.
 - **Invariant `RefusedNeverAppended`**: a refused client has no entry in any
   member's log, at any time.
-- **Invariant `MismatchCommitted`**: a "mismatch" answer has a committed
-  entry at `Expected[c]` that is not `c`'s, or `Expected[c]` is beyond the
-  committed log it was checked against.
+- **Invariant `MismatchCommitted`**: a "mismatch" answer implies that the
+  refusing member's commit index had reached `refusedAt[c]` while it still
+  led the term it refused in. The answer records the answering member's
+  commit index and term when it is given (`answer[c].commit`,
+  `answer[c].term`, beside `refusedTerm[c]`), so the invariant reads
+  `answer[c].r = "mismatch" => answer[c].commit >= refusedAt[c] /\
+  answer[c].term = refusedTerm[c]`.
 
 The existing `CondKeptAtExpected`, `OneKeptPerOffset`, `MembersAgree` and
 `AnswersHold` must still pass with the new rule and with the backstop off.
@@ -329,7 +367,11 @@ Two broken twins:
   a plain entry merged ahead of the conditional one. Violates
   `CondKeptAtExpected` with the backstop off.
 - `FelixRaftCondPreconditionEarlyAnswer.cfg`: "mismatch" is answered at the
-  refusal. Violates `MismatchCommitted` once a leader change cuts `actual`.
+  refusal. Violates `MismatchCommitted` in a few steps, with no leader
+  change: the leader appends a plain entry at `Expected[c]` (`TakePlain`),
+  `c` is refused before that entry commits, so `refusedAt[c] = Expected[c]`
+  while `commit[i] < Expected[c]`, and the early answer records
+  `answer[c].commit < refusedAt[c]`. PR 1 confirms it with TLC.
 
 `FelixRaftCondBatch` gets the same rule for batches. Its cut rules
 (`WholeBatchesOnly`, `ReadsStable`) are unchanged: a leader change can still
@@ -388,6 +430,12 @@ Tests, each written first and seen failing without the change:
   `NotAppended`.
 - `a_refused_conditional_publish_holds_up_no_later_publish`, in
   `felix-broker`.
+- `a_refused_conditional_publish_keeps_the_replay_ring`, in `felix-broker`:
+  after a refusal, a reader resuming below the tail is served from the ring,
+  not the log. Fails if the refusal is held as a gap.
+- `a_refused_publish_whose_tail_never_commits_is_answered_not_appended`:
+  with the followers cut off so `actual` never commits, the answer at the
+  deadline is `NotAppended`, never `TimedOut`.
 
 Tests that change: those that blank an entry through the propose path
 (`a_conditional_publish_off_its_offset_is_a_blank_on_every_member`,
