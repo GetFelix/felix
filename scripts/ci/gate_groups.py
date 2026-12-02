@@ -19,6 +19,37 @@ def load(root, side, shards):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
 
+def trials(root, side, shards):
+    """Every trial of one side and size, round 1 first: `<side>-<shards>.json`, then `-r2`, `-r3`."""
+    base = pathlib.Path(root)
+    paths = [base / f"{side}-{shards}.json"] + sorted(base.glob(f"{side}-{shards}-r*.json"))
+    out = []
+    for path in paths:
+        if path.exists():
+            cell = json.loads(path.read_text(encoding="utf-8"))
+            if not cell.get("failed") and cell.get("rss_kb"):
+                out.append(cell)
+    return out
+
+
+def paired_table(root, sizes):
+    """Per-trial resident memory and CPU, head against baseline, trial by trial."""
+    rows = ["", "### Trials", "",
+            "| Members | Trial | Head RSS MB (per broker) | Baseline RSS MB | Head/baseline RSS | Head CPU % | Baseline CPU % |",
+            "|---|---|---|---|---|---|---|"]
+    rss = lambda c: [mb(v) for v in c["rss_kb"]] if c else None
+    fmt = lambda v: " ".join(f"{x:.0f}" for x in v) if v else "none"
+    cpu = lambda c: " ".join(f"{x:.2f}" for x in c["cpu_percent"]) if c else "none"
+    for shards in sizes:
+        h, b = trials(root, "head", shards), trials(root, "baseline", shards)
+        for i in range(max(len(h), len(b))):
+            hc, bc = (h[i] if i < len(h) else None), (b[i] if i < len(b) else None)
+            hr, br = rss(hc), rss(bc)
+            ratio = f"{mean(hr) / mean(br):.3f}" if hr and br else "n/a"
+            rows.append(f"| {shards} | {i + 1} | {fmt(hr)} | {fmt(br)} | {ratio} | {cpu(hc)} | {cpu(bc)} |")
+    return rows
+
+
 def mb(kb):
     return kb / 1024.0
 
@@ -214,6 +245,7 @@ def main(argv):
              "measured in the same job, and deciding numbers come from a dedicated runner.", "",
              "| Check | Status | Measured |", "|---|---|---|"]
     lines += [f"| {c['name']} | {c['status']} | {c['detail']} |" for c in checks]
+    lines += paired_table(a.cells, [a.small, a.large])
     lines += ["", "10,000 members are not measured on a hosted runner."]
     (out / "section.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
