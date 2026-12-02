@@ -880,6 +880,8 @@ NewTerm(m, planned) ==
             void(x) == dels \/ (sks # {} /\ x.cre \notin sks)
             live == {p \in polls : p.es \subseteq kept /\ ~void(p)}
             lost == polls \ live
+            restart == \/ dels
+                       \/ \E c \in sks : Lead.none \/ c # Lead.cre
         IN
         /\ log' = L
         /\ tail' = <<>>
@@ -891,15 +893,17 @@ NewTerm(m, planned) ==
                    ELSE [o \in Records |->
                             SelectSeq(held[o], LAMBDA x :
                                 ~void(x) /\ ~\E p \in lost : p.o = o /\ Mine(x, p))]
-        \* A first delivery still being answered counts as the latest one.
+        \* Counts restart at a delete or another incarnation's seek; the
+        \* tracker's own seek restarted them when it was placed. A first
+        \* delivery still being answered counts as the latest one.
         /\ seen' = IF ~Claims THEN seen
-                   ELSE IF dels \/ sks # {} THEN [o \in Records |-> Fresh]
                    ELSE [o \in Records |->
+                            LET b == IF restart THEN Fresh ELSE seen[o] IN
                             IF /\ ~planned
-                               /\ \/ seen[o].l = 1
+                               /\ \/ b.l = 1
                                   \/ \E p \in live : p.o = o /\ p.a = 1
-                            THEN [seen[o] EXCEPT !.c = @ + 1]
-                            ELSE seen[o]]
+                            THEN [b EXCEPT !.c = @ + 1]
+                            ELSE b]
     /\ pend' = {}
     /\ leader' = m
     /\ trk' = IF TermBoundTrackers THEN [x \in Members |-> None] ELSE trk
