@@ -145,28 +145,11 @@ async fn publish_rejects_unknown_stream() -> Result<()> {
         matches!(response, Some(Message::AuthOk { .. })),
         "{response:?}"
     );
-    crate::serving::quic::write_message(
-        &mut send,
-        Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "missing".to_string(),
-            payload: b"payload".to_vec(),
-            request_id: Some(1),
-            ack: Some(felix_wire::AckMode::PerMessage),
-            key: None,
-        },
-    )
-    .await?;
+    write_acked_publish(&mut send, 1, "missing", b"payload").await?;
     send.finish()?;
-    let response =
-        crate::serving::quic::read_message_limited(&mut recv, max_frame_bytes, &mut frame_scratch)
-            .await?;
-    assert!(matches!(
-        response,
-        Some(Message::PublishError { request_id: 1, .. })
-    ));
+    let ack = read_publish_ack(&mut recv, max_frame_bytes, &mut frame_scratch).await?;
+    assert_eq!(ack.request_id, 1);
+    assert!(ack.error.is_some(), "{ack:?}");
 
     broker.register_tenant("t1").await.expect("tenant");
     broker
@@ -179,31 +162,10 @@ async fn publish_rejects_unknown_stream() -> Result<()> {
         .expect("register");
     let (mut send, mut recv) =
         open_authenticated_bi(&connection, &auth, max_frame_bytes, &mut frame_scratch).await?;
-    crate::serving::quic::write_message(
-        &mut send,
-        Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "missing".to_string(),
-            payload: b"payload".to_vec(),
-            request_id: Some(2),
-            ack: Some(felix_wire::AckMode::PerMessage),
-            key: None,
-        },
-    )
-    .await?;
+    write_acked_publish(&mut send, 2, "missing", b"payload").await?;
     send.finish()?;
-    let response =
-        crate::serving::quic::read_message_limited(&mut recv, max_frame_bytes, &mut frame_scratch)
-            .await?;
-    assert_eq!(
-        response,
-        Some(Message::PublishOk {
-            request_id: 2,
-            offset: None
-        })
-    );
+    let ack = read_publish_ack(&mut recv, max_frame_bytes, &mut frame_scratch).await?;
+    assert_eq!((ack.request_id, ack.error), (2, None));
 
     drop(connection);
     server_task.abort();
@@ -249,31 +211,10 @@ async fn publish_ack_on_commit_smoke() -> Result<()> {
 
     let (mut send, mut recv) =
         open_authenticated_bi(&connection, &auth, max_frame_bytes, &mut frame_scratch).await?;
-    crate::serving::quic::write_message(
-        &mut send,
-        Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "updates".to_string(),
-            payload: b"payload".to_vec(),
-            request_id: Some(1),
-            ack: Some(felix_wire::AckMode::PerMessage),
-            key: None,
-        },
-    )
-    .await?;
+    write_acked_publish(&mut send, 1, "updates", b"payload").await?;
     send.finish()?;
-    let response =
-        crate::serving::quic::read_message_limited(&mut recv, max_frame_bytes, &mut frame_scratch)
-            .await?;
-    assert_eq!(
-        response,
-        Some(Message::PublishOk {
-            request_id: 1,
-            offset: None
-        })
-    );
+    let ack = read_publish_ack(&mut recv, max_frame_bytes, &mut frame_scratch).await?;
+    assert_eq!((ack.request_id, ack.error), (1, None));
 
     drop(connection);
     server_task.abort();
@@ -762,17 +703,12 @@ async fn handle_uni_stream_smoke() -> Result<()> {
     let connection = client.connect(addr, "localhost").await?;
     let mut send = connection.open_uni().await?;
     crate::serving::quic::write_message(&mut send, auth_message(&auth)).await?;
-    let frame = Message::Publish {
-        shard: None,
-        tenant_id: "t1".to_string(),
-        namespace: "default".to_string(),
-        stream: "updates".to_string(),
-        payload: b"payload".to_vec(),
-        request_id: None,
-        ack: Some(felix_wire::AckMode::None),
-        key: None,
-    }
-    .encode()?;
+    let frame = binary_publish_batch_frame(
+        "t1",
+        "default",
+        "updates",
+        &[Bytes::from_static(b"payload")],
+    );
     send.write_all(&frame.encode()).await?;
     send.finish()?;
 
@@ -863,20 +799,7 @@ async fn handle_stream_drain_timeout_sleep_branch() -> Result<()> {
     let connection = client.connect(addr, "localhost").await?;
     let (mut send, _recv) = connection.open_bi().await?;
     crate::serving::quic::write_message(&mut send, auth_message(&auth)).await?;
-    crate::serving::quic::write_message(
-        &mut send,
-        Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "updates".to_string(),
-            payload: b"payload".to_vec(),
-            request_id: Some(1),
-            ack: Some(felix_wire::AckMode::PerMessage),
-            key: None,
-        },
-    )
-    .await?;
+    write_acked_publish(&mut send, 1, "updates", b"payload").await?;
     send.finish()?;
 
     server_task.await.context("server task")??;

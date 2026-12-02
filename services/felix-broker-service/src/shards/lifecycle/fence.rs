@@ -190,6 +190,27 @@ impl ShardFence {
         }
     }
 
+    /// Refuse the answer of every write admitted to `key` at `generation` or
+    /// below that has not been answered yet. A closing in-memory shard calls
+    /// this once its wait for in-flight writes is over, before it reports the
+    /// shard closed, so no write of the old owner is answered once a
+    /// successor may be serving.
+    pub(crate) fn abandon(&self, key: &ShardKey, generation: u64) {
+        if let Some(gate) = self.gates.read().get(key) {
+            gate.abandoned_below
+                .fetch_max(generation.saturating_add(1), SeqCst);
+        }
+    }
+
+    /// Whether a write admitted to `key` at `generation` may still be
+    /// answered: false once [`Self::abandon`] covered it.
+    pub fn answerable(&self, key: &ShardKey, generation: u64) -> bool {
+        self.gates
+            .read()
+            .get(key)
+            .is_none_or(|gate| generation >= gate.abandoned_below.load(SeqCst))
+    }
+
     /// Whether `key` is closed with no write in flight, so its log cannot grow
     /// until it is opened again. True for a shard that was never opened here.
     pub fn quiesced(&self, key: &ShardKey) -> bool {
@@ -233,6 +254,24 @@ pub fn enter(
         (None, _) => Ok(None),
         (Some(ingress), Some(key)) => ingress.fence().admit(key, generation).map(Some),
         (Some(_), None) => Err(Fenced::NotServing),
+    }
+}
+
+/// Refuse a successful `result` for a write admitted to `key` at `generation`
+/// if the shard was closed and abandoned since (see [`ShardFence::abandon`]).
+/// Called right before the answer goes out. Nothing to check on a
+/// single-node broker.
+pub fn answer<T, E: From<Fenced>>(
+    ingress: Option<&IngressRouter>,
+    key: Option<&ShardKey>,
+    generation: u64,
+    result: Result<T, E>,
+) -> Result<T, E> {
+    match (ingress, key, &result) {
+        (Some(ingress), Some(key), Ok(_)) if !ingress.fence().answerable(key, generation) => {
+            Err(Fenced::NotServing.into())
+        }
+        _ => result,
     }
 }
 
@@ -321,6 +360,8 @@ struct Gate {
     open_at: AtomicU64,
     in_flight: AtomicUsize,
     idle: Notify,
+    /// Writes admitted below this generation are not answered. Only rises.
+    abandoned_below: AtomicU64,
 }
 
 impl Default for Gate {
@@ -329,6 +370,7 @@ impl Default for Gate {
             open_at: AtomicU64::new(CLOSED),
             in_flight: AtomicUsize::new(0),
             idle: Notify::new(),
+            abandoned_below: AtomicU64::new(0),
         }
     }
 }

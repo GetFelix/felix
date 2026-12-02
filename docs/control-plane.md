@@ -2066,9 +2066,11 @@ gives each one a single owner and no followers, whatever
 | --- | --- |
 | New shard | An owner chosen as any new shard's leader is (see [How shards get placed](#how-shards-get-placed)), in the stream's region |
 | Owner live | Nothing. Balancing does not move it: a move would end its subscribers and drop what it holds |
-| Owner down, gone, deregistered, draining, internal or outside the stream's region | A new owner, chosen the same way, in the same pass. A pause does not hold it, as it holds no failover. It counts against the per-pass failover budget (`FAILOVERS_PER_PASS`, 64) |
-| Operator move | One write naming the destination, step `owner_replaced`. It takes no move slot, since nothing is left in flight |
-| A hybrid move or set change left on the shard | One write naming the live owner alone, so a fenced owner does not refuse writes waiting for a report that never comes |
+| Owner down, gone or deregistered | A new owner, chosen the same way, in the same pass. A pause does not hold it, as it holds no failover. It counts against the per-pass failover budget (`FAILOVERS_PER_PASS`, 64) |
+| Owner up but draining, internal or outside the stream's region | A release, step `owner_released`: the owner named again, `Draining`, with the chosen broker as `successor` (and its only replica). The successor is named owner once the old owner reports the shard closed, step `owner_replaced` |
+| Operator move | The same release, to the destination. It takes no move slot: nothing is copied |
+| A release whose successor is no longer live | Released again to another broker, or the owner named alone if it is live and the only choice |
+| A hybrid move or set change left on the shard | One write naming the live owner alone. A `Draining` assignment with a successor reads as a release |
 
 Every one of these writes is a new assignment, and the store writes it at
 the next generation. The new owner starts empty. The old owner closes the
@@ -2080,14 +2082,33 @@ on its lease instead: it refuses writes and ends its readers once its lease
 lapses, a quarter of the lease before the control plane can count it down.
 So when an owner crashes or is cut off, nobody serves the shard from the
 moment it stops until the new owner opens the new generation: about the
-heartbeat timeout (15 s by default) plus one placement pass. When the old
-owner is still connected (it is draining, or an operator moved the shard),
-it serves at the old generation until its watch catches up, while the new
-owner serves at the new one. Other brokers forward to the owner the
-assignment names. A publish the old owner acknowledges in that gap is
-lost, as at-most-once delivery allows.
+heartbeat timeout (15 s by default) plus one placement pass.
 
-> Pinned by `cluster/placement/tests/in_memory.rs` and
+An owner that is still up is moved in two writes, so the new owner never
+opens while the old one still takes writes:
+
+1. Placement writes the release. No broker opens a shard from one, and
+   every broker holds writes for it as for any move.
+2. The owner's watch reads it. The owner stops admitting at once, waits up
+   to two seconds for writes already admitted, refuses at their answer any
+   that are still unanswered, ends its readers naming the successor, and
+   lists the shard in `released_shards` on its next heartbeat.
+3. On that accepted beat, from the node's current process, the control
+   plane names the successor owner at the next generation
+   (`place_released`). If the owner goes down first, placement places the
+   shard as for any lost owner, once the owner's lease has run out.
+
+A move costs about one heartbeat interval. A watch that never catches up
+holds the move until the owner is stopped or goes down: the shard is
+unavailable, never served twice. A write refused at its answer after the
+wait may already have reached the old owner's subscribers. The design is
+"Moving a live owner's shard" in `docs/memory-groups-design.md`.
+
+> Pinned by `cluster/placement/tests/in_memory.rs`,
+> `a_draining_owner_is_released_before_its_successor_is_named` among them,
+> `api/nodes/reports/tests.rs`, `a_reported_release_names_the_successor`,
+> the broker's `shards/memory/tests/release.rs`,
+> `a_drained_owner_whose_feed_lags_is_the_only_one_that_admits`, and
 > `crates/testing/felix-cluster/tests/routing/in_memory.rs`.
 
 #### Adopting an elected leader
@@ -2230,7 +2251,7 @@ after the fence.
 
 | Metric | Meaning |
 | --- | --- |
-| `felix_shard_move_steps_total{step}` | move steps written: `raft_leader` (a Raft shard's leader named another member), `raft_leader_landed` and `raft_leader_timed_out` (an operator's move of a Raft shard's leader within its set landed, or was given up after two minutes), `raft_top_up` (a member added to a Raft shard's set short of its factor), `raft_fill` (a Raft shard placed short, whose group never formed, written in full), `raft_move_dropped` (a hybrid move left on a Raft shard dropped), an operator's `discard` (a Raft shard's log abandoned), and `owner_replaced` (an in-memory shard given a new owner) |
+| `felix_shard_move_steps_total{step}` | move steps written: `raft_leader` (a Raft shard's leader named another member), `raft_leader_landed` and `raft_leader_timed_out` (an operator's move of a Raft shard's leader within its set landed, or was given up after two minutes), `raft_top_up` (a member added to a Raft shard's set short of its factor), `raft_fill` (a Raft shard placed short, whose group never formed, written in full), `raft_move_dropped` (a hybrid move left on a Raft shard dropped), an operator's `discard` (a Raft shard's log abandoned), `owner_released` (an in-memory shard released from an owner that is up) and `owner_replaced` (an in-memory shard's successor named once its old owner reported it closed) |
 | `felix_shards_under_replicated` | shards with fewer copies on serving brokers than their replication factor (for a Raft shard, copies its group reports voting); non-zero for longer than the restore delay plus a copy means no broker can take the copy, or placement is paused |
 | `felix_shard_replicas_missing` | the copies those shards are missing between them |
 | `felix_shard_moves_timed_out_total` | operator leader moves on Raft shards given up (`raft_leader_timed_out`) |

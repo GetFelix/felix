@@ -107,7 +107,6 @@ fn frame_counters_snapshot_has_all_fields() {
     let _ = snapshot.sub_batches_in_ok;
     let _ = snapshot.ack_items_in_ok;
     let _ = snapshot.binary_encode_reallocs;
-    let _ = snapshot.text_encode_reallocs;
 }
 
 #[test]

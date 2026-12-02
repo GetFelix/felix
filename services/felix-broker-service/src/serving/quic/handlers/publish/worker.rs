@@ -882,10 +882,12 @@ impl LaneWork {
                 // an in-memory stream's deliveries in publish order.
                 let response = job.response;
                 let acked_on_enqueue = job.acked_on_enqueue;
+                let ingress = self.ingress.as_deref();
                 let answer = |published: felix_broker::Result<felix_broker::PublishOutcome>| {
                     let result = published
                         .map(|outcome| first_offset(&outcome))
                         .map_err(Into::into);
+                    let result = fence::answer(ingress, shard.as_ref(), *generation, result);
                     settle(response, acked_on_enqueue, shard.as_ref(), result);
                 };
                 match self
@@ -931,6 +933,7 @@ impl LaneWork {
                 let engine = Arc::clone(&self.engine);
                 let quorum_timeout = self.quorum_timeout;
                 let generation = *generation;
+                let ingress = self.ingress.clone();
                 self.work.spawn(async move {
                     let result = engine
                         .await_commit(
@@ -942,6 +945,8 @@ impl LaneWork {
                         )
                         .await
                         .map(|()| first_offset(&outcome));
+                    let result =
+                        fence::answer(ingress.as_deref(), shard.as_ref(), generation, result);
                     settle(job.response, job.acked_on_enqueue, shard.as_ref(), result);
                 });
             }
@@ -949,7 +954,12 @@ impl LaneWork {
                 job.response,
                 job.acked_on_enqueue,
                 shard.as_ref(),
-                Ok(first_offset(&outcome)),
+                fence::answer(
+                    self.ingress.as_deref(),
+                    shard.as_ref(),
+                    *generation,
+                    Ok(first_offset(&outcome)),
+                ),
             ),
             Err(err) => settle(job.response, job.acked_on_enqueue, shard.as_ref(), Err(err)),
         }
@@ -1027,6 +1037,7 @@ impl LaneWork {
                 .map(|()| first_offset(&idempotent.outcome)),
             Err(err) => Err(err),
         };
+        let result = fence::answer(self.ingress.as_deref(), shard.as_ref(), *generation, result);
         settle(job.response, job.acked_on_enqueue, shard.as_ref(), result);
     }
 

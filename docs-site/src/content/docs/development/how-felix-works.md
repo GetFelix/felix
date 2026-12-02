@@ -186,8 +186,8 @@ They improve capacity; they do not change Felix's delivery semantics.
 QUIC gives reliable byte streams but does not say where one Felix message ends.
 Felix adds a 12-byte frame header (magic, version, flags, payload length) in
 `crates/protocol/felix-wire/src/client/`. Control messages (`Auth`,
-`Subscribe`, acknowledged publishes, cache requests, errors) are JSON. The hot
-paths use binary frames, selected by flag bits in the header, and the shared
+`Subscribe`, cache requests, errors) are JSON. Publishes and event delivery
+use binary frames, selected by flag bits in the header, and the shared
 event encoder writes each payload once for every subscriber. A flag bit
 the receiver does not know is rejected, because it would change the layout of
 the body.

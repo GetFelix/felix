@@ -68,7 +68,6 @@ code registers, with its type, labels and meaning.
 ```prometheus
 felix_publish_requests_total                # by result; a batch is one request
 felix_publish_bytes_total                   # payload bytes of ok/accepted requests
-felix_publish_latency_ms                    # histogram (telemetry)
 felix_broker_ingress_queue_depth            # publish jobs waiting; refreshed when the depth moves by 16 or more and when it empties (telemetry)
 felix_broker_ingress_dropped_total          # fire-and-forget publishes dropped: connection byte budget full (telemetry)
 felix_broker_ingress_rejected_total         # (telemetry)
@@ -77,7 +76,6 @@ felix_broker_publish_worker_restarts_total  # publish executors replaced after a
 felix_broker_publish_claim_jobs             # durable publishes claimed as one append; near 1 means lanes are not backing up
 felix_tenant_publish_queue_full_total       # by tenant and action (refused/dropped): no room in the publish queue
 felix_client_publish_forwarded_total        # client: publishes the broker had to relay (telemetry)
-felix_broker_json_publishes_total            # by frame: publishes still on JSON
 felix_client_publish_cancelled_after_enqueue_total  # client: publishes whose caller went away (telemetry)
 ```
 
@@ -109,12 +107,6 @@ that does not own the shard, and each of those records is decrypted,
 re-encrypted and decrypted again on the way, which costs roughly half the
 throughput per core. It is the client-side half of `felix_broker_forwards_total`, and the one
 that says *which* client is mis-aimed.
-
-`felix_broker_json_publishes_total` should be flat at zero. The data path is
-binary; a client only falls back to JSON against a broker that did not advertise
-the frame it wanted, so a non-zero rate means something in the deployment is
-older than it looks. JSON runs at roughly 70% of the binary path's
-throughput.
 
 **Are subscribers keeping up?**
 
@@ -399,10 +391,6 @@ safe to group by. The token itself is never logged, including a near miss.
 # Publish rate (a relayed publish is also counted as forwarded)
 rate(felix_publish_requests_total{result!="forwarded"}[1m])
 
-# p99 publish latency (telemetry builds). Latencies are exported as summaries,
-# so read the quantile series; there is no _bucket to feed histogram_quantile.
-max by (mode) (felix_publish_latency_ms{quantile="0.99"})
-
 # Records lost to slow consumers
 rate(felix_sub_queue_dropped_total[5m])
 
@@ -439,9 +427,7 @@ offers a broker filter. Sections:
 - **Control plane**: brokers by lifecycle, placement health, shard moves, and
   broker transitions.
 
-The p99 publish latency panel is empty on a default build, because
-`felix_publish_latency_ms` is recorded only with the `telemetry` feature. The
-Quorum wait and append panels are always on. Latencies are exported as
+The Quorum wait and append panels are always on. Latencies are exported as
 summaries, which cannot be averaged across brokers, so those panels show the
 worst broker.
 

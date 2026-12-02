@@ -37,6 +37,7 @@ struct Running {
     tokens: HashMap<String, String>,
     server: Arc<QuicServer>,
     task: tokio::task::JoinHandle<Result<()>>,
+    broker: Arc<Broker>,
 }
 
 fn log_config() -> LogConfig {
@@ -91,6 +92,7 @@ async fn start_broker(broker: Arc<Broker>) -> Result<Running> {
         tokens: demo_auth.tokens,
         server,
         task,
+        broker,
     })
 }
 
@@ -102,10 +104,17 @@ impl Running {
         Connection::connect(self.addr, "localhost", config).await
     }
 
+    /// Stop serving and close the logs, as the broker's own stop does.
+    /// Aborting the accept loop leaves its connections holding the broker,
+    /// so a restart on this directory would find the logs still locked.
     async fn stop(self) {
         self.task.abort();
         let _ = self.task.await;
         drop(self.server);
+        self.broker
+            .shutdown_storage()
+            .await
+            .expect("close the logs on stop");
     }
 }
 

@@ -97,10 +97,13 @@ A shard the stream does not have is refused with `invalid_request` and nothing
 is written; it is never wrapped onto another shard. The same goes for
 `publish_if_on_shard` and the commits below.
 
-It needs a broker that advertised `FEATURE_EXPLICIT_SHARD`, and fails without
-sending anything otherwise: an older broker would ignore the shard and write
-the batch to shard 0. The binary publish frames have no room for a shard, so
-these batches are sent as JSON. Caches take no shard: a cache value is found
+The batch is a binary frame that carries the shard in the `EXT_PUBLISH_SHARD`
+extension, so it goes at the same throughput as any other publish. It needs a
+broker that answered that extension when the client connected, and fails
+without sending anything otherwise: a broker that did not would write the
+batch to the shard its key hashes to, or shard 0. `publish_if_on_shard` and
+the commits below name their shard with `FEATURE_EXPLICIT_SHARD`. Caches take
+no shard: a cache value is found
 by hashing its key on every read.
 
 ### What an ack means

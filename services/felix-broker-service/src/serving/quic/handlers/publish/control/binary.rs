@@ -84,10 +84,9 @@ pub(crate) async fn handle_binary_publish_batch_control(
         timings::record_decode_ns(decode_ns);
         t_histogram!("felix_broker_decode_ns").record(decode_ns as f64);
     }
-    // An unkeyed frame still resolves to shard 0, so this is the same routing
-    // decision the JSON path makes -- the key just arrives in a cheaper frame.
-    // Unacknowledged, so a batch routed by a stale width is dropped like one
-    // to a stream that does not resolve.
+    // Unacknowledged, so a batch routed by a stale width, or to a shard the
+    // stream does not have, is dropped like one to a stream that does not
+    // resolve.
     let Ok(shard) = resolve_declared_shard(
         publish_ctx,
         declared,
@@ -95,9 +94,7 @@ pub(crate) async fn handle_binary_publish_batch_control(
         &batch.namespace,
         &batch.stream,
         batch.key.as_deref(),
-        // The binary frames have no room for a shard; a named shard goes as
-        // JSON.
-        None,
+        batch.shard,
     ) else {
         return Ok(());
     };
@@ -193,11 +190,10 @@ pub(crate) async fn handle_binary_publish_batch_control(
 
 /// Handle a binary publish batch that asked to be acknowledged.
 ///
-/// This is the binary counterpart of the JSON acked publish path. It decodes the
-/// frame and then delegates to [`handle_publish_batch_message`] with
-/// [`AckEncoding::Binary`], so both encodings share one set of admission,
-/// authorization, overload and commit-ack semantics — the encoding only decides
-/// how the reply is framed.
+/// It decodes the frame and then delegates to [`handle_publish_batch_message`]
+/// with [`AckEncoding::Binary`], which `publish_idempotent` shares, so both get
+/// one set of admission, authorization, overload and commit-ack semantics; the
+/// encoding only decides how the reply is framed.
 ///
 /// Failures here reply with an error ack rather than tearing down the stream.
 /// Frames are length-prefixed, so a malformed *body* does not desynchronise the
@@ -325,7 +321,7 @@ pub(crate) async fn handle_acked_binary_publish_batch_control(
         batch.payloads,
         headers,
         batch.key,
-        None,
+        batch.shard,
         Some(request_id),
         // Always per batch for a producer: the sequence names the batch.
         Some(if producer.is_some() {

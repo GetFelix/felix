@@ -127,6 +127,7 @@ impl Publisher {
             request_id.map(|id| (id, ack)),
             None,
             None,
+            None,
             tenant_id,
             namespace,
             stream,

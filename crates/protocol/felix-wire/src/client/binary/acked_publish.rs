@@ -22,13 +22,13 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use serde::de::Error as SerdeError;
 
 use super::publish::{
-    PublishBatch, decode_publish_body, encode_publish_batch_keyed, key_prefix_len, publish_flags,
-    put_key_prefix,
+    PublishBatch, SHARD_PREFIX_LEN, decode_publish_body, encode_publish_batch_keyed,
+    key_prefix_len, publish_flags, put_key_prefix,
 };
 use super::{EXTENSION_LEN, present_blocks, take_extension};
 use crate::client::flags::{
-    EXT_RECORD_HEADERS, FLAG_BINARY_PUBLISH_ACKED, FLAG_BINARY_PUBLISH_IDEMPOTENT,
-    FLAG_BINARY_PUBLISH_KEYED, FLAG_EXTENDED,
+    EXT_PUBLISH_SHARD, EXT_RECORD_HEADERS, FLAG_BINARY_PUBLISH_ACKED,
+    FLAG_BINARY_PUBLISH_IDEMPOTENT, FLAG_EXTENDED,
 };
 use crate::client::frame::{Frame, FrameHeader};
 use crate::client::message::AckMode;
@@ -166,16 +166,12 @@ pub fn decode_acked_publish_batch(frame: &Frame) -> Result<AckedPublishBatch> {
         request_id,
         ack,
         producer,
-        batch: decode_publish_body(
-            buf,
-            flags & FLAG_BINARY_PUBLISH_KEYED != 0,
-            ext & EXT_RECORD_HEADERS != 0,
-        )?,
+        batch: decode_publish_body(buf, flags, ext)?,
     })
 }
 
 /// Encode a publish batch whose records may carry headers, with whichever of
-/// the ack prefix, producer sequence and routing key apply.
+/// the ack prefix, producer sequence, named shard and routing key apply.
 ///
 /// `record_headers` holds one block per payload (`None` for a record with
 /// none); a block must be a valid [`RecordHeaders`](crate::RecordHeaders)
@@ -187,12 +183,17 @@ pub fn decode_acked_publish_batch(frame: &Frame) -> Result<AckedPublishBatch> {
 /// `EXT_RECORD_HEADERS`, which only a broker that offered it in
 /// `AuthOk.server_flags_ext` accepts.
 ///
+/// A `shard` sends the batch to that shard instead of the one `key` hashes to,
+/// under `EXT_PUBLISH_SHARD`, which likewise only a broker that offered it
+/// accepts.
+///
 /// `ack` is the request id and mode of an acked publish. A `producer` needs
 /// `ack` with [`AckMode::PerBatch`], as an idempotent publish does.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_publish_batch_bytes_with_headers<P: AsRef<[u8]>>(
     ack: Option<(u64, AckMode)>,
     producer: Option<ProducerSequence>,
+    shard: Option<u32>,
     key: Option<&[u8]>,
     tenant_id: &str,
     namespace: &str,
@@ -209,6 +210,15 @@ pub fn encode_publish_batch_bytes_with_headers<P: AsRef<[u8]>>(
         )));
     }
     let blocks = present_blocks(Some(record_headers), payloads.len())?;
+    let ext = if blocks.is_some() {
+        EXT_RECORD_HEADERS
+    } else {
+        0
+    } | if shard.is_some() {
+        EXT_PUBLISH_SHARD
+    } else {
+        0
+    };
     let names = [tenant_id, namespace, stream];
     for name in names {
         u16::try_from(name.len()).map_err(|_| Error::FrameTooLarge)?;
@@ -216,7 +226,8 @@ pub fn encode_publish_batch_bytes_with_headers<P: AsRef<[u8]>>(
     let mut payload_len = key_prefix_len(key)?
         + names.iter().map(|name| 2 + name.len()).sum::<usize>()
         + 4
-        + if blocks.is_some() { EXTENSION_LEN } else { 0 }
+        + if ext != 0 { EXTENSION_LEN } else { 0 }
+        + if shard.is_some() { SHARD_PREFIX_LEN } else { 0 }
         + if ack.is_some() { ACKED_PREFIX_LEN } else { 0 }
         + if producer.is_some() {
             PRODUCER_PREFIX_LEN
@@ -241,13 +252,13 @@ pub fn encode_publish_batch_bytes_with_headers<P: AsRef<[u8]>>(
     if producer.is_some() {
         flags |= FLAG_BINARY_PUBLISH_IDEMPOTENT;
     }
-    if blocks.is_some() {
+    if ext != 0 {
         flags |= FLAG_EXTENDED;
     }
     let mut buf = BytesMut::with_capacity(FrameHeader::LEN + payload_len);
     FrameHeader::new(flags, payload_len as u32).encode(&mut buf);
-    if blocks.is_some() {
-        buf.put_u32(EXT_RECORD_HEADERS);
+    if ext != 0 {
+        buf.put_u32(ext);
     }
     if let Some((request_id, mode)) = ack {
         buf.put_u64(request_id);
@@ -256,6 +267,9 @@ pub fn encode_publish_batch_bytes_with_headers<P: AsRef<[u8]>>(
     if let Some(producer) = producer {
         buf.put_u64(producer.producer_id);
         buf.put_u64(producer.sequence);
+    }
+    if let Some(shard) = shard {
+        buf.put_u32(shard);
     }
     put_key_prefix(&mut buf, key);
     for name in names {
