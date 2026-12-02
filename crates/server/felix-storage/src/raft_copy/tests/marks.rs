@@ -702,3 +702,40 @@ async fn a_write_does_not_wait_on_the_thread_that_asked_for_it() {
     first.await.expect("task").expect("first");
     assert_eq!(log.marks(SHARD).expect("marks").log, Some(point(1, 5)));
 }
+
+/// A power cut after a mark write returns keeps it, whether the write grew
+/// the file or landed on the zeros ahead of the frames, and the zeros read
+/// back as the end. On the simulator's filesystem; built with `sim`.
+#[cfg(feature = "sim")]
+#[tokio::test]
+async fn a_returned_mark_write_survives_a_power_cut() {
+    for writes in 1..6u64 {
+        for seed in 0..8 {
+            let root = std::env::temp_dir().join(format!(
+                "felix-simfs-marks-{}-{writes}-{seed}",
+                std::process::id()
+            ));
+            crate::sim_fs::register_root(&root);
+            let (id, _) = storage_identity::load_or_create(&root, || [1; 16]).expect("storage id");
+            let log = MarkLog::open(&root, id, None).expect("open");
+            log.fresh(Arc::from(SHARD), 7).await.expect("fresh");
+            for term in 2..2 + writes {
+                log.for_copy(Arc::from(SHARD), 7)
+                    .vote(vote(term, "a#7", false))
+                    .await
+                    .expect("vote");
+            }
+            crate::sim_fs::crash(&root, seed).expect("crash");
+            let reopened = MarkLog::open(&root, id, None).expect("reopen");
+            let at = format!("{writes} writes, seed {seed}");
+            assert_eq!(reopened.sequence(), 1 + writes, "{at}");
+            assert_eq!(
+                reopened.marks(SHARD).expect("marks").vote,
+                vote(1 + writes, "a#7", false),
+                "{at}"
+            );
+            drop((log, reopened));
+            crate::sim_fs::unregister_root(&root);
+        }
+    }
+}
