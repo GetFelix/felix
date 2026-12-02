@@ -421,7 +421,9 @@ Durable == Fold(Full).dur \/ (xfer.st = "lapsed" /\ DurableAfterUnfence)
 \* A fenced group answers no poll, except one that passed the slot lock first.
 PollOK == xfer.st \in {"none", "lapsed"} \/ xfer.late
 
-\* A hand-out of this term not yet answered, on `o`.
+\* A hand-out of this term not yet answered, on `o`. A poll still waiting
+\* on a record that is settled or redriven counts for nothing: its claim
+\* went with the record's other claims.
 Pending(o) == \E p \in polls : p.o = o /\ p.t = changes
 
 \* A poll holds the group's slot until it is answered, so no other poll,
@@ -591,9 +593,10 @@ Ack(o) ==
        ELSE /\ waiting' = waiting \cup {[o |-> o, cre |-> t.cre, es |-> wait]}
             /\ UNCHANGED answered
     /\ held' = IF Claims THEN [held EXCEPT ![o] = <<>>] ELSE held
+    /\ polls' = {p \in polls : p.o # o}
     /\ seen' = IF Claims THEN [seen EXCEPT ![o] = Fresh] ELSE seen
     /\ UNCHANGED <<log, tail, leader, served, badIfNew, changes, reissued,
-                   polls, xfer, spent>>
+                   xfer, spent>>
 
 \* Every entry the acknowledgement waits on has committed and applied.
 Answer(w) ==
@@ -625,9 +628,10 @@ DeadLetter(o) ==
        ELSE /\ pend' = pend \cup s.adv \cup {d}
             /\ UNCHANGED tail
     /\ held' = IF Claims THEN [held EXCEPT ![o] = <<>>] ELSE held
+    /\ polls' = {p \in polls : p.o # o}
     /\ seen' = IF Claims THEN [seen EXCEPT ![o] = Fresh] ELSE seen
     /\ UNCHANGED <<log, leader, acks, served, badIfNew, changes, hist,
-                   polls, xfer, spent>>
+                   xfer, spent>>
 
 \* A tracker's decision reaches the log, in any order.
 Propose(e) ==
@@ -679,9 +683,10 @@ Redrive(o) ==
                                   hyd |-> Len(Full) + 1, cre |-> View(k).cre])
     /\ trk' = IF Lead.none THEN trk
               ELSE [trk EXCEPT ![leader].owed = @ \cup {o}, ![leader].att[o] = 0]
+    /\ polls' = {p \in polls : p.o # o}
     /\ seen' = IF Claims THEN [seen EXCEPT ![o] = Fresh] ELSE seen
     /\ UNCHANGED <<log, pend, leader, acks, served, badIfNew, changes, hist,
-                   held, polls, xfer, spent>>
+                   held, xfer, spent>>
 
 \* A seek that is answered: the new incarnation's tracker serves, and every
 \* claim is void.
@@ -812,10 +817,12 @@ Flush ==
     /\ UNCHANGED <<log, pend, leader, trk, acks, served, badIfNew, changes, hist,
                    held, polls, seen, spent>>
 
-\* The claims have applied, and the transfer is asked for.
+\* The claims, and everything the leader decided before them, have
+\* applied, and the transfer is asked for.
 Ask ==
     /\ xfer.st = "flushed"
     /\ tail = <<>>
+    /\ pend = {}
     /\ xfer' = [xfer EXCEPT !.st = "asked"]
     /\ UNCHANGED <<log, tail, pend, leader, trk, acks, served, badIfNew, changes,
                    hist, held, polls, seen, spent>>
