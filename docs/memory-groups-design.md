@@ -341,7 +341,7 @@ them.
    same leader, the next generation, and `successor` naming the chosen
    broker. No broker opens a group from a release. Today a `successor` on an
    in-memory assignment is a hybrid leftover that `hybrid_leftovers` clears
-   (`placement/in_memory.rs:248` `hybrid_leftovers`); that rule changes with
+   (`placement/in_memory.rs:244` `hybrid_leftovers`); that rule changes with
    it.
 2. **Close.** The old owner's engine, on reading the release, stops
    admitting at once. It waits for writes already admitted, up to
