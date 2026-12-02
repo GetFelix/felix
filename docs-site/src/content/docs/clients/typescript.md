@@ -435,9 +435,9 @@ const offset = await client.publishOnShard("t1", "default", "orders", 2, [
 The batch is one frame and the call resolves to the first record's offset, or
 `null` as `publish` does. Arguments are `(tenantId, namespace, stream, shard,
 payloads, ack?)`. A shard the stream does not have is refused with
-`invalid_request` and nothing is written. It needs a broker that advertises
-`FEATURE_EXPLICIT_SHARD`; against one that does not, it rejects without sending
-anything. Like `publish`, it is not idempotent: a failure that may have applied
+`invalid_request` and nothing is written. It needs a broker that answered the
+`EXT_PUBLISH_SHARD` extension when the client connected; against one that did
+not, it rejects without sending anything. Like `publish`, it is not idempotent: a failure that may have applied
 is reported, not re-sent.
 
 ### Batches
@@ -1550,11 +1550,9 @@ values are plain `number`s, exact up to `Number.MAX_SAFE_INTEGER`.
 
 ## What is not wrapped
 
-The [Rust client](/clients/rust/) has two things this binding leaves out on
+The [Rust client](/clients/rust/) has one thing this binding leaves out on
 purpose:
 
-- **`publish_json` and `publish_batch_json`.** JavaScript serializes JSON
-  itself: publish `Buffer.from(JSON.stringify(value))`.
 - **A custom `quinn` transport** (`connect_with_policy`,
   `connect_any_with_transport`). It is Rust-only by design: it takes a Rust
   transport object a Node program cannot build. TLS, ALPN and client

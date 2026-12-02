@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use super::RaftHandle;
 use super::types::{Command, TypeConfig};
+use super::{NodeId, RaftHandle};
 
 /// A proposal ran out its write budget: no leader, or no quorum, answered in
 /// time. The outcome is unknown rather than failed — it may still commit — so
@@ -119,17 +119,18 @@ impl RaftHandle {
                     match self.known_leader() {
                         (Some(leader), recorded) if leader != self.id => {
                             match self.peer_url(Some(leader), recorded.as_deref()) {
-                                Some(base) => match self.forward_to(&base, &command, attempt).await
-                                {
-                                    Ok(bytes) => {
-                                        metrics::counter!(
-                                            "felix_meta_raft_forwarded_proposals_total"
-                                        )
-                                        .increment(1);
-                                        return Ok(bytes);
+                                Some(base) => {
+                                    match self.forward_to(leader, &base, &command, attempt).await {
+                                        Ok(bytes) => {
+                                            metrics::counter!(
+                                                "felix_meta_raft_forwarded_proposals_total"
+                                            )
+                                            .increment(1);
+                                            return Ok(bytes);
+                                        }
+                                        Err(fwd_err) => last_refusal = Some(fwd_err),
                                     }
-                                    Err(fwd_err) => last_refusal = Some(fwd_err),
-                                },
+                                }
                                 None => {
                                     last_refusal =
                                         Some(anyhow::anyhow!("no address for raft leader {leader}"))
@@ -151,19 +152,21 @@ impl RaftHandle {
                 }
                 Ok(Ok(response)) => return Ok(response.data),
                 Ok(Err(err)) => match self.forward_target(&err) {
-                    Some(base) => match self.forward_to(&base, &command, attempt).await {
-                        Ok(bytes) => {
-                            // The counter that says the load balancer keeps
-                            // handing writes to followers — informational,
-                            // since forwarding is correct, just one hop more.
-                            metrics::counter!("felix_meta_raft_forwarded_proposals_total")
-                                .increment(1);
-                            return Ok(bytes);
+                    Some((leader, base)) => {
+                        match self.forward_to(leader, &base, &command, attempt).await {
+                            Ok(bytes) => {
+                                // The counter that says the load balancer keeps
+                                // handing writes to followers — informational,
+                                // since forwarding is correct, just one hop more.
+                                metrics::counter!("felix_meta_raft_forwarded_proposals_total")
+                                    .increment(1);
+                                return Ok(bytes);
+                            }
+                            // The leader we were told about may itself have just
+                            // lost leadership; loop and re-ask.
+                            Err(fwd_err) => last_refusal = Some(fwd_err),
                         }
-                        // The leader we were told about may itself have just
-                        // lost leadership; loop and re-ask.
-                        Err(fwd_err) => last_refusal = Some(fwd_err),
-                    },
+                    }
                     None => last_refusal = Some(anyhow::anyhow!(err.to_string())),
                 },
             }
@@ -285,9 +288,16 @@ impl RaftHandle {
         }
     }
 
-    async fn forward_to(&self, base: &str, command: &[u8], budget: Duration) -> Result<Vec<u8>> {
+    async fn forward_to(
+        &self,
+        leader: NodeId,
+        base: &str,
+        command: &[u8],
+        budget: Duration,
+    ) -> Result<Vec<u8>> {
         let response = self
             .forward
+            .to(leader)?
             .post(format!("{base}{}", super::peer_route("propose")))
             .timeout(budget)
             .body(command.to_vec())
@@ -307,8 +317,9 @@ impl RaftHandle {
     }
 
     /// Where a refused proposal should go instead, when the refusal says.
-    /// Where to forward a refused proposal: the leader's peer address, when
-    /// the refusal names one.
+    /// Where to forward a refused proposal: the leader and its peer address,
+    /// when the refusal names both. Without an id there is no member to
+    /// check the leader's certificate against, so nothing is forwarded.
     ///
     /// A leader that cannot confirm a recent quorum refuses too, and names
     /// no one. That proposal is tried again here, inside the write deadline.
@@ -318,15 +329,17 @@ impl RaftHandle {
             TypeConfig,
             openraft::errors::ClientWriteError<TypeConfig>,
         >,
-    ) -> Option<String> {
+    ) -> Option<(NodeId, String)> {
         if let openraft::errors::RaftError::APIError(
             openraft::errors::ClientWriteError::ForwardToLeader(forward),
         ) = err
         {
-            self.peer_url(
-                forward.leader_id,
+            let leader = forward.leader_id?;
+            let base = self.peer_url(
+                Some(leader),
                 forward.leader_node.as_ref().map(|node| node.addr.as_str()),
-            )
+            )?;
+            Some((leader, base))
         } else {
             None
         }

@@ -4,14 +4,15 @@
 //! suite's broker is a single node, so every stream has one shard: shard 0 is
 //! in range and anything above it is not.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
 use felix_broker_service::serving::quic;
-use felix_wire::{ErrorCode, Message, StateChange};
+use felix_wire::{AckMode, EXT_PUBLISH_SHARD, ErrorCode, Message, StateChange, binary};
 
 use super::MAX_TEST_FRAME_BYTES;
 use super::commit::COMMIT_STREAM;
 use super::fixture::AuthFixture;
+use super::frames::read_frame;
 
 pub(crate) async fn run_explicit_shard(
     connection: &felix_transport::QuicConnection,
@@ -20,19 +21,27 @@ pub(crate) async fn run_explicit_shard(
     println!("Running explicit shard checks...");
     let (mut send, mut recv) = connection.open_bi().await?;
     let mut scratch = quic::FrameScratch::new();
-    quic::write_message(
-        &mut send,
-        felix_wire::baseline_auth(auth.tenant_id.clone(), auth.token.clone()),
-    )
-    .await?;
+    let mut offer = felix_wire::baseline_auth(auth.tenant_id.clone(), auth.token.clone());
+    if let Message::Auth {
+        client_flags: Some(flags),
+        client_flags_ext,
+        ..
+    } = &mut offer
+    {
+        (*flags, *client_flags_ext) = felix_wire::offer_flags(*flags, EXT_PUBLISH_SHARD);
+    }
+    quic::write_message(&mut send, offer).await?;
     // explicit_shard.negotiated
     match quic::read_message_limited(&mut recv, MAX_TEST_FRAME_BYTES, &mut scratch).await? {
         Some(Message::AuthOk {
             server_features_hi: Some(hi),
-            server_flags_ext: None,
+            server_flags_ext: Some(ext),
             ..
-        }) if felix_wire::supports_feature(hi, felix_wire::FEATURE_EXPLICIT_SHARD) => {}
-        other => bail!("auth_ok did not advertise FEATURE_EXPLICIT_SHARD: {other:?}"),
+        }) if felix_wire::supports_feature(hi, felix_wire::FEATURE_EXPLICIT_SHARD)
+            && ext & EXT_PUBLISH_SHARD != 0 => {}
+        other => bail!(
+            "auth_ok did not advertise FEATURE_EXPLICIT_SHARD and EXT_PUBLISH_SHARD: {other:?}"
+        ),
     }
 
     // explicit_shard.commit_lands_on_the_named_shard
@@ -86,26 +95,27 @@ pub(crate) async fn run_explicit_shard(
     }
 
     // explicit_shard.out_of_range_is_refused
-    quic::write_message(
-        &mut send,
-        Message::PublishBatch {
-            tenant_id: auth.tenant_id.clone(),
-            namespace: "default".to_string(),
-            stream: COMMIT_STREAM.to_string(),
-            payloads: vec![b"lost".to_vec()],
-            key: None,
-            shard: Some(1),
-            request_id: Some(3),
-            ack: Some(felix_wire::AckMode::PerBatch),
-        },
-    )
+    send.write_all(&binary::encode_publish_batch_bytes_with_headers(
+        Some((3, AckMode::PerBatch)),
+        None,
+        Some(1),
+        None,
+        &auth.tenant_id,
+        "default",
+        COMMIT_STREAM,
+        &[b"lost".to_vec()],
+        &[None],
+    )?)
     .await?;
-    match quic::read_message_limited(&mut recv, MAX_TEST_FRAME_BYTES, &mut scratch).await? {
-        Some(Message::PublishError {
+    let ack = read_frame(&mut recv)
+        .await?
+        .ok_or_else(|| anyhow!("the stream ended before the publish ack"))?;
+    match binary::decode_publish_ack(&ack)? {
+        binary::PublishAck {
             request_id: 3,
-            code: Some(ErrorCode::InvalidRequest),
+            code: Some((ErrorCode::InvalidRequest, _)),
             ..
-        }) => {}
+        } => {}
         other => bail!("a publish to shard 1 of a one-shard stream was not refused: {other:?}"),
     }
     quic::write_message(

@@ -13,19 +13,6 @@ pub(crate) fn parse_subscribe_response(response: Option<Message>) -> Result<u64>
     }
 }
 
-pub(crate) fn ensure_publish_ok(response: Option<Message>, request_id: u64) -> Result<()> {
-    // Acked on enqueue there is no offset yet, so none is made up.
-    if response
-        != Some(Message::PublishOk {
-            request_id,
-            offset: None,
-        })
-    {
-        return Err(anyhow!("publish failed: {response:?}"));
-    }
-    Ok(())
-}
-
 pub(crate) fn ensure_ok_response(response: Option<Message>, context: &str) -> Result<()> {
     if response != Some(Message::Ok) {
         return Err(anyhow!("{context} failed: {response:?}"));

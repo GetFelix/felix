@@ -541,6 +541,24 @@ where
         restore_checked,
     } = membership::Gates::new(view.is_some(), &seeded);
     let root_sequence = crate::cluster::membership::RootSequenceSlot::default();
+    if let Some(ingress) = &ingress_router {
+        let ingress = Arc::clone(ingress);
+        root_sequence.set_released(Arc::new(move || {
+            ingress
+                .released_memory_shards()
+                .into_iter()
+                .map(
+                    |(key, generation)| crate::cluster::membership::ReleasedShard {
+                        tenant_id: key.tenant_id,
+                        namespace: key.namespace,
+                        stream: key.stream,
+                        shard: key.shard,
+                        generation,
+                    },
+                )
+                .collect()
+        }));
+    }
     let root_rotated = CancellationToken::new();
     #[cfg(feature = "raft")]
     if let (Some(root), Some(membership)) = (&durable_root, &config.membership) {

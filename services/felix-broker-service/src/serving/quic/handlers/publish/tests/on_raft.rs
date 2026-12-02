@@ -85,7 +85,7 @@ impl Leader {
             &mut String::new(),
             false,
             false,
-            AckEncoding::Json,
+            AckEncoding::Binary,
             &self.out_tx,
             &Arc::new(AtomicUsize::new(0)),
             &watch::channel(false).0,
@@ -113,17 +113,19 @@ impl Leader {
 
     async fn publish(&mut self, payload: &[u8], request_id: Option<u64>) {
         let ack = match request_id {
-            Some(_) => felix_wire::AckMode::PerMessage,
+            Some(_) => felix_wire::AckMode::PerBatch,
             None => felix_wire::AckMode::None,
         };
         let commit_acks = CommitAcks::for_test(&self.out_tx, Arc::new(Semaphore::new(8)));
-        handle_publish_message(
+        handle_publish_batch_message(
             &self.broker,
             &self.ctx,
+            None,
             &mut self.cache,
             &mut String::new(),
             false,
             false,
+            AckEncoding::Binary,
             &self.out_tx,
             &Arc::new(AtomicUsize::new(0)),
             &watch::channel(false).0,
@@ -135,13 +137,15 @@ impl Leader {
             "t1".to_string(),
             "ns".to_string(),
             "orders".to_string(),
-            payload.to_vec(),
+            vec![Bytes::copy_from_slice(payload)],
+            None,
             None,
             None,
             request_id,
             Some(ack),
             false,
             String::new(),
+            None,
         )
         .await
         .expect("publish handled");
@@ -161,7 +165,11 @@ impl Leader {
     async fn acknowledged(&mut self, request_id: u64) {
         let answer = tokio::time::timeout(Duration::from_secs(10), self.out_rx.recv()).await;
         match answer.expect("answered in time").expect("an answer") {
-            Outgoing::Message(Message::PublishOk { request_id: id, .. }) if id == request_id => {}
+            Outgoing::PublishAck {
+                request_id: id,
+                error: None,
+                ..
+            } if id == request_id => {}
             other => panic!("publish {request_id} was not acknowledged: {other:?}"),
         }
     }

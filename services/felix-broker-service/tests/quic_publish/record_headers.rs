@@ -103,9 +103,18 @@ impl Fixture {
     }
 
     /// Stop serving and let go of the logs, as a restart does.
+    ///
+    /// Aborting the accept loop leaves the connections it spawned running,
+    /// and they hold the broker until their clients go. So the logs are
+    /// closed here, as the broker's own stop does, or the next open on this
+    /// directory is refused while one of those connections lingers.
     async fn stop(self) {
         self.server.abort();
         let _ = self.server.await;
+        self.broker
+            .shutdown_storage()
+            .await
+            .expect("close the logs on stop");
     }
 
     async fn session(&self, offer_headers: bool) -> Result<Session> {
@@ -580,6 +589,43 @@ async fn replay_after_a_restart_returns_the_headers() -> Result<()> {
             (Bytes::from_static(b"gamma"), Some(second)),
         ]
     );
+    fixture.stop().await;
+    Ok(())
+}
+
+/// **A restart while a client is still connected reopens the logs**, and the
+/// old broker, which that client's connection keeps alive, can no longer
+/// write to them.
+#[tokio::test]
+#[serial]
+async fn a_restart_with_a_client_still_connected_reopens_the_logs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fixture = Fixture::start(dir.path(), true, 1024).await?;
+    let mut lingering = fixture.session(true).await?;
+    let reply = lingering
+        .publish(&publish_frame(1, "orders", &[(None, b"alpha")], true))
+        .await?;
+    assert_eq!(ack(&reply).error, None);
+    fixture.stop().await;
+
+    let fixture = Fixture::start(dir.path(), true, 1024).await?;
+    let late = ack(&lingering
+        .publish(&publish_frame(2, "orders", &[(None, b"stale")], true))
+        .await?);
+    assert!(late.error.is_some(), "{late:?}");
+    let mut publisher = fixture.session(true).await?;
+    let reply = publisher
+        .publish(&publish_frame(3, "orders", &[(None, b"beta")], true))
+        .await?;
+    assert_eq!(ack(&reply).error, None);
+    assert_eq!(
+        stored(&fixture.broker, "orders").await,
+        vec![
+            (Bytes::from_static(b"alpha"), None),
+            (Bytes::from_static(b"beta"), None)
+        ]
+    );
+    drop(lingering);
     fixture.stop().await;
     Ok(())
 }

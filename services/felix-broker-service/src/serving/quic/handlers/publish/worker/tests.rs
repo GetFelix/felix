@@ -1409,7 +1409,6 @@ mod on_raft {
             payload_bytes: 3,
             forwarded_to: None,
             start: crate::serving::quic::telemetry::t_instant_now(),
-            single: true,
         };
         let (reply, pending) = acks.reserve(request).expect("room");
         let (mut one, _) = job(&at.handle, &at.orders, at.term, b"one", None);
@@ -2039,7 +2038,6 @@ mod on_raft {
                 payload_bytes: 2,
                 forwarded_to: None,
                 start: crate::serving::quic::telemetry::t_instant_now(),
-                single: false,
             };
             let (reply, pending) = acks.reserve(request).expect("room");
             job.response = Some(crate::serving::quic::handlers::publish::PublishReply::Ack(

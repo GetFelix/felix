@@ -82,17 +82,13 @@ fn a_live_owner_keeps_its_shard() {
 }
 
 /// **An owner that is down, gone or deregistered past its lease is replaced
-/// in the same pass**, with or without a clock.
+/// in the same pass**, with or without a clock. Its lease has run out, so
+/// nothing waits on it.
 #[test]
 fn a_lost_owner_is_replaced_in_the_same_pass() {
     let streams = vec![in_memory("ticks", 1, 1)];
     let existing = vec![assigned("ticks", "broker-a", &[])];
-    for lifecycle in [
-        Some(NodeLifecycle::Down),
-        Some(NodeLifecycle::Left),
-        Some(NodeLifecycle::Draining),
-        None,
-    ] {
+    for lifecycle in [Some(NodeLifecycle::Down), Some(NodeLifecycle::Left), None] {
         let mut nodes = live(&["broker-b"]);
         if let Some(lifecycle) = lifecycle {
             nodes.push(node("broker-a", lifecycle, None));
@@ -111,8 +107,8 @@ fn a_lost_owner_is_replaced_in_the_same_pass() {
 }
 
 /// **An owner on an internal node, or outside the stream's region, is
-/// replaced the way a draining one is**, and only by a node the stream may
-/// use. With none, the shard says why and is not placed elsewhere.
+/// released the way a draining one is**, and only to a node the stream may
+/// use. With none, the shard says why and stays where it is.
 #[test]
 fn an_owner_that_may_not_hold_the_shard_is_replaced_within_its_region() {
     let homed = Stream {
@@ -144,8 +140,8 @@ fn an_owner_that_may_not_hold_the_shard_is_replaced_within_its_region() {
         regions.clone(),
     );
     assert_eq!(
-        plan.shards[0].decision,
-        Decision::Place("eu-1".to_string(), Vec::new())
+        released_to(&plan.shards[0].decision),
+        Some(("us-1", "eu-1"))
     );
 
     let nodes = vec![region("us-1", "us"), region("us-2", "us")];
@@ -173,8 +169,8 @@ fn an_owner_that_may_not_hold_the_shard_is_replaced_within_its_region() {
             policy,
         );
         assert_eq!(
-            plan.shards[0].decision,
-            Decision::Place("broker-b".to_string(), Vec::new())
+            released_to(&plan.shards[0].decision),
+            Some(("broker-a", "broker-b"))
         );
     }
 }
@@ -284,15 +280,14 @@ fn repeated_passes_do_not_flap() {
 }
 
 /// **A hybrid move left on an in-memory shard is ended in one write** that
-/// names its live owner alone, rather than waiting for reports that never
-/// come while a fenced owner refuses writes.
+/// names its live owner alone. A fenced one (`Draining`, with a successor)
+/// reads as a release, which its owner now reports.
 #[test]
 fn a_hybrid_move_left_on_an_in_memory_shard_is_dropped() {
     let streams = vec![in_memory("ticks", 1, 1)];
     let nodes = live(&["broker-a", "broker-b"]);
     let mut staged = assigned("ticks", "broker-a", &["broker-b"]);
     staged.successor = Some("broker-b".to_string());
-    staged.state = ShardState::Draining;
     for policy in policies() {
         let plan = plan_with(
             &streams,
@@ -307,6 +302,126 @@ fn a_hybrid_move_left_on_an_in_memory_shard_is_dropped() {
             Decision::Place("broker-a".to_string(), Vec::new())
         );
     }
+    staged.state = ShardState::Draining;
+    let plan = plan_with(
+        &streams,
+        &[],
+        &nodes,
+        std::slice::from_ref(&staged),
+        &NothingCaughtUp,
+        MovePolicy::default(),
+    );
+    assert_eq!(
+        plan.shards[0].decision,
+        Decision::Waiting(Blocked::LeaderStopping)
+    );
+}
+
+/// **A live owner's shard is released, not placed elsewhere**: the owner is
+/// named again `Draining` with its successor, and nothing more is written
+/// while it is up. Once it is down the shard is placed at once, as any lost
+/// owner's is; a successor that leaves meanwhile is chosen again.
+#[test]
+fn a_draining_owner_is_released_before_its_successor_is_named() {
+    let streams = vec![in_memory("ticks", 1, 1)];
+    let mut nodes = live(&["broker-a", "broker-b", "broker-c"]);
+    nodes[0].status.lifecycle = NodeLifecycle::Draining;
+    let existing = vec![assigned("ticks", "broker-a", &[])];
+    let plan = plan_with(
+        &streams,
+        &[],
+        &nodes,
+        &existing,
+        &AsOf(NOW),
+        MovePolicy::default(),
+    );
+    let Decision::Move(MoveStep::OwnerReleased { from, to }, release) = &plan.shards[0].decision
+    else {
+        panic!("expected a release, got {plan:?}");
+    };
+    assert_eq!(from, "broker-a");
+    assert_eq!(release.leader, "broker-a");
+    assert_eq!(release.state, ShardState::Draining);
+    assert_eq!(release.successor.as_ref(), Some(to));
+    assert_eq!(release.replicas, vec![to.clone()]);
+
+    let released = vec![release.clone()];
+    let plan = plan_with(
+        &streams,
+        &[],
+        &nodes,
+        &released,
+        &AsOf(NOW),
+        MovePolicy::default(),
+    );
+    assert_eq!(
+        plan.shards[0].decision,
+        Decision::Waiting(Blocked::LeaderStopping)
+    );
+
+    // The successor drains too: released again, to the one broker left.
+    let other = if to == "broker-b" {
+        "broker-c"
+    } else {
+        "broker-b"
+    };
+    let mut moved_on = nodes.clone();
+    for node in &mut moved_on {
+        if node.node_id == *to {
+            node.status.lifecycle = NodeLifecycle::Draining;
+        }
+    }
+    let plan = plan_with(
+        &streams,
+        &[],
+        &moved_on,
+        &released,
+        &AsOf(NOW),
+        MovePolicy::default(),
+    );
+    assert_eq!(
+        released_to(&plan.shards[0].decision),
+        Some(("broker-a", other))
+    );
+
+    // The owner goes down: its lease is the fence now.
+    nodes[0].status.lifecycle = NodeLifecycle::Down;
+    let plan = plan_with(
+        &streams,
+        &[],
+        &nodes,
+        &released,
+        &AsOf(NOW),
+        MovePolicy::default(),
+    );
+    assert!(
+        matches!(&plan.shards[0].decision, Decision::Place(owner, _) if owner != "broker-a"),
+        "{plan:?}"
+    );
+}
+
+/// **A release whose owner is live again and whose successor left goes back
+/// to the owner**: nobody else opened it, so it simply serves again.
+#[test]
+fn a_release_with_no_successor_left_goes_back_to_a_live_owner() {
+    let streams = vec![in_memory("ticks", 1, 1)];
+    let mut nodes = live(&["broker-a", "broker-b"]);
+    nodes[1].status.lifecycle = NodeLifecycle::Down;
+    let mut release = assigned("ticks", "broker-a", &["broker-b"]);
+    release.successor = Some("broker-b".to_string());
+    release.state = ShardState::Draining;
+    let plan = plan_with(
+        &streams,
+        &[],
+        &nodes,
+        &[release],
+        &AsOf(NOW),
+        MovePolicy::default(),
+    );
+    assert_eq!(
+        plan.shards[0].decision,
+        Decision::Place("broker-a".to_string(), Vec::new())
+    );
 }
 
 /// **A durable shard never takes the in-memory step.** Its lost only copy
@@ -350,7 +465,7 @@ fn a_durable_shard_never_takes_the_in_memory_step() {
 }
 
 /// **Every owner change is written at a higher generation**: a new owner
-/// after a loss, after a drain, and after an operator's move.
+/// after a loss, and the release and the new owner after a drain.
 #[tokio::test]
 async fn every_owner_change_takes_a_new_generation() {
     let store = cluster(&["broker-a", "broker-b", "broker-c"]).await;
@@ -377,10 +492,28 @@ async fn every_owner_change_takes_a_new_generation() {
         .expect("drain");
     store.set_moves_paused(true).await.expect("pause");
     reconcile_once(&store, &Default::default(), policy.clone()).await;
+    let released = current(&store).await;
+    assert_eq!(released.leader, second.leader);
+    assert_eq!(released.state, ShardState::Draining);
+    assert!(released.generation > second.generation);
+    let report = crate::api::types::ReleasedShard {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "ticks".to_string(),
+        shard: 0,
+        generation: released.generation,
+    };
+    let placed = place_released(&store, &second.leader, &[report])
+        .await
+        .expect("placed");
+    assert_eq!(placed, 1);
     let third = current(&store).await;
     assert_ne!(third.leader, second.leader);
     assert_ne!(third.leader, first.leader);
-    assert!(third.generation > second.generation, "{second:?} {third:?}");
+    assert!(
+        third.generation > released.generation,
+        "{released:?} {third:?}"
+    );
 
     // Nothing moves a live owner on the next pass.
     reconcile_once(&store, &Default::default(), policy).await;
@@ -397,10 +530,11 @@ async fn current(store: &crate::store::memory::InMemoryStore) -> ShardAssignment
         .expect("placed")
 }
 
-/// **An operator's move is one write naming the new owner**, which reads no
-/// report and keeps no copy on the old owner.
+/// **An operator's move releases the shard**: the owner is named again with
+/// the destination as successor, which is named owner only on the owner's
+/// report.
 #[test]
-fn an_operator_moves_an_in_memory_shard_in_one_write() {
+fn an_operator_move_releases_an_in_memory_shard() {
     let streams = vec![in_memory("ticks", 1, 1)];
     let nodes = live(&["broker-a", "broker-b"]);
     let existing = vec![assigned("ticks", "broker-a", &[])];
@@ -415,13 +549,43 @@ fn an_operator_moves_an_in_memory_shard_in_one_write() {
     let step = start_move(&catalog, &existing[0].key, "broker-b").expect("moved");
     assert_eq!(
         step.step,
-        MoveStep::OwnerReplaced {
+        MoveStep::OwnerReleased {
             from: "broker-a".to_string(),
             to: "broker-b".to_string(),
         }
     );
-    assert_eq!(step.assignment.leader, "broker-b");
-    assert!(step.assignment.replicas.is_empty());
-    assert!(step.assignment.successor.is_none());
+    assert_eq!(step.assignment.leader, "broker-a");
+    assert_eq!(step.assignment.state, ShardState::Draining);
+    assert_eq!(step.assignment.successor.as_deref(), Some("broker-b"));
+    assert_eq!(
+        step.assignment.move_reason,
+        Some(crate::model::MoveReason::Operator)
+    );
     assert_eq!(step.expected_generation, existing[0].generation);
+
+    // Placement leaves it to the owner's report while the owner is live.
+    let released = vec![step.assignment.clone()];
+    let plan = plan_with(
+        &streams,
+        &[],
+        &nodes,
+        &released,
+        &AsOf(NOW),
+        MovePolicy::default(),
+    );
+    assert_eq!(
+        plan.shards[0].decision,
+        Decision::Waiting(Blocked::LeaderStopping)
+    );
+}
+
+/// The owner and successor `decision` releases the shard between.
+fn released_to(decision: &Decision) -> Option<(&str, &str)> {
+    match decision {
+        Decision::Move(MoveStep::OwnerReleased { from, to }, assignment) => {
+            assert_eq!(assignment.successor.as_deref(), Some(to.as_str()));
+            Some((from.as_str(), to.as_str()))
+        }
+        _ => None,
+    }
 }

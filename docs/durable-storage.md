@@ -2111,6 +2111,10 @@ itself. Whatever writes inside a log directory holds it while it writes:
   for it before letting go. A broker stopping,
   a shard closing and a store shutting down all close their logs, so an
   open in the same process right after never finds the directory busy.
+  Code that serves a `Broker` itself must call `Broker::shutdown_storage`
+  before opening its directory again. Aborting the serve loop is not
+  enough: each client connection it spawned keeps the broker, and so its
+  logs, until that client goes.
 - a Raft copy's open, from the first look at its copy file through any
   rotation into the open log.
 - a re-form's stop, its start, and a group of one's re-form, from the

@@ -20,17 +20,6 @@ fn parse_subscribe_response_variants() {
 }
 
 #[test]
-fn ensure_publish_ok_variants() {
-    let ok = |request_id, offset| Some(Message::PublishOk { request_id, offset });
-    ensure_publish_ok(ok(9, None), 9).expect("ok");
-    assert!(ensure_publish_ok(ok(8, None), 9).is_err());
-    // A client that did not offer the offset flag must not be sent one.
-    assert!(ensure_publish_ok(ok(9, Some(3)), 9).is_err());
-    assert!(ensure_publish_ok(Some(Message::error("no")), 9).is_err());
-    assert!(ensure_publish_ok(None, 9).is_err());
-}
-
-#[test]
 fn ensure_ok_response_variants() {
     ensure_ok_response(Some(Message::Ok), "cache put").expect("ok");
     assert!(ensure_ok_response(Some(Message::error("no")), "cache put").is_err());

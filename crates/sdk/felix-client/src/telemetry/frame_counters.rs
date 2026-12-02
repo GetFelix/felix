@@ -43,7 +43,6 @@ pub struct FrameCountersSnapshot {
     pub sub_batches_in_ok: u64,
     pub ack_items_in_ok: u64,
     pub binary_encode_reallocs: u64,
-    pub text_encode_reallocs: u64,
 }
 
 #[cfg(feature = "telemetry")]
@@ -66,7 +65,6 @@ pub(crate) struct FrameCounters {
     pub(crate) ack_frames_in_ok: AtomicU64,
     pub(crate) ack_items_in_ok: AtomicU64,
     pub(crate) binary_encode_reallocs: AtomicU64,
-    pub(crate) text_encode_reallocs: AtomicU64,
 }
 
 /// The frame and byte counters so far. All zero without the `telemetry` feature.
@@ -92,7 +90,6 @@ pub fn frame_counters_snapshot() -> FrameCountersSnapshot {
             sub_batches_in_ok: counters.sub_batches_in_ok.load(Ordering::Relaxed),
             ack_items_in_ok: counters.ack_items_in_ok.load(Ordering::Relaxed),
             binary_encode_reallocs: counters.binary_encode_reallocs.load(Ordering::Relaxed),
-            text_encode_reallocs: counters.text_encode_reallocs.load(Ordering::Relaxed),
         }
     }
     #[cfg(not(feature = "telemetry"))]
@@ -115,7 +112,6 @@ pub fn frame_counters_snapshot() -> FrameCountersSnapshot {
             sub_batches_in_ok: 0,
             ack_items_in_ok: 0,
             binary_encode_reallocs: 0,
-            text_encode_reallocs: 0,
         }
     }
 }
@@ -142,7 +138,6 @@ pub fn reset_frame_counters() {
         counters.ack_frames_in_ok.store(0, Ordering::Relaxed);
         counters.ack_items_in_ok.store(0, Ordering::Relaxed);
         counters.binary_encode_reallocs.store(0, Ordering::Relaxed);
-        counters.text_encode_reallocs.store(0, Ordering::Relaxed);
     }
 }
 

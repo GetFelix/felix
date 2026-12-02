@@ -173,8 +173,12 @@ async fn serve_stream(
     auth_ok: Message,
 ) -> Result<()> {
     while let Some(frame) = read_frame(&mut recv).await? {
-        // A frame with flags this reads as a different layout is not a
-        // message; the only requests of interest are plain JSON ones.
+        if frame.header.flags & felix_wire::FLAG_BINARY_PUBLISH_BATCH != 0 {
+            if named_shard(&frame) {
+                requests.fetch_add(1, Ordering::SeqCst);
+            }
+            continue;
+        }
         let Ok(message) = Message::decode(frame) else {
             continue;
         };
@@ -183,16 +187,23 @@ async fn serve_stream(
                 let frame = auth_ok.encode().context("encode auth_ok")?;
                 send.write_all(&frame.encode()).await?;
             }
-            Message::Commit { .. }
-            | Message::StateGet { .. }
-            | Message::TrimBefore { .. }
-            | Message::PublishBatch { shard: Some(_), .. } => {
+            Message::Commit { .. } | Message::StateGet { .. } | Message::TrimBefore { .. } => {
                 requests.fetch_add(1, Ordering::SeqCst);
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// A binary publish batch that names its shard.
+fn named_shard(frame: &Frame) -> bool {
+    let shard = if frame.header.flags & felix_wire::FLAG_BINARY_PUBLISH_ACKED != 0 {
+        felix_wire::binary::decode_acked_publish_batch(frame).map(|acked| acked.batch.shard)
+    } else {
+        felix_wire::binary::decode_publish_batch(frame).map(|batch| batch.shard)
+    };
+    matches!(shard, Ok(Some(_)))
 }
 
 async fn read_frame(recv: &mut RecvStream) -> Result<Option<Frame>> {

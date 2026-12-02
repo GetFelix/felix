@@ -9,7 +9,6 @@ use std::sync::atomic::Ordering;
 
 use crate::serving::quic::codec::FrameScratch;
 use anyhow::{Context, Result};
-use felix_authz::Action;
 use felix_broker::Broker;
 use felix_wire::Message;
 
@@ -18,7 +17,6 @@ use crate::config::BrokerConfig;
 use crate::serving::auth::{AuthContext, BrokerAuth};
 use crate::serving::quic::handlers::publish::{
     PublishContext, StreamHandleCache, handle_binary_publish_batch_uni,
-    handle_publish_batch_message_uni, handle_publish_message_uni,
 };
 use crate::serving::quic::telemetry::t_counter;
 
@@ -77,7 +75,7 @@ pub(super) async fn run_uni_loop<S: FrameSource + ?Sized>(
         };
         // Flags select the body's layout, and a uni stream has no way to
         // answer, so a bit this version does not know ends the stream.
-        if crate::serving::quic::codec::refuses_flags(frame.header.flags, peer_flags_ext) {
+        if crate::serving::quic::codec::refuses_frame(&frame, peer_flags_ext) {
             anyhow::bail!("unsupported frame flags {:#06x}", frame.header.flags);
         }
 
@@ -165,80 +163,6 @@ pub(super) async fn run_uni_loop<S: FrameSource + ?Sized>(
                         tracing::debug!(error = %err, "closing uni stream after auth failure");
                         break;
                     }
-                }
-            }
-            Message::Publish {
-                tenant_id,
-                namespace,
-                stream,
-                payload,
-                shard,
-                ..
-            } => {
-                let Some(auth_ctx) = auth_ctx.as_ref() else {
-                    tracing::debug!("closing uni stream after unauthenticated publish");
-                    break;
-                };
-                if auth_ctx.tenant_id() != tenant_id {
-                    tracing::debug!("closing uni stream after tenant mismatch");
-                    break;
-                }
-                if !auth_ctx.allows_stream(Action::StreamPublish, &namespace, &stream) {
-                    tracing::debug!("closing uni stream after unauthorized publish");
-                    break;
-                }
-                let handled = handle_publish_message_uni(
-                    &broker,
-                    &mut stream_cache,
-                    &mut stream_cache_key,
-                    &publish_ctx,
-                    tenant_id,
-                    namespace,
-                    stream,
-                    payload,
-                    shard,
-                    auth_ctx.publishing_as(),
-                )
-                .await?;
-                if !handled {
-                    break;
-                }
-            }
-            Message::PublishBatch {
-                tenant_id,
-                namespace,
-                stream,
-                payloads,
-                shard,
-                ..
-            } => {
-                let Some(auth_ctx) = auth_ctx.as_ref() else {
-                    tracing::debug!("closing uni stream after unauthenticated publish batch");
-                    break;
-                };
-                if auth_ctx.tenant_id() != tenant_id {
-                    tracing::debug!("closing uni stream after tenant mismatch");
-                    break;
-                }
-                if !auth_ctx.allows_stream(Action::StreamPublish, &namespace, &stream) {
-                    tracing::debug!("closing uni stream after unauthorized publish batch");
-                    break;
-                }
-                let handled = handle_publish_batch_message_uni(
-                    &broker,
-                    &mut stream_cache,
-                    &mut stream_cache_key,
-                    &publish_ctx,
-                    tenant_id,
-                    namespace,
-                    stream,
-                    payloads,
-                    shard,
-                    auth_ctx.publishing_as(),
-                )
-                .await?;
-                if !handled {
-                    break;
                 }
             }
             _ => {

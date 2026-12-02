@@ -23,8 +23,8 @@ pub struct RaftHandle {
     #[cfg(test)]
     pub(super) faults: super::Faults,
     pub(super) write_timeout: Duration,
-    /// For forwarding proposals to the leader; pooled per host underneath.
-    pub(super) forward: reqwest::Client,
+    /// For forwarding to the leader and asking levels; one client per member.
+    pub(super) forward: super::peer::PeerClients,
     pub(super) security: Arc<PeerSecurity>,
     /// Configured peer addresses, preferred over the ones in the membership.
     pub(super) peer_addrs: Arc<BTreeMap<NodeId, String>>,
@@ -209,7 +209,7 @@ impl RaftHandle {
             return Err(err);
         }
 
-        let forward = settings.security.client(settings.write_timeout);
+        let forward = super::peer::PeerClients::new(&settings.security, settings.write_timeout);
         #[cfg(test)]
         let forward = match settings.faults.fail_forward_client {
             true => Err(anyhow::anyhow!("injected: the client build fails")),

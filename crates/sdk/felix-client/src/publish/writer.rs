@@ -16,14 +16,13 @@ use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
-use felix_wire::{AckMode, FrameHeader, Message};
+use felix_wire::AckMode;
 use quinn::{RecvStream, SendStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use super::ack::read_ack;
 use super::{AckOutcome, Acked};
 use crate::connection::Renewal;
-use crate::frame_io::write_frame_parts;
 #[cfg(feature = "telemetry")]
 use crate::telemetry::frame_counters;
 #[cfg(feature = "telemetry")]
@@ -45,16 +44,11 @@ pub(crate) struct PublishWorker {
     /// The broker on this stream answered `EXT_RECORD_HEADERS`. One that did
     /// not would refuse the extended frame and close the stream.
     pub(crate) takes_record_headers: bool,
+    /// The broker on this stream answered `EXT_PUBLISH_SHARD`.
+    pub(crate) takes_named_shard: bool,
 }
 
 pub(crate) enum PublishRequest {
-    Message {
-        message: Message,
-        ack: AckMode,
-        request_id: Option<u64>,
-        _permit: OwnedSemaphorePermit,
-        response: oneshot::Sender<AckOutcome>,
-    },
     BinaryBytes {
         bytes: Bytes,
         item_count: usize,
@@ -127,7 +121,6 @@ pub(crate) async fn run_publisher_writer_with_limit(
     // progress owns the stream and lives in `reading` across those waits.
     let mut idle = Some((recv, BytesMut::with_capacity(64 * 1024)));
     let mut reading = std::pin::pin!(None);
-    let mut json_scratch = BytesMut::with_capacity(64 * 1024);
     let mut pending: VecDeque<PendingAck> = VecDeque::new();
     // The `publish_width` the broker holds for this stream. One width's
     // declaration is one allocation, so the pointer says whether it is sent.
@@ -294,9 +287,7 @@ pub(crate) async fn run_publisher_writer_with_limit(
         // While none is free, settle this stream's own answers: they may be
         // what holds the slots, and waiting on them unread would deadlock.
         let needs_ack = match &request {
-            PublishRequest::Message { ack, .. } | PublishRequest::BinaryBytes { ack, .. } => {
-                *ack != AckMode::None
-            }
+            PublishRequest::BinaryBytes { ack, .. } => *ack != AckMode::None,
             PublishRequest::Finish { .. } => false,
         };
         let mut window_permit = match window.as_ref().filter(|_| needs_ack) {
@@ -310,247 +301,6 @@ pub(crate) async fn run_publisher_writer_with_limit(
             },
         };
         match request {
-            PublishRequest::Message {
-                message,
-                ack,
-                request_id,
-                _permit,
-                response,
-            } => match message {
-                Message::PublishBatch {
-                    tenant_id,
-                    namespace,
-                    stream,
-                    payloads,
-                    key,
-                    shard,
-                    request_id: msg_request_id,
-                    ack: msg_ack,
-                } => {
-                    #[cfg(feature = "telemetry")]
-                    let sample = crate::telemetry::t_should_sample();
-                    #[cfg(not(feature = "telemetry"))]
-                    let sample = false;
-                    #[cfg(not(feature = "telemetry"))]
-                    let _ = sample;
-                    let json_len = felix_wire::text::publish_batch_json_len(
-                        &tenant_id,
-                        &namespace,
-                        &stream,
-                        &payloads,
-                        key.as_deref(),
-                        shard,
-                        msg_request_id,
-                        msg_ack,
-                    )?;
-                    json_scratch.clear();
-                    json_scratch.reserve(FrameHeader::LEN + json_len);
-                    json_scratch.resize(FrameHeader::LEN, 0);
-                    #[cfg(feature = "telemetry")]
-                    let encode_start = crate::telemetry::t_now_if(sample);
-                    let stats = felix_wire::text::write_publish_batch_json(
-                        &mut json_scratch,
-                        &tenant_id,
-                        &namespace,
-                        &stream,
-                        &payloads,
-                        key.as_deref(),
-                        shard,
-                        msg_request_id,
-                        msg_ack,
-                    )?;
-                    #[cfg(not(feature = "telemetry"))]
-                    let _ = stats;
-                    #[cfg(feature = "telemetry")]
-                    if let Some(start) = encode_start {
-                        let encode_ns = start.elapsed().as_nanos() as u64;
-                        timings::record_encode_ns(encode_ns);
-                        timings::record_text_encode_ns(encode_ns);
-                        t_histogram!("felix_client_encode_ns").record(encode_ns as f64);
-                    }
-                    #[cfg(feature = "telemetry")]
-                    if stats.reallocs > 0 {
-                        let counters = frame_counters();
-                        counters
-                            .text_encode_reallocs
-                            .fetch_add(stats.reallocs, Ordering::Relaxed);
-                    }
-                    #[cfg(feature = "telemetry")]
-                    let build_start = crate::telemetry::t_now_if(sample);
-                    let payload_len = json_scratch.len() - FrameHeader::LEN;
-                    let header = FrameHeader::new(0, payload_len as u32);
-                    let mut header_bytes = [0u8; FrameHeader::LEN];
-                    header.encode_into(&mut header_bytes);
-                    json_scratch[..FrameHeader::LEN].copy_from_slice(&header_bytes);
-                    #[cfg(feature = "telemetry")]
-                    if let Some(start) = build_start {
-                        let build_ns = start.elapsed().as_nanos() as u64;
-                        timings::record_text_batch_build_ns(build_ns);
-                        t_histogram!("client_text_batch_build_ns").record(build_ns as f64);
-                    }
-                    let bytes = json_scratch.split().freeze();
-                    #[cfg(feature = "telemetry")]
-                    let write_start = crate::telemetry::t_now_if(sample);
-                    #[cfg(feature = "telemetry")]
-                    let await_start = crate::telemetry::t_now_if(sample);
-                    let write_result = send
-                        .write_all(&bytes)
-                        .await
-                        .context("write publish batch frame");
-                    #[cfg(feature = "telemetry")]
-                    if let Some(start) = await_start {
-                        let await_ns = start.elapsed().as_nanos() as u64;
-                        timings::record_send_await_ns(await_ns);
-                        t_histogram!("client_send_await_ns").record(await_ns as f64);
-                    }
-                    #[cfg(feature = "telemetry")]
-                    if let Some(start) = write_start {
-                        let write_ns = start.elapsed().as_nanos() as u64;
-                        timings::record_write_ns(write_ns);
-                        t_histogram!("felix_client_write_ns").record(write_ns as f64);
-                    }
-                    let item_count = payloads.len() as u64;
-                    #[cfg(not(feature = "telemetry"))]
-                    let _ = item_count;
-                    match write_result {
-                        Ok(()) => {
-                            #[cfg(feature = "telemetry")]
-                            {
-                                let counters = frame_counters();
-                                counters.frames_out_ok.fetch_add(1, Ordering::Relaxed);
-                                counters
-                                    .bytes_out
-                                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                            }
-                            if ack == AckMode::None {
-                                #[cfg(feature = "telemetry")]
-                                {
-                                    let counters = frame_counters();
-                                    counters.pub_frames_out_ok.fetch_add(1, Ordering::Relaxed);
-                                    counters.pub_batches_out_ok.fetch_add(1, Ordering::Relaxed);
-                                    counters
-                                        .pub_items_out_ok
-                                        .fetch_add(item_count, Ordering::Relaxed);
-                                }
-                                let _ = response.send(Ok(Acked::default()));
-                            } else if let Some(request_id) = request_id {
-                                submit_pending!(PendingAck {
-                                    request_id,
-                                    response,
-                                    _permit,
-                                    _window: window_permit.take(),
-                                    batch_count: 1,
-                                    item_count,
-                                });
-                            } else {
-                                let message = "missing request_id for acked publish".to_string();
-                                let _ = response.send(Err(anyhow::anyhow!(message.clone())));
-                                fail_worker!(message);
-                            }
-                        }
-                        Err(err) => {
-                            #[cfg(feature = "telemetry")]
-                            {
-                                let counters = frame_counters();
-                                counters.pub_frames_out_err.fetch_add(1, Ordering::Relaxed);
-                                counters.pub_batches_out_err.fetch_add(1, Ordering::Relaxed);
-                                counters
-                                    .pub_items_out_err
-                                    .fetch_add(item_count, Ordering::Relaxed);
-                            }
-                            let message = err.to_string();
-                            let _ = response.send(Err(err));
-                            fail_worker!(message);
-                        }
-                    }
-                }
-                other => {
-                    #[cfg(feature = "telemetry")]
-                    let sample = crate::telemetry::t_should_sample();
-                    #[cfg(feature = "telemetry")]
-                    let encode_start = crate::telemetry::t_now_if(sample);
-                    let frame = match other.encode().context("encode message") {
-                        Ok(frame) => frame,
-                        Err(err) => {
-                            let _ = response.send(Err(err));
-                            continue;
-                        }
-                    };
-                    #[cfg(feature = "telemetry")]
-                    if let Some(start) = encode_start {
-                        let encode_ns = start.elapsed().as_nanos() as u64;
-                        timings::record_encode_ns(encode_ns);
-                        t_histogram!("felix_client_encode_ns").record(encode_ns as f64);
-                    }
-                    #[cfg(feature = "telemetry")]
-                    let write_start = crate::telemetry::t_now_if(sample);
-                    let write_result = write_frame_parts(&mut send, &frame).await;
-                    #[cfg(feature = "telemetry")]
-                    if let Some(start) = write_start {
-                        let write_ns = start.elapsed().as_nanos() as u64;
-                        timings::record_write_ns(write_ns);
-                        t_histogram!("felix_client_write_ns").record(write_ns as f64);
-                    }
-                    let (batch_count, item_count) = match &other {
-                        Message::Publish { .. } => (1u64, 1u64),
-                        Message::PublishBatch { payloads, .. } => (1u64, payloads.len() as u64),
-                        _ => (0u64, 0u64),
-                    };
-                    #[cfg(not(feature = "telemetry"))]
-                    let _ = (batch_count, item_count);
-                    match write_result {
-                        Ok(()) => {
-                            if ack == AckMode::None {
-                                #[cfg(feature = "telemetry")]
-                                {
-                                    let counters = frame_counters();
-                                    counters.pub_frames_out_ok.fetch_add(1, Ordering::Relaxed);
-                                    if batch_count > 0 {
-                                        counters
-                                            .pub_batches_out_ok
-                                            .fetch_add(batch_count, Ordering::Relaxed);
-                                        counters
-                                            .pub_items_out_ok
-                                            .fetch_add(item_count, Ordering::Relaxed);
-                                    }
-                                }
-                                let _ = response.send(Ok(Acked::default()));
-                            } else if let Some(request_id) = request_id {
-                                submit_pending!(PendingAck {
-                                    request_id,
-                                    response,
-                                    _permit,
-                                    _window: window_permit.take(),
-                                    batch_count,
-                                    item_count,
-                                });
-                            } else {
-                                let message = "missing request_id for acked publish".to_string();
-                                let _ = response.send(Err(anyhow::anyhow!(message.clone())));
-                                fail_worker!(message);
-                            }
-                        }
-                        Err(err) => {
-                            #[cfg(feature = "telemetry")]
-                            {
-                                let counters = frame_counters();
-                                counters.pub_frames_out_err.fetch_add(1, Ordering::Relaxed);
-                                if batch_count > 0 {
-                                    counters
-                                        .pub_batches_out_err
-                                        .fetch_add(batch_count, Ordering::Relaxed);
-                                    counters
-                                        .pub_items_out_err
-                                        .fetch_add(item_count, Ordering::Relaxed);
-                                }
-                            }
-                            let message = err.to_string();
-                            let _ = response.send(Err(err));
-                            fail_worker!(message);
-                        }
-                    }
-                }
-            },
             PublishRequest::BinaryBytes {
                 bytes,
                 item_count,
@@ -728,9 +478,7 @@ pub(crate) async fn run_publisher_writer(
 pub(crate) async fn drain_publish_queue(rx: &mut mpsc::Receiver<PublishRequest>, message: &str) {
     while let Some(request) = rx.recv().await {
         match request {
-            PublishRequest::Message { response, .. }
-            | PublishRequest::BinaryBytes { response, .. }
-            | PublishRequest::Finish { response } => {
+            PublishRequest::BinaryBytes { response, .. } | PublishRequest::Finish { response } => {
                 let _ = response.send(Err(anyhow::anyhow!(message.to_string())));
             }
         }

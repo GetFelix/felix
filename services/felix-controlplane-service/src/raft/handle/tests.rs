@@ -130,8 +130,8 @@ async fn a_lease_expired_refusal_is_not_forwarded() {
     });
     let err = RaftError::APIError(ClientWriteError::ForwardToLeader(named));
     assert_eq!(
-        handle.forward_target(&err).as_deref(),
-        Some("http://10.0.0.2:7001")
+        handle.forward_target(&err),
+        Some((2, "http://10.0.0.2:7001".to_string()))
     );
     handle.shutdown().await.expect("shutdown");
 }

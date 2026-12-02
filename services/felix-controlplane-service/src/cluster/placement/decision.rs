@@ -70,9 +70,12 @@ pub enum MoveStep {
     /// draining or gone before it votes, or draining while it votes, or an
     /// operator moved the shard back.
     RaftMoveUndone { node: String },
-    /// An operator moved an in-memory shard to `to`: one write names it the
-    /// owner at the next generation. Nothing is copied, so it starts empty.
-    OwnerReplaced { from: String, to: String },
+    /// An in-memory shard is released from `from`, which is up, to `to`:
+    /// `from` is named again `Draining` with `to` as successor. `to` is named
+    /// owner once `from` reports the shard closed (`in_memory::place_released`,
+    /// counted as `owner_replaced`), or once `from` is down. Nothing is
+    /// copied, so `to` starts empty.
+    OwnerReleased { from: String, to: String },
 }
 
 impl MoveStep {
@@ -87,7 +90,7 @@ impl MoveStep {
             Self::RaftFill { .. } => "raft_fill",
             Self::RaftMoveDropped => "raft_move_dropped",
             Self::RaftMoveUndone { .. } => "raft_move_undone",
-            Self::OwnerReplaced { .. } => "owner_replaced",
+            Self::OwnerReleased { .. } => "owner_released",
         }
     }
 }

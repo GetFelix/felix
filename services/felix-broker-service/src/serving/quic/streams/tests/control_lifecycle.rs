@@ -42,26 +42,18 @@ async fn control_loop_handles_publish_and_cache_requests() -> Result<()> {
 
     let frames = vec![
         Ok(Some(frame_from_message(auth_message(&auth)))),
-        Ok(Some(frame_from_message(Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "updates".to_string(),
-            payload: b"payload".to_vec(),
-            request_id: Some(1),
-            ack: Some(felix_wire::AckMode::None),
-            key: None,
-        }))),
-        Ok(Some(frame_from_message(Message::PublishBatch {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "updates".to_string(),
-            payloads: vec![b"a".to_vec(), b"b".to_vec()],
-            request_id: Some(2),
-            ack: Some(felix_wire::AckMode::None),
-            key: None,
-        }))),
+        Ok(Some(binary_publish_batch_frame(
+            "t1",
+            "default",
+            "updates",
+            &[Bytes::from_static(b"payload")],
+        ))),
+        Ok(Some(binary_publish_batch_frame(
+            "t1",
+            "default",
+            "updates",
+            &[Bytes::from_static(b"a"), Bytes::from_static(b"b")],
+        ))),
         Ok(Some(frame_from_message(Message::CachePut {
             tenant_id: "t1".to_string(),
             namespace: "default".to_string(),
@@ -678,5 +670,61 @@ async fn control_loop_error_message_returns_false() -> Result<()> {
     .await?;
     assert!(!result);
     server_task.await.context("server task")??;
+    Ok(())
+}
+
+/// A JSON `publish` is answered `unsupported` with its request id, and the
+/// stream keeps serving: a binary publish after it is acknowledged.
+#[tokio::test]
+async fn a_json_publish_is_unsupported_and_the_stream_keeps_serving() -> Result<()> {
+    let broker = Arc::new(Broker::new(EphemeralCache::new().into()));
+    broker.register_tenant("t1").await?;
+    broker.register_namespace("t1", "default").await?;
+    broker
+        .register_stream("t1", "default", "updates", Default::default())
+        .await?;
+    let auth = auth_fixture("t1", default_perms());
+    let json = Frame::new(
+        0,
+        Bytes::from_static(
+            br#"{"type":"publish","tenant_id":"t1","namespace":"default","stream":"updates","payload":[1],"request_id":5,"ack":"per_message"}"#,
+        ),
+    )?;
+    let frames = vec![
+        Ok(Some(frame_from_message(auth_message(&auth)))),
+        Ok(Some(json)),
+        Ok(Some(binary_acked_publish_frame(
+            6, "t1", "default", "updates", b"binary",
+        ))),
+    ];
+    let (_, messages) = run_control_loop_with_frames(
+        Arc::clone(&broker),
+        Arc::clone(&auth.auth),
+        frames,
+        BrokerConfig::default(),
+    )
+    .await?;
+    assert!(
+        messages.iter().any(|message| matches!(
+            message,
+            Outgoing::Message(Message::Unsupported {
+                request_type,
+                request_id: Some(5),
+                ..
+            }) if request_type == "publish"
+        )),
+        "{messages:?}"
+    );
+    assert!(
+        messages.iter().any(|message| matches!(
+            message,
+            Outgoing::PublishAck {
+                request_id: 6,
+                error: None,
+                ..
+            }
+        )),
+        "{messages:?}"
+    );
     Ok(())
 }

@@ -268,6 +268,7 @@ fn an_acked_publish_with_headers_is_these_bytes() {
         Some((7, AckMode::PerBatch)),
         None,
         None,
+        None,
         "t",
         "n",
         "s",
@@ -300,6 +301,7 @@ fn an_idempotent_keyed_publish_with_headers_round_trips() {
     let bytes = binary::encode_publish_batch_bytes_with_headers(
         Some((7, AckMode::PerBatch)),
         Some(producer),
+        None,
         Some(b"k"),
         "t",
         "n",
@@ -344,6 +346,7 @@ fn acked_batches_whose_headers_are_all_none_are_the_frames_they_always_were() {
     let with = binary::encode_publish_batch_bytes_with_headers(
         Some((9, AckMode::PerMessage)),
         None,
+        None,
         Some(b"k"),
         "t",
         "n",
@@ -363,6 +366,7 @@ fn acked_batches_whose_headers_are_all_none_are_the_frames_they_always_were() {
     let with = binary::encode_publish_batch_bytes_with_headers(
         Some((9, AckMode::PerBatch)),
         Some(producer),
+        None,
         None,
         "t",
         "n",
@@ -390,6 +394,7 @@ fn a_producer_needs_an_ack_per_batch() {
                 ack,
                 Some(producer),
                 None,
+                None,
                 "t",
                 "n",
                 "s",
@@ -403,7 +408,7 @@ fn a_producer_needs_an_ack_per_batch() {
 
 #[test]
 fn an_acked_frame_with_a_bad_extension_word_is_refused_but_still_peekable() {
-    for ext in [0u32, 0x2] {
+    for ext in [0u32, 0x4] {
         let mut bytes = golden_acked_headers_frame();
         bytes[FrameHeader::LEN..FrameHeader::LEN + 4].copy_from_slice(&ext.to_be_bytes());
         let frame = Frame::decode(Bytes::from(bytes)).expect("frame");
@@ -417,4 +422,116 @@ fn an_acked_frame_with_a_bad_extension_word_is_refused_but_still_peekable() {
             (7, AckMode::PerBatch)
         );
     }
+}
+
+#[test]
+fn a_named_shard_is_these_bytes() {
+    let bytes = binary::encode_publish_batch_bytes_with_headers(
+        Some((7, AckMode::PerBatch)),
+        None,
+        Some(3),
+        None,
+        "t",
+        "n",
+        "s",
+        &[b"p".to_vec()],
+        &[None],
+    )
+    .expect("encode");
+    let golden = [
+        &[b'F', b'L', b'X', b'1', 0x00, 0x01][..],
+        &(crate::FLAG_EXTENDED | FLAG_BINARY_PUBLISH_BATCH | FLAG_BINARY_PUBLISH_ACKED)
+            .to_be_bytes(),
+        &[0x00, 0x00, 0x00, 0x23],       // payload length
+        &[0x00, 0x00, 0x00, 0x02],       // EXT_PUBLISH_SHARD
+        &[0, 0, 0, 0, 0, 0, 0, 7, 0x02], // request id, per batch
+        &[0x00, 0x00, 0x00, 0x03],       // shard
+        &[0x00, 0x01, b't', 0x00, 0x01, b'n', 0x00, 0x01, b's'],
+        &[0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, b'p'],
+    ]
+    .concat();
+    assert_eq!(bytes.as_ref(), golden.as_slice());
+    let frame = Frame::decode(bytes).expect("frame");
+    assert_eq!(
+        peek_acked_publish_prefix(&frame).expect("peek"),
+        (7, AckMode::PerBatch)
+    );
+    let decoded = decode_acked_publish_batch(&frame).expect("decode");
+    assert_eq!(decoded.batch.shard, Some(3));
+    assert_eq!(decoded.batch.key, None);
+    assert_eq!(decoded.batch.record_headers, None);
+}
+
+#[test]
+fn a_named_shard_rides_with_a_key_headers_and_a_producer() {
+    let producer = ProducerSequence {
+        producer_id: 11,
+        sequence: 12,
+    };
+    let bytes = binary::encode_publish_batch_bytes_with_headers(
+        Some((7, AckMode::PerBatch)),
+        Some(producer),
+        Some(u32::MAX),
+        Some(b"k"),
+        "t",
+        "n",
+        "s",
+        &[Bytes::from_static(b"p"), Bytes::from_static(b"q")],
+        &[None, Some(block())],
+    )
+    .expect("encode");
+    let decoded =
+        decode_acked_publish_batch(&Frame::decode(bytes).expect("frame")).expect("decode");
+    assert_eq!(decoded.producer, Some(producer));
+    assert_eq!(decoded.batch.shard, Some(u32::MAX));
+    assert_eq!(decoded.batch.key.as_deref(), Some(b"k".as_slice()));
+    assert_eq!(
+        decoded.batch.record_headers,
+        Some(vec![None, Some(block())])
+    );
+}
+
+#[test]
+fn an_unacked_named_shard_round_trips_and_a_short_one_is_refused() {
+    let bytes = binary::encode_publish_batch_bytes_with_headers(
+        None,
+        None,
+        Some(2),
+        None,
+        "t",
+        "n",
+        "s",
+        &[b"p".to_vec()],
+        &[None],
+    )
+    .expect("encode");
+    let frame = Frame::decode(bytes).expect("frame");
+    let batch = decode_publish_batch(&frame).expect("decode");
+    assert_eq!(batch.shard, Some(2));
+    assert_eq!(batch.payloads, vec![Bytes::from_static(b"p")]);
+
+    // The extension word and two of the shard's four bytes.
+    let short =
+        Frame::new(frame.header.flags, Bytes::from_static(&[0, 0, 0, 2, 0, 0])).expect("frame");
+    assert!(matches!(
+        decode_publish_batch(&short),
+        Err(Error::Incomplete)
+    ));
+}
+
+#[test]
+fn an_event_batch_naming_a_shard_is_refused() {
+    let mut payload = BytesMut::new();
+    payload.put_u32(crate::EXT_PUBLISH_SHARD);
+    payload.put_u64(1); // subscription id
+    payload.put_u32(0); // count
+    let frame = Frame::new(
+        crate::FLAG_EXTENDED | crate::FLAG_BINARY_EVENT_BATCH,
+        payload.freeze(),
+    )
+    .expect("frame");
+    assert!(matches!(
+        binary::decode_event_batch(&frame),
+        Err(Error::UnknownExtension(crate::EXT_PUBLISH_SHARD))
+    ));
 }
