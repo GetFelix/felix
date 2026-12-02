@@ -278,7 +278,10 @@ fn plan_once(
         // so it counts for the destination from the start (#3118). An
         // in-memory shard's owner is never staged out, only replaced.
         let will_lead = if placeable.is_some_and(|p| p.in_memory()) {
-            assignment.leader.as_str()
+            match &assignment.successor {
+                Some(successor) if super::in_memory::is_release(assignment) => successor.as_str(),
+                _ => assignment.leader.as_str(),
+            }
         } else if raft_leaders::on_raft(assignment, placeable.is_none_or(|p| p.durable)) {
             let replication_factor = placeable.map_or(1, |p| p.replication_factor);
             raft_leaders::will_lead(assignment, replication_factor, &is_live)
@@ -420,6 +423,7 @@ fn plan_once(
             .collect();
         let is_live = |id: &str| is_live(id) && allowed(id);
         let is_draining = |id: &str| is_draining(id) || (!allowed(id) && is_serving(id));
+        let serving_here = |id: &str| is_live(id) || is_draining(id);
         let shares = Shares::new(
             leader_floor,
             leader_share,
@@ -436,6 +440,7 @@ fn plan_once(
                 current.get(&key).copied(),
                 &eligible,
                 &is_live,
+                &serving_here,
                 &counted,
                 &mut load,
                 &mut leaders,
@@ -477,7 +482,7 @@ fn plan_once(
                 existing,
                 replication_factor,
                 &is_live,
-                &is_serving,
+                &serving_here,
                 &counted,
                 &mut leaders,
                 &mut moves,
