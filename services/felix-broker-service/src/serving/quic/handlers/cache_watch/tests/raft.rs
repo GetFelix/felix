@@ -284,8 +284,9 @@ impl Events {
 async fn a_raft_cache_shard_serves_a_watch() -> Result<()> {
     let cache = RaftCache::start().await;
     let first = cache.write(RaftCache::put("k", b"one")).await;
-    cache.write(RaftCache::put("other", b"x")).await;
+    let other = cache.write(RaftCache::put("other", b"x")).await;
 
+    let before = cache.edge();
     let (started, events) = cache.watch(true, None).await?;
     let Message::CacheWatchStarted {
         resume_offset,
@@ -298,7 +299,18 @@ async fn a_raft_cache_shard_serves_a_watch() -> Result<()> {
     };
     assert_eq!(retained_count, Some(1));
     assert!(!resnapshot);
-    assert_eq!(resume_offset, cache.edge());
+    // The watch has the group append a mark that lands after this
+    // confirmation and takes one index, so the edge read later may be one
+    // past `resume_offset`. The resume point is the edge at the open or that
+    // mark's: past every write made before it (none repeated) and, by the
+    // `<= second` check below, at or below every write made after (none
+    // skipped).
+    assert!(resume_offset > other, "{resume_offset} <= {other}");
+    assert!(
+        (before..=before + 1).contains(&resume_offset),
+        "resume {resume_offset}, edge before the watch {before}"
+    );
+    assert!(resume_offset <= cache.edge());
     let mut events = events.expect("events");
     assert_eq!(events.change().await?, (Some(b"one".to_vec()), first));
 
