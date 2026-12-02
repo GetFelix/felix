@@ -571,18 +571,28 @@ impl FrameLog {
             && piece.position > 0
         {
             // Pieces sit at consecutive indexes and take one offset each.
+            let batch_index = first.index.saturating_sub(u64::from(piece.position));
+            if batch_index < self.first_index() {
+                // The batch's first pieces were purged, so it can never be
+                // read whole. Its offsets are gone like any purged ones.
+                return Err(StorageError::Trimmed {
+                    requested: offset,
+                    oldest: first.base_offset + u64::from(piece.len - piece.position),
+                    trim_headers: None,
+                });
+            }
             let start = first.base_offset.saturating_sub(u64::from(piece.position));
             raw = self.read_raw(start, max_bytes)?;
         }
-        while let Some(last) = raw.last()
-            && conditional_piece(last).is_some_and(|piece| piece.position + 1 < piece.len)
-            && let Some(next) = last.end_offset()
+        // A page that ends inside a batch reads the rest of that batch only,
+        // so a read returns at most `max_bytes` and one batch more.
+        if let Some(last) = raw.last()
+            && let Some(piece) = conditional_piece(last)
+            && piece.position + 1 < piece.len
         {
-            let more = self.read_raw(next, max_bytes)?;
-            if more.is_empty() {
-                break;
-            }
-            raw.extend(more);
+            let rest = u64::from(piece.len - 1 - piece.position);
+            let more = self.read_range(last.index + 1, last.index + 1 + rest)?;
+            raw.extend(more.into_iter().filter(|frame| frame.count() > 0));
         }
         let mut frames = whole_batches(raw);
         frames.retain(|frame| frame.end_offset().is_none_or(|end| end > offset));

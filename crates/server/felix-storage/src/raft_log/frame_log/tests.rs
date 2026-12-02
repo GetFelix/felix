@@ -571,6 +571,47 @@ fn a_conditional_batch_is_read_by_offset_only_whole() {
 }
 
 #[test]
+fn a_page_that_ends_inside_a_batch_reads_only_the_rest_of_it() {
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    let plain: Vec<Frame> = (1..10).map(|index| record_frame(index, None)).collect();
+    log.append(&plain).expect("append");
+    // Ten batches of seven, every frame the same size. Pages of six would
+    // end inside a batch until the 42nd frame if each page read a page more.
+    let batches: Vec<Frame> = (0..70u32)
+        .map(|at| record_frame(10 + u64::from(at), Some((at % 7, 7))))
+        .collect();
+    log.append(&batches).expect("append");
+    let frame_len = batches[0].encoded_len();
+
+    let read = read_indexes(&log, 10, 6 * frame_len - 1);
+    assert_eq!(read, (10..17).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_batch_whose_first_pieces_were_purged_reads_as_trimmed() {
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    let frames = [
+        record_frame(1, Some((0, 3))),
+        record_frame(2, Some((1, 3))),
+        record_frame(3, Some((2, 3))),
+        record_frame(4, None),
+    ];
+    log.append(&frames).expect("append");
+    log.purge_through(1).expect("purge");
+
+    for offset in [0, 2, 3] {
+        let err = log.read_from_offset(offset, u64::MAX).expect_err("trimmed");
+        assert!(
+            matches!(err, StorageError::Trimmed { oldest: 4, .. }),
+            "{offset}: {err:?}"
+        );
+    }
+    assert_eq!(read_indexes(&log, 4, u64::MAX), vec![4]);
+}
+
+#[test]
 fn a_sync_covers_what_was_appended_before_it() {
     let dir = new_dir();
     let mut log = open(dir.path(), None).expect("open");
