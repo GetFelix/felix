@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796243044757,
+  "lastUpdate": 1796245145813,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -77532,6 +77532,58 @@ window.BENCHMARK_DATA = {
             "range": "48539.78",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1592394.09\nmean: 1575224.56\nstdev: 48539.78\ncv: 3.08%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d2528856e4b928a1945deeb8ae7a19b09c276cab",
+          "message": "fix(controlplane): a Raft peer connection accepts only the member it dialled (#2912) (#3524)\n\nThe client verifier for control-plane Raft mTLS checked that the server\ncertificate chained to the CA and named some member of the cluster, but\nnot that it named the member being reached. Whoever held any member's\ncertificate and took over another member's address could answer votes,\nappends and snapshots for it.\n\nEvery outbound peer client is now built for one member id, its verifier\nrefuses a certificate naming any other member, and each member gets its\nown client and pool, so a connection checked against one member never\ncarries a request to another. Raft RPCs, the join probes and forming\nrecords, floor and catch-up queries, version probes and leader forwarding\nall pass the target id. PeerSecurity::client is replaced by client_to.\n\nSpec-Unaffected: TLS peer authentication on the control-plane transport is not modelled in TLA.",
+          "timestamp": "2026-12-02T20:52:25Z",
+          "tree_id": "57afc06eda029cd2f5c2ae5f02ed4982db8e3b18",
+          "url": "https://github.com/GetFelix/felix/commit/d2528856e4b928a1945deeb8ae7a19b09c276cab"
+        },
+        "date": 1796245144762,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 601079.97,
+            "range": "48551.23",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 601079.97\nmean: 602144.01\nstdev: 48551.23\ncv: 8.06%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 601079.97,
+            "range": "48551.23",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 601079.97\nmean: 602144.01\nstdev: 48551.23\ncv: 8.06%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 128699.54,
+            "range": "848.68",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 128699.54\nmean: 129082.84\nstdev: 848.68\ncv: 0.66%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1286995.42,
+            "range": "8486.78",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1286995.42\nmean: 1290828.38\nstdev: 8486.78\ncv: 0.66%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
