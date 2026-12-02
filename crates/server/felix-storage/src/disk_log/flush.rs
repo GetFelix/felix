@@ -165,6 +165,9 @@ impl LogInner {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         metrics::histogram!(metrics_names::SYNC_DURATION_SECONDS)
             .record(started.elapsed().as_secs_f64());
+        if started.elapsed() >= std::time::Duration::from_millis(200) {
+            tracing::warn!(target: "diag", log = %self.label, took_ms = started.elapsed().as_millis() as u64, seal = had_pending_seal, "diag fsync");
+        }
         // Counted from what this flush covers rather than the callers waiting
         // when it starts: appends still queued on the append thread are covered
         // too, and have not started waiting yet. Records rather than appends,

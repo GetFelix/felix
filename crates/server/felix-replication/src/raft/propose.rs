@@ -736,11 +736,15 @@ pub(crate) async fn run(
         // The renewal and the write are boxed: inline they are most of this
         // future, which every group keeps for its life, idle or not. One
         // allocation per drained batch is the price.
+        let diag_renew = std::time::Instant::now();
         if until_stopped(Box::pin(lease.renew(&raft)), &stop)
             .await
             .is_none()
         {
             return;
+        }
+        if diag_renew.elapsed() >= Duration::from_millis(20) {
+            tracing::warn!(target: "diag", took_ms = diag_renew.elapsed().as_millis() as u64, "diag lease renew before a write");
         }
         // Stamped after the renewal, which can take a whole lease.
         let term = match &mut stamper {
@@ -764,11 +768,16 @@ pub(crate) async fn run(
         let responders = respond(answers, term.is_some());
         // A write cut short by `stop` drops its responders, which answer
         // their batches as stopped.
+        let diag_write = std::time::Instant::now();
+        let diag_entries = commands.len();
         let Some(sent) =
             until_stopped(Box::pin(write(&raft, commands, responders, term)), &stop).await
         else {
             return;
         };
+        if diag_write.elapsed() >= Duration::from_millis(50) {
+            tracing::warn!(target: "diag", took_ms = diag_write.elapsed().as_millis() as u64, entries = diag_entries, "diag openraft took a write slowly");
+        }
         felix_storage::hops::mark(felix_storage::hops::Stage::Proposed);
         if let Err(fatal) = sent {
             // openraft dropped the call, and with it the responders, which

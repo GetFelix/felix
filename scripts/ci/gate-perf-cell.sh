@@ -72,6 +72,18 @@ cleanup() {
   if [ -n "${UP_LOG_DIR:-}" ] && [ -f "$work/up.log" ]; then
     mkdir -p "$UP_LOG_DIR" && gzip -c "$work/up.log" > "$UP_LOG_DIR/$side-$cell-r$round.up.log.gz" || true
   fi
+  [ -z "${sampler_pid:-}" ] || kill "$sampler_pid" 2>/dev/null || true
+  # diag: keep broker logs, loadgen stderr and the host samples.
+  if [ -n "${UP_LOG_DIR:-}" ]; then
+    d="$UP_LOG_DIR/$side-$cell-r$round"; mkdir -p "$d"
+    find "$work" -name 'broker.log*' -print0 2>/dev/null | while IFS= read -r -d '' f; do
+      gzip -c "$f" > "$d/$(basename "$(dirname "$f")")-$(basename "$f").gz" || true
+    done
+    [ -f "$work/loadgen.err" ] && gzip -c "$work/loadgen.err" > "$d/loadgen.err.gz" || true
+    [ -f "$work/loadgen.out" ] && cp "$work/loadgen.out" "$d/loadgen.out" || true
+    [ -f "$work/diag/host.tsv" ] && cp "$work/diag/host.tsv" "$d/host.tsv" || true
+    [ -f "$work/metrics.txt" ] && gzip -c "$work/metrics.txt" > "$d/metrics.txt.gz" || true
+  fi
   if [ -n "$cluster_pid" ]; then
     kill "$cluster_pid" 2>/dev/null || true
     wait "$cluster_pid" 2>/dev/null || true
@@ -109,6 +121,7 @@ else
   [ "$use_cluster" = true ] && load+=(--cluster)
   echo "loadgen mode: $side $cell round $round cluster=$use_cluster (CLUSTER=$cluster_mode)"
 fi
+"$(dirname "$0")/diag-sampler.sh" "$work/diag" & sampler_pid=$!
 echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat "$bin/loadgen.version" 2>/dev/null || echo unknown)"
 "$bin/felix-loadgen" --brokers "$brokers" \
   --tenant "$(jq -r .tenant_id "$session")" --namespace "$(jq -r .namespace "$session")" \
@@ -116,6 +129,9 @@ echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat 
   --stream perf --payload-bytes "$payload" --batch "$batch" "${load[@]}" \
   --environment "gate-$side-$cell" >"$work/loadgen.out" 2>"$work/loadgen.err" \
   || { tail -20 "$work/loadgen.err"; echo "loadgen failed" >&2; exit 1; }
+kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true; sampler_pid=
+for a in $(jq -r '.nodes[].metrics_addr' "$session"); do echo "# node $a"; curl -s -m 5 "http://$a/metrics" || true; done >"$work/metrics.txt"
+echo "diag: $side $cell r$round slow_acks=$(grep -c 'diag slow_ack' "$work/loadgen.err" || true) diag_lines=$(cat $(find "$work" -name broker.log) 2>/dev/null | grep -c 'diag' || true)"
 
 markers=$(find "$work" -type f -name engine -exec grep -lx raft {} + 2>/dev/null | wc -l | tr -d ' ')
 echo "engine check: $side $cell round $round asked for ${engine:-the release default}, $markers shard directories carry the raft marker"

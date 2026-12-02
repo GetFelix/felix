@@ -584,9 +584,13 @@ impl LogInner {
             // A refused record must not leave the log on a newer version.
             // Without a roll, staging the batch refuses it.
             crate::segment::writer::check_sizes(records)?;
+            let diag_began = std::time::Instant::now();
             self.before_inline_roll();
             self.sync_pending_seal()?;
-            if let Err(err) = segments.roll_for(records) {
+            let diag_seal = diag_began.elapsed();
+            let diag_roll = segments.roll_for(records);
+            tracing::warn!(target: "diag", log = %self.label, pending_seal_ms = diag_seal.as_millis() as u64, total_ms = diag_began.elapsed().as_millis() as u64, "diag inline roll under the append lock");
+            if let Err(err) = diag_roll {
                 self.poison_after_writer_failure(&segments);
                 // The index or the directory, which the writer does not own.
                 return self.poison_on_sync_failure("a segment rollover", Err(err));
