@@ -157,11 +157,22 @@ fn a_piece_frame_outside_its_batch_is_refused() {
         sequence: 4,
         position: 3,
         len: 3,
-        conditional: false,
+        flags: 0,
     };
     let bad = Frame {
         kind: FrameKind::Piece(piece),
         ..frame
     };
-    entry_from_frame::<Types, Codec>(&Codec, bad, 1).expect_err("past its batch");
+    entry_from_frame::<Types, Codec>(&Codec, bad.clone(), 1).expect_err("past its batch");
+    let with_producer = PieceTag {
+        position: 0,
+        flags: crate::segment::frame::PIECE_CONDITIONAL,
+        ..piece
+    };
+    let bad = Frame {
+        kind: FrameKind::Piece(with_producer),
+        ..bad
+    };
+    entry_from_frame::<Types, Codec>(&Codec, bad, 1)
+        .expect_err("a conditional piece has no producer");
 }

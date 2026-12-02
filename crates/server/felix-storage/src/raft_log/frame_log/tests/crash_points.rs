@@ -169,3 +169,29 @@ fn a_cut_while_a_segment_is_created_leaves_the_log_before_it() {
         recover(&sim, None, 20, 20, &format!("seed {seed}"));
     }
 }
+
+#[test]
+fn a_newest_segment_of_garbage_the_size_of_a_header_is_dropped() {
+    for seed in 0..SEEDS {
+        let sim = Sim::new("garbage", seed);
+        let mut log = open(&sim.dir(), None).expect("open");
+        append(&mut log, &history(1, 20)).expect("append");
+        log.sync().expect("sync");
+        let next = log.next_index();
+        drop(log);
+        // A header-sized file that is not a header, on disk for certain.
+        let file = crate::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(segment_path(&sim.dir(), next))
+            .expect("create");
+        crate::io::write_at(&file, &[0xA5; FRAME_SEGMENT_HEADER_LEN as usize], 0).expect("write");
+        crate::io::sync_data(&file).expect("sync");
+        crate::io::sync_dir(&sim.dir()).expect("sync dir");
+        drop(file);
+        sim_fs::crash(&sim.0, seed).expect("crash");
+
+        recover(&sim, None, 20, 20, &format!("seed {seed}"));
+    }
+}

@@ -18,7 +18,9 @@ use super::{EntryCodec, LogTypes, generation_of, invalid, log_id, term_of};
 use crate::log::{
     AppendRecord, BatchPiece, CondPiece, LogRecord, Offset, ProducerBatch, RecordMark,
 };
-use crate::segment::frame::{Frame, FrameBody, FrameKind, FrameRecord, PieceTag, ProducerTag};
+use crate::segment::frame::{
+    Frame, FrameBody, FrameKind, FrameRecord, PIECE_CONDITIONAL, PieceTag, ProducerTag,
+};
 
 /// The frame that holds `entry` at `base_offset`.
 ///
@@ -70,7 +72,7 @@ where
                 sequence: batch.sequence,
                 position: 0,
                 len: batch.len,
-                conditional: false,
+                flags: 0,
             };
             (FrameKind::Piece(piece), one(record))
         }
@@ -80,7 +82,7 @@ where
                 sequence: at.sequence,
                 position: at.position,
                 len: at.len,
-                conditional: false,
+                flags: 0,
             };
             (FrameKind::Piece(piece), one(record))
         }
@@ -90,7 +92,7 @@ where
                 sequence: 0,
                 position: at.position,
                 len: at.len,
-                conditional: true,
+                flags: PIECE_CONDITIONAL,
             };
             (FrameKind::Piece(piece), one(record))
         }
@@ -209,10 +211,10 @@ fn record_of(
 /// The mark a piece frame was written from. `None` for a place no batch
 /// has.
 fn mark_of(piece: PieceTag) -> Option<RecordMark> {
-    if piece.position >= piece.len {
+    if !piece.well_formed() {
         return None;
     }
-    Some(if piece.conditional {
+    Some(if piece.conditional() {
         RecordMark::CondPiece(CondPiece {
             position: piece.position,
             len: piece.len,

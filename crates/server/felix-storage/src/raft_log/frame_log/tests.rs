@@ -475,6 +475,77 @@ fn a_sealed_segment_is_checked_after_its_last_index_entry_and_on_reads() {
     assert!(matches!(err, StorageError::Corruption(_)), "{err}");
 }
 
+/// A one-record frame at `index`, at the log's derived base: a plain
+/// record, or with `piece` a conditional batch's piece `(position, len)`.
+fn record_frame(index: u64, piece: Option<(u32, u32)>) -> Frame {
+    use crate::segment::frame::{FrameBody, FrameKind, FrameRecord, PIECE_CONDITIONAL, PieceTag};
+    let kind = match piece {
+        Some((position, len)) => FrameKind::Piece(PieceTag {
+            producer_id: 0,
+            sequence: 0,
+            position,
+            len,
+            flags: PIECE_CONDITIONAL,
+        }),
+        None => FrameKind::Data { producer: None },
+    };
+    Frame {
+        kind,
+        index,
+        generation: 2,
+        base_offset: index,
+        body: FrameBody::Records(vec![FrameRecord {
+            timestamp_micros: 7,
+            payload: bytes::Bytes::from(format!("record {index}")),
+            headers: None,
+            publisher: None,
+        }]),
+    }
+}
+
+fn read_indexes(log: &FrameLog, offset: u64, max_bytes: u64) -> Vec<u64> {
+    log.read_from_offset(offset, max_bytes)
+        .expect("read")
+        .iter()
+        .map(|frame| frame.index)
+        .collect()
+}
+
+#[test]
+fn a_conditional_batch_is_read_by_offset_only_whole() {
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    let frames = [
+        record_frame(1, None),
+        // Whole.
+        record_frame(2, Some((0, 3))),
+        record_frame(3, Some((1, 3))),
+        record_frame(4, Some((2, 3))),
+        record_frame(5, None),
+        // Cut short by a leader change: its last piece was never appended.
+        record_frame(6, Some((0, 3))),
+        record_frame(7, Some((1, 3))),
+        record_frame(8, None),
+        // Its last piece is not in the log yet.
+        record_frame(9, Some((0, 3))),
+        record_frame(10, Some((1, 3))),
+    ];
+    log.append(&frames).expect("append");
+
+    assert_eq!(read_indexes(&log, 0, u64::MAX), vec![1, 2, 3, 4, 5, 8]);
+    // Starting inside a batch goes back to its first piece to decide it.
+    assert_eq!(read_indexes(&log, 3, u64::MAX), vec![3, 4, 5, 8]);
+    assert_eq!(read_indexes(&log, 7, u64::MAX), vec![8]);
+    // A page that ends inside a batch reads on to its last piece.
+    assert_eq!(read_indexes(&log, 0, 1), vec![1]);
+    assert_eq!(read_indexes(&log, 2, 1), vec![2, 3, 4]);
+    assert_eq!(read_indexes(&log, 9, u64::MAX), Vec::<u64>::new());
+
+    log.append(&[record_frame(11, Some((2, 3)))])
+        .expect("last piece");
+    assert_eq!(read_indexes(&log, 9, u64::MAX), vec![9, 10, 11]);
+}
+
 #[test]
 fn a_sync_covers_what_was_appended_before_it() {
     let dir = new_dir();

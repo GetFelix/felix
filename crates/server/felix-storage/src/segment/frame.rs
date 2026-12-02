@@ -149,8 +149,8 @@ pub enum FrameKind {
 }
 
 /// Where a record sits in a batch stored as an entry per record: an
-/// idempotent producer's batch (`producer_id`, `sequence`) or, when
-/// `conditional` is set, a conditional batch with no producer.
+/// idempotent producer's batch (`producer_id`, `sequence`) or, with
+/// [`PIECE_CONDITIONAL`] set, a conditional batch with no producer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PieceTag {
     pub producer_id: u64,
@@ -159,7 +159,33 @@ pub struct PieceTag {
     pub position: u32,
     /// Records in the whole batch.
     pub len: u32,
-    pub conditional: bool,
+    /// [`PIECE_CONDITIONAL`] or nothing. Any other bit is refused: a bit
+    /// this build does not know may change what the frame means.
+    pub flags: u32,
+}
+
+/// The piece flag for a conditional batch's record.
+pub const PIECE_CONDITIONAL: u32 = 1;
+
+impl PieceTag {
+    pub fn conditional(&self) -> bool {
+        self.flags & PIECE_CONDITIONAL != 0
+    }
+
+    /// Whether this tag is the one encoding of a place in a batch: known
+    /// flags only, a position inside the batch, a producer's batch of more
+    /// than one record (one record is a data frame), and no producer or
+    /// sequence on a conditional batch's piece.
+    pub(crate) fn well_formed(&self) -> bool {
+        let known = self.flags & !PIECE_CONDITIONAL == 0;
+        let placed = self.position < self.len;
+        let shaped = if self.conditional() {
+            self.producer_id == 0 && self.sequence == 0
+        } else {
+            self.len > 1
+        };
+        known && placed && shaped
+    }
 }
 
 impl FrameKind {
@@ -214,7 +240,7 @@ impl FrameKind {
                 out.extend_from_slice(&piece.sequence.to_be_bytes());
                 out.extend_from_slice(&piece.position.to_be_bytes());
                 out.extend_from_slice(&piece.len.to_be_bytes());
-                out.extend_from_slice(&u32::from(piece.conditional).to_be_bytes());
+                out.extend_from_slice(&piece.flags.to_be_bytes());
             }
             _ => {}
         }
@@ -242,7 +268,7 @@ impl FrameKind {
                 sequence: read_u64(tag, 8),
                 position: read_u32(tag, 16),
                 len: read_u32(tag, 20),
-                conditional: read_u32(tag, 24) & 1 != 0,
+                flags: read_u32(tag, 24),
             }),
             _ => Self::Refused {
                 expected: read_u64(tag, 0),
@@ -358,6 +384,11 @@ impl Frame {
             (FrameBody::Records(records), kind) if kind.holds_records() => {
                 if records.is_empty() {
                     return Err("a frame of records holds at least one");
+                }
+                if let FrameKind::Piece(piece) = kind
+                    && !piece.well_formed()
+                {
+                    return Err("a piece frame's tag is not a place in a batch");
                 }
                 if matches!(kind, FrameKind::Commit | FrameKind::Piece(_)) && records.len() != 1 {
                     return Err("a commit or piece frame holds exactly one record");
@@ -535,6 +566,14 @@ pub fn decode_frame_header(buf: &[u8]) -> DecodeResult<FrameHeader> {
         return Err(shape("is shorter than its header", total_len));
     }
     let kind = FrameKind::from_parts(word >> KIND_SHIFT, &buf[36..crc_at]);
+    if let FrameKind::Piece(piece) = kind
+        && !piece.well_formed()
+    {
+        return Err(shape(
+            "has a piece tag that is not a place in a batch",
+            u64::from(piece.flags),
+        ));
+    }
     let count = read_u32(buf, 28);
     let stream = read_u32(buf, 32);
     // Another stream's offsets read as this one's would be wrong offsets, so
