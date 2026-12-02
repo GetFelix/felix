@@ -11,11 +11,17 @@ out waited for that whole round trip, the follower's fsync included, before
 its own append left: about two round trips and two fsyncs to commit.
 
 Felix's client (`raft/network/client.rs`) keeps up to three appends in
-flight to each follower. It takes openraft's next append as soon as one of
-the three places is free, and hands the answers back to openraft in the
-order the appends went out, holding an early answer until the ones before
-it are in. With all three places taken it stops taking appends, and
-openraft puts what comes meanwhile into the next one.
+flight to each follower. It sends the next append ahead of an answer only
+once that answer is late: out longer than the last round trip to that
+follower. While answers come on time it sends one at a time, as openraft
+does, so each append carries every entry that came meanwhile. Sent ahead,
+each would carry one, and under steady load that costs more round trips and
+fsyncs than it saves (batch-1 latency was about 5% worse in a paired RF 3
+run). A follower that slows down, in an fsync stall say, opens the window.
+Answers go back to openraft in the order the appends went out, an early one
+held until the ones before it are in. With all three places taken the
+client stops taking appends, and openraft puts what comes meanwhile into the
+next one.
 
 ```mermaid
 sequenceDiagram

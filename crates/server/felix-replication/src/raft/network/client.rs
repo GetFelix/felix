@@ -225,6 +225,14 @@ struct Lane<A, S> {
     held: Option<Append>,
     /// An answer of this stream acknowledged its append whole.
     acked: bool,
+    /// When each append in `sent` went out, in the same order.
+    sent_at: std::collections::VecDeque<tokio::time::Instant>,
+    /// The last round trip of an append answered whole. While answers come
+    /// within it, the next append waits for the one before, as openraft's
+    /// own client does, and so carries every entry that came meanwhile;
+    /// sent ahead, each would carry one, which costs more than it saves
+    /// under steady load. Only a late answer opens the window.
+    round_trip: Duration,
 }
 
 impl<A, S> Lane<A, S>
@@ -241,8 +249,11 @@ where
             {
                 self.send(held);
             }
+            let late = self.sent_at.front().map(|sent| *sent + self.round_trip);
+            let open = late.is_none_or(|late| tokio::time::Instant::now() >= late);
             if self.pulling.is_none()
                 && self.sent.len() < self.window
+                && open
                 && let Some(appends) = self.appends.take()
             {
                 self.pulling = Some(Box::pin(pull(appends)));
@@ -250,6 +261,15 @@ where
             if self.pulling.is_none() && self.sent.is_empty() {
                 return None;
             }
+            // Wakes the loop when the oldest answer turns late, to open the
+            // window then.
+            let wake = late.filter(|_| !open && self.appends.is_some());
+            let opens = async move {
+                match wake {
+                    Some(late) => tokio::time::sleep_until(late).await,
+                    None => std::future::pending().await,
+                }
+            };
             // select! builds every branch's future, disabled ones included.
             let pulled = async {
                 match self.pulling.as_mut() {
@@ -262,6 +282,7 @@ where
                 Some((prev, last, answer)) = self.sent.next(), if !self.sent.is_empty() => {
                     return self.answer(prev, last, answer);
                 }
+                () = opens => {}
                 (appends, append) = pulled => {
                     self.pulling = None;
                     if let Some(append) = append {
@@ -293,6 +314,7 @@ where
         let last = append.entries.last().map(|entry| entry.log_id()).or(prev);
         let target = Arc::clone(&self.target);
         let option = self.option.clone();
+        self.sent_at.push_back(tokio::time::Instant::now());
         self.sent.push_back(Box::pin(async move {
             (prev, last, target.append(append, option).await)
         }));
@@ -315,6 +337,7 @@ where
         last: Option<LogId>,
         answer: Answer,
     ) -> Option<(Answer, bool)> {
+        let sent_at = self.sent_at.pop_front();
         if let Ok(Ok(acked)) = &answer {
             debug_assert!(
                 prev <= *acked && *acked <= last,
@@ -323,6 +346,9 @@ where
         }
         if matches!(&answer, Ok(Ok(acked)) if *acked == last) {
             self.acked = true;
+            if let Some(sent_at) = sent_at {
+                self.round_trip = sent_at.elapsed();
+            }
             return Some((answer, true));
         }
         let behind =
@@ -366,6 +392,8 @@ where
         sent: FuturesOrdered::new(),
         held: None,
         acked: false,
+        sent_at: std::collections::VecDeque::new(),
+        round_trip: Duration::ZERO,
     };
     let answers = futures::stream::unfold(Some(lane), |state| async move {
         let mut lane = state?;

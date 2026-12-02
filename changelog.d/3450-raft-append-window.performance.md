@@ -1,6 +1,7 @@
-- A Raft leader keeps up to three appends in flight to each follower instead of
-  one, so a write that arrives while an append is out no longer waits a round
-  trip and the follower's fsync before it is sent. A follower hands a leader's
+- A Raft leader keeps up to three appends in flight to a follower whose answers
+  run late, instead of one, so a write that arrives while a slow append is out
+  no longer waits for it before it is sent. While answers come on time it
+  still sends one at a time, which batches better. A follower hands a leader's
   appends to openraft in the order they were sent, with their fsyncs
   overlapping, and answers reach openraft in send order. The peer budgets for
   Raft appends grow with the window, an append past the leader's budget waits

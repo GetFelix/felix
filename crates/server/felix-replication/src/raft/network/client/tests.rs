@@ -580,3 +580,33 @@ async fn a_crash_mid_window_loses_only_what_was_never_acknowledged() {
     assert_eq!(answers[0].as_ref().unwrap(), &Ok(Some(log_id(8))));
     assert_eq!(*follower.log.lock().unwrap(), (8, 8));
 }
+
+/// **An append goes ahead of the answer before it only once that answer is
+/// late.** Answered on time, appends go one at a time and each carries what
+/// came meanwhile; a follower slower than its last round trip opens the
+/// window.
+#[tokio::test(start_paused = true)]
+async fn the_window_opens_only_when_an_answer_is_late() {
+    let follower = Arc::new(Gated::default());
+    let (tx, got, task) = start(&follower, vec![append(2, 5, 6, 5)]);
+    settle().await;
+    // Answered after ten milliseconds: that is the round trip now.
+    follower.answer(0, whole);
+    settle().await;
+    assert_eq!(acked(&got), ["ok 6"]);
+    tx.unbounded_send(append(2, 6, 7, 5)).unwrap();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    tx.unbounded_send(append(2, 7, 8, 5)).unwrap();
+    tokio::time::sleep(Duration::from_millis(4)).await;
+    // The second append is out for less than a round trip: the third waits.
+    assert_eq!(follower.arrived().len(), 2);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    // Now its answer is late, and the third goes beside it.
+    assert_eq!(follower.arrived().len(), 3);
+    follower.answer(1, whole);
+    follower.answer(2, whole);
+    settle().await;
+    assert_eq!(acked(&got), ["ok 6", "ok 7", "ok 8"]);
+    drop(tx);
+    task.await.unwrap();
+}
