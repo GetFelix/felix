@@ -118,7 +118,8 @@ certificate carries one URI SAN, `felix:principal:raft-member:<cluster_id>:<memb
 and a vote, append, snapshot or forming record that speaks for another member
 is refused with 403. A member exits at startup under a certificate that names
 another member or is listed in `FELIX_RAFT_TLS_REVOKED`, and refuses to
-connect to a peer serving a revoked certificate. See
+connect to a peer serving a revoked certificate or one that names a member
+other than the one it dialled. See
 [Security](/security/hardening/#raft-member-certificates) for revocation and the
 upgrade order.
 
