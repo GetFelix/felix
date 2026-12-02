@@ -424,6 +424,10 @@ PollOK == xfer.st \in {"none", "lapsed"} \/ xfer.late
 \* A hand-out of this term not yet answered, on `o`.
 Pending(o) == \E p \in polls : p.o = o /\ p.t = changes
 
+\* A poll holds the group's slot until it is answered, so no other poll,
+\* seek, delete, redrive or switch of the group runs meanwhile.
+Busy == \E p \in polls : p.t = changes
+
 \* The claim of poll `p` in `held`.
 Mine(x, p) == ~x.r /\ ~x.ans /\ x.t = p.t /\ x.a = p.a /\ x.cre = p.cre
 
@@ -470,7 +474,7 @@ Rebuilt(k, T) ==
 Hydrate ==
     /\ Lead.none
     /\ Ready
-    /\ Claims => PollOK
+    /\ Claims => (PollOK /\ ~Busy)
     /\ \E k \in Views :
         LET T == View(k) IN
         LET t == IF T.exists THEN Rebuilt(k, T)
@@ -508,7 +512,7 @@ HandOut(o) ==
     /\ o \notin t.out
     /\ \/ o \in t.owed
        \/ o >= t.pos /\ o \notin t.done
-    /\ Claims => (PollOK /\ a <= MaxAttempts)
+    /\ Claims => (PollOK /\ ~Busy /\ a <= MaxAttempts)
     /\ trk' = [trk EXCEPT ![leader] =
                   [t EXCEPT !.out = @ \cup {o}, !.any = TRUE,
                             !.att[o] = IF Claims THEN a ELSE 0,
@@ -612,7 +616,7 @@ DeadLetter(o) ==
     IN
     /\ ~t.none
     /\ \/ o \in t.out /\ (Claims => ~Pending(o))
-       \/ Claims /\ PollOK /\ Handable(t, o) /\ t.att[o] >= MaxAttempts
+       \/ Claims /\ PollOK /\ ~Busy /\ Handable(t, o) /\ t.att[o] >= MaxAttempts
     /\ trk' = [trk EXCEPT ![leader] = s.t]
     /\ IF DeadBeforeAdvance
        THEN /\ Room
@@ -666,6 +670,7 @@ RefuseOther ==
 \* User operations, decided and appended under the shard lock.
 Redrive(o) ==
     /\ "redrive" \in UserOps
+    /\ ~Busy
     /\ Room
     /\ Ready
     /\ \E k \in Views :
@@ -686,6 +691,7 @@ Seek(to, ifNew) ==
         e == [kind |-> "seek", to |-> to, hyd |-> i, cre |-> Cre(i, "seek")]
     IN
     /\ "seek" \in UserOps
+    /\ ~Busy
     /\ Room
     /\ Ready
     /\ \E k \in Views :
@@ -706,6 +712,7 @@ Seek(to, ifNew) ==
 
 Delete ==
     /\ "delete" \in UserOps
+    /\ ~Busy
     /\ Room
     /\ tail' = Append(tail, [kind |-> "delete", hyd |-> Len(Full) + 1])
     /\ trk' = [trk EXCEPT ![leader] = None]
@@ -720,6 +727,7 @@ Delete ==
 SeekUnsettled(to) ==
     LET i == Len(Full) + 1 IN
     /\ "seek" \in UserOps
+    /\ ~Busy
     /\ spent.ref < MaxRefusals
     /\ Room
     /\ Ready
@@ -733,6 +741,7 @@ SeekUnsettled(to) ==
 
 DeleteUnsettled ==
     /\ "delete" \in UserOps
+    /\ ~Busy
     /\ spent.ref < MaxRefusals
     /\ Room
     /\ tail' = Append(tail, [kind |-> "delete", hyd |-> Len(Full) + 1])
@@ -761,6 +770,7 @@ Switch ==
         es == fl \o <<[kind |-> "configure", dur |-> ~cur]>>
     IN
     /\ spent.sw < MaxSwitches
+    /\ ~Busy
     /\ Ready
     /\ xfer.st = "none"
     /\ Len(Full) + Len(es) <= MaxLog
@@ -780,7 +790,8 @@ Fence ==
     /\ UNCHANGED <<log, tail, pend, leader, trk, acks, served, badIfNew, changes,
                    hist, held, polls, seen>>
 
-\* The standing claims are written, one entry for the holder.
+\* Once the polls that passed the slot lock are done, the standing claims
+\* are written, one entry for the holder.
 Flush ==
     LET t == Lead
         cs == IF t.none \/ Durable THEN {}
@@ -794,6 +805,7 @@ Flush ==
                           hyd |-> t.hyd, cre |-> t.cre]>>)
     IN
     /\ xfer.st = "fenced"
+    /\ DrainBeforeFlush => ~Busy
     /\ Len(Full) + Len(es) <= MaxLog
     /\ tail' = tail \o es
     /\ xfer' = [xfer EXCEPT !.st = "flushed"]

@@ -4453,6 +4453,24 @@ What is modelled:
 - A tracker belongs to a term and is dropped at a change of leader. A change
   of leader commits a prefix of the old leader's uncommitted entries, drops
   the rest, and drops every proposal not yet made.
+- With `Claims` (docs/group-claims-design.md), a hand-out is a claim with a
+  lease that lapses, and the group's setting says how it is held. `leader`
+  keeps it in the tracker and writes only an `attempts` entry for a
+  redelivery; `durable` writes a `claim` entry for every hand-out. A poll is
+  answered once its entries and its incarnation's creation advance have
+  applied. A new leader holds every table claim again for a full lease and
+  counts each record from the larger of its claim and its attempts entry. A
+  record at its attempt bound is dead-lettered instead of handed out. A
+  switch to `durable` writes the standing claims first. A planned transfer
+  fences the group, waits for the polls in flight, writes the standing claims
+  and transfers, and serves as `durable` if the fence times out. A refused
+  proposal keeps the tracker; a seek or delete answered unsettled keeps it
+  until apply takes the seek or delete, which drops it.
+- Consumers' claims are a history beside the tracker: per record, in the
+  order their leases started. Leases are equally long and run from the
+  leader's hand-out, so one record's claims lapse in that order, and a
+  restored claim's lease starts at the takeover. Extensions, nacks and
+  reclaim are left out: a nack ends a claim early, as a lapse does.
 
 What is checked:
 
@@ -4469,6 +4487,21 @@ What is checked:
   rather than lost.
 - `AckedStaysSettled`: no record whose acknowledgement was answered is handed
   out again by a tracker of the same incarnation of the group, in any term.
+- `OneHolderPerTerm`: no record is answered to two consumers in one term
+  while both claims stand, in either setting.
+- `DurableExclusive`: no record is handed out while a claim on it answered
+  under `durable` stands, in any term.
+- `AttemptsKept`: a record whose latest delivery was a retry is counted at
+  least that high by the leader's tracker, across terms and switches.
+- `DeliveriesBounded`: since its last seek, redrive or settle, a record is
+  delivered at most `MaxAttempts + C` times, `C` being the unplanned changes
+  of leader while its latest delivery was a first one.
+
+What each setting keeps. Both keep every answered ack: it is never handed
+out again, by any leader. Within one term both keep one holder per record.
+Across terms only `durable` does: under `leader` a new leader hands out a
+record whose claim still stands, and can undercount its attempts by one per
+unplanned change while its latest delivery was a first one.
 
 Each broken configuration drops one rule and finds the trace: no creation
 token at apply, no delete watermark, the earlier rule that dropped every entry
@@ -4477,7 +4510,19 @@ dropped, if_new checking the table only,
 trackers kept across terms, deciding from part of the committed log, deciding
 before the leader's own entries are applied, a dead letter proposed in any
 order with the advance over it, a redrive that keeps the record in memory
-only, and an ack above a gap kept in memory only.
+only, and an ack above a gap kept in memory only. With claims: a refused
+proposal that drops the tracker, apply leaving a tracker that a seek answered
+unsettled has replaced, a durable poll answered before its claim applies, a
+leader hydrate counting from attempts entries only, the hand-over writing
+claims before the polls in flight are done, and serving as `leader` again
+after the fence times out.
+
+The hand-over as the design states it fails `DeliveriesBounded`
+(`FelixRaftGroupsHandOver.cfg`): it writes only the standing claims, so a
+record whose first delivery lapsed or was nacked before the fence keeps no
+count, the next leader delivers it as attempt 1 again, and a planned
+transfer does not count towards `C`. Writing the counts of records the
+tracker delivered and no longer holds (`HandOverAttempts`) closes it.
 
 Not modelled: the group marks' place in the stream's offsets. The rule that
 skipping a mark proposes nothing is what keeps two groups, or an idle group,
