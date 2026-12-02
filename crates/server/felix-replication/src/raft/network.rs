@@ -457,7 +457,18 @@ impl Router {
             body,
         };
         let sent_at = self.reach.now();
+        let diag_entries = match &request.body {
+            Request::Append(rpc) => Some(rpc.entries.len()),
+            _ => None,
+        };
+        let diag_began = std::time::Instant::now();
         let answer = tokio::time::timeout(deadline, self.transport.send(request)).await;
+        if diag_began.elapsed() >= std::time::Duration::from_millis(100)
+            || !matches!(&answer, Ok(Ok(_)))
+        {
+            tracing::warn!(target: "diag", to = %to.broker, entries = ?diag_entries, took_ms = diag_began.elapsed().as_millis() as u64,
+                deadline_ms = deadline.as_millis() as u64, ok = matches!(&answer, Ok(Ok(_))), timed_out = answer.is_err(), "diag raft rpc");
+        }
         if let Some(sent) = sent.sent.take() {
             match &answer {
                 Ok(Ok(RaftReply(Reply::Append(Ok(_))))) => self.pace.answered(&to, &sent),
