@@ -87,8 +87,15 @@ impl RaftHandle {
                         tokio::time::sleep(RETRY_DELAY.min(remaining)).await;
                         continue;
                     };
-                    let sent = self
-                        .forward
+                    let client = match self.forward.to(leader) {
+                        Ok(client) => client,
+                        Err(err) => {
+                            last = err.context("build the client for the raft leader");
+                            tokio::time::sleep(RETRY_DELAY.min(remaining)).await;
+                            continue;
+                        }
+                    };
+                    let sent = client
                         .post(format!("{base}{}", super::peer_route(LEADER_ROUTE)))
                         .timeout(remaining.min(ATTEMPT_CAP))
                         .body(request.clone())
