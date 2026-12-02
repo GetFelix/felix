@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::floor::{Verdict, Waiver};
+use super::peer::PeerClients;
 use super::{InitialClusterState, NodeId, RaftHandle, waiver};
 
 /// What a member reports to one deciding how to enter the group.
@@ -219,9 +220,13 @@ pub(super) fn decide(
 }
 
 /// Ask the member configured as `asked` where it stands.
-async fn probe(client: &reqwest::Client, me: NodeId, asked: NodeId, base: Option<&str>) -> Answer {
+async fn probe(clients: &PeerClients, me: NodeId, asked: NodeId, base: Option<&str>) -> Answer {
     let Some(base) = base else {
         return Answer::Unreachable("no address configured".to_string());
+    };
+    let client = match clients.to(asked) {
+        Ok(client) => client,
+        Err(err) => return Answer::Unreadable(format!("no client for it: {err:#}")),
     };
     let response = match client
         .get(format!("{base}{}", super::peer_route("standing")))
@@ -270,14 +275,16 @@ async fn probe(client: &reqwest::Client, me: NodeId, asked: NodeId, base: Option
 /// Ask member `target` at `base` to record `forming`. Anything but a 2xx
 /// is no record.
 async fn announce(
-    client: &reqwest::Client,
+    clients: &PeerClients,
     target: NodeId,
     base: &str,
     forming: &Forming,
 ) -> Result<(), String> {
     // The record counts for `target` only, so another member that answers
     // at its address must refuse rather than record.
-    let response = client
+    let response = clients
+        .to(target)
+        .map_err(|err| format!("no client for it: {err:#}"))?
         .post(format!("{base}{}", super::peer_route("forming")))
         .header(super::TARGET_HEADER, target.to_string())
         .json(forming)
@@ -325,12 +332,14 @@ enum Reported {
 
 /// What member `asked` reports for the floor, from its `standing` answer.
 async fn term_of(
-    client: &reqwest::Client,
+    clients: &PeerClients,
     asked: NodeId,
     base: Option<&str>,
 ) -> Result<Reported, String> {
     let base = base.ok_or("no address configured")?;
-    let response = client
+    let response = clients
+        .to(asked)
+        .map_err(|err| format!("no client for it: {err:#}"))?
         .get(format!("{base}{}", super::peer_route("standing")))
         .send()
         .await
@@ -459,8 +468,8 @@ impl RaftHandle {
         initial: InitialClusterState,
         waived: BTreeSet<NodeId>,
     ) {
-        let client = match self.security.client(PROBE_TIMEOUT) {
-            Ok(client) => client,
+        let clients = match PeerClients::new(&self.security, PROBE_TIMEOUT) {
+            Ok(clients) => clients,
             Err(err) => {
                 tracing::error!(error = %err, "cannot build the raft join client");
                 return;
@@ -494,7 +503,7 @@ impl RaftHandle {
             loop {
                 let mut answers = BTreeMap::new();
                 for (id, base) in &others {
-                    let answer = probe(&client, self.id, *id, base.as_deref()).await;
+                    let answer = probe(&clients, self.id, *id, base.as_deref()).await;
                     answers.insert(*id, answer);
                 }
                 let due = last_waiting_log.is_none_or(|at| at.elapsed() >= WAITING_LOG_INTERVAL);
@@ -527,7 +536,7 @@ impl RaftHandle {
                         for (id, base) in &others {
                             // A waived slot that did not answer is not asked.
                             if let (true, Some(base)) = (answered.contains(id), base)
-                                && let Err(why) = announce(&client, *id, base, &forming).await
+                                && let Err(why) = announce(&clients, *id, base, &forming).await
                             {
                                 waiting.push(format!("member {id} {why}"));
                             }
@@ -571,13 +580,16 @@ impl RaftHandle {
             }
         }
         self.drop_waiver(why);
-        self.learn_floor(&client, &others, resumed).await;
-        let others: Vec<String> = others.into_iter().filter_map(|(_, base)| base).collect();
+        self.learn_floor(&clients, &others, resumed).await;
+        let others: Vec<(NodeId, String)> = others
+            .into_iter()
+            .filter_map(|(id, base)| Some((id, base?)))
+            .collect();
         tracing::info!(
             why,
             "catching up with a raft leader before this member votes"
         );
-        self.catch_up(&client, &others).await;
+        self.catch_up(&clients, &others).await;
     }
 
     /// The last step of forming: the vote. Call only once every member that
@@ -653,7 +665,7 @@ impl RaftHandle {
     /// blocking it would strand the member it was the proof for.
     async fn learn_floor(
         &self,
-        client: &reqwest::Client,
+        clients: &PeerClients,
         others: &[(NodeId, Option<String>)],
         resumed: bool,
     ) {
@@ -665,7 +677,7 @@ impl RaftHandle {
             let mut withheld = BTreeSet::new();
             let mut untold = Vec::new();
             for (id, base) in others {
-                match term_of(client, *id, base.as_deref()).await {
+                match term_of(clients, *id, base.as_deref()).await {
                     Ok(Reported::Voting(term)) => {
                         floor = floor.max(term);
                         with_terms += 1;
@@ -780,11 +792,14 @@ impl RaftHandle {
         Ok(())
     }
 
-    async fn catch_up(&self, client: &reqwest::Client, others: &[String]) {
+    async fn catch_up(&self, clients: &PeerClients, others: &[(NodeId, String)]) {
         loop {
             let mut target = None;
-            for base in others {
+            for (id, base) in others {
                 let url = format!("{base}{}", super::peer_route("catch-up-target"));
+                let Ok(client) = clients.to(*id) else {
+                    continue;
+                };
                 if let Ok(response) = client.get(url).send().await
                     && response.status().is_success()
                     && let Ok(answer) = response.json::<CatchUpTarget>().await

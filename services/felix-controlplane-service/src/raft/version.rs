@@ -290,9 +290,14 @@ impl RaftHandle {
             let Some(base) = self.peer_url(Some(*id), Some(addr)) else {
                 continue;
             };
-            let (client, asker, id) = (self.forward.clone(), self.asker(), *id);
-            probes
-                .spawn(async move { (id, probe(&client, id, &base, &asker, PROBE_TIMEOUT).await) });
+            let (client, asker, id) = (self.forward.to(*id).ok(), self.asker(), *id);
+            probes.spawn(async move {
+                let version = match client {
+                    Some(client) => probe(&client, id, &base, &asker, PROBE_TIMEOUT).await,
+                    None => None,
+                };
+                (id, version)
+            });
         }
         let mut answers = Vec::new();
         while let Some(joined) = probes.join_next().await {
@@ -311,7 +316,10 @@ impl RaftHandle {
     /// answer. `None` when it does not answer.
     pub(super) async fn probe_version(&self, id: NodeId, base: &str) -> Option<u16> {
         let asked_at = self.versions.lock().expect("versions lock").epoch();
-        let version = probe(&self.forward, id, base, &self.asker(), PROBE_TIMEOUT).await;
+        let version = match self.forward.to(id) {
+            Ok(client) => probe(&client, id, base, &self.asker(), PROBE_TIMEOUT).await,
+            Err(_) => None,
+        };
         let mut versions = self.versions.lock().expect("versions lock");
         match version {
             Some(version) => versions.record(id, version, asked_at),
