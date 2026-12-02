@@ -544,6 +544,30 @@ fn a_conditional_batch_is_read_by_offset_only_whole() {
     log.append(&[record_frame(11, Some((2, 3)))])
         .expect("last piece");
     assert_eq!(read_indexes(&log, 9, u64::MAX), vec![9, 10, 11]);
+
+    // A cut batch followed at once by a whole one, then pieces split by an
+    // entry between them, which no single batch could be.
+    use crate::segment::frame::{FrameBody, FrameKind};
+    let blank = Frame {
+        kind: FrameKind::Blank,
+        index: 17,
+        generation: 2,
+        base_offset: 17,
+        body: FrameBody::Opaque(bytes::Bytes::copy_from_slice(&2u64.to_be_bytes())),
+    };
+    let more = [
+        record_frame(12, Some((0, 3))),
+        record_frame(13, Some((1, 3))),
+        record_frame(14, Some((0, 2))),
+        record_frame(15, Some((1, 2))),
+        record_frame(16, Some((0, 2))),
+        blank,
+        record_frame(18, Some((1, 2))),
+        record_frame(19, None),
+    ];
+    log.append(&more).expect("append");
+    assert_eq!(read_indexes(&log, 12, u64::MAX), vec![14, 15, 19]);
+    assert_eq!(read_indexes(&log, 18, u64::MAX), vec![19]);
 }
 
 #[test]
