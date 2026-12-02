@@ -985,6 +985,25 @@ the fleet has finalized `record_generations`, and the floor that keeps its
 generations from falling survives a roll, a reopen and a truncation. See
 `docs/storage-format.md`, "Generations".
 
+### Batch frames
+
+A Raft log will store each entry as one batch frame (`docs/storage-format.md`,
+"Batch frames"); the format and its scan are built, and no log writes it yet.
+Recovery treats a frame the way it treats a record above, so the unit it
+keeps or drops is a whole batch. A cut anywhere inside a frame drops that
+frame and everything after it, and the log ends at the previous whole frame.
+No recovery keeps part of a batch. A frame that is all there and fails its
+checksum, with anything after it, is interior corruption and stops the open.
+Recovery never renumbers: it only cuts the file at a frame boundary, and each
+kept frame carries its own Raft index and base offset.
+
+Under `OnCommit` a member counts an entry only after the fsync that covers
+its last byte, so an acknowledged frame is never a torn tail; damage to it is
+rot and is fatal. A copy that counts entries before their fsync (relaxed
+fsync) can lose its last frames to a power cut. The scan drops them whole,
+and the Raft layer's reservations keep their offsets from being given out
+again (`docs/raft-batch-entries-design.md`).
+
 ### What is validated at startup
 
 Fully checksumming every segment is `O(bytes on disk)`: minutes for a large

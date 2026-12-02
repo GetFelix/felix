@@ -1,6 +1,7 @@
 # Raft entries as record batches: design
 
-Status: decided, not built. Tracks
+Status: decided. The storage frame (step 2) is built; nothing writes it yet.
+Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk
 lands before format v9 freezes (see "Format v9 freeze" below).
@@ -135,6 +136,50 @@ What this keeps and what it changes:
   starting past the previous end, which the frame already says.
 - **Bits 31 and 30 and the conditional piece code** are no longer written.
   `RecordMark::Piece`, `CondPiece` and `Continues` leave the Raft path.
+
+**Built as.** The frame is part of format v9, not a new version: a frame
+segment is a v9 segment with flag bit 1 set, which every record-only reader
+refuses. Its header is 36 bytes and adds `first_index`. A record inside a
+frame is a 20-byte header (length and flags, key-and-headers length, its
+position in the frame, timestamp) and its body, so the smallest record is 20
+bytes as the burst bound assumes. A frame that holds no record carries one
+opaque body (membership's payload, a group write). The scan checks that the
+index rises by one and the base offset never falls below the previous
+frame's end; whether the base is the derived one is the adapter's check.
+The layout is in `docs/storage-format.md`, "Batch frames".
+
+### What recovery can do to a batch
+
+A crash or power cut mid-append leaves a prefix of the last frame, or zeros
+from a sector boundary to the end of the file. Either way the scan finds a
+frame cut short (a short header, or a verified header whose length runs past
+the end of the file) or a zero-filled tail, and it drops that frame whole
+with everything after it. A frame is kept only when all of it is present and
+both checksums hold, so recovery never keeps part of a batch, whatever the
+ack level or fsync mode.
+
+It never loses an acknowledged batch that reached the disk. Under `OnCommit`
+an entry counts toward a commit only after the fsync that covers its last
+byte, so a synced frame cannot be a torn tail; if one is damaged later, that
+is rot, and the open fails unless the frame is the file's last and the
+operator set `repair_checksum_tail`. Damage past the durable mark is repaired,
+since nothing there was reported synced. Under relaxed fsync (a Quorum copy
+on `Periodic`) a copy counts an entry before its fsync, so a power cut can
+take an acknowledged frame from that copy. The scan drops it whole; the
+other copies hold it, and `raft-reserved` keeps its offsets from being given
+out again (`ReservedCovers`, `FelixRaftReform`).
+
+It never renumbers. Recovery only cuts the file at a frame boundary and
+never rewrites bytes before it, and every kept frame carries its own index
+and base offset. The next entry after a cut takes the dropped entry's index,
+which is Raft replacing an entry this copy never made durable; its base
+offset is derived from the last kept frame, as for any append.
+
+The storage rules hold as before. Frames are never rewritten. A torn tail
+is repaired and interior corruption is fatal. The frame index is derived:
+it is not loaded for another segment, its entries are dropped if out of
+order, and a scan rebuilds it. Preallocation reserves blocks without
+changing the file size, so valid frames still end at EOF.
 
 ## Offsets and indexes
 
