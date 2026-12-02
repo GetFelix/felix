@@ -9,6 +9,7 @@ mod flush_queue;
 mod install_crash_points;
 mod machine;
 mod marks;
+mod memory;
 mod positions;
 mod purge;
 mod receive;
