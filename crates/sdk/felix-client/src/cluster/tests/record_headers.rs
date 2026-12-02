@@ -33,7 +33,7 @@ async fn connect(
 }
 
 /// **The extension is offered unless the config turns it off**, and with it
-/// off the `Auth` is the one a client sent before headers existed.
+/// off it offers only the named-shard extension.
 #[tokio::test]
 #[serial_test::serial]
 async fn record_headers_are_offered_unless_turned_off() -> Result<()> {
@@ -52,17 +52,21 @@ async fn record_headers_are_offered_unless_turned_off() -> Result<()> {
             flags.expect("flags"),
             felix_wire::FLAG_EXTENDED
         ));
-        assert_eq!(ext, Some(felix_wire::EXT_RECORD_HEADERS));
+        assert_eq!(
+            ext,
+            Some(felix_wire::EXT_RECORD_HEADERS | felix_wire::EXT_PUBLISH_SHARD)
+        );
     }
     let before = Some(
         felix_wire::KNOWN_FLAGS
             & !felix_wire::FLAG_EVENT_BATCH_PUBLISHER
-            & !felix_wire::FLAG_EVENT_BATCH_TIMESTAMPS,
+            & !felix_wire::FLAG_EVENT_BATCH_TIMESTAMPS
+            | felix_wire::FLAG_EXTENDED,
     );
     let offered = off.offers();
     assert!(!offered.is_empty(), "no stream authenticated");
     for offer in offered {
-        assert_eq!(offer, (before, None));
+        assert_eq!(offer, (before, Some(felix_wire::EXT_PUBLISH_SHARD)));
     }
     drop((client, plain));
     Ok(())

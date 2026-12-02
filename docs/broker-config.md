@@ -413,8 +413,7 @@ FELIX_TENANT_PUBLISH_QUOTAS=acme:209715200:20000,batch:0:0
 - Lanes often help high fanout + large payload workloads, but gains can plateau; do not assume
   that more than 8 lanes will improve performance.
 - Event delivery uses binary `EventBatch` (or shared `EventBatch`; see
-  [Wire Protocol](../docs-site/src/content/docs/architecture/wire-protocol.md)) frames. Unacknowledged
-  client publishes are binary-encoded by default; acked publishes currently use the JSON
-  control encoding (`Publisher::publish_json`/`publish_batch_json` select JSON explicitly).
+  [Wire Protocol](../docs-site/src/content/docs/architecture/wire-protocol.md)) frames. Every
+  client publish, acknowledged or not, is a binary batch frame.
 - Queue depths directly impact memory usage. Large queue depths combined with large batch sizes and
   high fanout can significantly increase resident memory usage.

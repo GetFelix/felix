@@ -361,8 +361,6 @@ rate(felix_publish_requests_total{result!="forwarded"}[1m])
 rate(felix_publish_requests_total{result=~"error|not_owner|unroutable|dropped"}[1m])
 ```
 
-`felix_publish_latency_ms` exists only in a broker built with
-`--features telemetry`. The release images are built without it.
 [Observability](/features/observability/) lists the rest of the metrics.
 
 ## Configuration

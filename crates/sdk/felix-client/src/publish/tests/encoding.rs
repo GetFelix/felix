@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicU64;
 
 #[cfg(feature = "telemetry")]
 use anyhow::{Context, Result};
-use felix_wire::{AckMode, Message};
+use felix_wire::AckMode;
 use tokio::sync::mpsc;
 
 #[cfg(feature = "telemetry")]
@@ -12,7 +12,7 @@ use crate::publish::writer::{PublishRequest, PublishWorker};
 use crate::publish::{Acked, PublishSharding, Publisher, PublisherInner};
 
 #[tokio::test]
-async fn unacked_publish_defaults_to_binary_and_json_is_explicit() {
+async fn unacked_publish_goes_out_as_a_binary_frame() {
     let (tx, mut rx) = mpsc::channel::<PublishRequest>(2);
     let publisher = Publisher {
         inner: Arc::new(PublisherInner::new(
@@ -24,6 +24,7 @@ async fn unacked_publish_defaults_to_binary_and_json_is_explicit() {
                 publish_window: 0,
                 takes_width: false,
                 takes_record_headers: false,
+                takes_named_shard: false,
             }]),
             PublishSharding::RoundRobin,
         )),
@@ -58,33 +59,6 @@ async fn unacked_publish_defaults_to_binary_and_json_is_explicit() {
         .await
         .expect("binary task")
         .expect("binary publish");
-
-    // Deliberately the JSON encoding: this asserts the compatibility arm
-    // still produces a Message::Publish, which is what a broker predating
-    // the binary frames gets.
-    #[allow(deprecated)]
-    let json_publish = tokio::spawn({
-        let publisher = publisher.clone();
-        async move {
-            publisher
-                .publish_json("t", "ns", "s", b"json".to_vec(), AckMode::None)
-                .await
-        }
-    });
-    let request = rx.recv().await.expect("json request");
-    match request {
-        PublishRequest::Message {
-            message, response, ..
-        } => {
-            assert!(matches!(message, Message::Publish { .. }));
-            let _ = response.send(Ok(Acked::default()));
-        }
-        _ => panic!("explicit JSON publish should use message encoding"),
-    }
-    json_publish
-        .await
-        .expect("json task")
-        .expect("json publish");
 }
 
 #[tokio::test]
@@ -117,6 +91,7 @@ async fn publish_batch_binary_appends_bench_ts_when_enabled() -> Result<()> {
                     publish_window: 0,
                     takes_width: false,
                     takes_record_headers: false,
+                    takes_named_shard: false,
                 }]),
                 PublishSharding::RoundRobin,
                 Arc::new(PublishAdmission::new(

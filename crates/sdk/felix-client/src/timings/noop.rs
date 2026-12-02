@@ -12,8 +12,6 @@ pub fn should_sample() -> bool {
 
 pub fn record_encode_ns(_value: u64) {}
 pub fn record_binary_encode_ns(_value: u64) {}
-pub fn record_text_encode_ns(_value: u64) {}
-pub fn record_text_batch_build_ns(_value: u64) {}
 pub fn record_publish_enqueue_wait_ns(_value: u64) {}
 pub fn record_write_ns(_value: u64) {}
 pub fn record_send_await_ns(_value: u64) {}

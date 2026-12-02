@@ -1,6 +1,7 @@
 //! A publish that names its shard goes there, and only to a shard the stream
 //! has.
 
+use felix_wire::Frame;
 use felix_wire::routing::{ShardRouting, shard_for_routing};
 
 use super::routing::ingress_with_routing;
@@ -102,7 +103,7 @@ async fn an_acked_publish_out_of_range_is_answered_and_not_written() {
         &mut key,
         false,
         false,
-        AckEncoding::Json,
+        AckEncoding::Binary,
         &out_ack_tx,
         &out_ack_depth,
         &ack_throttle_tx,
@@ -125,12 +126,12 @@ async fn an_acked_publish_out_of_range_is_answered_and_not_written() {
     .await
     .expect("handled");
     match out_ack_rx.recv().await {
-        Some(Outgoing::Message(Message::PublishError {
+        Some(Outgoing::PublishAck {
             request_id: 7,
-            code: Some(felix_wire::ErrorCode::InvalidRequest),
-            message,
+            code: Some((felix_wire::ErrorCode::InvalidRequest, _)),
+            error: Some(message),
             ..
-        })) => assert!(message.contains("out of range"), "{message}"),
+        }) => assert!(message.contains("out of range"), "{message}"),
         other => panic!("expected invalid_request, got {other:?}"),
     }
     assert!(rx.try_recv().is_err(), "a refused publish was queued");
@@ -150,4 +151,170 @@ async fn a_stream_not_routed_yet_is_retryable_not_out_of_range() {
         named_shard(&context, "t1", "ns", "just-created", 0).expect("shard 0"),
         0
     );
+}
+
+/// A batch frame naming `shard`, acked when `request_id` is given.
+fn named_shard_frame(shard: u32, request_id: Option<u64>) -> Frame {
+    let bytes = felix_wire::binary::encode_publish_batch_bytes_with_headers(
+        request_id.map(|id| (id, felix_wire::AckMode::PerBatch)),
+        None,
+        Some(shard),
+        None,
+        "t1",
+        "ns",
+        "stream",
+        &[b"payload"],
+        &[None],
+    )
+    .expect("encode batch");
+    Frame::decode(bytes).expect("decode frame")
+}
+
+/// A broker whose stream has the four shards the routing table names.
+async fn broker_with_four_shards() -> Broker {
+    let broker = Broker::new(EphemeralCache::new().into());
+    broker.register_tenant("t1").await.expect("tenant");
+    broker
+        .register_namespace("t1", "ns")
+        .await
+        .expect("namespace");
+    broker
+        .register_stream(
+            "t1",
+            "ns",
+            "stream",
+            felix_broker::StreamMetadata {
+                shards: 4,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("stream");
+    broker
+}
+
+/// The shard a queued job was resolved to.
+fn queued_shard(job: &PublishJob) -> u32 {
+    match &job.target {
+        PublishTarget::Resolved {
+            shard: Some(key), ..
+        } => key.shard,
+        _ => panic!("expected a job resolved to a shard"),
+    }
+}
+
+async fn acked_named_shard(shard: u32) -> (Option<PublishJob>, Vec<Outgoing>) {
+    let broker = broker_with_four_shards().await;
+    let (mut publish_ctx, mut rx, _tx) = make_publish_context(2);
+    publish_ctx.ingress = Some(Arc::new(ingress_with_routing(4, ShardRouting::Modulo)));
+    let auth_ctx = make_auth_ctx("t1", &["stream.publish:stream:t1/*/*"]);
+    let (out_tx, mut out_rx) = mpsc::channel(4);
+    let (throttle_tx, _throttle_rx) = watch::channel(false);
+    let (cancel_tx, _cancel_rx) = watch::channel(false);
+    handle_acked_binary_publish_batch_control(
+        &broker,
+        &mut HashMap::default(),
+        &mut String::new(),
+        &publish_ctx,
+        &named_shard_frame(shard, Some(7)),
+        Some(&auth_ctx),
+        None,
+        false,
+        false,
+        false,
+        &out_tx,
+        &Arc::new(AtomicUsize::new(0)),
+        &throttle_tx,
+        &Arc::new(parking_lot::Mutex::new(
+            AckTimeoutState::new(Instant::now()),
+        )),
+        &cancel_tx,
+        &CommitAcks::detached(Arc::new(Semaphore::new(1))),
+    )
+    .await
+    .expect("handled");
+    let mut answers = Vec::new();
+    while let Ok(answer) = out_rx.try_recv() {
+        answers.push(answer);
+    }
+    (rx.try_recv().ok(), answers)
+}
+
+/// **An acked binary batch lands on the shard it names.** The key would hash
+/// elsewhere; the broker uses the shard as given.
+#[tokio::test]
+async fn an_acked_binary_batch_lands_on_its_named_shard() {
+    for shard in 0..4 {
+        let (job, answers) = acked_named_shard(shard).await;
+        let job = job.unwrap_or_else(|| panic!("shard {shard}: nothing queued: {answers:?}"));
+        assert_eq!(queued_shard(&job), shard);
+    }
+}
+
+/// An acked binary batch naming a shard the stream lacks is answered
+/// `invalid_request` and writes nothing.
+#[tokio::test]
+async fn an_acked_binary_batch_to_a_missing_shard_is_refused() {
+    let (job, answers) = acked_named_shard(4).await;
+    assert!(job.is_none(), "a refused batch was queued");
+    match answers.as_slice() {
+        [
+            Outgoing::PublishAck {
+                request_id: 7,
+                code: Some((felix_wire::ErrorCode::InvalidRequest, _)),
+                error: Some(_),
+                ..
+            },
+        ] => {}
+        other => panic!("expected invalid_request, got {other:?}"),
+    }
+}
+
+/// Unacked, a batch naming a shard goes there, and one naming a shard the
+/// stream lacks is dropped.
+#[tokio::test]
+async fn an_unacked_binary_batch_follows_its_named_shard() {
+    let auth_ctx = make_auth_ctx("t1", &["stream.publish:stream:t1/*/*"]);
+    for (shard, expected) in [(3, Some(3)), (4, None)] {
+        let broker = broker_with_four_shards().await;
+        let (mut publish_ctx, mut rx, _tx) = make_publish_context(2);
+        publish_ctx.ingress = Some(Arc::new(ingress_with_routing(4, ShardRouting::Modulo)));
+        handle_binary_publish_batch_control(
+            &broker,
+            &mut HashMap::default(),
+            &mut String::new(),
+            &publish_ctx,
+            &named_shard_frame(shard, None),
+            Some(&auth_ctx),
+            None,
+            false,
+            &watch::channel(false).0,
+        )
+        .await
+        .expect("handled");
+        assert_eq!(rx.try_recv().ok().as_ref().map(queued_shard), expected);
+    }
+}
+
+/// The uni stream has no answer to give, so a batch naming a missing shard is
+/// dropped; one naming a shard it has goes there.
+#[tokio::test]
+async fn a_uni_binary_batch_follows_its_named_shard() {
+    let auth_ctx = make_auth_ctx("t1", &["stream.publish:stream:t1/*/*"]);
+    for (shard, expected) in [(2, Some(2)), (4, None)] {
+        let broker = broker_with_four_shards().await;
+        let (mut publish_ctx, mut rx, _tx) = make_publish_context(2);
+        publish_ctx.ingress = Some(Arc::new(ingress_with_routing(4, ShardRouting::Modulo)));
+        handle_binary_publish_batch_uni(
+            &broker,
+            &mut HashMap::default(),
+            &mut String::new(),
+            &publish_ctx,
+            &named_shard_frame(shard, None),
+            Some(&auth_ctx),
+        )
+        .await
+        .expect("handled");
+        assert_eq!(rx.try_recv().ok().as_ref().map(queued_shard), expected);
+    }
 }

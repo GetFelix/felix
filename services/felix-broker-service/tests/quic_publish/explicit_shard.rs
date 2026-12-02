@@ -4,6 +4,7 @@
 
 use super::shard_streams::TwoShards;
 use super::*;
+use felix_wire::Frame;
 
 const TENANT: &str = "t1";
 const NAMESPACE: &str = "default";
@@ -137,48 +138,56 @@ async fn a_keyed_publish_routes_by_hash_and_sequences_follow_the_named_shard() -
     let connection = quic.connect(fixture.addr, "localhost").await?;
     let (mut send, mut recv) = connection.open_bi().await?;
     let mut scratch = felix_broker_service::serving::quic::FrameScratch::new();
-    let mut exchange = async |message: Message| -> Result<Option<Message>> {
-        felix_broker_service::serving::quic::write_message(&mut send, message).await?;
-        felix_broker_service::serving::quic::read_message_limited(&mut recv, 1 << 20, &mut scratch)
-            .await
+    let mut exchange = async |bytes: bytes::Bytes| -> Result<Option<Frame>> {
+        send.write_all(&bytes).await?;
+        felix_broker_service::serving::quic::read_frame_limited_into(
+            &mut recv,
+            1 << 20,
+            &mut scratch,
+        )
+        .await
+    };
+    let message = |bytes: Option<Frame>| -> Result<Option<Message>> {
+        bytes.map(Message::decode).transpose().map_err(Into::into)
     };
 
-    match exchange(felix_wire::baseline_auth(
-        fixture.auth.tenant_id.clone(),
-        fixture.auth.token.clone(),
-    ))
-    .await?
-    {
+    let auth =
+        felix_wire::baseline_auth(fixture.auth.tenant_id.clone(), fixture.auth.token.clone());
+    match message(exchange(auth.encode()?.encode()).await?)? {
         Some(Message::AuthOk { .. }) => {}
         other => anyhow::bail!("expected an AuthOk, got {other:?}"),
     }
 
     // Keyed, with no shard: routed by hash.
-    let keyed = Message::PublishBatch {
-        tenant_id: TENANT.to_string(),
-        namespace: NAMESPACE.to_string(),
-        stream: STREAM.to_string(),
-        payloads: vec![b"hashed".to_vec()],
-        key: Some(fixture.key_for(1, 0)),
-        shard: None,
-        request_id: Some(1),
-        ack: Some(AckMode::PerBatch),
-    };
-    let json = serde_json::to_string(&keyed)?;
-    assert!(!json.contains("shard"), "{json}");
-    match exchange(keyed).await? {
-        Some(Message::PublishOk { request_id: 1, .. }) => {}
-        other => anyhow::bail!("keyed publish: {other:?}"),
-    }
+    let keyed = felix_wire::binary::encode_acked_publish_batch_bytes_keyed(
+        1,
+        AckMode::PerBatch,
+        Some(&fixture.key_for(1, 0)),
+        TENANT,
+        NAMESPACE,
+        STREAM,
+        &[b"hashed".to_vec()],
+    )?;
+    let ack = felix_wire::binary::decode_publish_ack(
+        &exchange(keyed)
+            .await?
+            .context("no ack for the keyed publish")?,
+    )?;
+    anyhow::ensure!(
+        ack.request_id == 1 && ack.error.is_none(),
+        "keyed publish: {ack:?}"
+    );
 
-    let producer_id = match exchange(Message::ProducerInit { request_id: 2 }).await? {
-        Some(Message::ProducerInitOk { producer_id, .. }) => producer_id,
-        other => anyhow::bail!("producer_init: {other:?}"),
-    };
+    let producer_id =
+        match message(exchange(Message::ProducerInit { request_id: 2 }.encode()?.encode()).await?)?
+        {
+            Some(Message::ProducerInitOk { producer_id, .. }) => producer_id,
+            other => anyhow::bail!("producer_init: {other:?}"),
+        };
     // Sequence 0 on each named shard: each shard numbers its own batches, so
     // neither is a duplicate of the other. The key would hash to shard 1.
     for (request_id, shard) in [(3, 0), (4, 1)] {
-        let answer = exchange(Message::PublishIdempotent {
+        let answer = Message::PublishIdempotent {
             tenant_id: TENANT.to_string(),
             namespace: NAMESPACE.to_string(),
             stream: STREAM.to_string(),
@@ -188,8 +197,8 @@ async fn a_keyed_publish_routes_by_hash_and_sequences_follow_the_named_shard() -
             request_id,
             producer_id,
             sequence: 0,
-        })
-        .await?;
+        };
+        let answer = message(exchange(answer.encode()?.encode()).await?)?;
         anyhow::ensure!(
             matches!(answer, Some(Message::PublishOk { request_id: id, .. }) if id == request_id),
             "idempotent publish to shard {shard}: {answer:?}"

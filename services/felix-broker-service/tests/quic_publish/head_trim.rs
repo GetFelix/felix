@@ -79,28 +79,31 @@ impl Session {
 
     /// Publish `count` records to a shard that holds none yet.
     async fn publish(&mut self, count: usize) -> Result<()> {
-        let answer = self
-            .exchange(Message::PublishBatch {
-                tenant_id: "t1".to_string(),
-                namespace: "default".to_string(),
-                stream: "orders".to_string(),
-                payloads: (0..count).map(|n| format!("r{n}").into_bytes()).collect(),
-                key: None,
-                shard: None,
-                request_id: Some(1),
-                ack: Some(AckMode::PerBatch),
-            })
-            .await?;
+        let payloads: Vec<Vec<u8>> = (0..count).map(|n| format!("r{n}").into_bytes()).collect();
+        let bytes = felix_wire::binary::encode_acked_publish_batch_bytes(
+            1,
+            AckMode::PerBatch,
+            "t1",
+            "default",
+            "orders",
+            &payloads,
+        )?;
+        self.send.write_all(&bytes).await?;
+        let frame = timeout(
+            Duration::from_secs(10),
+            felix_broker_service::serving::quic::read_frame_limited_into(
+                &mut self.recv,
+                1 << 20,
+                &mut self.scratch,
+            ),
+        )
+        .await??
+        .context("the broker closed the stream")?;
+        let ack = felix_wire::binary::decode_publish_ack(&frame)?;
         // An offset is sent only once the batch is in the log.
         anyhow::ensure!(
-            matches!(
-                answer,
-                Message::PublishOk {
-                    offset: Some(0),
-                    ..
-                }
-            ),
-            "publish acked after its write at 0: {answer:?}"
+            ack.error.is_none() && ack.offset == Some(0),
+            "publish acked after its write at 0: {ack:?}"
         );
         Ok(())
     }

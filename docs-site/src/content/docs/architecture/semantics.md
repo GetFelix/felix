@@ -388,7 +388,7 @@ sequenceDiagram
     participant S1 as Fast Subscriber
     participant S2 as Slow Subscriber
     
-    P->>B: publish_batch
+    P->>B: publish batch
     B-->>P: ack (immediate)
     B->>F: dequeue for fanout
     par Independent fanout
@@ -609,11 +609,11 @@ watch the key (`watch_cache`); see [Cache](/features/cache/).
 
 ```json
 {
-  "type": "publish",
+  "type": "subscribe",
   "tenant_id": "acme-corp",
   "namespace": "production",
   "stream": "orders",
-  "payload": "..."
+  "start": "latest"
 }
 ```
 

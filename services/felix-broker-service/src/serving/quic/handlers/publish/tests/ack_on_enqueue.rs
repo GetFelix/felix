@@ -44,56 +44,6 @@ async fn fence_then_claim(mut leader: Leader, mut rx: TestReceiver, worker: Publ
 }
 
 #[tokio::test]
-async fn a_publish_acked_on_enqueue_is_written_across_a_move() {
-    let leader = Leader::start().await;
-    let (queued, rx, worker) = queue_and_worker(&leader);
-    let (out_tx, mut out_rx) = mpsc::channel(4);
-    let (throttle_tx, _throttle_rx) = watch::channel(false);
-    let (cancel_tx, _cancel_rx) = watch::channel(false);
-    let commit_acks = CommitAcks::detached(Arc::new(Semaphore::new(1)));
-    handle_publish_message(
-        &leader.broker,
-        &queued,
-        &mut HashMap::default(),
-        &mut String::new(),
-        false,
-        // Acked on enqueue: the default.
-        false,
-        &out_tx,
-        &Arc::new(AtomicUsize::new(0)),
-        &throttle_tx,
-        &Arc::new(parking_lot::Mutex::new(
-            AckTimeoutState::new(Instant::now()),
-        )),
-        &cancel_tx,
-        &commit_acks,
-        TENANT.to_string(),
-        NAMESPACE.to_string(),
-        DURABLE.to_string(),
-        b"acked".to_vec(),
-        None,
-        None,
-        Some(7),
-        Some(felix_wire::AckMode::PerMessage),
-        false,
-        String::new(),
-    )
-    .await
-    .expect("publish handled");
-    match out_rx.recv().await.expect("ack") {
-        Outgoing::Message(Message::PublishOk {
-            request_id: 7,
-            offset: None,
-        }) => {}
-        other => panic!("expected an ack on enqueue, got {other:?}"),
-    }
-
-    let tail = fence_then_claim(leader, rx, worker).await;
-    assert_eq!(tail, 1, "an acknowledged publish was not written");
-}
-
-/// The batch path, which the binary publish frame goes through.
-#[tokio::test]
 async fn a_batch_acked_on_enqueue_is_written_across_a_move() {
     let leader = Leader::start().await;
     let (queued, rx, worker) = queue_and_worker(&leader);
