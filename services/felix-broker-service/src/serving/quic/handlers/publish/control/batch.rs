@@ -1,4 +1,5 @@
-//! A JSON publish batch on the control stream.
+//! An acknowledged publish batch on the control stream: a binary acked batch
+//! or a `publish_idempotent`.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -29,7 +30,6 @@ use crate::serving::quic::handlers::publish::route::{
 };
 use crate::serving::quic::handlers::publish::{
     CommitAcks, PublishAs, PublishContext, PublishJob, PublishReply, StreamHandleCache,
-    record_json_publish,
 };
 use crate::serving::quic::telemetry::{
     count_publish, count_publish_accepted, t_histogram, t_now_if,
@@ -56,7 +56,7 @@ pub(crate) async fn handle_publish_batch_message(
     namespace: String,
     stream: String,
     payloads: Vec<Bytes>,
-    // Each payload's headers block, when any has one; never from JSON.
+    // Each payload's headers block, when any has one.
     headers: Option<Vec<Option<Bytes>>>,
     key: Option<bytes::Bytes>,
     // Used instead of hashing `key` when the client named a shard.
@@ -73,7 +73,6 @@ pub(crate) async fn handle_publish_batch_message(
     // client.
     producer: Option<(u64, u64, SequenceReuse)>,
 ) -> Result<()> {
-    record_json_publish("publish_batch");
     let PublishAs {
         credential,
         publisher,
@@ -137,12 +136,9 @@ pub(crate) async fn handle_publish_batch_message(
         count_publish("dropped");
         return Ok(());
     }
-    // PublishBatch protocol (control stream):
-    // - Client sends PublishBatch { payloads, request_id?, ack }.
-    // - Broker enqueues all payloads as one unit and responds:
-    //   - AckMode::None -> no response.
-    //   - AckMode::PerBatch -> PublishOk/PublishError with request_id (acks may be out of order).
-    // - request_id is required for any acked publish.
+    // The batch is enqueued as one unit and answered once, under its
+    // request_id (answers may be out of order). request_id is required for any
+    // acked publish.
     let span = tracing::trace_span!(
         "publish_batch",
         tenant_id = %tenant_id,
@@ -276,9 +272,10 @@ pub(crate) async fn handle_publish_batch_message(
         // about whether the sequence was taken, which is what the producer needs
         // to know before it sends the next.
         let idempotent = producer.is_some();
-        // See the single-publish path: a forward is acknowledged only once the owner
-        // has answered, whatever `ack_on_commit` says, and a `Quorum` publish only
-        // once a majority holds it.
+        // A forward is acknowledged only once the owner has answered, whatever
+        // `ack_on_commit` says: that setting means "accepted by this broker is
+        // good enough", and a forwarding broker has accepted nothing. A `Quorum`
+        // publish likewise only once a majority holds it.
         let forwarding = matches!(target, Some(PublishTarget::Forward { .. }));
         // Who to tell the client about, when this batch is being forwarded.
         //
@@ -333,9 +330,8 @@ pub(crate) async fn handle_publish_batch_message(
             .iter()
             .map(|payload| payload.len())
             .collect::<Vec<_>>();
-        // Same reasoning as the JSON path above: `Quorum` outranks the local
-        // ack-on-commit policy, because it is the stream saying this broker alone
-        // cannot answer for the record.
+        // `Quorum` outranks the local ack-on-commit policy, because it is the
+        // stream saying this broker alone cannot answer for the record.
         //
         // The lease check goes last because it reads the clock: see
         // `PublishContext::must_wait_for_write`.
@@ -355,7 +351,6 @@ pub(crate) async fn handle_publish_batch_message(
                 payload_bytes: payload_bytes.iter().sum::<usize>() as u64,
                 forwarded_to,
                 start: crate::serving::quic::telemetry::t_instant_now(),
-                single: false,
             }) else {
                 // Too many answers owed. Nothing is queued, so the client may
                 // retry without writing the batch twice.

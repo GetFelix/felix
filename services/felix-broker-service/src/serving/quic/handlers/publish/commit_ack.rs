@@ -35,7 +35,6 @@ use crate::serving::quic::ACK_WAITERS_MAX;
 use crate::serving::quic::client_error::ClientError;
 use crate::serving::quic::errors::AckEnqueueError;
 #[cfg(feature = "telemetry")]
-use crate::serving::quic::telemetry::t_histogram;
 use crate::serving::quic::telemetry::{
     TelemetryInstant, count_publish, count_publish_accepted, t_consume_instant, t_counter,
 };
@@ -94,8 +93,6 @@ struct Slot {
     payload_bytes: u64,
     forwarded_to: Option<felix_wire::binary::PublishOwner>,
     start: TelemetryInstant,
-    /// A single publish records its commit latency; a batch does not.
-    single: bool,
 }
 
 /// What one acknowledged publish is answered with.
@@ -105,7 +102,6 @@ pub(crate) struct AckRequest {
     pub(crate) payload_bytes: u64,
     pub(crate) forwarded_to: Option<felix_wire::binary::PublishOwner>,
     pub(crate) start: TelemetryInstant,
-    pub(crate) single: bool,
 }
 
 /// Travels with the publish job and answers the client when the job settles.
@@ -206,7 +202,6 @@ impl CommitAcks {
             payload_bytes: request.payload_bytes,
             forwarded_to: request.forwarded_to,
             start: request.start,
-            single: request.single,
         });
         Some((
             CommitReply {
@@ -502,11 +497,6 @@ impl CommitReply {
         let outgoing = match result {
             Ok(offset) => {
                 count_publish_accepted("ok", slot.payload_bytes);
-                #[cfg(feature = "telemetry")]
-                if slot.single {
-                    t_histogram!("felix_publish_latency_ms", "mode" => "commit")
-                        .record(slot.start.elapsed().as_secs_f64() * 1000.0);
-                }
                 slot.encoding
                     .ok_forwarded(slot.request_id, offset, slot.forwarded_to.clone())
             }
@@ -515,8 +505,6 @@ impl CommitReply {
                 slot.encoding.refuse(slot.request_id, &err)
             }
         };
-        #[cfg(not(feature = "telemetry"))]
-        let _ = slot.single;
         self.inner.answer(&slot, outgoing);
     }
 }

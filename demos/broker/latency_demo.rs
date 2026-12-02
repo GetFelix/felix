@@ -777,8 +777,8 @@ async fn run_case(config: DemoConfig) -> Result<(DemoResult, Option<TimingSummar
     )?);
     let addr = server.local_addr()?;
     broker_config.fanout_batch_size = config.batch_size.max(1);
-    // Tune the pipeline by delivery semantics. Only the single-message JSON path
-    // waits for per-message acknowledgements; binary publishes are fire-and-forget
+    // Tune the pipeline by delivery semantics. Only the single-message acked path
+    // waits for per-message acknowledgements; `--binary` publishes are fire-and-forget
     // even with batch size 1 and therefore need lossless ingress backpressure.
     if use_ack {
         // Block the core per-subscriber queue too, not just the lane queue below it:
@@ -1609,13 +1609,11 @@ async fn publish_batch(
     let payloads = (0..batch_size)
         .map(|_| encode_payload(payload_bytes))
         .collect::<Vec<_>>();
-    // The JSON encoding on purpose: the demo's whole point is the comparison
-    // against the binary path above, so it has to keep reaching the deprecated
-    // call rather than routing around it.
-    #[allow(deprecated)]
+    // The acked path: one batch frame that waits for the broker's answer,
+    // against the fire-and-forget bytes path above.
     if batch_size == 1 {
         publisher
-            .publish_json(
+            .publish(
                 "t1",
                 "default",
                 stream.as_str(),
@@ -1629,7 +1627,7 @@ async fn publish_batch(
             .await?;
     } else {
         publisher
-            .publish_batch_json(
+            .publish_batch(
                 "t1",
                 "default",
                 stream.as_str(),

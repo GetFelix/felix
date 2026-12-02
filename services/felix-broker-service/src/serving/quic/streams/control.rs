@@ -194,7 +194,7 @@ pub(super) async fn run_control_loop<S: FrameSource + ?Sized>(
         // on the next frame boundary and stays parseable. Answering and continuing
         // means the peer actually receives the diagnostic — tearing the stream down
         // here would race the writer task and usually deliver EOF instead.
-        if crate::serving::quic::codec::refuses_flags(frame.header.flags, session.peer_flags_ext) {
+        if crate::serving::quic::codec::refuses_frame(&frame, session.peer_flags_ext) {
             send_control_error(
                 &out_ack_tx,
                 &out_ack_depth,
@@ -349,54 +349,6 @@ pub(super) async fn run_control_loop<S: FrameSource + ?Sized>(
                     client_flags_ext,
                     client_features,
                     client_features_hi,
-                )
-                .await?
-            }
-            Message::Publish {
-                tenant_id,
-                namespace,
-                stream,
-                payload,
-                key,
-                shard,
-                request_id,
-                ack,
-            } => {
-                publish::publish(
-                    &cx,
-                    &mut session,
-                    tenant_id,
-                    namespace,
-                    stream,
-                    payload,
-                    key,
-                    shard,
-                    request_id,
-                    ack,
-                )
-                .await?
-            }
-            Message::PublishBatch {
-                tenant_id,
-                namespace,
-                stream,
-                payloads,
-                key,
-                shard,
-                request_id,
-                ack,
-            } => {
-                publish::publish_batch(
-                    &cx,
-                    &mut session,
-                    tenant_id,
-                    namespace,
-                    stream,
-                    payloads,
-                    key,
-                    shard,
-                    request_id,
-                    ack,
                 )
                 .await?
             }
@@ -1279,16 +1231,6 @@ struct Session {
 /// whether it is idempotent.
 fn pipelined_request(message: &Message) -> Option<(u64, bool)> {
     match message {
-        Message::Publish {
-            request_id: Some(request_id),
-            ack,
-            ..
-        }
-        | Message::PublishBatch {
-            request_id: Some(request_id),
-            ack,
-            ..
-        } if *ack != Some(felix_wire::AckMode::None) => Some((*request_id, false)),
         Message::PublishIdempotent { request_id, .. } => Some((*request_id, true)),
         _ => None,
     }
