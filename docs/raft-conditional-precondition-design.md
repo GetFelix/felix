@@ -1,10 +1,10 @@
 # Refusing a conditional publish before it is appended: design
 
-Status: proposed, not built. Tracks
+Status: decided, not built. Tracks
 [#3498](https://github.com/GetFelix/felix/issues/3498). Checked against
 `ad0f52ff3` and the pinned openraft 0.10.2.
 
-Proposed: a conditional write on a Raft shard (`publish_if`, a `commit` with
+Decided: a conditional write on a Raft shard (`publish_if`, a `commit` with
 `expected_offset`, a client's `trim_before`) is handed to openraft with
 `WriteOption::expect_last_log_id` set to the log id that must be the leader's
 last entry for the write to land at its expected offset. openraft compares that
@@ -119,6 +119,11 @@ the leader's last index is `X - 1`. The propose task sends it with:
 WriteOption::expect_leader(T).with_last_log_id(LogId(T, X - 1))
 ```
 
+The term alone names the entry's leader because Felix declares openraft's
+`leader_id_std`, whose committed leader id is just the term
+(`crates/server/felix-replication/src/raft/types.rs:573` `leader_id_std`);
+under `leader_id_adv` it would carry the leader's node id too.
+
 By the previous section this is not an approximation: the precondition holds
 if and only if the write would land at `X`. It cannot refuse a write that
 would have landed at its offset, and it cannot admit one that would not.
@@ -162,6 +167,19 @@ answered before its turn in the commit hold and holds nothing up behind it
 (`crates/server/felix-broker/src/broker/publish/proposed.rs:826` `refuse`,
 `crates/server/felix-replication/src/raft/deliver.rs:925` `NotAppended`).
 Group commit and fsync batching see one less entry.
+
+**What isolating costs.** A conditional write never shares a `write_many`
+call, so where most writes are conditional each one is its own RaftCore
+message, its own leader append and its own segment write, where today
+several queued batches share one. The fsync is still shared: the Raft log's
+flush task takes every append queued while a flush runs and answers them
+all from one flush of the newest
+(`crates/server/felix-storage/src/raft_log/flush_queue.rs:131` `recv_many`,
+and `crates/server/felix-storage/src/disk_log/sync.rs`, "Group commit").
+The per-call and per-append work is the cost; whether the refusals saved
+outweigh it is not known until it is measured. No perf cell publishes
+conditionally today (`felix-loadgen` has no conditional mode), so PR 2 adds
+one and reports a paired A/B before claiming anything.
 
 **Telling the outcomes apart.** Today an openraft error other than
 `ForwardToLeader` is read as a discarded entry, an unknown outcome
@@ -328,7 +346,7 @@ No fleet setting is needed: the precondition is the leader's own business,
 and what reaches disk and followers is a plain record, as before.
 
 What a client can observe: on a Raft shard a refused `publish_if` or
-conditional `commit` no longer consumes offsets, as on the hybrid, so the
+conditional `commit` no longer consumes offsets, so the
 `tail` after a refusal is lower by the batch's record count than it would be
 today. `docs/protocol.md` ("PublishIf" and the conditional `commit`) and
 `docs/per-shard-raft.md` ("Conditional publishes") drop the "consumes one
@@ -345,6 +363,10 @@ offset per record" sentences.
      refusal; the refused path waits for the commit of `actual`.
    - `blank_at` stays. A blank stored by it for a precondition-guarded entry
      logs an error and counts it in a metric that tests assert is zero.
+   - A conditional mode in `felix-loadgen` and a conditional-heavy cell
+     (several writers racing for one shard's tail, RF 3), with a paired A/B
+     against main on the same runner: throughput, p99 and fsyncs per
+     acknowledged write.
    - Docs: `docs/per-shard-raft.md`, `docs/protocol.md`, a changelog
      fragment.
 3. **Step 4 of #3359** carries the offset mapping and its resend rule.
@@ -398,21 +420,19 @@ offset, entry, fsync or round.
   offset, but still an entry, an fsync and a round, and the answer waits for
   the commit.
 
-## Open questions
+## Decisions
 
-1. **Answer a mismatch at once, or after `actual` commits?** At once is a
-   round faster and matches the hybrid, which checks against its uncommitted
-   tail. After the commit keeps today's Raft guarantee that a mismatch is
-   never caused by an entry that is later cut. Recommendation: after the
-   commit.
-2. **Keep `blank_at` until #3359 step 4?** Recommendation: yes, with the
-   counter that must stay zero. It costs one comparison per append.
-3. **Land before #3359's adapter?** Recommendation: yes, for the reasons in
-   "Order".
-4. **The resend bound after step 4.** Recommendation: two resends, then a
-   plain derived-base decision; revisit with a count of how often a count-0
-   entry gets in the way under consumer group load.
-5. **Answer a kept conditional publish early on a `Leader` stream?** Its
-   offset is fixed at the append now, so it could be answered on the lease
-   like a plain publish. Recommendation: not in this change; track it
-   separately with its own model check.
+1. **A mismatch is answered after `actual` commits.** A mismatch is then
+   never caused by an entry that is later cut, as today on Raft; answering
+   at once would save a round but could report a tail that never commits.
+2. **`blank_at` stays until #3359 step 4**, with a counter that must stay
+   zero. It costs one comparison per append and keeps a second check behind
+   the precondition.
+3. **This lands before #3359's adapter.** It touches no bytes on disk and
+   leaves the adapter one conversion to make (see "Order").
+4. **After step 4, two resends, then the derived-base decision.** It keeps
+   heavy consumer group traffic from starving a conditional writer; the
+   bound is revisited with a count of how often a count-0 entry intervenes.
+5. **Answering a kept conditional publish early on a `Leader` stream is not
+   in this change.** It needs its own model check and measurement; tracked
+   in [#3517](https://github.com/GetFelix/felix/issues/3517).
