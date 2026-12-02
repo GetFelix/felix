@@ -74,16 +74,18 @@ done
 printf '%s' "$rss" | tee "$out/rss.txt"
 
 kill -KILL "$profiled"
-for _ in $(seq 1 120); do
-  ls "$HEAP_DIR"/broker.*.zst "$HEAP_DIR"/broker.*.gz >/dev/null 2>&1 && ! pgrep -x heaptrack_interp >/dev/null && break
+# The interpreter finishes the file once the broker is gone.
+for _ in $(seq 1 90); do
+  pgrep -f heaptrack_interpret >/dev/null || break
   sleep 2
 done
-sleep 5
-raw=$(ls "$HEAP_DIR"/broker.*.zst "$HEAP_DIR"/broker.*.gz 2>/dev/null | head -1)
+sleep 3
+raw=$(find "$HEAP_DIR" -maxdepth 1 -name 'broker.*' \( -name '*.zst' -o -name '*.gz' \) | head -1)
 [ -n "$raw" ] || { ls -l "$HEAP_DIR"; echo "no heaptrack output" >&2; exit 1; }
 cp "$raw" "$out/"
 # -n: entries per section; -s: stack depth shown; leaked = live at the kill.
 heaptrack_print -f "$raw" --print-leaks -n 40 -a 0 -T 0 -s 12 >"$out/heaptrack.txt" 2>"$out/heaptrack.err" || true
 # The same leaked list, one line per allocation site (the top frame), for quick reading.
 heaptrack_print -f "$raw" --print-leaks -n 60 -a 0 -T 0 -s 1 >"$out/heaptrack-flat.txt" 2>/dev/null || true
+heaptrack_print -f "$raw" -n 30 -s 10 >"$out/heaptrack-default.txt" 2>/dev/null || true
 ls -l "$out"
