@@ -384,3 +384,6 @@ fn a_sync_covers_what_was_appended_before_it() {
     log.truncate_after(Some(10)).expect("truncate");
     assert_eq!(log.synced(), Some(10));
 }
+
+#[cfg(feature = "sim")]
+mod crash_points;
