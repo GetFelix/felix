@@ -598,7 +598,9 @@ async fn the_window_opens_only_when_an_answer_is_late() {
     tokio::time::sleep(Duration::from_millis(1)).await;
     tx.unbounded_send(append(2, 7, 8, 5)).unwrap();
     tokio::time::sleep(Duration::from_millis(4)).await;
-    // The second append is out for less than a round trip: the third waits.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    // The second append is out for less than two round trips: the third
+    // waits.
     assert_eq!(follower.arrived().len(), 2);
     tokio::time::sleep(Duration::from_millis(10)).await;
     // Now its answer is late, and the third goes beside it.

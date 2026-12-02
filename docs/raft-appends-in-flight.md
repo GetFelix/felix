@@ -12,8 +12,8 @@ its own append left: about two round trips and two fsyncs to commit.
 
 Felix's client (`raft/network/client.rs`) keeps up to three appends in
 flight to each follower. It sends the next append ahead of an answer only
-once that answer is late: out longer than the last round trip to that
-follower. While answers come on time it sends one at a time, as openraft
+once that answer is late: out twice as long as the last round trip to that
+follower, since round trips vary that much under load. While answers come on time it sends one at a time, as openraft
 does, so each append carries every entry that came meanwhile. Sent ahead,
 each would carry one, and under steady load that costs more round trips and
 fsyncs than it saves (batch-1 latency was about 5% worse in a paired RF 3

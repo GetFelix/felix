@@ -231,7 +231,8 @@ struct Lane<A, S> {
     /// within it, the next append waits for the one before, as openraft's
     /// own client does, and so carries every entry that came meanwhile;
     /// sent ahead, each would carry one, which costs more than it saves
-    /// under steady load. Only a late answer opens the window.
+    /// under steady load. Only an answer out twice this long opens the
+    /// window: round trips vary by more than that under load.
     round_trip: Duration,
 }
 
@@ -249,7 +250,7 @@ where
             {
                 self.send(held);
             }
-            let late = self.sent_at.front().map(|sent| *sent + self.round_trip);
+            let late = self.sent_at.front().map(|sent| *sent + 2 * self.round_trip);
             let open = late.is_none_or(|late| tokio::time::Instant::now() >= late);
             if self.pulling.is_none()
                 && self.sent.len() < self.window
