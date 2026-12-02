@@ -1098,9 +1098,11 @@ named `<first index, 20 digits>.frames` with the index beside it as
   caller gives (the snapshot's), so a crash before the restart began does
   not leave a log that refuses the next entry.
 - **A read by offset returns a conditional batch only whole.** A read that
-  starts inside one goes back to its first piece, one that ends inside one
-  reads on to its last, a batch cut short by a leader change is never
-  returned, and one whose last piece is not in the log yet is held back.
+  starts inside one goes back to its first piece, and one whose first
+  pieces were purged reads as trimmed. A page that ends inside one reads
+  only the rest of that batch. A batch cut short by a leader change is
+  never returned, and one whose last piece is not in the log yet is held
+  back.
 - **A newest segment whose creation never finished is removed.** A
   segment's header is synced before any frame goes after it, so a newest
   file shorter than a header, or exactly a header that does not decode,
