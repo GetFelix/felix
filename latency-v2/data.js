@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796251485914,
+  "lastUpdate": 1796254865628,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -98604,6 +98604,72 @@ window.BENCHMARK_DATA = {
             "range": "26.78",
             "unit": "us",
             "extra": "trials: 5\nmedian: 396.00\nmean: 404.80\nstdev: 26.78\ncv: 6.62%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "36b5aa84594688ebde26fce2408a9f8efa20fae8",
+          "message": "fix(test): broker restart tests close the old broker's logs before reopening (#3514) (#3518)\n\n* fix(test): a record-header restart closes the old broker's logs before reopening (#3514)\n\nThe fixture's stop only aborted the accept loop. The connections that loop\nspawned keep the broker, and so its logs, until their clients go, and the\nnext start reopened the same directory right after. Since every log open\ntakes the directory lock (#3259), a connection that had not wound down yet\nmade that reopen fail with \"locked by another open\". Stop now calls\nBroker::shutdown_storage, as the broker's own stop does.\n\nA new test restarts with a client still connected: without the close the\nreopen is refused every time, and with it the old broker's late publish is\nrefused and nothing it holds reaches the reopened log.\n\nSpec-Unaffected: test fixture and docs only; no broker or storage behaviour changes.\n\n* fix(test): the counters fixture closes its logs on stop, so a restart can reopen them (#3514)\n\nSpec-Unaffected: test fixture only.",
+          "timestamp": "2026-12-02T23:34:07Z",
+          "tree_id": "ba1eb7fa3dfae0ecfa538b10eaab7e08b94c3449",
+          "url": "https://github.com/GetFelix/felix/commit/36b5aa84594688ebde26fce2408a9f8efa20fae8"
+        },
+        "date": 1796254851323,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 69,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 69.00\nmean: 69.00\nstdev: 0.71\ncv: 1.02%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 121,
+            "range": "6.58",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 121.00\nmean: 123.40\nstdev: 6.58\ncv: 5.33%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 163,
+            "range": "575.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 163.00\nmean: 531.40\nstdev: 575.84\ncv: 108.36%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 83,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 83.00\nmean: 83.40\nstdev: 0.55\ncv: 0.66%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 177,
+            "range": "8.32",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 177.00\nmean: 179.60\nstdev: 8.32\ncv: 4.64%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 261,
+            "range": "212.67",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 261.00\nmean: 351.20\nstdev: 212.67\ncv: 60.56%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
