@@ -152,9 +152,11 @@ The layout is in `docs/storage-format.md`, "Batch frames".
 
 A crash or power cut mid-append leaves a prefix of the last frame, or zeros
 from a sector boundary to the end of the file. Either way the scan finds a
-frame cut short (a short header, or a verified header whose length runs past
-the end of the file) or a zero-filled tail, and it drops that frame whole
-with everything after it. A frame is kept only when all of it is present and
+frame cut short (fewer bytes left than the smallest frame, or a verified
+header whose length runs past the end of the file) or a zero-filled tail,
+and it drops that frame whole with everything after it. A header cut short
+by what its unverified kind bits ask for could be a whole frame with a
+rotted kind, so it is repaired only with `repair_checksum_tail`. A frame is kept only when all of it is present and
 both checksums hold, so recovery never keeps part of a batch, whatever the
 ack level or fsync mode.
 
@@ -178,7 +180,8 @@ offset is derived from the last kept frame, as for any append.
 The storage rules hold as before. Frames are never rewritten. A torn tail
 is repaired and interior corruption is fatal. The frame index is derived:
 it is not loaded for another segment, its entries are dropped if out of
-order, and a scan rebuilds it. Preallocation reserves blocks without
+order or past the last whole frame, a read checks the frame at an entry
+before starting there, and a scan rebuilds it. Preallocation reserves blocks without
 changing the file size, so valid frames still end at EOF.
 
 ## Offsets and indexes

@@ -1009,8 +1009,11 @@ numbers rise along the file, so one index answers a read by Raft index and
 a read by offset. Frames that hold no record share their base offset with
 the next frame, so base offsets only have to not fall. Entries follow the
 record index's spacing rule and are never trusted: an index for another
-segment is not loaded, an entry out of order is dropped, and a scan
-rebuilds the index from the frames.
+segment is not loaded, an entry out of order or at or past the segment's
+last whole frame is dropped, and a scan rebuilds the index from the frames.
+Before a read starts at an entry it checks that a frame with the entry's
+index and base offset begins there; if not, the read walks from the
+segment's first frame instead.
 
 A read by offset seeks to the last entry at or below the offset, steps over
 frames by their headers alone, and reads the frame holding the offset in
@@ -1022,15 +1025,23 @@ rest of it.
 The scan applies the rules in [What recovery may repair](#what-recovery-may-repair)
 to frames instead of records, so the unit kept or dropped is a whole batch:
 
-- A file that ends inside a frame (inside its header, between records, or
-  inside the last record) is `Truncated`. The frame and everything after it
-  are dropped, and the log ends at the previous whole frame.
+- A file that ends inside a frame whose header verified (between records,
+  or inside the last record) is `Truncated`. So is a file that ends with
+  fewer bytes than the smallest frame (44) left, since no whole frame fits
+  there. The frame and everything after it are dropped, and the log ends at
+  the previous whole frame.
+- A file that ends inside the header the kind bits ask for, with at least
+  44 bytes left, is `FrameHeaderCut`. The kind bits are not verified, so a
+  whole acknowledged frame with a rotted kind looks the same. It is repaired
+  only with `repair_checksum_tail`.
 - An unknown kind code or a bad header checksum (`FrameKind`,
   `FrameHeaderChecksum`) is repaired only with `repair_checksum_tail` and
   only when the file ends within the 44 bytes of a header.
-- A frame that is all there and does not verify (`FrameChecksum`), or that
+- A frame that is all there and does not verify (`FrameChecksum`), that
   breaks the index or offset order (`IndexOutOfOrder`, `OffsetOutOfOrder`),
-  is repaired only with `repair_checksum_tail` and only as the last frame.
+  or whose offsets would run past `u64::MAX` (`OffsetOverflow`) is repaired
+  only with `repair_checksum_tail` and only as the last frame. The writer
+  refuses a frame whose offsets would wrap.
 - A verified frame of the wrong shape (`FrameShape`) or a falling generation
   is never repaired.
 - A zero-filled tail and damage past the durable mark are repaired, as for
@@ -1098,6 +1109,8 @@ delete the file and sync the directory first.
 | A frame over `MAX_FRAME_BYTES` | `FrameTooLarge`, raised before any allocation |
 | A verified frame whose records do not fill it, whose count does not fit its kind, or whose stream is not 0 | `FrameShape` |
 | A frame whose index is not one past the frame before | `IndexOutOfOrder` |
+| A file ending inside the header an unverified kind asks for, with a whole frame's worth of bytes left | `FrameHeaderCut` |
+| A frame whose offsets would run past `u64::MAX` | `OffsetOverflow` |
 
 Every error carries a `CorruptionSite` naming the shard, segment id and byte
 position, because "corruption detected" is not enough to act on at 3am.
