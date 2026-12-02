@@ -77,17 +77,21 @@
 (* record's count from the table. A claim lapses; a record at its attempt  *)
 (* bound is dead-lettered instead of handed out. A planned transfer fences *)
 (* the group, waits for the polls in flight, writes the standing claims    *)
-(* and asks for the transfer; if the term outlives an election timeout it  *)
+(* and the counts of records it delivered and no longer holds (#3542), and *)
+(* asks for the transfer; if the term outlives an election timeout it      *)
 (* unfences and serves as `durable`. A switch to `durable` writes the      *)
-(* standing claims first. A refused proposal keeps the tracker; a seek or  *)
-(* a delete answered unsettled keeps it too, and apply drops it when the   *)
-(* seek or delete lands.                                                   *)
+(* standing claims first, and a switch holds the group's slot until its    *)
+(* configure applies. A refused proposal keeps the tracker and gives back  *)
+(* the attempt; a seek or a delete answered unsettled keeps it too, and    *)
+(* apply drops it when the seek or delete lands. Any unsettled record can  *)
+(* be acked, late or not.                                                  *)
 (*                                                                         *)
 (* `held` is what consumers were told: per record, its claims in the order *)
 (* their leases started. Every lease is equally long and runs from the     *)
 (* leader's hand-out, so a record's claims lapse in that order, and a      *)
 (* restored claim starts at the takeover. The tracker holds a record while *)
-(* a claim of this term on it stands. A seek or a delete voids claims.     *)
+(* a claim of this term on it stands. A seek or a delete voids claims     *)
+(* when it applies.                                                        *)
 (*                                                                         *)
 (* What is checked:                                                        *)
 (*                                                                         *)
@@ -119,6 +123,8 @@
 (*                       is delivered at most MaxAttempts + C times, C     *)
 (*                       being the unplanned changes of leader while its   *)
 (*                       latest delivery was a first one.                  *)
+(* NeverSecondRound is a witness, violated once a redriven record's next  *)
+(* round writes its count, so a configuration shows it reaches that.      *)
 (*                                                                         *)
 (* Each knob removes one rule:                                             *)
 (*                                                                         *)
@@ -168,9 +174,9 @@
 (*                                 waiting for the polls in flight.        *)
 (*   DurableAfterUnfence = FALSE -- after the fence times out the leader   *)
 (*                                 serves as `leader` again.               *)
-(*   HandOverAttempts = TRUE    -- not in the design: the hand-over also   *)
-(*                                 writes the counts of records it has     *)
-(*                                 delivered and no longer holds.          *)
+(*   HandOverAttempts = FALSE   -- the hand-over writes the standing       *)
+(*                                 claims only, not the counts of records  *)
+(*                                 it delivered and no longer holds.       *)
 (*                                                                         *)
 (* Abstracted: elections and replication (a change of leader is one step), *)
 (* the group marks' place in the stream's offsets (skipping them proposes  *)
@@ -421,19 +427,16 @@ Handable(t, o) == o \notin t.out /\ Unsettled(t, o)
 
 \* How the leader holds a claim now. After a fence times out it serves as
 \* `durable` until the term ends.
-Durable == Fold(Full).dur \/ (xfer.st = "lapsed" /\ DurableAfterUnfence)
+Durable == Fold(log).dur \/ (xfer.st = "lapsed" /\ DurableAfterUnfence)
 
 \* A fenced group answers no poll, except one that passed the slot lock first.
 PollOK == xfer.st \in {"none", "lapsed"} \/ xfer.late
 
-\* A hand-out of this term not yet answered, on `o`. A poll still waiting
-\* on a record that is settled or redriven counts for nothing: its claim
-\* went with the record's other claims.
-Pending(o) == \E p \in polls : p.o = o /\ p.t = changes
-
-\* A poll holds the group's slot until it is answered, so no other poll,
-\* seek, delete, redrive or switch of the group runs meanwhile.
-Busy == \E p \in polls : p.t = changes
+\* A poll holds the group's slot until it is answered, and a switch until
+\* its configure applies, so no other poll, ack, seek, delete, redrive or
+\* switch of the group runs meanwhile.
+Busy == \/ \E p \in polls : p.t = changes
+        \/ \E i \in 1..Len(tail) : tail[i].kind = "configure"
 
 \* The claim of poll `p` in `held`.
 Mine(x, p) == ~x.r /\ ~x.ans /\ x.t = p.t /\ x.a = p.a /\ x.cre = p.cre
@@ -574,7 +577,9 @@ Lapse(o) ==
 \* The tracker's position is not enough: a rebuilt tracker settles a dead
 \* letter above the cursor with no advance, and its redrive is then below
 \* the tracker only. The cursor is read with the leader's own entries
-\* applied, as the code waits for them before any operation.
+\* applied, as the code waits for them before any operation. Any unsettled
+\* record can be acked, as the code accepts any offset below what was handed
+\* out: a late ack after a lapse, or of a previous leader's hand-out.
 Ack(o) ==
     LET t == Lead
         t1 == [t EXCEPT !.out = @ \ {o}, !.owed = @ \ {o}, !.att[o] = 0]
@@ -589,8 +594,8 @@ Ack(o) ==
         wait == es \cup pend \cup Range(tail)
     IN
     /\ ~t.none
-    /\ o \in t.out
-    /\ Claims => ~Pending(o)
+    /\ Unsettled(t, o)
+    /\ Claims => ~Busy
     /\ trk' = [trk EXCEPT ![leader] = s.t]
     /\ pend' = pend \cup es
     /\ acks' = [acks EXCEPT ![o] = @ \cup {t.hyd}]
@@ -625,7 +630,7 @@ DeadLetter(o) ==
         d == [kind |-> "dead", o |-> o, hyd |-> t.hyd, cre |-> t.cre]
     IN
     /\ ~t.none
-    /\ \/ o \in t.out /\ (Claims => ~Pending(o))
+    /\ \/ o \in t.out /\ (Claims => ~Busy)
        \/ Claims /\ PollOK /\ ~Busy /\ Handable(t, o) /\ t.att[o] >= MaxAttempts
     /\ trk' = [trk EXCEPT ![leader] = s.t]
     /\ IF DeadBeforeAdvance
@@ -650,7 +655,8 @@ Propose(e) ==
                    claimVars>>
 
 \* A poll's proposal is refused while this member still leads. The poll
-\* fails and gives back only what it handed out.
+\* fails and gives back what it handed out, and the attempt with it: nobody
+\* tried the record.
 RefusePoll(p) ==
     /\ p \in polls
     /\ spent.ref < MaxRefusals
@@ -661,7 +667,9 @@ RefusePoll(p) ==
     /\ polls' = polls \ {p}
     /\ held' = [held EXCEPT ![p.o] = SelectSeq(held[p.o], LAMBDA x : ~Mine(x, p))]
     /\ trk' = IF Lead.none \/ Lead.cre # p.cre THEN trk
-              ELSE IF KeepTrackerInTerm THEN [trk EXCEPT ![leader].out = @ \ {p.o}]
+              ELSE IF KeepTrackerInTerm
+              THEN [trk EXCEPT ![leader].out = @ \ {p.o},
+                               ![leader].att[p.o] = Max2(@ - 1, 0)]
               ELSE [trk EXCEPT ![leader] = Forgot]
     /\ spent' = [spent EXCEPT !.ref = @ + 1]
     /\ UNCHANGED <<log, tail, leader, acks, served, badIfNew, changes, hist,
@@ -695,8 +703,9 @@ Redrive(o) ==
     /\ UNCHANGED <<log, pend, leader, acks, served, badIfNew, changes, hist,
                    held, xfer, spent>>
 
-\* A seek that is answered: the new incarnation's tracker serves, and every
-\* claim is void.
+\* A seek that is answered: the new incarnation's tracker serves. It is
+\* answered once it applies, which is when every other claim is void (see
+\* Commit); a change of leader can still cut it before then.
 Seek(to, ifNew) ==
     LET t == Lead
         i == Len(Full) + 1
@@ -717,10 +726,8 @@ Seek(to, ifNew) ==
     /\ tail' = Append(tail, e)
     /\ badIfNew' = (badIfNew \/
                     (ifNew /\ served >= Fold(Full).gfloor))
-    /\ held' = [o \in Records |-> <<>>]
-    /\ polls' = {}
-    /\ seen' = [o \in Records |-> Fresh]
-    /\ UNCHANGED <<log, pend, leader, acks, served, changes, hist, xfer, spent>>
+    /\ UNCHANGED <<log, pend, leader, acks, served, changes, hist, held, polls,
+                   seen, xfer, spent>>
 
 Delete ==
     /\ "delete" \in UserOps
@@ -728,11 +735,8 @@ Delete ==
     /\ Room
     /\ tail' = Append(tail, [kind |-> "delete", hyd |-> Len(Full) + 1])
     /\ trk' = [trk EXCEPT ![leader] = None]
-    /\ held' = [o \in Records |-> <<>>]
-    /\ polls' = {}
-    /\ seen' = [o \in Records |-> Fresh]
     /\ UNCHANGED <<log, pend, leader, acks, served, badIfNew, changes, hist,
-                   xfer, spent>>
+                   claimVars>>
 
 \* A seek or a delete answered unsettled: its entry may still land in this
 \* term. The tracker stays until it does (see Commit).
@@ -856,11 +860,10 @@ Commit ==
                 /\ e.kind \in Tracked
                 /\ e.cre = t.cre
                 /\ Dropped(T, e)
-        voids == /\ Claims
-                 /\ \/ e.kind = "delete"
-                    \/ e.kind = "seek" /\ (t.none \/ e.cre # t.cre)
+        voids == Claims /\ e.kind \in {"delete", "seek"}
         Gone(x) == e.kind = "delete" \/ x.cre # e.cre
-        untrack == voids /\ UntrackOnSeek /\ ~t.none
+        untrack == /\ voids /\ UntrackOnSeek /\ ~t.none
+                   /\ (e.kind = "delete" \/ e.cre # t.cre)
         failed == IF Claims /\ Dropped(T, e) THEN {p \in polls : e \in p.es} ELSE {}
         voided == IF voids THEN {p \in polls : Gone(p)} ELSE {}
         lost == failed \cup voided
@@ -895,8 +898,7 @@ NewTerm(m, planned) ==
             void(x) == dels \/ (sks # {} /\ x.cre \notin sks)
             live == {p \in polls : p.es \subseteq kept /\ ~void(p)}
             lost == polls \ live
-            restart == \/ dels
-                       \/ \E c \in sks : Lead.none \/ c # Lead.cre
+            restart == dels \/ sks # {}
         IN
         /\ log' = L
         /\ tail' = <<>>
@@ -908,9 +910,8 @@ NewTerm(m, planned) ==
                    ELSE [o \in Records |->
                             SelectSeq(held[o], LAMBDA x :
                                 ~void(x) /\ ~\E p \in lost : p.o = o /\ Mine(x, p))]
-        \* Counts restart at a delete or another incarnation's seek; the
-        \* tracker's own seek restarted them when it was placed. A first
-        \* delivery still being answered counts as the latest one.
+        \* Counts restart at a delete or a seek. A first delivery still being
+        \* answered counts as the latest one.
         /\ seen' = IF ~Claims THEN seen
                    ELSE [o \in Records |->
                             LET b == IF restart THEN Fresh ELSE seen[o] IN
@@ -996,6 +997,10 @@ AttemptsKept ==
     ~Lead.none =>
         \A o \in Records :
             (seen[o].l >= 2 /\ Unsettled(Lead, o)) => Lead.att[o] >= seen[o].l
+
+\* Witness: a redriven record's next round writes its count.
+NeverSecondRound ==
+    \A i \in 1..Len(log) : log[i].kind \in {"claim", "attempts"} => log[i].n = 0
 
 DeliveriesBounded ==
     \A o \in Records : seen[o].d <= MaxAttempts + seen[o].c

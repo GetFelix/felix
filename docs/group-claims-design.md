@@ -261,7 +261,9 @@ A seek on a `leader` group also drops the `attempts` map, as it drops claims.
 
 ### Configure
 
-`Configure` runs under the group's slot lock, so no poll interleaves.
+`Configure` runs under the group's slot lock and holds it until the entry
+applies, so no poll interleaves and none is answered under a setting a
+change of leader could still drop.
 
 Switching to `durable` first writes the tracker's standing claims, then the
 `Configure`. A `Claim` entry has one holder and one `visibility_ms`
@@ -301,7 +303,8 @@ first delivery goes unrecorded, so the bound is exact: a record is delivered
 at most `FELIX_GROUP_MAX_ATTEMPTS + C` times before it is dead-lettered,
 where `C` is the number of unplanned leader changes while its latest
 delivery was a first one. A seek or a redrive starts the count again, as
-today. Planned transfers do not count, since the hand-over writes the claim.
+today. Planned transfers do not count, since the hand-over writes the
+standing claims and the counts of records already delivered (#3542).
 
 **Planned moves keep their claims.** A leadership transfer (a rebalancing
 move, a drain, a rolling restart) is not a crash: the old leader knows its
@@ -312,7 +315,10 @@ operation answers a retryable not-leader error. A poll or extension that
 passed `locked` before the flag was set may still be handing out, so after
 setting the flag the leader takes each existing slot lock once, which waits
 for those to finish. Then it writes each group's standing claims (one `Claim` per holder, as in
-"Configure"), waits for them to apply, then asks for the transfer. The fence
+"Configure"), plus one `Attempts` entry with the count of every record the
+tracker delivered and no longer holds, waits for them to apply, then asks
+for the transfer. Without that entry a record whose first delivery lapsed
+before the fence would go out as attempt 1 again (#3542). The fence
 stays up until `deposed` fires for the term, not until the transfer call
 returns: openraft can answer the call before the leader has stopped leading.
 If the term is not deposed within an election timeout, the leader unfences
