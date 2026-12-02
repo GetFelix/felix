@@ -37,34 +37,6 @@ async fn authed_stream(
     Ok((connection, send, recv))
 }
 
-/// Publish `payload` over JSON and return the answer's frame payload as sent.
-async fn json_publish(
-    send: &mut quinn::SendStream,
-    recv: &mut quinn::RecvStream,
-    request_id: u64,
-) -> Result<bytes::Bytes> {
-    felix_broker_service::serving::quic::write_message(
-        send,
-        Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "orders".to_string(),
-            payload: b"json".to_vec(),
-            key: None,
-            request_id: Some(request_id),
-            ack: Some(AckMode::PerMessage),
-        },
-    )
-    .await?;
-    let mut scratch = felix_broker_service::serving::quic::FrameScratch::new();
-    let frame =
-        felix_broker_service::serving::quic::read_frame_limited_into(recv, 1 << 20, &mut scratch)
-            .await?
-            .context("no answer to publish")?;
-    Ok(frame.payload)
-}
-
 /// Publish one record over the acked binary frame and return the ack frame.
 async fn binary_publish(
     send: &mut quinn::SendStream,
@@ -137,7 +109,8 @@ async fn commit_acked_publishes_report_consecutive_offsets() -> Result<()> {
     Ok(())
 }
 
-/// **Every client is sent an offset**, over JSON and binary alike.
+/// **Every client is sent an offset**, and each answer carries the one after
+/// the last.
 #[tokio::test]
 #[serial]
 async fn an_ack_offset_is_sent_to_every_client() -> Result<()> {
@@ -146,22 +119,18 @@ async fn an_ack_offset_is_sent_to_every_client() -> Result<()> {
         serve_orders(dir.path(), FsyncMode::None, commit_acked).await?;
 
     let (_offered, mut send, mut recv) = authed_stream(addr, cert, &auth).await?;
-    let json = json_publish(&mut send, &mut recv, 1).await?;
-    let Message::PublishOk {
-        request_id: 1,
-        offset: Some(json_offset),
-    } = Message::decode(Frame::new(0, json.clone())?)?
-    else {
-        anyhow::bail!("expected publish_ok with an offset: {json:?}");
-    };
-    let frame = binary_publish(&mut send, &mut recv, 2).await?;
-    assert_eq!(
-        frame.header.flags,
-        felix_wire::FLAG_BINARY_PUBLISH_ACK | felix_wire::FLAG_BINARY_PUBLISH_ACK_OFFSET
-    );
-    let ack = felix_wire::binary::decode_publish_ack(&frame)?;
-    assert_eq!((ack.request_id, ack.error), (2, None));
-    assert_eq!(ack.offset, Some(json_offset + 1));
+    let mut offsets = Vec::new();
+    for request_id in [1, 2] {
+        let frame = binary_publish(&mut send, &mut recv, request_id).await?;
+        assert_eq!(
+            frame.header.flags,
+            felix_wire::FLAG_BINARY_PUBLISH_ACK | felix_wire::FLAG_BINARY_PUBLISH_ACK_OFFSET
+        );
+        let ack = felix_wire::binary::decode_publish_ack(&frame)?;
+        assert_eq!((ack.request_id, ack.error), (request_id, None));
+        offsets.push(ack.offset.context("the ack carried no offset")?);
+    }
+    assert_eq!(offsets[1], offsets[0] + 1);
 
     Ok(())
 }

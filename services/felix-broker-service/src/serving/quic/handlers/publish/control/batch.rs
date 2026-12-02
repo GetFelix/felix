@@ -147,6 +147,7 @@ pub(crate) async fn handle_publish_batch_message(
         count = payloads.len()
     );
     async move {
+        let start = crate::serving::quic::telemetry::t_instant_now();
         let ack_mode = ack.unwrap_or(felix_wire::AckMode::PerBatch);
         // Protocol invariant: any acked publish must include request_id, because acks
         // may be out-of-order and request_id is the only correlator.
@@ -350,7 +351,7 @@ pub(crate) async fn handle_publish_batch_message(
                 encoding,
                 payload_bytes: payload_bytes.iter().sum::<usize>() as u64,
                 forwarded_to,
-                start: crate::serving::quic::telemetry::t_instant_now(),
+                start,
             }) else {
                 // Too many answers owed. Nothing is queued, so the client may
                 // retry without writing the batch twice.
@@ -495,6 +496,9 @@ pub(crate) async fn handle_publish_batch_message(
             )
             .await?;
             count_publish_accepted("ok", payload_bytes.iter().sum::<usize>() as u64);
+            #[cfg(feature = "telemetry")]
+            t_histogram!("felix_publish_latency_ms", "mode" => "enqueue")
+                .record(start.elapsed().as_secs_f64() * 1000.0);
             return Ok(());
         }
         // Commit-ack mode: the waiter was reserved before the enqueue.

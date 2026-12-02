@@ -23,11 +23,9 @@ Counted at the QUIC publish handlers and the broker's publish workers. A publish
 | --- | --- | --- | --- |
 | `felix_publish_requests_total` | counter | `result` | Publish requests by result. A batch is one request. The base rate and error ratio for the publish path. `unacked_failed` counts an unacknowledged publish that was `accepted` into the queue and whose write was then not confirmed, for example because the shard moved while it waited. Such a request is counted under `accepted` as well. |
 | `felix_publish_bytes_total` | counter | - | Payload bytes of `ok` and `accepted` publish requests. |
-| `felix_publish_latency_ms` | histogram | `mode` | Time from receiving a publish to answering it, in milliseconds. Telemetry build only. |
 | `felix_broker_publish_claim_jobs` | histogram | - | Publishes folded into one durable claim. Near 1 means the lanes are not backing up and nothing is being batched. |
 | `felix_broker_publish_worker_restarts_total` | counter | - | Publish executors replaced after a panic. Should stay 0; any increase is a bug worth reporting. |
 | `felix_broker_acked_publishes_dropped_total` | counter | `reason` | Publishes the client was told succeeded because they were queued, which then could not be written, by `reason`. This is the loss path of acknowledging on enqueue. |
-| `felix_broker_json_publishes_total` | counter | `frame` | Publishes that still arrived as JSON, by `frame`. Should be flat at zero; a rise means an older client is connected. |
 | `felix_broker_publish_order_stalls_total` | counter | - | Control streams closed because a pipelined publish was never answered in order. Telemetry build only. |
 | `felix_broker_publish_window_full_total` | counter | - | Publishes refused because the connection's window of unanswered publishes was full. Telemetry build only. |
 | `felix_broker_ack_waiter_timeout_total` | counter | - | Commit-ack waiters that expired before the commit finished; the publish is answered with an error. Telemetry build only. |
@@ -449,7 +447,6 @@ Stage timings for performance work, recorded in nanoseconds only when the broker
 | `broker_sub_stream_mode_fallback_total` | counter | `mode` | Subscribes that asked for the `hashed_pool` stream mode, which is not enabled yet, and got a stream per subscriber instead. |
 | `broker_sub_write_blocked_ns` | histogram | - | Time a subscriber write was blocked. |
 | `client_pub_enqueue_wait_ns` | histogram | - | Waiting to enqueue a publish. |
-| `client_text_batch_build_ns` | histogram | - | Building a text batch. |
 | `client_send_await_ns` | histogram | - | Awaiting a send to complete. |
 | `client_ack_read_wait_ns` | histogram | - | Waiting to read an ack. |
 | `client_ack_decode_ns` | histogram | - | Decoding an ack. |

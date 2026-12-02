@@ -68,14 +68,16 @@ async fn a_commit_ack_is_not_sent_before_the_flush() {
 
     let _held = HeldFlushes::hold(FLUSH_HELD);
     let sent = Instant::now();
-    handle_publish_message(
+    handle_publish_batch_message(
         &broker,
         &ctx,
+        None,
         &mut HashMap::default(),
         &mut String::new(),
         false,
         // Acknowledged on commit.
         true,
+        AckEncoding::Binary,
         &out_tx,
         &Arc::new(AtomicUsize::new(0)),
         &throttle_tx,
@@ -87,13 +89,15 @@ async fn a_commit_ack_is_not_sent_before_the_flush() {
         "t1".to_string(),
         "ns".to_string(),
         "orders".to_string(),
-        b"held".to_vec(),
+        vec![bytes::Bytes::from_static(b"held")],
+        None,
         None,
         None,
         Some(1),
-        Some(felix_wire::AckMode::PerMessage),
+        Some(felix_wire::AckMode::PerBatch),
         false,
         String::new(),
+        None,
     )
     .await
     .expect("publish handled");
@@ -106,10 +110,12 @@ async fn a_commit_ack_is_not_sent_before_the_flush() {
     assert!(
         matches!(
             answer,
-            Outgoing::Message(Message::PublishOk {
+            Outgoing::PublishAck {
                 request_id: 1,
+                error: None,
                 offset: Some(0),
-            })
+                ..
+            }
         ),
         "{answer:?}"
     );

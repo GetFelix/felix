@@ -697,8 +697,8 @@ shard and sends each share to its owner, so some shards can succeed while others
 fail. Only it can resend, with `FELIX_DELIVERY_AT_LEAST_ONCE`, and a resent batch
 lands after records sent later; the two single-shard batch calls never resend a
 batch that may have been written. `felix_client_publish_on_shard` fails without
-sending against a broker too old to take a shard number, since it would
-otherwise write to shard 0.
+sending against a broker that did not answer the `EXT_PUBLISH_SHARD` extension, since it
+would otherwise write to the shard the key hashes to.
 
 A batch callback gets a `FelixRecordResult` per record, in the order passed: its
 status, its log offset when the broker reported one, and the failure's message.
@@ -1888,10 +1888,8 @@ These rules hold for any managed binding, C# included.
 
 ## What is not wrapped
 
-The [Rust client](/clients/rust/) has two things this binding leaves out on purpose:
+The [Rust client](/clients/rust/) has one thing this binding leaves out on purpose:
 
-- **`publish_json` and `publish_batch_json`.** C has no JSON type to serialize: encode the value with the JSON
-  library you already use and publish the bytes.
 - **A custom `quinn` transport** (`connect_with_policy`, `connect_any_with_transport`). It is Rust-only by
   design: it takes a Rust transport object a C program cannot build. TLS, the server name and client
   certificates are options on `felix_client_connect_with`.

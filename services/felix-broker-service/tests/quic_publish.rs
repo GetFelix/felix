@@ -435,89 +435,6 @@ async fn quic_publish_binary_decode_error_closes_stream() -> Result<()> {
 
 #[tokio::test]
 #[serial]
-async fn quic_publish_missing_request_id_returns_error() -> Result<()> {
-    unsafe {
-        std::env::set_var("FELIX_ACK_ON_COMMIT", "false");
-    }
-    let broker = Arc::new(Broker::new(EphemeralCache::new().into()));
-    broker.register_tenant("t1").await?;
-    broker.register_namespace("t1", "default").await?;
-    broker
-        .register_stream("t1", "default", "orders", StreamMetadata::default())
-        .await?;
-
-    let (server_config, cert) = build_server_config()?;
-    let server = Arc::new(QuicServer::bind(
-        "127.0.0.1:0".parse()?,
-        server_config,
-        TransportConfig::default(),
-    )?);
-    let addr = server.local_addr()?;
-
-    let config = felix_broker_service::config::BrokerConfig::from_env()?;
-    let auth = auth_fixture("t1", vec!["stream.publish:stream:t1/*/*".to_string()]);
-    let server_task = tokio::spawn(felix_broker_service::serving::quic::serve(
-        Arc::clone(&server),
-        Arc::clone(&broker),
-        config.clone(),
-        Arc::clone(&auth.auth),
-    ));
-
-    let client = QuicClient::bind(
-        "0.0.0.0:0".parse()?,
-        build_quinn_client_config(cert)?,
-        TransportConfig::default(),
-    )?;
-    let connection = client.connect(addr, "localhost").await?;
-    let (mut send, mut recv) = connection.open_bi().await?;
-    felix_broker_service::serving::quic::write_message(
-        &mut send,
-        felix_wire::baseline_auth(auth.tenant_id.clone(), auth.token.clone()),
-    )
-    .await?;
-    let mut frame_scratch = felix_broker_service::serving::quic::FrameScratch::new();
-    let response = felix_broker_service::serving::quic::read_message_limited(
-        &mut recv,
-        config.max_frame_bytes,
-        &mut frame_scratch,
-    )
-    .await?;
-    assert!(matches!(response, Some(Message::AuthOk { .. })));
-
-    // Acked publish without request_id should yield an error on the control stream.
-    felix_broker_service::serving::quic::write_message(
-        &mut send,
-        Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "orders".to_string(),
-            payload: b"payload".to_vec(),
-            request_id: None,
-            ack: Some(AckMode::PerMessage),
-            key: None,
-        },
-    )
-    .await?;
-    let response = felix_broker_service::serving::quic::read_message_limited(
-        &mut recv,
-        config.max_frame_bytes,
-        &mut frame_scratch,
-    )
-    .await?;
-    match response {
-        Some(Message::Error { message, .. }) => {
-            assert!(message.contains("missing request_id"));
-        }
-        other => anyhow::bail!("unexpected response: {other:?}"),
-    }
-
-    server_task.abort();
-    Ok(())
-}
-
-#[tokio::test]
-#[serial]
 async fn quic_publish_binary_batch_success() -> Result<()> {
     unsafe {
         std::env::set_var("FELIX_ACK_ON_COMMIT", "false");
@@ -606,7 +523,9 @@ async fn quic_publish_binary_acked_success() -> Result<()> {
             // rather than defensively staying on JSON.
             assert_eq!(
                 publisher.negotiated_server_flags(),
-                felix_wire::KNOWN_FLAGS,
+                // The client offers the named-shard extension, which the
+                // broker serves.
+                felix_wire::KNOWN_FLAGS | felix_wire::FLAG_EXTENDED,
                 "broker should advertise its full flag set during auth"
             );
             assert!(

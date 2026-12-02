@@ -34,6 +34,8 @@ use super::ack::{
 use crate::serving::quic::ACK_WAITERS_MAX;
 use crate::serving::quic::client_error::ClientError;
 use crate::serving::quic::errors::AckEnqueueError;
+#[cfg(feature = "telemetry")]
+use crate::serving::quic::telemetry::t_histogram;
 use crate::serving::quic::telemetry::{
     TelemetryInstant, count_publish, count_publish_accepted, t_consume_instant, t_counter,
 };
@@ -496,6 +498,9 @@ impl CommitReply {
         let outgoing = match result {
             Ok(offset) => {
                 count_publish_accepted("ok", slot.payload_bytes);
+                #[cfg(feature = "telemetry")]
+                t_histogram!("felix_publish_latency_ms", "mode" => "commit")
+                    .record(slot.start.elapsed().as_secs_f64() * 1000.0);
                 slot.encoding
                     .ok_forwarded(slot.request_id, offset, slot.forwarded_to.clone())
             }
