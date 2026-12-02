@@ -34,7 +34,6 @@ use super::ack::{
 use crate::serving::quic::ACK_WAITERS_MAX;
 use crate::serving::quic::client_error::ClientError;
 use crate::serving::quic::errors::AckEnqueueError;
-#[cfg(feature = "telemetry")]
 use crate::serving::quic::telemetry::{
     TelemetryInstant, count_publish, count_publish_accepted, t_consume_instant, t_counter,
 };
