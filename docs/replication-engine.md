@@ -120,8 +120,8 @@ generation start (`felix-replication/src/quorum.rs` `counted_offset`), and publi
 `QuorumMarks` (`felix-replication/src/quorum.rs`). Writers wait in `await_quorum`
 (`felix-replication/src/quorum.rs`), called from the service:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:936` `await_commit` and `:1019` `await_commit`,
-  `serving/quic/handlers/publish/direct.rs:230` `await_commit`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:939` `await_commit` and `:1029` `await_commit`,
+  `serving/quic/handlers/publish/direct.rs:231` `await_commit`
 - MQTT: `serving/mqtt/writes.rs:459` `await_commit`
 - Kafka: `serving/kafka.rs:327` `await_commit`
 - Atomic commits: `serving/commit_ops.rs:439` `await_commit`

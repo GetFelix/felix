@@ -267,7 +267,7 @@ Metrics on the control plane:
 
 | Metric | Meaning |
 | --- | --- |
-| `felix_shard_move_steps_total{step}` | steps written: `raft_leader`, `raft_leader_landed`, `raft_leader_timed_out`, `raft_replace`, `raft_top_up`, `raft_fill`, `raft_move_dropped`, `raft_move_undone`, `discard`, `owner_replaced` |
+| `felix_shard_move_steps_total{step}` | steps written: `raft_leader`, `raft_leader_landed`, `raft_leader_timed_out`, `raft_replace`, `raft_top_up`, `raft_fill`, `raft_move_dropped`, `raft_move_undone`, `discard`, `owner_released`, `owner_replaced` |
 | `felix_shards_under_replicated` | shards with fewer copies on serving brokers than their replication factor |
 | `felix_shard_replicas_missing` | the copies those shards are missing between them |
 | `felix_shard_moves_timed_out_total` | operator moves of a Raft shard's leader given up after two minutes |
@@ -335,7 +335,8 @@ to resume from; a client too old to ask for it sees the stream close instead.
 A `Client` subscription follows the shard: it resubscribes on the new
 owner at the larger of that offset and the last one it delivered, so on a
 durable stream nothing is repeated or skipped. An in-memory stream resumes at
-the new owner's tail. A sharded subscription does the same per shard and
+the new owner's tail. Its new owner opens only after the old one has closed
+the shard and said so on a heartbeat, so the two never take writes at once. A sharded subscription does the same per shard and
 reports `ShardMoved`. A `Client` cache watch, sharded or not, follows
 the same way, from the offset after the last change it delivered or the old
 owner's resume point, whichever is further. A `Connection` subscription or cache

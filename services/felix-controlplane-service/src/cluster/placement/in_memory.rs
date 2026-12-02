@@ -50,11 +50,7 @@ pub(super) fn in_memory_step<'a>(
         && is_serving(&existing.leader)
     {
         // The owner is still up, so only its report names the successor.
-        if existing
-            .successor
-            .as_deref()
-            .is_some_and(|successor| is_live(successor))
-        {
+        if existing.successor.as_deref().is_some_and(is_live) {
             return Decision::Waiting(Blocked::LeaderStopping);
         }
         // The successor cannot take it any more: release to another.
