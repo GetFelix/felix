@@ -733,7 +733,13 @@ pub(crate) async fn run(
         if leads(&raft) {
             pace.wrote();
         }
-        if until_stopped(lease.renew(&raft), &stop).await.is_none() {
+        // The renewal and the write are boxed: inline they are most of this
+        // future, which every group keeps for its life, idle or not. One
+        // allocation per drained batch is the price.
+        if until_stopped(Box::pin(lease.renew(&raft)), &stop)
+            .await
+            .is_none()
+        {
             return;
         }
         // Stamped after the renewal, which can take a whole lease.
@@ -758,7 +764,8 @@ pub(crate) async fn run(
         let responders = respond(answers, term.is_some());
         // A write cut short by `stop` drops its responders, which answer
         // their batches as stopped.
-        let Some(sent) = until_stopped(write(&raft, commands, responders, term), &stop).await
+        let Some(sent) =
+            until_stopped(Box::pin(write(&raft, commands, responders, term)), &stop).await
         else {
             return;
         };
