@@ -1,0 +1,133 @@
+//! Reads from a segment of batch frames, by Raft index or by offset.
+//!
+//! The sparse index gives a frame boundary at or before the target. From
+//! there frames are stepped by their verified headers alone, and only the
+//! frame that is wanted has its body read and its checksum checked. A read
+//! by offset that lands inside a frame reads that whole frame, since one
+//! checksum covers all of its records.
+
+use std::path::Path;
+
+use crate::fs::File;
+use crate::log::{Offset, SegmentId};
+use crate::segment::cursor::SegmentCursor;
+use crate::segment::frame::index::FrameIndex;
+use crate::segment::frame::{
+    FRAME_SEGMENT_HEADER_LEN, Frame, FrameHeader, FrameSegmentHeader, decode_frame_after,
+    decode_frame_header,
+};
+use crate::{Corruption, Result, StorageError};
+
+/// Reads frames from one segment.
+#[derive(Debug)]
+pub struct FrameReader {
+    file: File,
+    label: String,
+    segment_id: SegmentId,
+    header: FrameSegmentHeader,
+}
+
+impl FrameReader {
+    /// Open the segment at `path`; `label` names its log in errors.
+    pub fn open(path: &Path, segment_id: SegmentId, label: &str) -> Result<Self> {
+        let file = File::open(path)?;
+        let mut cursor = SegmentCursor::new(&file).reading_ahead_to(0);
+        let header =
+            FrameSegmentHeader::decode(cursor.slice_at(0, FRAME_SEGMENT_HEADER_LEN as usize)?)
+                .map_err(|err| corrupt(err, label, segment_id, 0))?;
+        drop(cursor);
+        Ok(Self {
+            file,
+            label: label.to_owned(),
+            segment_id,
+            header,
+        })
+    }
+
+    pub fn header(&self) -> &FrameSegmentHeader {
+        &self.header
+    }
+
+    /// The frame with Raft index `raft_index`, looking no further than byte
+    /// `end`, the end of the frames known to be whole.
+    pub fn frame_at_index(
+        &self,
+        index: &FrameIndex,
+        raft_index: u64,
+        end: u64,
+    ) -> Result<Option<Frame>> {
+        let mut cursor = SegmentCursor::ending_at(&self.file, end);
+        let mut position = index.seek_index(raft_index);
+        while position < end {
+            let header = self.header_at(&mut cursor, position)?;
+            if header.index == raft_index {
+                return self.body_at(&mut cursor, header, position).map(Some);
+            }
+            if header.index > raft_index {
+                break;
+            }
+            position += header.total_len;
+        }
+        Ok(None)
+    }
+
+    /// Frames holding records at `offset` and after, up to about `max_bytes`
+    /// and always at least one when there is one. The first frame may start
+    /// before `offset`; [`Frame::records_from`] gives its records from there.
+    /// Frames that hold no record are passed over.
+    pub fn read_from_offset(
+        &self,
+        index: &FrameIndex,
+        offset: Offset,
+        end: u64,
+        max_bytes: u64,
+    ) -> Result<Vec<Frame>> {
+        let mut cursor = SegmentCursor::ending_at(&self.file, end);
+        let mut position = index.seek_offset(offset);
+        let mut frames = Vec::new();
+        let mut bytes = 0u64;
+        while position < end && (frames.is_empty() || bytes < max_bytes) {
+            let header = self.header_at(&mut cursor, position)?;
+            if header.count > 0 && header.end_offset() > offset {
+                frames.push(self.body_at(&mut cursor, header, position)?);
+                bytes += header.total_len;
+            }
+            position += header.total_len;
+        }
+        Ok(frames)
+    }
+
+    /// Bytes below `end` were validated, so any failure here is corruption,
+    /// a short read included: the file shrank under the reader.
+    fn header_at(&self, cursor: &mut SegmentCursor<'_>, position: u64) -> Result<FrameHeader> {
+        let bytes = cursor.slice_at(position, 4)?;
+        let len = if bytes.len() < 4 {
+            4
+        } else {
+            let word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            super::header_len_of(word)
+                .map_err(|err| corrupt(err, &self.label, self.segment_id, position))?
+        };
+        let bytes = cursor.slice_at(position, len as usize)?;
+        decode_frame_header(bytes)
+            .map_err(|err| corrupt(err, &self.label, self.segment_id, position))
+    }
+
+    fn body_at(
+        &self,
+        cursor: &mut SegmentCursor<'_>,
+        header: FrameHeader,
+        position: u64,
+    ) -> Result<Frame> {
+        let bytes = cursor.slice_at(position, header.total_len as usize)?;
+        decode_frame_after(header, bytes)
+            .map_err(|err| corrupt(err, &self.label, self.segment_id, position))
+    }
+}
+
+fn corrupt(err: Corruption, label: &str, segment_id: SegmentId, position: u64) -> StorageError {
+    StorageError::Corruption(err.in_segment(label, segment_id).at_position(position))
+}
+
+#[cfg(test)]
+mod tests;

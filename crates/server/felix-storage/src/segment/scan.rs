@@ -516,7 +516,7 @@ const SECTOR_BYTES: u64 = 512;
 /// been acknowledged: an fsync that covered a later record covered these
 /// bytes too. Zeros followed by anything else are not this case and stay
 /// fatal. See `docs/storage-format.md`, "What recovery may repair".
-fn is_zero_filled_tail(
+pub(super) fn is_zero_filled_tail(
     file: &File,
     position: u64,
     damaged_end: u64,

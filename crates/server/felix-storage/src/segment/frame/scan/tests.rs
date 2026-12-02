@@ -1,0 +1,249 @@
+use tempfile::tempdir;
+
+use super::*;
+use crate::segment::frame::tests::{blank, data, scan, segment_header, write_segment};
+use crate::segment::frame::{Frame, FrameKind, encode_frame};
+
+/// Three frames: a batch, a blank, and a batch of five records whose bytes
+/// the torn-tail tests cut.
+fn three(first_index: u64) -> Vec<Frame> {
+    vec![
+        data(first_index, 100, 3),
+        blank(first_index + 1, 103),
+        data(first_index + 2, 103, 5),
+    ]
+}
+
+#[test]
+fn a_segment_of_whole_batches_scans_clean() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("a.log");
+    let (bytes, _) = write_segment(&path, segment_header(7, 100), &three(7));
+
+    let scan = scan(&path, false).expect("scan");
+    assert_eq!(scan.frame_count, 3);
+    assert_eq!(scan.next_index, 10);
+    assert_eq!(scan.next_offset, 108);
+    assert_eq!(scan.valid_bytes, bytes.len() as u64);
+    assert_eq!(scan.last_generation, Some(2));
+    assert!(scan.torn_tail.is_none());
+}
+
+#[test]
+fn an_empty_segment_starts_at_its_header() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("a.log");
+    write_segment(&path, segment_header(7, 100), &[]);
+
+    let scan = scan(&path, false).expect("scan");
+    assert_eq!((scan.next_index, scan.next_offset), (7, 100));
+    assert_eq!(scan.valid_bytes, FRAME_SEGMENT_HEADER_LEN);
+}
+
+#[test]
+fn a_cut_anywhere_in_the_last_batch_drops_all_of_it() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("a.log");
+    let (bytes, spans) = write_segment(&path, segment_header(7, 100), &three(7));
+    let (start, end) = spans[2];
+    // Every byte boundary: inside the header, between records, inside the
+    // last record.
+    for cut in start + 1..end {
+        std::fs::write(&path, &bytes[..cut as usize]).expect("cut");
+        for checksum_tail in [false, true] {
+            let scan = scan(&path, checksum_tail).expect("a torn tail is repaired");
+            let tail = scan.torn_tail.as_ref().expect("torn");
+            assert!(matches!(tail.cause, CorruptionKind::Truncated { .. }));
+            assert_eq!(tail.position, start, "cut at {cut}");
+            assert_eq!(tail.discarded_bytes, cut - start);
+            assert_eq!(scan.valid_bytes, start);
+            assert_eq!(scan.frame_count, 2);
+            assert_eq!((scan.next_index, scan.next_offset), (9, 103));
+        }
+    }
+}
+
+#[test]
+fn damage_inside_a_batch_with_a_frame_after_it_is_fatal() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("a.log");
+    let frames = vec![data(1, 0, 4), data(2, 4, 4)];
+    let (bytes, spans) = write_segment(&path, segment_header(1, 0), &frames);
+    let (start, end) = spans[0];
+    for at in start..end {
+        let mut bad = bytes.clone();
+        bad[at as usize] ^= 0x40;
+        std::fs::write(&path, &bad).expect("write");
+        for checksum_tail in [false, true] {
+            let err = scan(&path, checksum_tail).expect_err("interior damage");
+            let StorageError::Corruption(err) = err else {
+                panic!("byte {at}: {err}");
+            };
+            assert_eq!(err.site.position, Some(start), "byte {at}");
+        }
+    }
+}
+
+#[test]
+fn damage_to_the_last_batch_is_repaired_only_when_allowed() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("a.log");
+    let (bytes, spans) = write_segment(&path, segment_header(7, 100), &three(7));
+    let (start, end) = spans[2];
+    // In its records, so the header verifies and the frame is all there.
+    let at = (end - 3) as usize;
+    let mut bad = bytes.clone();
+    bad[at] ^= 1;
+    std::fs::write(&path, &bad).expect("write");
+
+    assert!(scan(&path, false).is_err(), "rot is not a torn write");
+    let repaired = scan(&path, true).expect("operator chose repair");
+    assert_eq!(repaired.valid_bytes, start);
+
+    // Past the durable mark no byte was reported synced, so any damage there
+    // is an unfinished write.
+    let unsynced = scan_frames(
+        &path,
+        0,
+        "t",
+        64,
+        TailRepair {
+            checksum_tail: false,
+            unsynced_from: Some(start),
+        },
+    )
+    .expect("unsynced");
+    assert_eq!(unsynced.valid_bytes, start);
+    let synced = scan_frames(
+        &path,
+        0,
+        "t",
+        64,
+        TailRepair {
+            checksum_tail: false,
+            unsynced_from: Some(start + 1),
+        },
+    );
+    assert!(synced.is_err());
+}
+
+#[test]
+fn a_power_loss_tail_of_zeros_is_repaired() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("a.log");
+    let (mut bytes, spans) = write_segment(&path, segment_header(7, 100), &three(7));
+    let (start, end) = spans[2];
+    // The file size survived and the last batch's blocks did not.
+    for byte in &mut bytes[start as usize..end as usize] {
+        *byte = 0;
+    }
+    std::fs::write(&path, &bytes).expect("write");
+    let scan = scan(&path, false).expect("zeros");
+    assert_eq!(scan.valid_bytes, start);
+    assert_eq!(scan.next_index, 9);
+}
+
+#[test]
+fn frames_must_follow_in_index_and_never_reuse_an_offset() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("a.log");
+    let cases = [
+        (
+            vec![data(1, 0, 2), data(3, 2, 1), data(4, 3, 1)],
+            "index skips",
+        ),
+        (
+            vec![data(1, 0, 2), data(2, 1, 1), data(3, 2, 1)],
+            "offset falls",
+        ),
+        (vec![data(2, 0, 2)], "first index off the header"),
+        (
+            vec![
+                data(1, 0, 2),
+                Frame {
+                    generation: 1,
+                    ..data(2, 2, 1)
+                },
+                data(3, 3, 1),
+            ],
+            "generation falls",
+        ),
+    ];
+    for (frames, why) in cases {
+        write_segment(&path, segment_header(1, 0), &frames);
+        assert!(scan(&path, false).is_err(), "{why}");
+    }
+
+    // A re-form's jump in offsets is in the frame itself.
+    write_segment(
+        &path,
+        segment_header(1, 0),
+        &[data(1, 0, 2), data(2, 500, 1)],
+    );
+    let scan = scan(&path, false).expect("jump");
+    assert_eq!(scan.next_offset, 501);
+}
+
+#[test]
+fn the_index_is_rebuilt_from_the_frames() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("a.log");
+    let frames: Vec<Frame> = (0..40)
+        .map(|i| {
+            if i % 5 == 4 {
+                blank(10 + i, 200 + 3 * i)
+            } else {
+                Frame {
+                    kind: FrameKind::Cache,
+                    ..data(10 + i, 200 + 3 * i, 3)
+                }
+            }
+        })
+        .collect();
+    // Blanks hold no record, so each one's next offset is shared with the
+    // frame after it; the base offsets above leave a hole there instead.
+    let (_, spans) = write_segment(&path, segment_header(10, 200), &frames);
+
+    let scan = scan(&path, false).expect("scan");
+    let entries = scan.index.entries();
+    assert!(entries.len() > 3, "{entries:?}");
+    assert_eq!(entries[0].position, FRAME_SEGMENT_HEADER_LEN);
+    for entry in entries {
+        let at = (entry.index - 10) as usize;
+        assert_eq!(entry.position, spans[at].0);
+        assert_eq!(entry.base_offset, frames[at].base_offset);
+    }
+
+    // The same frames written through the writer index the same way.
+    let written = dir.path().join("b.log");
+    let index_path = dir.path().join("b.index");
+    let mut writer = crate::segment::frame::writer::FrameWriter::create(
+        &written,
+        &index_path,
+        segment_header(10, 200),
+        0,
+        64,
+    )
+    .expect("create");
+    writer.append(&frames).expect("append");
+    writer.sync().expect("sync");
+    assert_eq!(writer.index(), &scan.index);
+    let loaded = FrameIndex::load(&index_path, &scan.header).expect("load");
+    assert_eq!(loaded, scan.index);
+
+    // An index for another segment is not used.
+    assert!(FrameIndex::load(&index_path, &segment_header(10, 201)).is_none());
+    assert!(FrameIndex::load(&index_path, &segment_header(11, 200)).is_none());
+}
+
+#[test]
+fn a_record_segment_is_not_scanned_as_frames() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("a.log");
+    let mut bytes = crate::segment::format::SegmentHeader::new(0, 1)
+        .encode()
+        .to_vec();
+    encode_frame(&mut bytes, &data(1, 0, 1));
+    std::fs::write(&path, &bytes).expect("write");
+    assert!(scan(&path, true).is_err());
+}
