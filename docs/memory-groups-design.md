@@ -1,6 +1,9 @@
 # In-memory stream shards as single-voter Raft groups: design
 
-Status: decided, not built. Tracks
+Status: decided, not built, except the release in "Moving a live owner's
+shard", which runs on today's in-memory path
+([#3526](https://github.com/GetFelix/felix/issues/3526)). `FelixRaftReplace`
+is still only planned. Tracks
 [#3361](https://github.com/GetFelix/felix/issues/3361), one of the four core
 0.8 items with [#3359](https://github.com/GetFelix/felix/issues/3359),
 [#3360](https://github.com/GetFelix/felix/issues/3360) and
@@ -49,25 +52,25 @@ stream, `durable_rf` reads the stream's registration and answers `Durable::No`
 for one that is not durable (`shards/raft.rs:1012` `durable_rf`,
 `shards/raft.rs:1025` `Durable`), and `take` skips it
 (`shards/raft.rs:1660` `Durable`). The in-memory path then takes every stream
-shard left (`shards/routing.rs:1091` `in_memory`), and anything left after
+shard left (`shards/routing.rs:1100` `in_memory`), and anything left after
 that goes to the old shard lifecycle.
 
 `MemoryShards` (`shards/memory.rs:32` `MemoryShards`) serves a shard when the
 assignment names this broker as leader, the shard is not draining, and the
 stream is registered here in memory at the assignment's incarnation
-(`shards/memory.rs:101-103` `in_memory_at`). It opens the shard's write fence
-at the assigned generation (`shards/memory.rs:186` `open`). The next
+(`shards/memory.rs:120-122` `in_memory_at`). It opens the shard's write fence
+at the assigned generation (`shards/memory.rs:215` `open`). The next
 generation on the same owner carries on with what it holds
-(`shards/memory.rs:258` `continues_to`); any other change closes the shard,
+(`shards/memory.rs:290` `continues_to`); any other change closes the shard,
 waits up to `QUIESCE_BOUND` for writes in flight, and ends every reader with
 the generation it moved at and the next owner if one is known
-(`shards/memory.rs:213` `finish_close`, `shards/memory.rs:265` `handoff`). A
+(`shards/memory.rs:242` `finish_close`, `shards/memory.rs:305` `handoff`). A
 new owner starts empty.
 
 ### Writing
 
 A publish to an in-memory shard is dispatched by the routes and the servable
-set (`shards/routing.rs:499` `dispatch_write_by`), takes its place in the
+set (`shards/routing.rs:508` `dispatch_write_by`), takes its place in the
 fence (`shards/lifecycle/fence.rs:155` `admit`), and is written by
 `publish_in_memory` (`publish/worker.rs:852` `publish_in_memory`). It enters
 the fence again at its claim, which is where the lease is read from the clock
@@ -92,18 +95,15 @@ serving beside its replacement.
 The lease covers only an owner that is cut off. `in_memory_step` keeps the owner
 while `is_live` holds (`placement/in_memory.rs:38-41` `is_live`), and for this
 step `is_live` is the shard's own: live, not internal, and in the stream's
-region (`placement/in_memory.rs:20-22` `is_live`). An owner that is draining is
-not live for this purpose (`placement/plan.rs:178-195` `is_draining`), so a
-drain, an internal label or a region change places the shard on another broker
-in the same pass while the old owner is alive and holds a valid lease
-(`placement/in_memory.rs:5-9` `draining`). The old owner closes the shard when
-its own feed sees the new leader (`shards/memory.rs:99-107` `serves`), and the
-new owner opens when its feed sees the same assignment. Nothing orders the two,
-so today both can admit writes to one shard for as long as the old owner's feed
-trails the new owner's. The old owner refuses only forwarded writes carrying the
-new generation, because its fence is open at the old one
-(`shards/lifecycle/fence.rs:162` `open_at`). This design closes that window (see
-"Moving a live owner's shard").
+region. An owner that is draining is not live for this purpose
+(`placement/plan.rs` `is_draining`). Until #3526 a drain, an internal label or
+a region change placed the shard on another broker in the same pass while the
+old owner was alive and held a valid lease, and the two owners acted on their
+own feeds with nothing ordering them, so both could admit writes while the old
+owner's feed trailed. Today's in-memory path now releases the shard first (see
+"Moving a live owner's shard"): `in_memory_step` writes the release, the old
+owner's `MemoryShards` closes it and lists it in the heartbeat's
+`released_shards`, and `place_released` names the successor on that beat.
 
 Every write path that reaches the fence is refused once the lease has lapsed
 (`shards/lifecycle/fence.rs:165` `check_lease`). The lease is bound to the
@@ -118,7 +118,7 @@ lapse (`handlers/redirect.rs:170` `lease_valid`).
 
 The control plane places an in-memory shard with its own step: one owner from
 `choose`, kept while live, placed again in the same pass otherwise
-(`placement/in_memory.rs:25` `in_memory_step`). Every placement write is a new
+(`placement/in_memory.rs:34` `in_memory_step`). Every placement write is a new
 assignment at the next generation (`model/shard.rs:823` `next_generation`),
 and generations stay monotonic across a metadata restore because the first
 one is seeded from the restore incarnation and the change sequence
@@ -128,7 +128,7 @@ one is seeded from the restore incarnation and the change sequence
 
 | Code | Users on a Raft cluster today | After this design |
 | --- | --- | --- |
-| `ShardFence` gates and phases | In-memory shards only. A Raft shard never enters it: its dispatch is answered by the engine before the fence is read (`shards/routing.rs:505` `engine_dispatch`) | Deleted |
+| `ShardFence` gates and phases | In-memory shards only. A Raft shard never enters it: its dispatch is answered by the engine before the fence is read (`shards/routing.rs:514` `engine_dispatch`) | Deleted |
 | The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:128-129` `reader_and_log`, `serving/group_ops.rs:694` `require_lease`). The cache, counter and backup branches serve only shards the lifecycle opened (`observability/backup.rs:136` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
 | `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2301` `head`, `shards/raft.rs:2304` `placement`) | Kept, reduced (see "The fence") |
 | `ShardReaders::watch_leadership` | In-memory shards and the lifecycle's active shards | Deleted |
@@ -136,7 +136,7 @@ one is seeded from the restore incarnation and the change sequence
 | `placement/in_memory.rs` and the generation bump | In-memory shards only once #2262 lands | Kept as the placement rule; see "The control plane" |
 
 The routing feed also keeps the servable set and the move hold for these
-shards (`shards/routing.rs:670` `store`).
+shards (`shards/routing.rs:679` `store`).
 
 ### What in-memory streams guarantee now
 
@@ -152,7 +152,7 @@ These are documented, and every one is kept:
 - A cut-off owner refuses writes and ends its readers once its lease runs out.
 - Idempotent producer sequences last as long as the owner.
 - A replication factor above 1 is accepted and ignored: the shard has one
-  copy (`placement/plan.rs:750-756` `replication_factor`, and the stream API
+  copy (`placement/plan.rs:755-761` `replication_factor`, and the stream API
   skips the live-broker check for it, `api/streams.rs:194` `durable`).
 - Waiting for the control plane: with it down, a lost owner is not replaced.
 
@@ -278,10 +278,10 @@ monotonic per-shard number the control plane writes now.
 
 The same owner at the next generation keeps its group and raises the
 generation it reports and admits at, as `continues_to` keeps the shard today
-(`shards/memory.rs:118` `continues_to`, `shards/memory.rs:258` `continues_to`),
+(`shards/memory.rs:137` `continues_to`, `shards/memory.rs:290` `continues_to`),
 unless that generation is a release (see "Moving a live owner's shard"). Any
 other generation change on the same broker closes the group and opens a new,
-empty one, as `apply` does today (`shards/memory.rs:126-129` `closes`). A
+empty one, as `apply` does today (`shards/memory.rs:145-148` `closes`). A
 restart that the control plane did not see reopens at the same generation, as
 today.
 
@@ -341,7 +341,7 @@ them.
    same leader, the next generation, and `successor` naming the chosen
    broker. No broker opens a group from a release. Today a `successor` on an
    in-memory assignment is a hybrid leftover that `hybrid_leftovers` clears
-   (`placement/in_memory.rs:69` `hybrid_leftovers`); that rule changes with
+   (`placement/in_memory.rs:244` `hybrid_leftovers`); that rule changes with
    it.
 2. **Close.** The old owner's engine, on reading the release, stops
    admitting at once. It waits for writes already admitted, up to
@@ -379,6 +379,30 @@ The report is a new heartbeat field. A broker without it would leave a
 drained shard waiting for a down that never comes, so the field is required
 from 0.8, under #3362's baseline, with no fallback to the one-write move.
 
+As built on today's in-memory path (#3526), before the engine takes these
+shards:
+
+- The release is the existing `Draining` state with the successor named, and
+  the successor is also the assignment's only replica, because the store
+  requires a successor to be one. Brokers already refuse to serve a
+  `Draining` assignment and hold writes for its route as for a move, so a
+  broker that predates the change closes on a release too; it only never
+  reports it.
+- The report lists each released shard closed here with the release's
+  generation (`released_shards`), not a feed checkpoint and the shards still
+  admitting. It says the same thing for the one shard it names: the broker
+  has applied that release and holds nothing open for it. The control plane
+  needs no per-node state for it, and the write that names the successor is
+  conditional on the release's generation and the placement token.
+- The close waits up to `QUIESCE_BOUND`, then marks every write admitted at
+  or below the closed generation as abandoned
+  (`ShardFence::abandon`), and the in-memory answer paths (`publish_in_memory`,
+  `publish_idempotent`, forwarded publishes, MQTT and the direct path) check
+  it right before answering. The release is listed only after that.
+- A release whose successor is no longer live is released again to another
+  broker, or handed back to its owner if the owner is live and no other can
+  take it. Nobody else opened it, so either is safe.
+
 ## Requests that carry offsets
 
 Once the engine runs memory shards, every entry point that asks
@@ -402,7 +426,7 @@ drives each row.
 
 The control plane already has the rule an in-memory shard needs: one owner,
 kept while live, placed again at once on loss
-(`placement/in_memory.rs:25` `in_memory_step`). It stays, because a durable
+(`placement/in_memory.rs:34` `in_memory_step`). It stays, because a durable
 RF 1 shard must never be placed again while its only copy may live, and a
 memory shard must be. It gains the release step above. What changes on the
 broker is that the Raft engine takes the shard instead of `MemoryShards`.
@@ -565,8 +589,8 @@ reports a higher one. A resuming subscriber cannot detect a lost record, which
 is the documented contract for in-memory streams, and it always learns of a
 new group because its subscription ends.
 
-**Two groups admitting at once?** Not for a moved shard, which is stronger
-than today. A live owner stops admitting before it reports, and the new owner
+**Two groups admitting at once?** Not for a moved shard, as on today's
+in-memory path since #3526. A live owner stops admitting before it reports, and the new owner
 opens only after the report. A silent owner stops on its lease before the
 control plane can declare it down. Both arguments are what the model checks.
 

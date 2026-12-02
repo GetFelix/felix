@@ -71,9 +71,10 @@ fn a_cluster_within_one_of_balanced_is_left_alone() {
 }
 
 /// An ephemeral stream has no log to hand off, so a draining node's shard
-/// of one is simply reassigned, as it always was.
+/// of one is released to another broker rather than moved: nothing is
+/// copied, and the successor is named once the owner reports it closed.
 #[test]
-fn an_ephemeral_stream_is_reassigned_rather_than_moved() {
+fn an_ephemeral_stream_is_released_rather_than_moved() {
     let mut ephemeral = stream("orders", 1);
     ephemeral.durable = false;
     let existing = vec![one_shard("broker-a", &[])];
@@ -85,9 +86,13 @@ fn an_ephemeral_stream_is_reassigned_rather_than_moved() {
         &existing,
         &NothingCaughtUp,
     );
-    assert_eq!(
-        only_decision(&plan),
-        &Decision::Place("broker-b".to_string(), Vec::new())
+    assert!(
+        matches!(
+            only_decision(&plan),
+            Decision::Move(MoveStep::OwnerReleased { from, to }, _)
+                if from == "broker-a" && to == "broker-b"
+        ),
+        "{plan:?}"
     );
 }
 

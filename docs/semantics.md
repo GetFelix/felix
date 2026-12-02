@@ -306,6 +306,19 @@ stopped growing, and only then does the destination lead.
 `docs/replication-design.md` ("Planned handoff") has the mechanism; this is
 what a client sees.
 
+An in-memory stream has no log to copy, so its shard is released instead.
+The old owner stops taking writes, closes the shard and says so on its next
+heartbeat, and only then is the new owner named, which starts empty. Two
+brokers never take writes for the shard at once, during a drain, an
+operator move or a change of region or role. A move costs about one
+heartbeat interval, during which publishes are held as below. A write still
+unanswered two seconds after the old owner closed is refused rather than
+acknowledged, though it may already have reached the old owner's
+subscribers, so sent again it can reach a subscriber twice.
+
+> `a_drained_owner_whose_feed_lags_is_the_only_one_that_admits` and
+> `a_write_unanswered_at_the_close_is_refused_at_its_answer`.
+
 - **Nothing acknowledged is lost, and nothing is stored twice.** Every write
   the old leader accepted lands in its log before it reports drained, and the
   new owner holds it before it leads. A write that finds the fence closed is
