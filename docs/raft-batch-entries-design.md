@@ -43,8 +43,9 @@ The issue's four costs hold, with these corrections and additions:
   index. Blanks and membership changes take versions too.
 - **The offset floor is an index.** The control plane's `offset_floor` is
   the highest committed index a leader reported, and a re-form pads its base
-  up to it with a gap segment (`FOLLOWS_GAP`, `docs/storage-format.md`, "Gap
-  segments").
+  up to it: the epoch's first frame starts a segment past that base, and
+  the copy's `raft-epoch` file records the jump (`docs/storage-format.md`,
+  "A Raft log of frames").
 - **Sharing a group needs more than this.** Separating index and offset is
   needed for several streams to share a group (#3365), but not enough: the
   batch would also have to name its stream, and each stream keep its own
