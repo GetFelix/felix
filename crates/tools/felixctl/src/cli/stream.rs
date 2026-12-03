@@ -38,10 +38,11 @@ pub(crate) struct StreamCreateArgs {
     /// anywhere]
     #[arg(long, value_name = "REGION")]
     pub(crate) region: Option<String>,
-    /// How routing keys map to shards; fixed at creation. `jump-hash` needs
-    /// the jump_hash_routing fleet feature finalized
-    #[arg(long, value_enum, value_name = "ROUTING", default_value_t = RoutingArg::Modulo)]
-    pub(crate) routing: RoutingArg,
+    /// How routing keys map to shards; fixed at creation [default: jump-hash
+    /// once the jump_hash_routing fleet feature is finalized, else modulo].
+    /// `jump-hash` needs that feature finalized
+    #[arg(long, value_enum, value_name = "ROUTING")]
+    pub(crate) routing: Option<RoutingArg>,
 }
 
 #[derive(Debug, Args)]

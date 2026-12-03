@@ -440,8 +440,8 @@ pub(crate) struct Kept {
 impl Kept {
     /// What a fence answer may attest as kept, or readmitted. A start from the view has not
     /// checked the directory against the control plane, and a restored one
-    /// reads as kept until it has (`CountsForgotten`, `TrustsRegistered` in
-    /// `docs/formal/FelixShardUnified.tla`), so such a run attests nothing.
+    /// reads as kept until it has (`FelixRaftIdentityNoRestoreCheck.cfg` shows
+    /// the loss without that check), so such a run attests nothing.
     pub(crate) fn attested(self, from_view: bool) -> Self {
         Self {
             promises: self.promises,

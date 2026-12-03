@@ -7569,9 +7569,8 @@ four modes (`off`, `clocks`, `placement`, `power-loss`) run against them,
 with the history checkers unchanged. They are turned on as the code they
 need lands: `off` and `clocks` with stream shards, `placement` with
 membership, `power-loss` with copy ids and re-forming. Cluster checkers
-named after
-`FelixShard.tla` invariants are replaced by the same checks named after
-`FelixRaft.tla`: one leader per term, acknowledged records held by the
+named after the hybrid model's invariants are replaced by the same checks
+named after `FelixRaft.tla`: one leader per term, acknowledged records held by the
 leader, election settles.
 
 Acceptance cases carried over from open issues:
@@ -7756,8 +7755,7 @@ well: an empty member forms only when every other member answers empty
 lease that holds while a majority supports the leader's store, and a vote
 refused while support stands. Not needed for the first version.
 
-The hybrid's `FelixShard*` specs stay until the gate passes. How they and the
-rest of the hybrid are removed is in
+The hybrid's specs are deleted with the rest of the hybrid; how is in
 [`hybrid-retirement.md`](hybrid-retirement.md).
 
 ## Performance plan
@@ -8420,7 +8418,7 @@ before `save_vote` returns in every mode.
 
 | Change | Where | Test |
 |---|---|---|
-| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:347` `rotates_on_crash`, `run_state.rs:189` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
+| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:349` `rotates_on_crash`, `run_state.rs:189` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
 | Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:146` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
 | Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:162` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:531` `mark_batched` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | new `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:13` `store`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |

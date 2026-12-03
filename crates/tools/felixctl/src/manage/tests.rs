@@ -74,6 +74,15 @@ fn a_stream_with_no_flags_gets_the_documented_defaults() {
 }
 
 #[test]
+fn stream_create_sends_routing_only_when_asked() {
+    assert!(stream_create(&["orders"]).get("routing").is_none());
+    assert_eq!(
+        stream_create(&["orders", "--routing", "modulo"])["routing"],
+        "modulo"
+    );
+}
+
+#[test]
 fn stream_create_flags_map_onto_the_request() {
     let body = stream_create(&[
         "orders",

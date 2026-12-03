@@ -14,9 +14,9 @@ mkdir -p "$work/scripts" "$work/docs/formal" "$work/.github/workflows"
 cp "$src/scripts/check_tla.sh" "$work/scripts/"
 cp "$src/.github/workflows/ci.yml" "$work/.github/workflows/"
 # The real modules' dependencies, without their bodies.
-echo 'EXTENDS Naturals, Sequences, FiniteSets, TLC' >"$work/docs/formal/FelixShard.tla"
-echo 'EXTENDS FelixShard' >"$work/docs/formal/FelixShardReads.tla"
-printf 'EXTENDS Naturals,\n  FelixShardReads\n' >"$work/docs/formal/FelixShardSessions.tla"
+echo 'EXTENDS Naturals, Sequences, FiniteSets, TLC' >"$work/docs/formal/FelixRaft.tla"
+echo 'EXTENDS FelixRaft' >"$work/docs/formal/FelixRaftReads.tla"
+printf 'EXTENDS Naturals,\n  FelixRaftReads\n' >"$work/docs/formal/FelixRaftSessions.tla"
 echo 'EXTENDS Naturals' >"$work/docs/formal/FelixRaftSwitch.tla"
 echo 'CONSTANTS N = 3' >"$work/docs/formal/FelixRaftSwitchLag.cfg"
 echo '# A formal model' >"$work/docs/formal/README.md"
@@ -73,29 +73,29 @@ git_ mv docs/formal/FelixRaftSwitchLag.cfg docs/formal/FelixRaftSwitchLagRenamed
 check "renamed cfg" "FelixRaftSwitchLag
 $(footer 3 1)"
 
-echo 'CONSTANTS N = 2' >"$work/docs/formal/FelixShardMadeUp.cfg"
+echo 'CONSTANTS N = 2' >"$work/docs/formal/FelixRaftMadeUp.cfg"
 check "unregistered cfg" "$(footer 0 0)"
 
-echo 'EXTENDS FelixShard \* edited' >"$work/docs/formal/FelixShardReads.tla"
-reads="$(registered 'FelixShardReads[A-Za-z]*|FelixShardSessions[A-Za-z]*')"
+echo 'EXTENDS FelixRaft \* edited' >"$work/docs/formal/FelixRaftReads.tla"
+reads="$(registered 'FelixRaftReads[A-Za-z]*|FelixRaftSessions[A-Za-z]*')"
 check "module and its dependents" "$reads
 $(footer ? 1)"
 
-echo '\* edited' >>"$work/docs/formal/FelixShard.tla"
+echo '\* edited' >>"$work/docs/formal/FelixRaft.tla"
 git_ add -A
 git_ commit -qm shard
 bad=""
 got="$("$work/scripts/check_tla.sh" --affected base 2>/dev/null)"
-for want in FelixShardReadsNoRound FelixShardSessionsSubscriber; do
+for want in FelixRaftReadsNoRound FelixRaftSessionsGroup; do
   if ! grep -qx "$want" <<<"$got"; then echo "FAIL base module: no $want"; bad=1; fi
 done
-if grep -q '^FelixRaft' <<<"$got"; then echo "FAIL base module: lists FelixRaft"; bad=1; fi
+if grep -q '^FelixRaftSwitch' <<<"$got"; then echo "FAIL base module: lists FelixRaftSwitch"; bad=1; fi
 if [ -n "$bad" ]; then failed=1; else echo "ok   base module"; fi
 git_ reset -q --hard base
 
-sed -i.bak 's/^  "FelixShardReadsNoRound violates NoStaleRead"$/  "FelixShardReadsNoRound violates NoStaleGroupCommit"/' "$work/scripts/check_tla.sh"
+sed -i.bak 's/^  "FelixRaftReadsNoRound violates NoStaleRead"$/  "FelixRaftReadsNoRound violates NoStaleGroupCommit"/' "$work/scripts/check_tla.sh"
 rm "$work/scripts/check_tla.sh.bak"
-check "registration line" "FelixShardReadsNoRound
+check "registration line" "FelixRaftReadsNoRound
 $(footer ? 1)"
 
 sed -i.bak 's/^  "FelixRaftSwitchLag 3"$/  "FelixRaftSwitchLag 4"/' "$work/scripts/check_tla.sh"

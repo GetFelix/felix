@@ -29,6 +29,15 @@ on:
         description: "Baseline tag or commit (the last v0.7.x release)"
         type: string
         default: "v0.7.3"
+      baseline_engine:
+        description: "Engine the baseline's brokers run: empty for its release default (v0.7.x has no Raft), raft to pair a Raft ref such as main"
+        type: choice
+        options: ["", raft]
+        default: ""
+      rounds:
+        description: "Trials per side and size, run in one job with the order alternating each round"
+        type: string
+        default: "1"
       small_members:
         description: "Members per broker for the memory-over-v0.7 check"
         type: string
@@ -73,6 +82,8 @@ on:
     inputs:
       engine: { type: string, default: raft }
       baseline_ref: { type: string, default: "v0.7.3" }
+      baseline_engine: { type: string, default: "" }
+      rounds: { type: string, default: "1" }
       small_members: { type: string, default: "1500" }
       members: { type: string, default: "5000" }
       max_idle_cpu_percent: { type: string, default: "5" }
@@ -160,6 +171,8 @@ jobs:
         env:
           ENGINE: ${{ inputs.engine }}
           BASELINE: ${{ inputs.baseline_ref }}
+          BASELINE_ENGINE: ${{ inputs.baseline_engine }}
+          ROUNDS: ${{ inputs.rounds }}
           NUMBERS: ${{ inputs.small_members }} ${{ inputs.members }} ${{ inputs.max_idle_cpu_percent }} ${{ inputs.max_small_idle_cpu_percent }} ${{ inputs.max_raft_rss_mb }} ${{ inputs.max_small_rss_over_baseline_mb }} ${{ inputs.window_secs }}
           SETTLE: ${{ inputs.settle_secs }}
         run: |
@@ -168,6 +181,8 @@ jobs:
             [[ "$value" =~ ^[1-9][0-9]{0,6}$ ]] || { echo "not a positive number: $value"; exit 1; }
           done
           [[ "$SETTLE" =~ ^[0-9]{1,4}$ ]] || { echo "settle_secs is not a number"; exit 1; }
+          case "$BASELINE_ENGINE" in ""|raft) ;; *) echo "baseline_engine must be empty or raft"; exit 1 ;; esac
+          [[ "$ROUNDS" =~ ^[1-9]$ ]] || { echo "rounds must be 1 to 9"; exit 1; }
           [[ "$BASELINE" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$ ]] || { echo "bad baseline ref"; exit 1; }
           [ "${NUMBERS%% *}" != "$(cut -d' ' -f2 <<<"$NUMBERS")" ] || { echo "small_members and members must differ"; exit 1; }
           case "$ENGINE" in raft|hybrid) ;; *) echo "engine must be raft"; exit 1 ;; esac
@@ -245,6 +260,9 @@ jobs:
           SETTLE: ${{ inputs.settle_secs }}
           WINDOW: ${{ inputs.window_secs }}
           UP_LOG_DIR: /tmp/felix-gate/up-logs
+          BASELINE: ${{ inputs.baseline_ref }}
+          BASELINE_ENGINE: ${{ inputs.baseline_engine }}
+          ROUNDS: ${{ inputs.rounds }}
         run: |
           set -uo pipefail
           # A member holds six open files and the hybrid five, per broker, and the
@@ -258,17 +276,34 @@ jobs:
           echo "open files limit: $(ulimit -n); memory: $(awk '/MemTotal/ {print $2 / 1024 " MB"}' /proc/meminfo); cpus: $(nproc)"
           mkdir -p cells
           # One trial at a time: three brokers of 5,000 members use most of the runner.
-          # A trial that fails leaves no file, and the judge reads that. The baseline
-          # runs first at each size so a head failure does not hide it. The kill phase
+          # A trial that fails leaves no file, and the judge reads that. Round 1 is the
+          # file the judge reads; later rounds add `-rN` files for the paired table. The
+          # order alternates each round so neither side always runs first. The kill phase
           # runs on the head at the large size only.
+          head_ref=$(git rev-parse --short HEAD)
+          base_ref=$(git -C /tmp/felix-gate-baseline rev-parse --short HEAD)
+          echo "condition: head ref=$head_ref engine=raft; baseline ref=$BASELINE ($base_ref) engine=${BASELINE_ENGINE:-release default}; rounds=$ROUNDS; sizes=$SMALL,$LARGE; cluster=true (3 nodes, RF 3)"
+          base_failed=0
+          run_side() { # side size round
+            local side=$1 size=$2 round=$3 kill=0 eng ref suffix=
+            [ "$side" = head ] && [ "$size" = "$LARGE" ] && [ "$round" = 1 ] && kill=1
+            [ "$round" = 1 ] || suffix=-r$round
+            if [ "$side" = head ]; then eng=raft; ref=$head_ref; else eng=$BASELINE_ENGINE; ref=$base_ref; fi
+            ENGINE=$eng REF=$ref scripts/ci/gate-groups-cell.sh "/tmp/felix-gate/$side" "$side" "$size" "$SETTLE" "$WINDOW" "$kill" "cells/$side-$size$suffix.json" \
+              || { echo "::warning::the $side trial at $size members, round $round, failed"; [ "$side" = head ] || base_failed=1; }
+          }
           for size in "$SMALL" "$LARGE"; do
-            kill=0; [ "$size" = "$LARGE" ] && kill=1
-            ENGINE= scripts/ci/gate-groups-cell.sh /tmp/felix-gate/baseline baseline "$size" "$SETTLE" "$WINDOW" 0 "cells/baseline-$size.json" \
-              || echo "::warning::the baseline trial at $size members failed"
-            ENGINE=raft scripts/ci/gate-groups-cell.sh /tmp/felix-gate/head head "$size" "$SETTLE" "$WINDOW" "$kill" "cells/head-$size.json" \
-              || echo "::warning::the head trial at $size members failed"
+            for round in $(seq 1 "$ROUNDS"); do
+              if [ $((round % 2)) -eq 1 ]; then order="baseline head"; else order="head baseline"; fi
+              for side in $order; do run_side "$side" "$size" "$round"; done
+            done
           done
           ls -l cells
+          # A Raft baseline that did not run leaves nothing to pair against: fail the job.
+          if [ -n "$BASELINE_ENGINE" ] && [ "$base_failed" = 1 ]; then
+            echo "::error::a baseline trial with engine $BASELINE_ENGINE failed; the run is not paired"
+            exit 1
+          fi
 
       - name: Judge
         if: inputs.engine == 'raft' && always()

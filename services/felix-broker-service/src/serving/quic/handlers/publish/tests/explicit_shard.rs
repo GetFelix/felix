@@ -318,3 +318,64 @@ async fn a_uni_binary_batch_follows_its_named_shard() {
         assert_eq!(rx.try_recv().ok().as_ref().map(queued_shard), expected);
     }
 }
+
+/// The request counters this thread's recorder holds.
+fn counted(handle: &metrics_exporter_prometheus::PrometheusHandle) -> Vec<String> {
+    handle
+        .render()
+        .lines()
+        .filter(|line| line.starts_with("felix_publish_requests_total"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// One refused publish is one request: the router's reason is the only label
+/// it moves, on every binary path.
+#[tokio::test]
+async fn a_refused_binary_batch_is_counted_once_under_its_reason() {
+    let expected = [r#"felix_publish_requests_total{result="shard_out_of_range"} 1"#];
+    let auth_ctx = make_auth_ctx("t1", &["stream.publish:stream:t1/*/*"]);
+    for path in ["acked", "unacked", "uni"] {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let broker = broker_with_four_shards().await;
+        let (mut publish_ctx, mut rx, _tx) = make_publish_context(2);
+        publish_ctx.ingress = Some(Arc::new(ingress_with_routing(4, ShardRouting::Modulo)));
+        match path {
+            "acked" => {
+                let (_job, answers) = acked_named_shard(4).await;
+                assert_eq!(answers.len(), 1, "the refusal was not answered");
+            }
+            "unacked" => handle_binary_publish_batch_control(
+                &broker,
+                &mut HashMap::default(),
+                &mut String::new(),
+                &publish_ctx,
+                &named_shard_frame(4, None),
+                Some(&auth_ctx),
+                None,
+                false,
+                &watch::channel(false).0,
+            )
+            .await
+            .expect("handled"),
+            _ => handle_binary_publish_batch_uni(
+                &broker,
+                &mut HashMap::default(),
+                &mut String::new(),
+                &publish_ctx,
+                &named_shard_frame(4, None),
+                Some(&auth_ctx),
+            )
+            .await
+            .map(|_| ())
+            .expect("handled"),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "{path}: a refused publish was queued"
+        );
+        assert_eq!(counted(&handle), expected, "{path}");
+    }
+}

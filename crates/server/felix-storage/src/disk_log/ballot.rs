@@ -213,8 +213,7 @@ impl DiskLog {
     /// standing: the ballot is raised only while the kept set is still
     /// `kept`, checked under the writer's lock that every set raise takes,
     /// so no set lands between the check and the ballot. `None`, with
-    /// nothing written, when the set moved. `Elect`'s guard on the kept set
-    /// in `docs/formal/FelixShard.tla` is atomic with its promise.
+    /// nothing written, when the set moved.
     pub async fn accept_generation_on_set(
         &self,
         generation: u64,
