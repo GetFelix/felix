@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796321176412,
+  "lastUpdate": 1796321859315,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -78936,6 +78936,58 @@ window.BENCHMARK_DATA = {
             "range": "6074.42",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 863144.06\nmean: 866625.31\nstdev: 6074.42\ncv: 0.70%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "df18b20eea12c68ef053f1ab86aa6bd730b1e4fb",
+          "message": "fix(raft): give the lease cache its own thread on 4 to 7 core hosts (#3577) (#3581)\n\n* fix(raft): cache groups get their own thread on 4 to 7 core brokers (#3577)\n\nThe lease canary's slow reads under coverage (2.1 to 2.7 s) are the #3470\nstarvation coming back. #3470 gave cache groups threads of their own, but\nonly where stream groups have group threads, and #3472 moved those to\neight cores and up. On the 4-core CI runner the lease cache was back on\nthe broker runtime with every stream group being opened. Per-PR scale\nruns show it: with the dedicated cache thread (1a4282e22) loaded reads\nhad p50 15-24 ms and max 60-570 ms; after the merge with #3472\n(184351805) p50 72-302 ms and max 0.5-2.0 s, slower than the renewals.\n\nThe canary's 2 s read bound is an absolute starvation guard, not derived\nfrom the lease, so it stays. Cache threads are now their own setting:\nas many as the stream group threads, and one from four cores up where\nstream groups get none. FELIX_TEST_RAFT_GROUP_THREADS still sets both.\n\nSpec-Unaffected: changes which thread runs a cache group's tasks; no change to what is written, acked or served.\n\n* docs(raft): the LogMarkMode::Batched citation follows runtime.rs (#3577)\n\nSpec-Unaffected: docs only\n\n* docs(raft): per-shard-raft.md back under its line ceiling after the merge (#3577)\n\nSpec-Unaffected: docs only",
+          "timestamp": "2026-12-03T18:08:35Z",
+          "tree_id": "6c2fc6308486d5f4d5d96392f32532cca35b35e1",
+          "url": "https://github.com/GetFelix/felix/commit/df18b20eea12c68ef053f1ab86aa6bd730b1e4fb"
+        },
+        "date": 1796321858563,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 364821.42,
+            "range": "11424.89",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 364821.42\nmean: 367340.26\nstdev: 11424.89\ncv: 3.11%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 364821.42,
+            "range": "11424.89",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 364821.42\nmean: 367340.26\nstdev: 11424.89\ncv: 3.11%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84566.88,
+            "range": "914.16",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84566.88\nmean: 84657.86\nstdev: 914.16\ncv: 1.08%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 845668.81,
+            "range": "9141.54",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 845668.81\nmean: 846578.61\nstdev: 9141.54\ncv: 1.08%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
