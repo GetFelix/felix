@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796315367934,
+  "lastUpdate": 1796320624520,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -100122,6 +100122,72 @@ window.BENCHMARK_DATA = {
             "range": "791.62",
             "unit": "us",
             "extra": "trials: 5\nmedian: 562.00\nmean: 1031.80\nstdev: 791.62\ncv: 76.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d795b35bdafdce66f5afc1c8a033ed51420b808c",
+          "message": "fix(placement): Raft leader balance converges and never moves a leader back (#3434) (#3587)\n\n* fix(placement): Raft leader balance moves no leader away and back (#3434)\n\nraft_step balanced on a pairwise two-leader gap only, so a broker gave\nleaders below its even share and later took one back: on six brokers in\nthree zones a-0 handed shard 0 to c-0 and got it back, and a joining\nbroker made broker-1 hand a leader to broker-0. Balance now gives only\nfrom a broker above its share's floor to one below its ceiling, for the\nstream and the totals, before any move past a ceiling. A broker below its\nshare that only the leader's own seat fits (same zone) gets the shard\nthrough a member in another zone.\n\nThe two balance tests run the Raft path with no ignore, and a new test\nchecks each leader moves at most once and a settled cluster moves nothing.\n\nSpec-Unaffected: control-plane leader balancing choice only; no fence, ack or Raft membership rule changes\n\n* wip(placement): bound Raft balance moves in both counts; generated sweep (#3434)\n\nShare-tier moves now keep the other count inside its share too: a stream\nmove needs the giver's total above the cluster floor and the taker's below\nthe ceiling, and a totals move the same for the stream. The best taker is\nchosen first and then checked, so a shard does not detour through a second\nchoice. A relay keeps the totals within their share. A seeded sweep of\n256 generated stable clusters checks convergence, no leader returning to\nan earlier broker, and that every move lowers the potential or is a relay\npassed on.\n\nTwo tests still fail on purpose: seed 177 in the sweep (an Excess-tier\nmove overfills a broker that hands the shard back) and case 2 of\na_stable_cluster_moves_each_leader_at_most_once (a shard moves twice, not\nback).\n\nSpec-Unaffected: control-plane leader balancing choice only; no fence, ack or Raft membership rule changes\n\n* fix(placement): Raft leader balance never hands a leader back (#3434)\n\nOne rule, balances(), decides every balance move within or outside a set.\nA stream move needs the two brokers two apart in the stream, the giver\nabove the stream's floor and the taker below its ceiling, and both totals\nwithin one of the cluster's share. A totals move runs only while a broker\nis outside that range. A broker that gave a leader then never falls\nbelow those floors and one that took a leader never rises past those\nceilings, so no move can run between them again and no shard goes back.\nEvery move lowers (stream sum of squares, totals sum of squares), so no\nlayout recurs. The excess tier and the zone relay are dropped: neither\ncould keep that.\n\nContract change, decided: totals end within one of their share rather\nthan within one of each other, and an imbalance only a broker past its\nshare could fix (a zone with no free seat, a capped broker) stays. The\nbalance tests assert that. A 256-fixture seeded sweep checks\nconvergence, the potential on every move, no return, and evenness where\nany broker can take any seat.\n\nSpec-Unaffected: control-plane leader balancing choice only; no fence, ack or Raft membership rule changes",
+          "timestamp": "2026-12-03T17:37:49Z",
+          "tree_id": "10ded405895ba35162d8336c1921d85021aa484f",
+          "url": "https://github.com/GetFelix/felix/commit/d795b35bdafdce66f5afc1c8a033ed51420b808c"
+        },
+        "date": 1796320586080,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 114,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 114.00\nmean: 113.80\nstdev: 0.84\ncv: 0.74%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 158,
+            "range": "4.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 158.00\nmean: 159.20\nstdev: 4.55\ncv: 2.86%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 203,
+            "range": "19.94",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 203.00\nmean: 211.80\nstdev: 19.94\ncv: 9.42%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 156,
+            "range": "15.21",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 156.00\nmean: 162.80\nstdev: 15.21\ncv: 9.34%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 321,
+            "range": "239.42",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 321.00\nmean: 427.80\nstdev: 239.42\ncv: 55.96%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 491,
+            "range": "769.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 491.00\nmean: 912.40\nstdev: 769.89\ncv: 84.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
