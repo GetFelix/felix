@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796334836013,
+  "lastUpdate": 1796335384196,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -100452,6 +100452,72 @@ window.BENCHMARK_DATA = {
             "range": "44.73",
             "unit": "us",
             "extra": "trials: 5\nmedian: 345.00\nmean: 347.00\nstdev: 44.73\ncv: 12.89%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a3097b64ef723ebbfc30cc62fa32138276237904",
+          "message": "refactor(wire,storage): retire the hybrid internal kinds, capability bits and storage files (hybrid retirement PR 7) (#3603)\n\n* refactor: retire the hybrid's internal kinds, capability bits and files (#2263)\n\nRemoves the hybrid engine's 38 internal peer kinds (replication, fence,\nelection, seal, FromCopy) and 15 capability bits from felix-wire, with\ntheir codec arms and peer routing. The numbers stay reserved in\ninternal/retired.rs, and tests hold every live kind and bit off them.\nA broker that receives a retired kind answers it as it did before\n(Unavailable, UnsupportedKind or Malformed, same detail), before a Hello\ntoo, and the stream reads on. INTERNAL_VERSION is unchanged.\n\nKinds 45/46 stay (lease cache ops), kind 9 stays (Raft listener answers),\nbit 17 stays (headered forwards). Bits 5 and 14 and the seal bit 24 go.\n\nStorage: deletes disk_log/set.rs, disk_log/switch/seal.rs and\nrun_state/copy_trust.rs (rotation and the Raft mark log move to\nrun_state/rotation.rs), and the hybrid-only ballot calls. An open removes\nreplica-set and switch-seal unread; a start removes copy-trust and\ncopy-trust-kept unread. ballot and replica stay: Raft keeps its vote and\ncommit offset in them.\n\nSpec-Unaffected: removes code no running path reaches; the Raft switch\nstart, vote and commit paths are unchanged\n\n* fix: keep copy-trust on a hybrid root, refuse it clustered too (#2263)\n\nA clustered start on a root the hybrid wrote removed copy-trust before\nrefusing each shard, so a rollback to 0.7 lost its doubted and unkept\nmarks. The start now refuses that root clustered as well as standalone,\nand run_state never removes the retired files from a root that still\nholds hybrid shard data. Pins the retired kind and bit lists as literals\nand checks every number up to the highest live one is live or retired.\nFixes durable-storage prose that still described the replica set and\ngiven-up ballots.\n\nSpec-Unaffected: start refusal and file cleanup only; no modelled\nprotocol step changes\n\n* docs: repoint line citations after merging main (#2263)\n\nSpec-Unaffected: docs only",
+          "timestamp": "2026-12-03T21:46:44Z",
+          "tree_id": "9d9a49586f24c7195b141a0e108231200af2bbf9",
+          "url": "https://github.com/GetFelix/felix/commit/a3097b64ef723ebbfc30cc62fa32138276237904"
+        },
+        "date": 1796335344713,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 144,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 144.00\nmean: 143.40\nstdev: 0.89\ncv: 0.62%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 200,
+            "range": "7.68",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 200.00\nmean: 199.00\nstdev: 7.68\ncv: 3.86%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 273,
+            "range": "157.24",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 273.00\nmean: 335.60\nstdev: 157.24\ncv: 46.85%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 186,
+            "range": "10.37",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 186.00\nmean: 192.00\nstdev: 10.37\ncv: 5.40%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 394,
+            "range": "322.74",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 394.00\nmean: 603.20\nstdev: 322.74\ncv: 53.50%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 1138,
+            "range": "1066.98",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 1138.00\nmean: 1526.20\nstdev: 1066.98\ncv: 69.91%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
