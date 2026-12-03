@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796262558602,
+  "lastUpdate": 1796263058749,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -98934,6 +98934,72 @@ window.BENCHMARK_DATA = {
             "range": "31.72",
             "unit": "us",
             "extra": "trials: 5\nmedian: 262.00\nmean: 275.80\nstdev: 31.72\ncv: 11.50%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "05e5118d1401a639073b4a2d651d615354830db7",
+          "message": "chore(tla): delete the FelixShard specs; one model set (#2264) (#3528)\n\nDeletes FelixShard.tla, FelixShardReads, FelixShardSessions and\nFelixShardMoveGiveUp with their 24 configurations (25 files), their\nregistrations in scripts/check_tla.sh, and every reference to them.\n\nEach property the specs checked, and where it is checked now:\n- NoStaleRead (FelixShardReads*): FelixRaftReads.cfg, with\n  FelixRaftReadsNoRound, FelixRaftReadsNoBlankBarrier and\n  FelixRaftReadsSkipsAnswered failing it.\n- NoLostDelivery (FelixShardSessions subscriber): FelixRaftSessionsSubscriber.cfg,\n  with FelixRaftSessionsPastCommit failing it.\n- NoStaleGroupCommit (FelixShardSessions group): FelixRaftSessionsGroup.cfg,\n  with FelixRaftSessionsGroupAckOnWrite and ...IgnoresTerm failing it.\n- AtMostOneServing, OneLeaderPerGeneration, EventuallyServes in those\n  configs: the lease and election models (FelixRaftLease*, ElectionSafety,\n  FelixRaftElectLive*). The fence round and the lease they modelled are\n  hybrid only.\n- MoveGiveUp AckedHeldByLeader: LeaderCompleteness in FelixRaft.cfg. The\n  fenced move, give-up probe and retake it modelled are hybrid only.\n- MoveGiveUp EventuallyServes and EventuallyAtFactor (move liveness): no Raft\n  counterpart yet. The mechanism is gone, and the model gap is tracked on\n  #2268 (v0.9.0).\n\nThe spec pairing check keeps the serving path mapped to FelixRaftReads and\nFelixRaftSessions, and drops the text that named deleted specs. check_tla.sh\nloses the per-operator coverage that read FelixShard.tla. The README is\nrewritten around the models that remain. Rust and doc citations of the\ndeleted specs are repointed to the Raft model or removed.\n\nSpec-Unaffected: no modelled code changed; comments only outside docs/formal",
+          "timestamp": "2026-12-03T01:43:08Z",
+          "tree_id": "1fbfa74e744a56b876e45dfaae17e6311e431601",
+          "url": "https://github.com/GetFelix/felix/commit/05e5118d1401a639073b4a2d651d615354830db7"
+        },
+        "date": 1796263033293,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 68,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 68.00\nmean: 68.20\nstdev: 0.84\ncv: 1.23%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 101,
+            "range": "5.86",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 101.00\nmean: 102.60\nstdev: 5.86\ncv: 5.71%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 380,
+            "range": "380.99",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 380.00\nmean: 483.00\nstdev: 380.99\ncv: 78.88%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 86,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 86.00\nmean: 86.20\nstdev: 0.84\ncv: 0.97%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 196,
+            "range": "8.57",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 196.00\nmean: 193.00\nstdev: 8.57\ncv: 4.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 348,
+            "range": "244.67",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 348.00\nmean: 426.40\nstdev: 244.67\ncv: 57.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
