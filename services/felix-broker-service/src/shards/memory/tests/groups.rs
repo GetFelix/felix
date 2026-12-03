@@ -20,13 +20,21 @@ struct Served {
 }
 
 async fn served(root: &std::path::Path) -> Served {
+    served_through(root, |lease| lease).await
+}
+
+/// [`served`], with the groups reading the lease through `wrap`.
+async fn served_through(
+    root: &std::path::Path,
+    wrap: impl FnOnce(Arc<LeaseState>) -> Arc<dyn BrokerLease>,
+) -> Served {
     let broker = broker(root).await;
     let (fence, lease) = leased();
     let runtime =
         GroupRuntime::start(LOCAL, Default::default(), Arc::new(NoPeers)).expect("runtime");
     let memory = memory(&broker, &fence).with_groups(MemoryGroups {
         runtime: runtime.clone(),
-        lease: Arc::clone(&lease) as Arc<dyn BrokerLease>,
+        lease: wrap(Arc::clone(&lease)),
     });
     let router = Arc::new(ShardRouter::new(
         LOCAL,
@@ -224,5 +232,72 @@ async fn a_group_opened_by_a_dropped_pass_frees_its_slot() {
         served.memory.servable().get(&key(0)),
         Some(&5),
         "the slot a dropped pass opened kept the shard from opening",
+    );
+}
+
+/// A lease that holds, and once armed parks the first check it is asked: the
+/// one a write makes at admission, after the group's own stop check passed.
+struct ParkedAtAdmission {
+    inner: Arc<LeaseState>,
+    armed: std::sync::atomic::AtomicBool,
+    checks: std::sync::atomic::AtomicUsize,
+    parked: tokio::sync::Notify,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl BrokerLease for ParkedAtAdmission {
+    fn holds(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.armed.load(SeqCst) && self.checks.fetch_add(1, SeqCst) == 0 {
+            self.parked.notify_one();
+            let _ = self.release.lock().expect("lock").recv();
+        }
+        self.inner.holds()
+    }
+}
+
+/// **A write already inside the old owner's group when the shard moves is
+/// not acknowledged.** The write is parked after the group admitted it, the
+/// control plane moves the shard, and the old owner's close must keep the
+/// group from taking it to an answer.
+///
+/// The seam is the group's lease check, which parks the write on a blocked
+/// worker thread. The write goes to the runtime's memory group directly, so
+/// the fence's own refusal of a late answer cannot stand in for the group's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_inside_the_group_when_the_shard_moves_is_not_acknowledged() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let (release, gate) = std::sync::mpsc::channel();
+    let mut parked = None;
+    let served = served_through(root.path(), |inner| {
+        let lease = Arc::new(ParkedAtAdmission {
+            inner,
+            armed: false.into(),
+            checks: 0.into(),
+            parked: tokio::sync::Notify::new(),
+            release: std::sync::Mutex::new(gate),
+        });
+        parked = Some(Arc::clone(&lease));
+        lease
+    })
+    .await;
+    let parked = parked.expect("wrapped");
+    apply(&served.memory, &[assigned(LOCAL, 5)]).await;
+    parked.armed.store(true, SeqCst);
+
+    let runtime = served.runtime.clone();
+    let write = tokio::spawn(async move { runtime.write_memory(&key(0), 5, record()).await });
+    tokio::time::timeout(Duration::from_secs(5), parked.parked.notified())
+        .await
+        .expect("the write was admitted");
+
+    apply(&served.memory, &[assigned("broker-b", 7)]).await;
+    release.send(()).expect("release");
+    let answer = write.await.expect("joined");
+    assert!(
+        answer.is_err(),
+        "the old owner acknowledged a write after the shard moved: {answer:?}",
     );
 }
