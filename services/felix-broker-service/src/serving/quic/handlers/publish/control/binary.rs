@@ -120,7 +120,7 @@ pub(crate) async fn handle_binary_publish_batch_control(
         felix_wire::internal::AckMode::None,
         &auth_ctx.forward_credential(),
     ) else {
-        count_publish("error");
+        // The router counted the refusal.
         return Ok(());
     };
     // Unacknowledged, so there is nobody to tell: a batch with a reserved

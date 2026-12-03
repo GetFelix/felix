@@ -86,7 +86,8 @@ a default build does not export them. Everything else here is always on.
 `felix_publish_requests_total` counts requests, not records: a batch of 64 is
 one request. `result` is `accepted` for a fire-and-forget publish that reached
 the ingress queue, `ok` for one that was acknowledged, and `dropped`, `error`,
-`not_owner` or `unroutable` when it went nowhere. `forwarded` is counted on top
+`not_owner` or `unroutable` when it went nowhere. A refused request is counted
+once, under the reason it was refused. `forwarded` is counted on top
 of the eventual outcome, when a broker relays a publish to the shard's owner.
 `felix_publish_bytes_total` adds the payload bytes of every `accepted` and `ok`
 request. It counts payloads only, not frame or routing overhead.

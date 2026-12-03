@@ -72,7 +72,7 @@ pub(crate) async fn handle_binary_publish_batch_uni(
         batch.key.as_deref(),
         batch.shard,
     ) else {
-        count_publish("error");
+        // The router counted the refusal.
         return Ok(true);
     };
     let Ok(target) = publish_target(
@@ -97,7 +97,7 @@ pub(crate) async fn handle_binary_publish_batch_uni(
         felix_wire::internal::AckMode::None,
         &auth_ctx.forward_credential(),
     ) else {
-        count_publish("error");
+        // The router counted the refusal.
         return Ok(true);
     };
     // No reply channel on a uni stream: refused headers drop the batch.

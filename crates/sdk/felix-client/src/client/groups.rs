@@ -859,7 +859,7 @@ impl Connection {
             }
         };
         match self
-            .group_round_trip(message, request_id, "group dead letter refused")
+            .group_round_trip(message, request_id, dead_letter_change_refusal(redrive))
             .await?
         {
             Message::CacheOk { .. } => Ok(()),
@@ -960,6 +960,16 @@ fn require_claim_control(server_features: u32) -> Result<()> {
     Err(anyhow::anyhow!(
         "this broker cannot extend a claim, delay a nack, dead-letter a record, or claim for a chosen time",
     ))
+}
+
+/// The operation a refused redrive or discard is reported as. It is not
+/// `group_dead_letter`, which is a worker giving up on a record.
+fn dead_letter_change_refusal(redrive: bool) -> &'static str {
+    if redrive {
+        "group redrive refused"
+    } else {
+        "group discard refused"
+    }
 }
 
 #[cfg(test)]
