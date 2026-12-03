@@ -37,8 +37,7 @@ sequenceDiagram
 
 Each append starts where the one before it ended, and the follower takes
 one only when it holds the entry just before it. So the appends have to
-reach the follower's openraft in the order they were sent, while their
-fsyncs still overlap:
+reach the follower's openraft in the order they were sent:
 
 - The leader's broker sends every append of one group to one member on the
   same stream of the peer connection, picked from the group and member.
@@ -46,11 +45,14 @@ fsyncs still overlap:
   later task can start first. So the listener numbers the appends of each
   group and member as it reads them off the stream (`peer/order.rs`), and
   the member hands each to openraft only once the ones numbered before it
-  have gone (`raft/group/feed.rs`). An append that is refused or times out
-  before its turn gives the turn up, so the next is not held.
-- The member hands them to one openraft `stream_append` per leader, which
-  takes each in turn and answers once its entries are flushed. Flushes
-  overlap: the second append does not wait for the first's fsync.
+  have been answered (`raft/group.rs`, `dispatch`). An append that is
+  refused or times out before its turn gives the turn up, so the next is not
+  held.
+- openraft answers an append once its entries are flushed, so a slow
+  follower's flushes run one after another, and for that follower the window
+  saves network time only. Handing appends to openraft's pipelined
+  `stream_append` would overlap the flushes, but its extra task hops cost
+  about 2% of batch-1 latency in a paired RF 3 run.
 - An append that carries no entries goes on the control stream, and could
   pass the appends before it. The client keeps it back while appends are
   out; the next append usually replaces it, since it carries the same

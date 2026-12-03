@@ -26,7 +26,7 @@ into the same `GroupTable` (`queue/table.rs`).
 
 A poll does three things in order. It confirms the term with a read index and
 waits for this member to apply up to it (`services/felix-broker-service/src/shards/raft/groups.rs:49` `OnRaft::fresh`, which runs
-`felix-replication/src/raft/group.rs:3583` `ReadPolicy::ReadIndex`). On a
+`felix-replication/src/raft/group.rs:3567` `ReadPolicy::ReadIndex`). On a
 new incarnation's first hand-out it writes the creation `Advance`
 (`queue/raft.rs:345` `GroupOp::Advance`). Then it writes one `GroupOp::Claim` entry naming every record
 it hands out, with the holder, the attempt counts and the visibility, and

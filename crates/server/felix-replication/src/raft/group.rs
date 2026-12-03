@@ -50,7 +50,6 @@ use crate::peer::Turn;
 use placed::Placement;
 
 pub(crate) mod driver;
-mod feed;
 pub(crate) mod membership;
 pub(crate) mod placed;
 
@@ -78,8 +77,6 @@ pub(crate) struct Group {
     pub(crate) reform_epoch: u64,
     pub(crate) member: MemberId,
     raft: Raft<ShardTypes, Machine>,
-    /// Appends that carry entries, into openraft in their leader's order.
-    feed: feed::Feed,
     /// The member's log, to drain its queued flushes at the stop.
     log: RaftLog<ShardTypes, ShardCodec>,
     /// Where the next stream snapshot is to be written, for a purge.
@@ -950,7 +947,6 @@ impl Group {
             reform_epoch,
             member,
             raft,
-            feed: feed::Feed::default(),
             log,
             purge_at,
             pace,
@@ -1667,7 +1663,7 @@ impl Group {
     }
 
     /// `turn`, on an append that carries entries, is its place among its
-    /// leader's: it goes to openraft once the ones before it have.
+    /// leader's: it goes to openraft once the ones before it are answered.
     async fn dispatch(&self, body: Request, turn: Option<Turn>) -> Result<Reply, Refused> {
         let stopped = |reason: String| {
             let member = Addressee {
@@ -1730,34 +1726,22 @@ impl Group {
             Request::Append(rpc) => {
                 self.lease.named(term_of(&rpc.vote));
                 let entries = !rpc.entries.is_empty();
-                let answer = match turn {
-                    Some(turn) => {
-                        turn.wait().await;
-                        let fed = self.feed.append(&self.raft, rpc);
-                        drop(turn);
-                        fed.await
-                    }
-                    None => self
-                        .raft
-                        .append_entries(rpc)
-                        .await
-                        .map_err(|err| feed::Unfed::Stopped(err.to_string())),
-                };
+                // The turn is held until openraft answers, so the next
+                // append from this leader reaches openraft after this one.
+                // A slow follower's flushes then run one after another.
+                if let Some(turn) = &turn {
+                    turn.wait().await;
+                }
+                let answer = self.raft.append_entries(rpc).await;
+                drop(turn);
                 // A member that took entries is no longer blank: a base it
                 // pulled must not replace them.
                 if entries && matches!(answer, Ok(Ok(_))) {
                     self.base_pull.abandon();
                 }
-                match answer {
-                    Ok(answer) => Ok(Reply::Append(answer)),
-                    Err(feed::Unfed::Stopped(why)) => Err(stopped(why)),
-                    // The member is up: the leader sends it again, without
-                    // counting the broker as lost.
-                    Err(feed::Unfed::Ended) => Err(Refused::Slow(Box::new(Addressee {
-                        group: self.id.clone(),
-                        to: self.member.clone(),
-                    }))),
-                }
+                answer
+                    .map(Reply::Append)
+                    .map_err(|err| stopped(err.to_string()))
             }
             Request::Vote(rpc) => {
                 let answer = self.raft.vote(rpc).await;
