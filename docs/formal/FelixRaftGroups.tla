@@ -635,12 +635,14 @@ AckPlan(o) ==
 \* tracker already took can come again, as a client retries a refused one;
 \* it settles nothing new and proposes only what the table still lacks.
 \* An ack names only the offset, so the code takes an ack of any settled
-\* record below the tracker's position as a duplicate. Only one of a dead
-\* letter is modelled: any other settled record was settled by an ack
-\* already answered, so a duplicate adds nothing to check. AckRefusesDead
-\* refuses it, which changes nothing, so only the broken rule needs the
-\* step. The code also takes an ack of an unsettled record no consumer was
-\* given; that only settles it early, and is left out.
+\* record below the tracker's position as a duplicate. With AckRefusesDead
+\* the code refuses an ack of a dead letter and the refusal changes no
+\* state, so leaving it out drops only steps where nothing changes. Any
+\* other settled record was settled by an ack already answered, so a
+\* duplicate adds nothing. The refusal itself is checked by the code tests
+\* `an_ack_of_a_dead_letter_is_refused` (queue/raft and queue/reader). The
+\* code also takes an ack of an unsettled record no consumer was given;
+\* that only settles it early, and is left out.
 CanAck(o) ==
     LET t == Lead IN
     /\ ~t.none
