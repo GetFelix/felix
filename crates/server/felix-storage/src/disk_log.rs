@@ -3287,4 +3287,4 @@ mod tests;
 #[cfg(feature = "raft")]
 pub(crate) use append::Refused;
 #[cfg(feature = "raft")]
-pub(crate) use ballot::VoteFile;
+pub(crate) use ballot::{VoteFile, file_name as ballot_file_name};

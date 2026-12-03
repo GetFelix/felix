@@ -36,6 +36,11 @@ pub(crate) mod adopted;
 mod codec;
 pub mod entry_frame;
 mod flush_queue;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "used once Raft groups open on frame logs")
+)]
+pub(crate) mod frame_copy;
 pub mod frame_log;
 mod frame_store;
 pub(crate) mod held;
