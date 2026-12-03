@@ -32,8 +32,8 @@ use super::{NodeId, PeerSecurity, wire};
 
 pub(super) struct HttpNetworkFactory {
     clients: PeerClients,
-    /// `<member id>:<incarnation>`, which every RPC carries.
-    sender: Arc<str>,
+    /// The sender header every RPC carries.
+    sender: Arc<super::incarnation::Sender>,
     scheme: &'static str,
     peer_addrs: BTreeMap<NodeId, String>,
     heartbeat: Duration,
@@ -46,7 +46,7 @@ impl HttpNetworkFactory {
         peer_addrs: BTreeMap<NodeId, String>,
         heartbeat: Duration,
         hold: Arc<Hold>,
-        sender: String,
+        sender: Arc<super::incarnation::Sender>,
     ) -> anyhow::Result<Self> {
         // One client per member, each with its own pool, so a connection
         // checked against one member never carries another's RPCs. The
@@ -56,7 +56,7 @@ impl HttpNetworkFactory {
         let clients = PeerClients::new(security, std::time::Duration::from_secs(10))?;
         Ok(Self {
             clients,
-            sender: sender.into(),
+            sender,
             scheme: security.scheme(),
             peer_addrs,
             heartbeat,
@@ -94,7 +94,7 @@ pub(super) struct HttpNetwork {
     /// The incarnation the membership records for `target`, if any: only
     /// that process may answer ([`super::incarnation`]).
     target_incarnation: Option<String>,
-    sender: Arc<str>,
+    sender: Arc<super::incarnation::Sender>,
     base: String,
     heartbeat: Duration,
     hold: Arc<Hold>,
@@ -172,7 +172,7 @@ impl HttpNetwork {
                 .expect("client")),
             target,
             target_incarnation: None,
-            sender: "1:test".into(),
+            sender: Arc::new(crate::raft::incarnation::Sender::new(1, "test")),
             base: format!("http://{addr}"),
             heartbeat: Duration::from_millis(150),
             hold,
@@ -211,7 +211,7 @@ impl HttpNetwork {
         // Whoever is at the address answers only if it is this member.
         let mut request = request
             .header(super::TARGET_HEADER, self.target.to_string())
-            .header(super::INCARNATION_HEADER, &*self.sender);
+            .header(super::INCARNATION_HEADER, self.sender.header());
         if let Some(incarnation) = &self.target_incarnation {
             request = request.header(super::TARGET_INCARNATION_HEADER, incarnation);
         }

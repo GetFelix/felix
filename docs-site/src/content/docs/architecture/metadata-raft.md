@@ -348,7 +348,11 @@ rejoins empty and is rebuilt by snapshot install. Keep the
 `raft-incarnation` file with the rest of the data directory: it names which
 incarnation of the member this volume is, and a member that keeps its Raft
 state but loses the file is refused by the others until its volume is wiped.
-Nothing else is needed after a wipe: no new certificate, no revocation. The
+Nothing else is needed after a wipe: no new certificate, no revocation.
+Members start recording incarnations only once every voter runs a release
+that has them, so upgrade every member first, and do not downgrade one
+after: once an incarnation is recorded, members refuse Raft requests from an
+older build. The
 [Helm chart](/deployment/kubernetes/) renders exactly this with
 `controlplane.storage.backend=raft`, deriving each member's id from its pod
 ordinal and the peers map from the replica count. It lets empty members

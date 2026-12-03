@@ -116,6 +116,12 @@ pub(super) struct Node {
     pub(super) incarnation: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) retired: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) claims: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +213,7 @@ impl From<&types::Membership> for Membership {
                             addr: node.addr.clone(),
                             incarnation: node.incarnation.clone(),
                             retired: node.retired.clone(),
+                            claims: node.claims,
                         },
                     )
                 })
@@ -227,6 +234,7 @@ impl From<Membership> for types::Membership {
                         addr: node.addr,
                         incarnation: node.incarnation,
                         retired: node.retired,
+                        claims: node.claims,
                     },
                 )
             })

@@ -50,7 +50,7 @@ pub(super) fn router(member: RaftMember) -> Router {
         .route(&peer_route("standing"), get(standing))
         .route(&peer_route("forming"), post(forming))
         .route(&peer_route("catch-up-target"), get(catch_up_target))
-        .route(&peer_route("claim"), post(claim))
+        .route(&peer_route("claim"), post(claim).get(claims_served))
         // Axum's default body limit (2MB) is below openraft's default
         // snapshot chunk (3MB); a snapshot install crossing that line would
         // be refused with a 413 the sender reads as a network fault. Sized
@@ -236,6 +236,12 @@ async fn claim(
         }
         super::incarnation::Taken::Refused(why) => (StatusCode::CONFLICT, why).into_response(),
     }
+}
+
+/// 204: this build serves claims. A build before incarnations answers 404,
+/// which keeps members from recording any until it is upgraded.
+async fn claims_served() -> StatusCode {
+    StatusCode::NO_CONTENT
 }
 
 /// Answered with or without a Raft node.

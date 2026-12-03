@@ -169,6 +169,7 @@ fn a_node_without_an_incarnation_keeps_its_old_form() {
         addr: "10.0.0.1:7000".into(),
         incarnation: Some("b".repeat(32)),
         retired: vec!["a".repeat(32)],
+        claims: 2,
     };
     let bytes = serde_json::to_vec(&recorded).expect("encode");
     assert_eq!(

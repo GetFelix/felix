@@ -705,8 +705,8 @@ two leaders in one term.
 So each data directory has an incarnation: 16 random bytes in
 `<data dir>/raft-incarnation`, written and synced on its first start and
 kept from then on. A wiped directory gets a new one. The membership records,
-for each member, the incarnation that speaks for it and the ones it replaced
-(`MemberNode`, `raft/types.rs`):
+for each member, the incarnation that speaks for it, the ones it replaced,
+and how many it has recorded (`MemberNode`, `raft/types.rs`):
 
 - Every Raft RPC names the incarnation it is meant for
   (`x-felix-raft-target-incarnation`), from the sender's membership, and a
@@ -714,15 +714,27 @@ for each member, the incarnation that speaks for it and the ones it replaced
   counts the old process's vote or acknowledgement once its membership names
   the new one.
 - Every Raft RPC names its sender (`x-felix-raft-incarnation`,
-  `<member id>:<incarnation>`), and a member refuses a sender its membership
-  retired. Only retired ones: a member that is behind may not know the new
-  incarnation yet, and it must still take appends from it as a leader.
+  `<member id>:<incarnation>:<claims>`). `claims` is how many incarnations
+  the slot had recorded when the sender's own was recorded, or 0 if the
+  sender's membership does not record it. A member refuses a sender whose
+  incarnation is not the one its membership records for that slot, unless
+  the sender names a higher count: that is a claim the member has not
+  applied yet, and refusing it would leave a member that is behind unable
+  to follow the new process when it leads. A slot that records none answers
+  any. Refusing only retired incarnations is not enough: a slot claimed
+  while it recorded nothing retires nothing, so the old process could still
+  win votes from members that missed a write
+  (`FelixRaftPlacementSameIdGhostRetiredOnly.cfg`).
+- Once its membership records any incarnation, a member refuses a Raft RPC
+  that names no sender. Only a build before incarnations sends one, and
+  every voter runs this build by then (see Mixed versions below).
 - A wiped member claims its slot (`POST /internal/raft/v2/claim`) once it has
   learned its floor, from a leader at or above the floor. The leader writes
   one membership entry with the same voters and the slot's incarnation
   replaced (openraft's `ChangeMembers::SetNodes`), retiring the old one, and
   answers once it is committed. It refuses a retired incarnation, and a claim
-  to replace its own.
+  to replace its own. Only a claim from a member that lost its volume
+  replaces an incarnation; the record claim below only fills an empty slot.
 - Until a leader has answered its claim, the member answers no leader, even
   one at or above its floor. If it answered sooner, the claim's entry could
   commit on the claimant alone with the leader, while a member that missed
@@ -736,7 +748,11 @@ for each member, the incarnation that speaks for it and the ones it replaced
 
 A member whose slot records no incarnation, in a group formed before
 incarnations, a group just formed, or a learner just added, records its own
-the same way while it votes. A voting member whose slot records another
+the same way while it votes. The leader takes that claim only if its own
+membership records none for the slot either. The old process of a member
+that came back on a new volume may still see the slot empty and ask; by
+then the slot holds the successor, and the leader refuses
+(`a_record_claim_only_fills_an_empty_slot`). A voting member whose slot records another
 incarnation does not claim: it is either the old process, which must not
 take the slot back, or a directory that lost its `raft-incarnation` file,
 which must be wiped and rejoin. It logs an error, and every other member
@@ -751,17 +767,24 @@ fresh incarnation and claim it. Revoking that certificate
 peer mTLS has no per-member identity at all, so anyone with the peer token
 can claim any slot.
 
-Mixed versions: a member on an older build sends neither header and is
-served as before, and a membership entry without incarnations is the bytes
-it always was. A wiped member claims from a leader on this build; if every
-other member answers that it does not know the claim route, it rejoins by
-id alone, as before. If the leader is on an older build and some follower
-is not, the wiped member waits for the leader to be upgraded.
+Mixed versions: a member on an older build sends neither header, and a
+membership entry without incarnations is the bytes it always was. An older
+build reads a membership entry as openraft's `BasicNode` and drops the
+incarnations, so if it led it would re-replicate the membership without
+them. So no member records an incarnation, by claim or by record, while any
+voter answers `GET /internal/raft/v2/claim` with 404: a member records its
+own once every voter serves the route, and a wiped member rejoins by id
+alone, as before this change. A voter that does not answer holds back a
+record but not a wipe's rejoin. Upgrade every member before relying on
+incarnations, and do not downgrade one after: once any incarnation is
+recorded, every member refuses the headerless Raft RPCs an older build
+sends.
 
 The model has a stale process beside its successor
 (`docs/formal/FelixRaftPlacement.tla`, `Ghosts`): with incarnations off it
 loses a committed write (`FelixRaftPlacementSameIdGhostUnchecked.cfg`), and
-with them on it does not (`FelixRaftPlacementSameIdGhost.cfg`). The
+with them on it does not (`FelixRaftPlacementSameIdGhost.cfg`), from
+recorded or from empty slots (`FelixRaftPlacementSameIdGhostUnrecorded.cfg`). The
 `FelixRaftPlacementSameId*` floor configurations run with incarnations on.
 
 Losing a majority's volumes at once is quorum loss, and the snapshot
@@ -899,8 +922,10 @@ vote or its acknowledgement is never counted as the other member's.
 `felix_meta_raft_peer_rejected_total{reason="target"}` counts these. A
 request without the header is served: a sender on a build without it can
 only mean the configured id, which is the only id a member has today. A
-request meant for another incarnation of the right id, or sent by a retired
-one, is refused the same way and counted under `reason="incarnation"`.
+request meant for another incarnation of the right id, sent by an
+incarnation other than the one recorded for its sender, or naming no sender
+once the membership records incarnations, is refused the same way and
+counted under `reason="incarnation"`.
 
 #### The peer listener starts before the Raft node
 

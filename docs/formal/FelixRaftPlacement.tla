@@ -214,7 +214,7 @@
 (*                      copy number here. A request names the target's    *)
 (*                      incarnation from the sender's membership and only  *)
 (*                      that process answers it; a receiver refuses a      *)
-(*                      sender whose incarnation its membership retired.   *)
+(*                      sender older than the incarnation it records.      *)
 (*                      The new process claims its slot from a leader at   *)
 (*                      or above its floor, which writes one entry with    *)
 (*                      the same voters and the slot's incarnation         *)
@@ -228,6 +228,19 @@
 (*                      the claimant while a member that missed it still   *)
 (*                      counts the old process                             *)
 (*                      (FelixRaftPlacementSameIdGhostClaimCounts.cfg).    *)
+(*   Unrecorded      -- IncCheck only: these first voters' slots record no *)
+(*                      incarnation, as after a fresh start or in a group  *)
+(*                      formed before incarnations. A request to such a    *)
+(*                      slot names none, and a voting process records its *)
+(*                      own in a slot that holds none (RecordInc). The     *)
+(*                      claim into an empty slot retires nothing, and the  *)
+(*                      receiver still refuses the older process           *)
+(*                      (FelixRaftPlacementSameIdGhostUnrecorded.cfg).     *)
+(*   RetiredOnly     -- IncCheck only: the receiver refuses only an        *)
+(*                      incarnation its membership retired. A slot claimed *)
+(*                      while it recorded none retires nothing, so the old *)
+(*                      process is still answered                          *)
+(*                      (FelixRaftPlacementSameIdGhostRetiredOnly.cfg).    *)
 (*                                                                         *)
 (* FelixRaftMembership.tla has the twins for a change before the last one  *)
 (* is committed and for a learner that counts.                             *)
@@ -289,7 +302,9 @@ CONSTANTS
     Ghosts,         \* a whole wipe may leave the old process running in GhostSlot
     GhostSlot,      \* the broker slot a stale process runs in, or Nobody
     IncCheck,       \* requests name the member incarnation, and a rejoin claims a new one
-    ClaimCounts     \* the claimant answers appends before its claim commits
+    ClaimCounts,    \* the claimant answers appends before its claim commits
+    RetiredOnly,    \* a receiver refuses only a sender incarnation its membership retired
+    Unrecorded      \* the first voters whose slot records no incarnation yet
 
 ASSUME FirstBoot => Forming
 ASSUME FormRecord => Forming
@@ -300,6 +315,8 @@ ASSUME Waived \subseteq InitBrokers /\ Absent \subseteq InitBrokers
 ASSUME Ghosts => ~Rotate /\ GhostSlot \in Brokers \ InitBrokers
 ASSUME IncCheck => ~Rotate
 ASSUME ClaimCounts => IncCheck
+ASSUME RetiredOnly => IncCheck
+ASSUME Unrecorded \subseteq InitBrokers /\ (Unrecorded # {} => IncCheck)
 
 VARIABLES
     role,       \* "follower", "candidate" or "leader"
@@ -341,7 +358,8 @@ vars == <<election, raft, ident, plane, delivered, used>>
 
 \* The spare broker is told apart from the first voters, so only those
 \* permute, and not the ones a configuration names.
-Symm == Permutations(InitBrokers \ (Waived \cup Absent))
+Symm == Permutations(InitBrokers \ (Waived \cup Absent \cup
+                                    (IF Unrecorded = InitBrokers THEN {} ELSE Unrecorded)))
 
 MaxCopy == MaxWipes + MaxTargets
 Ids == Brokers \X (0..MaxCopy)
@@ -358,10 +376,13 @@ V0 == <<0, 0>>
 VerGe(a, b) == a[1] > b[1] \/ (a[1] = b[1] /\ a[2] >= b[2])
 VerGt(a, b) == VerGe(a, b) /\ a # b
 
-NoCfg == [old |-> {}, new |-> {}, learners |-> {}, ver |-> V0]
+\* unrec: IncCheck, the brokers whose slot records no incarnation. A request
+\* to one names no target incarnation, so any process of the broker answers.
+NoCfg == [old |-> {}, new |-> {}, learners |-> {}, ver |-> V0, unrec |-> {}]
 \* No membership report yet.
 NoRep == [clear |-> {}, ev |-> {}, mem |-> {}]
-InitCfg == [old |-> InitBrokers \X {0}, new |-> InitBrokers \X {0}, learners |-> {}, ver |-> V0]
+InitCfg == [old |-> InitBrokers \X {0}, new |-> InitBrokers \X {0}, learners |-> {}, ver |-> V0,
+            unrec |-> Unrecorded]
 Blank(t) == [term |-> t, kind |-> "blank", val |-> 0, cfg |-> NoCfg]
 Record(t, v) == [term |-> t, kind |-> "record", val |-> v, cfg |-> NoCfg]
 Member(t, c) == [term |-> t, kind |-> "member", val |-> 0, cfg |-> c]
@@ -382,9 +403,27 @@ Quorum(Q, c) == Majority(Q, c.old) /\ Majority(Q, c.new)
 \* Broker s answers a request sent to member id m.
 Is(s, m) == m[1] = who[s] /\ (m[2] = copy[s] \/ (AnswerAnyId /\ m[2] <= copy[s]))
 
-\* IncCheck: s's membership names a newer incarnation of m's broker, so s
-\* refuses what m sends.
-Retired(s, m) == IncCheck /\ \E k \in 0..MaxCopy : k > m[2] /\ <<m[1], k>> \in Members(Cfg(s))
+\* Broker s answers a request sent to m by a sender holding membership c:
+\* with IncCheck, a slot c records no incarnation for names none.
+Answers(s, m, c) == Is(s, m) \/ (IncCheck /\ m[1] = who[s] /\ m[1] \in c.unrec)
+
+\* IncCheck: incarnation m[2] of broker m[1] was recorded in a membership
+\* s holds or held.
+EverRecorded(s, m) ==
+    \/ m \in Members(InitCfg) /\ m[1] \notin InitCfg.unrec
+    \/ \E k \in MemberIdxs(s) : m \in Members(log[s][k].cfg) /\ m[1] \notin log[s][k].cfg.unrec
+
+\* IncCheck: s refuses what m sends. Its membership records a newer
+\* incarnation for m's broker: copy numbers stand for the slot's claim
+\* count, which the sender names. An older one is a claim s has not applied
+\* yet, and is served. With RetiredOnly, s refuses only an incarnation its
+\* membership once recorded: a slot claimed while it recorded nothing
+\* retires nothing (FelixRaftPlacementSameIdGhostRetiredOnly.cfg).
+Retired(s, m) ==
+    /\ IncCheck
+    /\ m[1] \notin Cfg(s).unrec
+    /\ \E k \in 0..MaxCopy : k > m[2] /\ <<m[1], k>> \in Members(Cfg(s))
+    /\ ~RetiredOnly \/ EverRecorded(s, m)
 
 UpToDate(c, s) ==
     \/ LastTerm(c) > LastTerm(s)
@@ -478,7 +517,7 @@ GrantVote(s, c) ==
     /\ UpToDate(c, s)
     /\ ~Retired(s, Me(c))
     /\ \E m \in Voters(Cfg(c)) :
-        /\ Is(s, m)
+        /\ Answers(s, m, Cfg(c))
         /\ granted' = [granted EXCEPT ![c] = @ \cup {m}, ![s] = {}]
     /\ term' = [term EXCEPT ![s] = term[c]]
     /\ votedFor' = [votedFor EXCEPT ![s] = c]
@@ -510,28 +549,40 @@ Heartbeat(i, j) ==
     /\ role[i] = "leader"
     /\ Serves(i, j)
     /\ term[j] < term[i]
-    /\ \E m \in Members(Cfg(i)) : Is(j, m)
+    /\ \E m \in Members(Cfg(i)) : Answers(j, m, Cfg(i))
     /\ term' = [term EXCEPT ![j] = term[i]]
     /\ votedFor' = [votedFor EXCEPT ![j] = i]
     /\ granted' = [granted EXCEPT ![j] = {}]
     /\ Deposed({j})
     /\ UNCHANGED <<elected, raft, ident, plane, delivered, used>>
 
+\* The membership before the latest one in the broker's log.
+PrevCfg(s) ==
+    LET before == {k \in MemberIdxs(s) : k < LastMember(s)}
+    IN IF before = {} THEN InitCfg ELSE log[s][MaxOf(before)].cfg
+
 \* AppendEntries with one entry after the highest index the two logs agree
 \* on, to a voter or a learner of the leader's configuration, by member id.
+\* With IncCheck a replication stream built under the previous membership
+\* may still send entries up to the latest membership entry, addressed as
+\* that membership addressed them: openraft rebuilds its streams after the
+\* entry is in the log. It drops that stream's answers.
 Replicate(i, j) ==
     /\ i # j
     /\ role[i] = "leader"
     /\ Serves(i, j)
     /\ term[j] <= term[i]
-    /\ \E m \in Members(Cfg(i)) :
-        /\ Is(j, m)
+    /\ \E c \in {Cfg(i)} \cup (IF IncCheck THEN {PrevCfg(i)} ELSE {}) :
+       \E m \in Members(c) :
+        /\ Answers(j, m, c)
         /\ LET p == MaxOf({q \in 0..Min(LastIdx(i), LastIdx(j)) :
                             q = 0 \/ log[i][q].term = log[j][q].term})
            IN /\ p < LastIdx(i)
+              /\ c = Cfg(i) \/ p + 1 <= LastMember(i)
               /\ log' = [log EXCEPT ![j] = Append(SubSeq(@, 1, p), log[i][p + 1])]
-              /\ match' = [match EXCEPT ![i][m] =
-                            IF hold[j] # 0 /\ ~WithheldCounts THEN 0 ELSE p + 1]
+              /\ match' = IF c # Cfg(i) THEN match
+                           ELSE [match EXCEPT ![i][m] =
+                                    IF hold[j] # 0 /\ ~WithheldCounts THEN 0 ELSE p + 1]
               /\ commitIdx' = [commitIdx EXCEPT ![j] = Max(Min(@, p), Min(commitIdx[i], p + 1))]
               /\ delivered' = Given(log'[j], commitIdx'[j])
     /\ term' = [term EXCEPT ![j] = term[i]]
@@ -565,7 +616,7 @@ LearnCommit(i, j) ==
     /\ role[i] = "leader"
     /\ term[j] = term[i]
     /\ \E m \in Members(Cfg(i)) :
-        /\ Is(j, m)
+        /\ Answers(j, m, Cfg(i))
         /\ LET n == Min(commitIdx[i], match[i][m])
            IN /\ commitIdx[j] < n
               /\ n <= LastIdx(j)
@@ -585,7 +636,7 @@ Probe(i, j) ==
     /\ LastIdx(j) <= LastIdx(i)
     /\ log[j][LastIdx(j)].term = log[i][LastIdx(j)].term
     /\ \E m \in Members(Cfg(i)) :
-        /\ Is(j, m)
+        /\ Answers(j, m, Cfg(i))
         /\ match[i][m] < LastIdx(j)
         /\ match' = [match EXCEPT ![i][m] = LastIdx(j)]
     /\ UNCHANGED <<election, log, commitIdx, committed, ident, plane, delivered, used>>
@@ -630,7 +681,8 @@ Toward(c, S, v) ==
     [old |-> IF SkipJoint \/ (Direct /\ Intersects(c.new, S)) THEN S ELSE c.new,
      new |-> S,
      learners |-> (c.learners \ S) \cup (IF Retain THEN c.new \ S ELSE {}),
-     ver |-> v]
+     ver |-> v,
+     unrec |-> c.unrec]
 
 \* `add_learner` for a member the target names and the membership lacks.
 CanLearn(i, T) == \E m \in T.set : m \notin Members(Cfg(i))
@@ -1007,7 +1059,8 @@ Claim(s, i) ==
                old == <<s, k>>
            IN /\ log' = [log EXCEPT ![i] = Append(@, Member(term[i],
                             [old |-> Swap(c.old, old, Me(s)), new |-> Swap(c.new, old, Me(s)),
-                             learners |-> Swap(c.learners, old, Me(s)), ver |-> c.ver]))]
+                             learners |-> Swap(c.learners, old, Me(s)), ver |-> c.ver,
+                             unrec |-> c.unrec \ {s}]))]
               /\ match' = [match EXCEPT ![i][Me(s)] = match[i][old]]
     /\ UNCHANGED <<election, commitIdx, committed, ident, plane, delivered, used>>
 
@@ -1025,6 +1078,23 @@ Claimed(s, i) ==
     /\ claimed' = [claimed EXCEPT ![s] = TRUE]
     /\ UNCHANGED <<election, raft, copy, hold, floor, mark, rec, reached, who, plane, delivered,
                    used>>
+
+\* IncCheck: a voting process whose own membership records no incarnation
+\* for its slot asks leader i to record its own. The leader fills only a
+\* slot its membership also records none for, so a stale process cannot
+\* take back a slot its successor claimed.
+RecordInc(s, i) ==
+    /\ IncCheck
+    /\ who[s] # Nobody
+    /\ hold[s] = 0
+    /\ who[s] \in Cfg(s).unrec
+    /\ Settled(i)
+    /\ xfer[i] = Nobody
+    /\ who[s] \in Cfg(i).unrec
+    /\ Me(s) \in Members(Cfg(i))
+    /\ log' = [log EXCEPT ![i] =
+                Append(@, Member(term[i], [Cfg(i) EXCEPT !.unrec = @ \ {who[s]}]))]
+    /\ UNCHANGED <<election, commitIdx, match, committed, ident, plane, delivered, used>>
 
 \* First start. A is the set of members that answer, and it holds every
 \* waived member that is up. Every other member answers, bar those a
@@ -1103,7 +1173,7 @@ Next ==
     \/ \E i, j \in Up :
         \/ GrantVote(i, j) \/ Heartbeat(i, j) \/ Replicate(i, j) \/ LearnCommit(i, j) \/ Probe(i, j)
         \/ AskTarget(i, j) \/ Transfer(i, j)
-        \/ Claim(i, j) \/ Claimed(i, j)
+        \/ Claim(i, j) \/ Claimed(i, j) \/ RecordInc(i, j)
     \/ CpRewind
     \/ \E x \in target : CpRemove(x)
     \/ \E x \in target : \E y \in Brokers : CpMove(x, y)
@@ -1166,11 +1236,18 @@ Holds(s, v) == \E i \in 1..LastIdx(s) : log[s][i].kind = "record" /\ log[s][i].v
 \* With the logs as they stand, a later term could elect this broker: it is
 \* a voter of the configuration it holds, and the copies that would vote
 \* for it make a majority of each voter set.
+\* A stale process counts itself as its broker's slot, as openraft knows
+\* members by id alone, and a member that refuses it does not vote for it.
+Self(s) == IF IncCheck /\ who[s] # s THEN {m \in Voters(Cfg(s)) : m[1] = who[s]} ELSE {Me(s)}
+
 Electable(s) ==
-    /\ Me(s) \in Voters(Cfg(s))
+    /\ Self(s) \cap Voters(Cfg(s)) # {}
     /\ hold[s] = 0
     /\ Quorum({m \in Voters(Cfg(s)) :
-                \E t \in Brokers : Is(t, m) /\ (t = s \/ (hold[t] = 0 /\ UpToDate(s, t)))},
+                \/ m \in Self(s)
+                \/ \E t \in Brokers :
+                    /\ Answers(t, m, Cfg(s))
+                    /\ (t = s \/ (hold[t] = 0 /\ UpToDate(s, t) /\ ~Retired(t, Me(s))))},
               Cfg(s))
 
 AckedSurvive == \A s \in Brokers : Electable(s) => \A v \in Acked : Holds(s, v)

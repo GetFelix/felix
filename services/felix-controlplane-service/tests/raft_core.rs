@@ -1063,6 +1063,11 @@ async fn withholds_its_vote(node: &TestNode) -> bool {
             node.addr,
             felix_controlplane_service::raft::peer_route("vote")
         ))
+        // A sender the membership does not name: refused only if withheld.
+        .header(
+            felix_controlplane_service::raft::INCARNATION_HEADER,
+            format!("9:{}", "0".repeat(32)),
+        )
         .json(&serde_json::json!({"vote": vote, "last_log_id": null}))
         .send()
         .await

@@ -456,6 +456,8 @@ expectations=(
   "FelixRaftPlacementSameIdGhost pass"
   "FelixRaftPlacementSameIdGhostUnchecked violates AckedSurvive"
   "FelixRaftPlacementSameIdGhostClaimCounts violates AckedSurvive"
+  "FelixRaftPlacementSameIdGhostUnrecorded pass"
+  "FelixRaftPlacementSameIdGhostRetiredOnly violates AckedSurvive"
   "FelixRaftPlacementSameIdFive violates OneLeaderPerTerm"
   "FelixRaftPlacementTwoWipesFloor pass"
   "FelixRaftPlacementTwoWipesFloorVotersOnly violates AckedHeldSurvive"

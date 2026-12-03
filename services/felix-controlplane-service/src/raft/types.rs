@@ -23,12 +23,16 @@ impl std::fmt::Display for Command {
 /// incarnation of its data directory speaks for it (`super::incarnation`).
 /// `incarnation` is `None` until the member records it, and in entries
 /// written before incarnations existed. `retired` lists the incarnations it
-/// replaced, which no member answers again.
+/// replaced, which no member answers again. `claims` counts the
+/// incarnations the slot has recorded, so a member that has not applied
+/// the latest claim can tell a newer incarnation from an older one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MemberNode {
     pub(crate) addr: String,
     pub(crate) incarnation: Option<String>,
     pub(crate) retired: Vec<String>,
+    #[serde(default)]
+    pub(crate) claims: u64,
 }
 
 impl MemberNode {

@@ -163,6 +163,7 @@ async fn a_retired_incarnation_is_refused_as_a_sender() {
                 addr: "127.0.0.1:2".into(),
                 incarnation: Some(new.clone()),
                 retired: vec![old.clone()],
+                claims: 2,
             },
         ),
     ]);
@@ -184,6 +185,138 @@ async fn a_retired_incarnation_is_refused_as_a_sender() {
     let current = format!("2:{new}");
     let (status, body) = send(&handle, "vote", None, Some(&current), vote(9)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    handle.shutdown().await.expect("shutdown");
+}
+
+/// Once a slot records an incarnation, every other one at that claim count
+/// or below is refused as a sender, retired or not: a slot claimed while it
+/// recorded none retires nothing. A Raft RPC that names no sender is
+/// refused too, since only a build before incarnations sends one.
+#[tokio::test]
+async fn a_stale_sender_is_refused_once_its_slot_records_another() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let handle = started(dir.path()).await;
+    let (old, new) = ("a".repeat(32), "b".repeat(32));
+    let nodes = BTreeMap::from([
+        (1, MemberNode::at("127.0.0.1:1".into())),
+        (
+            2,
+            MemberNode {
+                addr: "127.0.0.1:2".into(),
+                incarnation: Some(new.clone()),
+                retired: Vec::new(),
+                claims: 1,
+            },
+        ),
+    ]);
+    handle.raft.initialize(nodes).await.expect("initialize");
+
+    let stale = format!("2:{old}:1");
+    let (status, body) = send(&handle, "vote", None, Some(&stale), vote(9)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (status, body) = send(&handle, "vote", None, Some(&format!("2:{old}")), vote(9)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (status, body) = send(&handle, "append-entries", None, Some(&stale), heartbeat(9)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (status, body) = send(&handle, "vote", None, None, vote(9)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (status, body) = send(&handle, "append-entries", None, None, heartbeat(9)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        handle.current_term() < 9,
+        "a refused request moved the term"
+    );
+
+    let current = format!("2:{new}:1");
+    let (status, body) = send(&handle, "vote", None, Some(&current), vote(9)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // A later claim this member has not applied yet: the newer process is
+    // served, so a member that missed the claim can still follow it.
+    let newer = format!("2:{}:2", "c".repeat(32));
+    let (status, body) = send(&handle, "vote", None, Some(&newer), vote(10)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    handle.shutdown().await.expect("shutdown");
+}
+
+/// A slot that records no incarnation answers any process of the member.
+/// Once a claim fills it, the old process is refused, though the claim
+/// retired nothing.
+#[tokio::test]
+async fn an_unrecorded_slot_refuses_the_old_process_once_claimed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let handle = started(dir.path()).await;
+    let (old, new) = ("a".repeat(32), "b".repeat(32));
+    handle
+        .raft
+        .initialize(BTreeMap::from([(1, MemberNode::at("127.0.0.1:1".into()))]))
+        .await
+        .expect("initialize");
+    leads(&handle).await;
+    assert!(
+        handle
+            .await_own_blank(handle.current_term(), Duration::from_secs(5))
+            .await
+    );
+    handle
+        .raft
+        .add_learner(2, MemberNode::at("127.0.0.1:2".into()), false)
+        .await
+        .expect("learner");
+    assert_eq!(handle.refuses_sender(2, &old, 0), None);
+    assert!(!handle.records_incarnations());
+
+    let claim = Claim {
+        member: 2,
+        incarnation: new.clone(),
+        floor: 0,
+        replaces: true,
+    };
+    assert_eq!(handle.take_claim(&claim).await, Taken::Done);
+    assert!(node(&handle, 2).retired.is_empty());
+    assert!(handle.refuses_sender(2, &old, 0).is_some());
+    assert_eq!(handle.refuses_sender(2, &new, 1), None);
+    assert!(handle.records_incarnations());
+    handle.shutdown().await.expect("shutdown");
+}
+
+/// The old process of a member that came back on a new volume asks to
+/// record its incarnation while its own view of the slot is empty. The
+/// leader's slot holds the new one, so the claim is refused and the slot
+/// keeps it.
+#[tokio::test]
+async fn a_record_claim_only_fills_an_empty_slot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let handle = started(dir.path()).await;
+    let (old, new) = ("a".repeat(32), "b".repeat(32));
+    handle
+        .raft
+        .initialize(BTreeMap::from([(1, MemberNode::at("127.0.0.1:1".into()))]))
+        .await
+        .expect("initialize");
+    leads(&handle).await;
+    assert!(
+        handle
+            .await_own_blank(handle.current_term(), Duration::from_secs(5))
+            .await
+    );
+    handle
+        .raft
+        .add_learner(2, MemberNode::at("127.0.0.1:2".into()), false)
+        .await
+        .expect("learner");
+    let claim = |incarnation: &str, replaces| Claim {
+        member: 2,
+        incarnation: incarnation.to_string(),
+        floor: 0,
+        replaces,
+    };
+    assert_eq!(handle.take_claim(&claim(&new, true)).await, Taken::Done);
+    assert!(matches!(
+        handle.take_claim(&claim(&old, false)).await,
+        Taken::Refused(_)
+    ));
+    assert_eq!(node(&handle, 2).incarnation, Some(new));
+    assert!(node(&handle, 2).retired.is_empty());
     handle.shutdown().await.expect("shutdown");
 }
 
@@ -214,29 +347,31 @@ async fn a_claim_replaces_the_incarnation_and_retires_the_old_one() {
         .await
         .expect("learner");
 
-    let claim = |incarnation: &str, floor| Claim {
+    let claim = |incarnation: &str, floor, replaces| Claim {
         member: 2,
         incarnation: incarnation.to_string(),
         floor,
+        replaces,
     };
-    assert_eq!(handle.take_claim(&claim(&old, 0)).await, Taken::Done);
+    assert_eq!(handle.take_claim(&claim(&old, 0, false)).await, Taken::Done);
     assert_eq!(node(&handle, 2).incarnation, Some(old.clone()));
     assert!(node(&handle, 2).retired.is_empty());
 
     // A leader below the claimant's floor does not take it.
     let floor = handle.current_term() + 1;
     assert!(matches!(
-        handle.take_claim(&claim(&new, floor)).await,
+        handle.take_claim(&claim(&new, floor, true)).await,
         Taken::Retry(_)
     ));
-    assert_eq!(handle.take_claim(&claim(&new, 0)).await, Taken::Done);
+    assert_eq!(handle.take_claim(&claim(&new, 0, true)).await, Taken::Done);
     assert_eq!(node(&handle, 2).incarnation, Some(new.clone()));
     assert_eq!(node(&handle, 2).retired, vec![old.clone()]);
-    assert!(handle.retired(2, &old));
+    assert!(handle.refuses_sender(2, &old, 1).is_some());
+    assert_eq!(node(&handle, 2).claims, 2);
     // Asked again, the same claim is answered from the committed membership.
-    assert_eq!(handle.take_claim(&claim(&new, 0)).await, Taken::Done);
+    assert_eq!(handle.take_claim(&claim(&new, 0, true)).await, Taken::Done);
     assert!(matches!(
-        handle.take_claim(&claim(&old, 0)).await,
+        handle.take_claim(&claim(&old, 0, true)).await,
         Taken::Refused(_)
     ));
 
@@ -246,6 +381,7 @@ async fn a_claim_replaces_the_incarnation_and_retires_the_old_one() {
         member: 1,
         incarnation: own.clone(),
         floor: 0,
+        replaces: false,
     };
     assert_eq!(handle.take_claim(&mine).await, Taken::Done);
     assert_eq!(node(&handle, 1).incarnation, Some(own));
@@ -253,6 +389,7 @@ async fn a_claim_replaces_the_incarnation_and_retires_the_old_one() {
         member: 1,
         incarnation: "c".repeat(32),
         floor: 0,
+        replaces: true,
     };
     assert!(matches!(handle.take_claim(&other).await, Taken::Refused(_)));
     handle.shutdown().await.expect("shutdown");

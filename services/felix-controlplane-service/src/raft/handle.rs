@@ -50,6 +50,8 @@ pub struct RaftHandle {
     /// While the vote is withheld: a leader has committed the membership
     /// that records this directory's incarnation ([`RaftHandle::claim_slot`]).
     pub(super) claimed: Arc<AtomicBool>,
+    /// The sender header this member's Raft RPCs carry.
+    pub(super) sender: Arc<super::incarnation::Sender>,
     /// Blocks the floor past the group's failure tolerance ([`super::floor`]).
     pub(super) floor_gate: Arc<super::floor::FloorGate>,
     pub(super) floor_report_after: Duration,
@@ -177,6 +179,10 @@ impl RaftHandle {
             Arc::clone(&app),
             Arc::clone(&versions),
         ));
+        let sender = Arc::new(super::incarnation::Sender::new(
+            settings.node_id,
+            &member.incarnation,
+        ));
         let raft = Raft::new(
             settings.node_id,
             config,
@@ -185,7 +191,7 @@ impl RaftHandle {
                 settings.peer_addrs.clone(),
                 settings.heartbeat_interval,
                 Arc::clone(&hold),
-                format!("{}:{}", settings.node_id, member.incarnation),
+                Arc::clone(&sender),
             )?,
             log_store,
             state_machine,
@@ -248,6 +254,7 @@ impl RaftHandle {
             blank_applied: Arc::new(AtomicU64::new(0)),
             floor: Arc::new(AtomicU64::new(super::join::NO_FLOOR)),
             claimed: Arc::default(),
+            sender,
             floor_gate: Arc::default(),
             floor_report_after: settings.floor_report_after,
             leader_service: Arc::new(std::sync::OnceLock::new()),
@@ -259,6 +266,7 @@ impl RaftHandle {
             replay_gate: Arc::new(super::health::ReplayGate::new(committed_floor, log_tail)),
         };
         tokio::spawn(handle.clone().watch_versions());
+        tokio::spawn(handle.clone().advertise_claims());
         Ok(handle)
     }
 
