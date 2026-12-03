@@ -456,6 +456,8 @@ pub(super) fn since_start() -> u64 {
 /// writing. Set inside the job, before
 /// its reply, so it is the caller's own and never another job's.
 #[derive(Debug, Default)]
+// Public through the Raft log's store trait, which only `raft` builds.
+#[cfg_attr(not(feature = "raft"), allow(unreachable_pub))]
 pub struct WriteClock {
     started_after_us: std::sync::atomic::AtomicU64,
     wrote_us: std::sync::atomic::AtomicU64,
@@ -480,6 +482,8 @@ impl WriteClock {
     }
 }
 
+// Public through the Raft log's store trait, which only `raft` builds.
+#[cfg_attr(not(feature = "raft"), allow(unreachable_pub))]
 pub struct Refused {
     pub(crate) error: StorageError,
     /// `None` once the records were lost with the append thread's reply.

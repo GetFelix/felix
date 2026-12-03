@@ -8334,11 +8334,8 @@ not a weaker flush.
   an unsynced entry. A truncation, a purge and a cache log's admit sync
   first, since under `none` nothing else would.
 - A snapshot, of either shard kind, syncs the log before it is stored.
-- The frame store (`raft_log::frame_store`), which no group opens on yet,
-  keeps the same rules: under `periodic` and `none` an append's callback
-  fires at the write and `flushed` waits for a sync, and a trim is synced
-  before `flushed` reaches it in every mode. A sync covers everything
-  written before it, and the durable bound rises only once it returns.
+- The frame store (`raft_log::frame_store`, no group opens on it yet)
+  keeps these rules: `flushed` rises only after a sync returns.
 - A failed fsync, the periodic tick's included, wakes every flush waiting
   on the log, and `flushed` stays behind.
 - A crash under `periodic` restarted on `on_commit` rotates, and the
