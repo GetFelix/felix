@@ -4912,7 +4912,9 @@ shows as a failed run of that nightly workflow.
 `FelixRaftPlacementStaleWipeRewind.cfg` needs about eight hours, so it has a job
 of its own, `exhaustive-long`, on the self-hosted runner with a 720-minute
 limit. A failure or a timeout turns the run red, and the release gate requires
-it to pass on the release commit. Either set can also be run on
+it to pass on the release commit. The job is skipped when the repository
+variable `FELIX_SELF_HOSTED_RUNNERS` is `false`, because a hosted runner stops
+at six hours; run it on a box then. Either set can also be run on
 a branch through the dispatch of either workflow.
 
 ## Long random walks
