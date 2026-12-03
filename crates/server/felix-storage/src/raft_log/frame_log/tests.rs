@@ -93,13 +93,13 @@ fn segment_files(dir: &Path) -> Vec<u64> {
     segment_firsts(dir).expect("list")
 }
 
-/// Drop the last `bytes` of a segment, as a write a crash did not finish.
-fn cut_segment(dir: &Path, first: u64, bytes: u64) {
-    let path = segment_path(dir, first);
-    let len = std::fs::metadata(&path).expect("meta").len();
+/// Drop the last `bytes` of a segment file, as a write a crash did not
+/// finish.
+fn cut_file(path: &Path, bytes: u64) {
+    let len = std::fs::metadata(path).expect("meta").len();
     let file = std::fs::OpenOptions::new()
         .write(true)
-        .open(&path)
+        .open(path)
         .expect("open");
     file.set_len(len - bytes).expect("cut");
 }
@@ -415,9 +415,11 @@ fn a_torn_last_entry_is_dropped_whole_and_its_offsets_derived_again() {
     // Written after the sync, and cut short by a crash before the next.
     let cut = normal(9, 19, "a record that is cut");
     append(&mut log, &[cut]).expect("append");
+    // It began a segment whose seal is pending, so under a provisional name.
+    assert!(log.sealing().is_some());
+    let path = log.active.path().to_path_buf();
     drop(log);
-    let last = *segment_files(dir.path()).last().expect("segment");
-    cut_segment(dir.path(), last, 3);
+    cut_file(&path, 3);
 
     let mut log = open(dir.path(), None).expect("reopen");
     assert_eq!((log.next_index(), log.next_offset()), (19, 19));

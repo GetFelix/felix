@@ -41,6 +41,40 @@ pub struct FrameWriter {
     staging: Vec<u8>,
 }
 
+/// A segment file made ahead of a roll: preallocated, with no header yet.
+/// [`FrameWriter::activate`] writes the header and starts appending to it.
+#[derive(Debug)]
+pub struct BlankSegment {
+    path: PathBuf,
+    file: File,
+}
+
+impl BlankSegment {
+    /// Create an empty file at `path`, reserving `reserve_bytes` after where
+    /// the header will go. With `sync_entry` the directory entry is synced
+    /// too. The file has no header, so recovery never takes it for a
+    /// segment.
+    pub fn create(path: &Path, reserve_bytes: u64, sync_entry: bool) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        preallocate(&file, FRAME_SEGMENT_HEADER_LEN, reserve_bytes)?;
+        if sync_entry && let Some(dir) = path.parent() {
+            sync_dir(dir)?;
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 impl FrameWriter {
     /// Create the segment at `path` and its index at `index_path`, reserving
     /// `reserve_bytes` of blocks for it. The header is synced, with the
@@ -92,6 +126,41 @@ impl FrameWriter {
         })
     }
 
+    /// Write `header` into `blank` and append to it, with its index at
+    /// `index_path`. Nothing is synced: the caller syncs the header with the
+    /// frames after it.
+    pub fn activate(
+        blank: BlankSegment,
+        index_path: &Path,
+        header: FrameSegmentHeader,
+        index_spacing_bytes: u64,
+    ) -> Result<Self> {
+        write_at(&blank.file, &header.encode(), 0)?;
+        let index_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(index_path)?;
+        write_at(&index_file, &FrameIndex::file_header(&header), 0)?;
+        Ok(Self {
+            path: blank.path,
+            file: std::sync::Arc::new(blank.file),
+            index_file,
+            index: FrameIndex::new(&header),
+            header,
+            spacing: Spacing::new(index_spacing_bytes),
+            unwritten_index: Vec::new(),
+            index_end: Some(INDEX_HEADER_LEN),
+            size: FRAME_SEGMENT_HEADER_LEN,
+            synced: 0,
+            next_index: header.first_index,
+            next_offset: header.base_offset,
+            last_generation: None,
+            poisoned: None,
+            staging: Vec::new(),
+        })
+    }
+
     /// Reopen a scanned segment for appends. This is where a torn tail is
     /// repaired: the file is cut back to the last whole frame and synced
     /// before any frame goes after it, and the index is rewritten from the
@@ -127,6 +196,12 @@ impl FrameWriter {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The segment's file was renamed to `path`.
+    #[cfg(feature = "raft")]
+    pub(crate) fn renamed(&mut self, path: PathBuf) {
+        self.path = path;
     }
 
     pub fn header(&self) -> &FrameSegmentHeader {

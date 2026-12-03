@@ -195,3 +195,92 @@ fn a_newest_segment_of_garbage_the_size_of_a_header_is_dropped() {
         recover(&sim, None, 20, 20, &format!("seed {seed}"));
     }
 }
+
+/// Append `entries` as a frame store does, so a roll leaves its seal
+/// pending, one at a time until one does. Returns the new segment's first
+/// index.
+fn roll_pending(log: &mut FrameLog, entries: &[TestEntry]) -> u64 {
+    for entry in entries {
+        let frame =
+            frame_from_entry::<Types, Codec>(&Codec, entry, log.next_offset(), 7).expect("frame");
+        assert_eq!(
+            log.append_until_sealed(std::slice::from_ref(&frame))
+                .expect("append"),
+            Wrote::All
+        );
+        if log.sealing().is_some() {
+            return log.next_index() - 1;
+        }
+    }
+    panic!("no roll in {} entries", entries.len());
+}
+
+fn provisional_files(dir: &std::path::Path) -> Vec<String> {
+    crate::fs::read_dir(dir)
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with("pending-"))
+        .collect()
+}
+
+/// **A truncation below a provisional segment syncs its removal.** The
+/// flush synced the retired segment N and the provisional N+1, then lost
+/// the race to a truncation below N+1. A new term fills N up to where N+1
+/// began, and the power goes with unsynced directory changes lost. The old
+/// N+1 must not come back: it would follow N exactly, and the open would
+/// keep it, putting truncated entries behind newer ones.
+#[test]
+fn a_truncated_provisional_segment_stays_gone() {
+    for seed in 0..SEEDS {
+        let at = format!("seed {seed}");
+        let sim = Sim::new("truncated-provisional", seed);
+        let mut log = open(&sim.dir(), None).expect("open");
+        append(&mut log, &history(1, 3)).expect("append");
+        log.sync().expect("sync");
+        let first = roll_pending(&mut log, &history(4, 40));
+        // Steps 1 and 2 of the flush.
+        let point = log.sync_point().expect("point");
+        point.sync_sealed().expect("sync N");
+        point.sync().expect("sync N+1");
+        log.truncate_after(Some(first - 2)).expect("truncate");
+        assert_eq!(log.sealing(), None, "{at}");
+        assert!(provisional_files(&sim.dir()).is_empty(), "{at}");
+        let newer = normal(100, first - 1, "newer term");
+        append(&mut log, std::slice::from_ref(&newer)).expect("refill");
+        assert_eq!(log.next_index(), first, "{at}");
+        log.sync().expect("sync");
+        drop(log);
+        sim_fs::crash(&sim.0, seed).expect("crash");
+
+        let log = open(&sim.dir(), None).unwrap_or_else(|err| panic!("{at}: {err}"));
+        assert_eq!(log.next_index(), first, "{at}: an old entry came back");
+        assert_eq!(entries(&log, first - 1, first), vec![newer], "{at}");
+    }
+}
+
+/// **A roll with no spare names its segment provisionally too.** The power
+/// goes before any sync: the retired segment may be torn, so the new one
+/// must not have a live name.
+#[test]
+fn a_cut_after_a_roll_without_a_spare_opens() {
+    for seed in 0..SEEDS {
+        let at = format!("seed {seed}");
+        let sim = Sim::new("fallback", seed);
+        let mut log = open(&sim.dir(), None).expect("open");
+        append(&mut log, &history(1, 3)).expect("append");
+        log.sync().expect("sync");
+        let first = roll_pending(&mut log, &history(4, 40));
+        assert_eq!(log.roll_creates(), 1, "{at}");
+        drop(log);
+        sim_fs::crash(&sim.0, seed).expect("crash");
+
+        recover(&sim, None, 3, first, &at);
+        assert!(provisional_files(&sim.dir()).is_empty(), "{at}");
+    }
+}

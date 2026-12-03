@@ -1,6 +1,6 @@
 # Segment seal off the append path (design note, #3452)
 
-Status: proposal; no code has changed. The design targets `FrameLog` and
+Status: implemented on `raft/frame-seal-3452`. The design targets `FrameLog` and
 `FrameStore` as they are on `origin/raft/frame-copy-3359` (97a0d54a6, which
 merges `raft/frame-log-switch-3359`, PR #3556). References without a ref
 point to that branch. #3359 part (iii) moves every Raft group onto
@@ -125,7 +125,7 @@ So the open keeps a provisional N+1 when the evidence says N is whole.
    torn tail in N+1 cut by the existing rule.
 4. Otherwise N+1 is deleted and the directory synced. N is the newest
    segment and is opened as today; its reopen syncs it
-   (`writer.rs:99-104`).
+   (`segment/frame/writer.rs:99-104`).
 
 A crash in the middle of step 3 is safe: N was synced before the rename,
 so a renamed N+1 meets the live-name rule, and an unrenamed one is checked
@@ -204,9 +204,20 @@ The guards carry over from the reviews of the `DiskLog` version:
 - **`durable` rises only after step 4.** Until then no entry in N+1 is
   reported durable.
 
-When it sets the pending slot, the roll requests a flush on the blocking
-pool instead of waiting for the next periodic tick (`sync_every`, `:810`).
-A seal then finishes about one flush after its roll.
+When it sets the pending slot, the roll requests a flush instead of
+waiting for the next periodic tick (`sync_every`, `:810`). A seal then
+finishes about one flush after its roll.
+
+The requested flush is an ordinary `sync_through`, so it takes `sync_turn`
+like every other flush, and two flushes normally never run the sequence at
+once. One can still overlap another: `sync_turn` is released when the
+caller's future is dropped, while the flush it started goes on in its
+blocking task. So step 3 may find the slot already marked renamed. It then
+renames nothing and still runs its own step 4 before step 5. Every flush that raises `durable` past N has itself synced the
+directory after it saw the rename, so `durable` never rises on a rename
+that is not yet on disk. A flush that finds the slot cleared at step 3
+(finished by another flush, or given up by a truncation) stops there and
+raises nothing.
 
 ### Building the spare off the core path
 
@@ -419,6 +430,30 @@ suites in `raft_log/frame_store/tests/crash_points.rs` and
   the roll.
 - **A prebuilt spare.** Count file creates under the write lock during a
   roll. There must be none when a spare is ready.
+
+### As built
+
+The tests are in `raft_log/frame_store/tests/seal.rs`,
+`raft_log/frame_store/tests/crash_points.rs` and
+`raft_log/frame_log/tests/crash_points.rs`. Where they differ from the list
+above:
+
+- `Quorum` is `FsyncMode::None` with written commit: at the store, a
+  `Quorum` shard's log counts an entry once written and syncs only when
+  asked or when a roll asks.
+- The ceiling test runs on a runtime with one blocking thread. The
+  simulator's clock is global to the process, so a unit test cannot install
+  it; one blocking thread fails the same way when the wait holds a worker.
+- The test that purge and truncate do not wait on `sync_dir` stops the
+  flush at step 4 with a test gate instead of a 3 s simulated delay. Sim fs
+  can delay flushes (`sim_fs::slow_flushes`), which the roll-path test
+  uses, but a delayed directory sync would also slow the truncation's own.
+- The core-stall check runs at the store: a read keeps answering while an
+  append rolls with every file sync taking 3 s. A `FrameStore` version of
+  `felix-replication`'s `core_stall.rs` needs groups to open on
+  `FrameStore`, which is #3359 part (iii).
+- Provisional files count as segments in sim fs, so an armed power cut
+  tears appends to them too.
 
 ## Expected effect and how to measure it
 
