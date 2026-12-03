@@ -1472,6 +1472,10 @@ impl AuthStore for InMemoryStore {
         Ok(self.apply_claim_jti(issuer, jti, until, now_secs).await)
     }
 
+    async fn used_jtis(&self) -> StoreResult<crate::auth::jti::UsedJtiState> {
+        Ok(self.used_jtis.read().await.export())
+    }
+
     async fn revoke_principals(
         &self,
         tenant_id: &str,

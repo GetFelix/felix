@@ -1436,9 +1436,9 @@ Notes:
   - A control plane on the in-memory store, serving alone, loses the record
     when it restarts, so it refuses any token issued before it started; the
     IdP's next token works.
-  - Turning `single_use_jti` on is a config change that reaches each replica
-    through the log. A replica that has not applied it yet still treats the
-    issuer's tokens as reusable, for as long as it lags.
+  - Turning `single_use_jti` on takes effect on each replica once that
+    replica applies the change, the same as every other issuer setting
+    (deleting an issuer has the same window).
 - A tenant trusts at most 16 issuers: adding a seventeenth, or bootstrapping with more, is refused with `400`. A tenant already over the bound keeps working and can edit its issuers.
 - `max_token_lifetime_seconds` (1 to 86400, default unset) refuses a token
   whose `exp - iat` is larger.

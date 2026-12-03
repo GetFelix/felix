@@ -1032,6 +1032,9 @@ pub trait AuthStore: Send + Sync {
         now_secs: i64,
     ) -> StoreResult<crate::auth::jti::JtiClaim>;
 
+    /// The whole record of used `jti` values, so an export carries it.
+    async fn used_jtis(&self) -> StoreResult<crate::auth::jti::UsedJtiState>;
+
     /// Revoke every broker token these principals of `tenant_id` were issued
     /// at or before `revoked_at` (seconds since the epoch). Brokers end the
     /// sessions those tokens opened. A principal already revoked later keeps

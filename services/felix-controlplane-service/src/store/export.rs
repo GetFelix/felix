@@ -416,9 +416,9 @@ pub async fn export_state_from(
         declared_dead: store.declared_dead().await?,
         audit: crate::audit::AuditLog::default(),
         principal_revocations: all_principal_revocations(store).await?,
-        // The store traits cannot list them. A token used against the source
-        // store may exchange once more within its lifetime (at most 600 s).
-        used_jtis: Default::default(),
+        // Dropping them would let a token used against the source store
+        // exchange again within its lifetime.
+        used_jtis: store.used_jtis().await?,
         stream_tombstones: store.stream_tombstones().await?,
         cache_tombstones: store.cache_tombstones().await?,
         deleted_stream_names: store.deleted_stream_names().await?,

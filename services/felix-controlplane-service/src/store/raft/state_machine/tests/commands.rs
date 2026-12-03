@@ -157,6 +157,13 @@ async fn an_import_replaces_everything_and_respects_the_guard() {
     // A populated source, exported through the traits, sequence heads carried, windows empty.
     let source = machine();
     run_script(&source).await;
+    let claim = |jti: &str| MetaCommand::ClaimJti {
+        issuer: "https://idp.invalid".to_string(),
+        jti: jti.to_string(),
+        until: 2_000,
+        now_secs: 1_000,
+    };
+    source.dispatch(claim("used")).await.expect("claim");
     let exported = crate::store::export::export_state_from(
         source.store().as_ref() as &(dyn crate::store::ControlPlaneAuthStore + Send + Sync)
     )
@@ -181,6 +188,18 @@ async fn an_import_replaces_everything_and_respects_the_guard() {
         })
         .await
         .expect("import into unused store");
+    // The record of used `jti` values comes along, or a token used against
+    // the source would exchange again.
+    let replay = fresh.dispatch(claim("used")).await.expect("claim");
+    assert!(
+        matches!(
+            replay,
+            MetaResponse::JtiClaim {
+                claim: crate::auth::jti::JtiClaim::Replayed
+            }
+        ),
+        "{replay:?}"
+    );
     assert_eq!(
         serde_json::to_vec(
             &fresh

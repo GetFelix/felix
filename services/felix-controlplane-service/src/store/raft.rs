@@ -2208,6 +2208,12 @@ impl AuthStore for RaftStore {
         }
     }
 
+    async fn used_jtis(&self) -> StoreResult<crate::auth::jti::UsedJtiState> {
+        // Read locally, like every other export read: an export runs against
+        // a store whose writes are frozen.
+        self.local()?.used_jtis().await
+    }
+
     async fn purge_expired_refresh_tokens(&self, before_secs: i64) -> StoreResult<u64> {
         match self
             .propose(MetaCommand::PurgeExpiredRefreshTokens { before_secs })

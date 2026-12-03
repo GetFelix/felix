@@ -1573,6 +1573,10 @@ impl AuthStore for FailingStore {
         Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
     }
 
+    async fn used_jtis(&self) -> StoreResult<felix_controlplane_service::auth::jti::UsedJtiState> {
+        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
+    }
+
     async fn revoke_principals(
         &self,
         _tenant_id: &str,
