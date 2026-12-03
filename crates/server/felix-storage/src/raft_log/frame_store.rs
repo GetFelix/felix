@@ -98,9 +98,11 @@ struct Inner {
     syncing: parking_lot::RwLock<()>,
     /// Held shared by each change to the directory, from its poison check
     /// until the change is done, and taken exclusively by
-    /// [`RaftStore::poison`] once the poison is set. So once that returns,
-    /// nothing changes the directory: a crash test reboots right after one.
-    /// Taken before every other lock, and never twice by one thread.
+    /// [`RaftStore::poison`] once the poison is set and by
+    /// [`FrameStore::close`] to set `closed`. So once either returns,
+    /// nothing changes the directory: a crash test reboots right after a
+    /// poison, and a reopen, copy or restore may own the directory after a
+    /// close. Taken before every other lock, and never twice by one thread.
     fence: parking_lot::RwLock<()>,
     /// The log's settled seal (see [`FrameLog::settled`]), for appends that
     /// wait for one at the ceiling.
@@ -293,10 +295,14 @@ impl FrameStore {
             let _turn = self.inner.sync_turn.lock().await;
             synced = self.blocking(Inner::sync_now).await.map(|_| ());
         }
-        self.inner.closed.store(true, Ordering::Release);
-        let spare = self.inner.log.write().take_spare();
-        if let Some(spare) = spare {
-            self.inner.remove_spare(&spare);
+        // On the blocking pool: a change holding the fence may be in an
+        // fsync. If the pool is gone, shut here, since `closed` must be set.
+        let inner = Arc::clone(&self.inner);
+        if felix_common::blocking::spawn(move || inner.shut())
+            .await
+            .is_err()
+        {
+            self.inner.shut();
         }
         self.inner.stop();
         synced
@@ -324,11 +330,25 @@ impl Inner {
         Ok(fence)
     }
 
-    /// Remove a spare the log will not use, unless the store is poisoned:
-    /// the next open removes every provisional file.
+    /// Remove a spare the log will not use, unless the store is poisoned
+    /// or closed: the next open removes every provisional file.
     fn remove_spare(&self, spare: &BlankSegment) {
         let _fence = self.fence.read();
-        if self.failed.lock().is_none() {
+        if self.check_usable().is_ok() {
+            let _ = crate::fs::remove_file(spare.path());
+        }
+    }
+
+    /// Set `closed` once every change that passed its check is done, and
+    /// remove the spare the log will not use.
+    fn shut(&self) {
+        let _fence = self.fence.write();
+        let usable = self.check_usable().is_ok();
+        self.closed.store(true, Ordering::Release);
+        let spare = self.log.write().take_spare();
+        if let Some(spare) = spare
+            && usable
+        {
             let _ = crate::fs::remove_file(spare.path());
         }
     }
@@ -866,7 +886,9 @@ impl RaftStore for FrameStore {
     }
 
     fn write_while_open<T>(&self, write: impl FnOnce() -> io::Result<T>) -> Result<T> {
-        // Under the log's lock, so a close cannot slip in between.
+        // Under the fence, so a close waits for the write. Under the log's
+        // lock too, so no append or cut runs beside it.
+        let _fence = self.inner.fence.read();
         let _log = self.inner.log.read();
         if self.is_closed() {
             return Err(StorageError::Closed(self.inner.label.clone()));

@@ -49,6 +49,7 @@ fn liveness_needs_all_three_conditions() {
         revoked: false,
         narrowing: None,
         rotated: None,
+        chain_expires_at_secs: None,
     };
     assert!(base.is_live(50));
 

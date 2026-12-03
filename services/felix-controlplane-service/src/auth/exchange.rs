@@ -21,7 +21,9 @@ use crate::api::error::{
 use crate::auth::bearer::{Refusal, extract_bearer, refused};
 use crate::auth::cert_binding::ExchangeBinding;
 use crate::auth::delegate::{JWT_TOKEN_TYPE, holds_token_delegate, verified_actor};
-use crate::auth::felix_token::{BROKER_AUDIENCE, CONTROLPLANE_AUDIENCE, mint_token_may_act};
+use crate::auth::felix_token::{
+    BROKER_AUDIENCE, CONTROLPLANE_AUDIENCE, Validity, mint_token_valid,
+};
 use crate::auth::jti::{JtiClaim, SingleUse};
 use crate::auth::oidc::OidcError;
 use crate::auth::principal;
@@ -91,9 +93,15 @@ pub struct TokenExchangeResponse {
     pub expires_in: u64,
     pub token_type: String,
     /// Presented to `/token/refresh` for a new access token, without another
-    /// IdP round trip. Single-use: refreshing mints its replacement.
-    pub refresh_token: String,
-    pub refresh_expires_in: u64,
+    /// IdP round trip. Single-use: refreshing mints its replacement. Absent
+    /// when the issuer's `refresh_ttl_seconds`, or the IdP token's
+    /// `felix_refresh_ttl` claim, is 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    /// Seconds until the refresh chain ends. Rotation never moves it later.
+    /// Absent with `refresh_token`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_expires_in: Option<u64>,
 }
 
 impl std::fmt::Debug for TokenExchangeResponse {
@@ -198,7 +206,7 @@ pub async fn exchange_token(
         &request,
         audience,
         binding.as_ref().map(|Extension(binding)| binding),
-        Some(validated.issued_at),
+        Some(&Assertion::from(&validated)),
     )
     .await
     .map(Json)
@@ -263,10 +271,34 @@ pub(crate) async fn mint_for_principal(
 /// principal.
 const ASSERTION_REVOKED: &str = "the token was issued before its principal was revoked";
 
-/// [`mint_for_principal`] on the strength of an IdP token issued at
-/// `issued_at`. Refused with `401` when that is at or before the principal's
-/// assertion cutoff (an explicit revocation) plus the allowed clock skew,
-/// both before minting and again once the refresh token is stored.
+/// What an exchange takes from the IdP token it is based on.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Assertion {
+    /// The IdP token's `iat`.
+    pub(crate) issued_at: i64,
+    /// The IdP token's `exp`. The access token expires no later.
+    pub(crate) expires_at: i64,
+    /// The issuer's and the token's refresh limit, in seconds: see
+    /// [`crate::auth::oidc::ValidatedToken::refresh_ttl_cap`].
+    pub(crate) refresh_ttl_cap: Option<u64>,
+}
+
+impl From<&crate::auth::oidc::ValidatedToken> for Assertion {
+    fn from(token: &crate::auth::oidc::ValidatedToken) -> Self {
+        Self {
+            issued_at: token.issued_at,
+            expires_at: token.expires_at,
+            refresh_ttl_cap: token.refresh_ttl_cap,
+        }
+    }
+}
+
+/// [`mint_for_principal`] on the strength of an IdP token. Refused with `401`
+/// when it was issued at or before the principal's assertion cutoff (an
+/// explicit revocation) plus the allowed clock skew, both before minting and
+/// again once the refresh token is stored. The access token expires by the
+/// IdP token's `exp`, and the refresh chain lasts no longer than the
+/// assertion's refresh limit allows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn mint_for_assertion(
     state: &AppState,
@@ -276,8 +308,9 @@ pub(crate) async fn mint_for_assertion(
     request: &TokenExchangeRequest,
     audience: &str,
     binding: Option<&ExchangeBinding>,
-    issued_at: Option<i64>,
+    assertion: Option<&Assertion>,
 ) -> Result<TokenExchangeResponse, ApiError> {
+    let issued_at = assertion.map(|assertion| assertion.issued_at);
     let tenant_id = tenant_id.to_string();
     let mut narrowing = narrowing_for(request, &tenant_id, audience)?;
     if request.actor_token.is_some() && audience != BROKER_AUDIENCE {
@@ -354,13 +387,21 @@ pub(crate) async fn mint_for_assertion(
     // Token times are whole seconds, and the cutoff may come from a member
     // whose clock is ahead: the token minted here must carry an `iat` after it.
     crate::auth::revocation::wait_past(cutoffs.tokens).await;
-    let ttl = access_token_ttl();
-    let felix_token = mint_token_may_act(
+    let now = crate::auth::refresh::now_secs();
+    let validity = Validity {
+        iat: now,
+        exp: access_token_expiry(now, assertion),
+    };
+    // Accepted inside the clock skew, but already past its `exp` here.
+    if validity.exp <= now {
+        return Err(refused(Refusal::InvalidToken, "invalid token"));
+    }
+    let felix_token = mint_token_valid(
         &keys,
         &tenant_id,
         principal_id,
         perms,
-        ttl,
+        validity,
         audience,
         narrowing.may_act.as_deref(),
     )
@@ -371,27 +412,37 @@ pub(crate) async fn mint_for_assertion(
     // permissions: a refresh re-runs RBAC, so a grant removed later stops
     // working without waiting for a re-exchange. The narrowing is recorded so
     // refresh re-applies it rather than handing back full rights.
-    let refresh_ttl = crate::auth::refresh::refresh_ttl();
-    let (mut record, refresh_secret) = crate::auth::refresh::issue(
-        &tenant_id,
-        principal_id,
-        groups.to_vec(),
-        None,
-        crate::auth::refresh::now_secs(),
-        refresh_ttl,
-    );
-    record.narrowing = Some(narrowing);
-    let family_id = record.family_id.clone();
-    state
-        .store
-        .insert_refresh_token(record)
-        .await
-        .map_err(|err| match err {
-            // A pair narrowing during a rolling upgrade, before every Raft
-            // member can keep it; the message says so.
-            StoreError::Conflict(message) => api_conflict("conflict", &message),
-            err => api_internal("failed to store refresh token", &err),
-        })?;
+    let refresh_ttl = exchange_refresh_ttl(assertion);
+    let refresh = if refresh_ttl.is_zero() {
+        None
+    } else {
+        let (mut record, refresh_secret) = crate::auth::refresh::issue(
+            &tenant_id,
+            principal_id,
+            groups.to_vec(),
+            None,
+            now,
+            refresh_ttl,
+        );
+        record.narrowing = Some(narrowing);
+        // Only a chain from an IdP token has a fixed end: its holder can
+        // always exchange a fresh one.
+        if assertion.is_some() {
+            record.chain_expires_at_secs = Some(record.expires_at_secs);
+        }
+        let family_id = record.family_id.clone();
+        state
+            .store
+            .insert_refresh_token(record)
+            .await
+            .map_err(|err| match err {
+                // A pair narrowing during a rolling upgrade, before every Raft
+                // member can keep it; the message says so.
+                StoreError::Conflict(message) => api_conflict("conflict", &message),
+                err => api_internal("failed to store refresh token", &err),
+            })?;
+        Some((family_id, refresh_secret))
+    };
     #[cfg(test)]
     if let Ok(revoked_at) = tests::REVOKE_AFTER_STORE.try_with(|at| *at) {
         state
@@ -406,23 +457,45 @@ pub(crate) async fn mint_for_assertion(
     if let Some(issued_at) = issued_at {
         let cutoffs = crate::auth::revocation::cutoffs(state, &tenant_id, principal_id).await?;
         if crate::auth::revocation::assertion_revoked(issued_at, cutoffs.assertions, skew) {
-            state
-                .store
-                .revoke_refresh_family(&tenant_id, &family_id)
-                .await
-                .map_err(|err| api_internal("failed to revoke refresh family", &err))?;
+            if let Some((family_id, _)) = &refresh {
+                state
+                    .store
+                    .revoke_refresh_family(&tenant_id, family_id)
+                    .await
+                    .map_err(|err| api_internal("failed to revoke refresh family", &err))?;
+            }
             return Err(refused(Refusal::InvalidToken, ASSERTION_REVOKED));
         }
     }
-    metrics::counter!("felix_refresh_tokens_issued_total", "via" => "exchange").increment(1);
+    if refresh.is_some() {
+        metrics::counter!("felix_refresh_tokens_issued_total", "via" => "exchange").increment(1);
+    }
 
     Ok(TokenExchangeResponse {
         felix_token,
-        expires_in: ttl.as_secs(),
+        expires_in: (validity.exp - now) as u64,
         token_type: "Bearer".to_string(),
-        refresh_token: refresh_secret,
-        refresh_expires_in: refresh_ttl.as_secs(),
+        refresh_expires_in: refresh.as_ref().map(|_| refresh_ttl.as_secs()),
+        refresh_token: refresh.map(|(_, secret)| secret),
     })
+}
+
+/// When an access token minted at `now` expires: [`access_token_ttl`] later,
+/// or at the IdP token's `exp` if that comes first.
+fn access_token_expiry(now: i64, assertion: Option<&Assertion>) -> i64 {
+    let exp = now.saturating_add(access_token_ttl().as_secs() as i64);
+    assertion.map_or(exp, |assertion| exp.min(assertion.expires_at))
+}
+
+/// How long the refresh chain an exchange starts lasts: the global
+/// [`crate::auth::refresh::refresh_ttl`], shortened by the issuer's setting
+/// and the token's claim. Zero means no refresh token.
+fn exchange_refresh_ttl(assertion: Option<&Assertion>) -> Duration {
+    let global = crate::auth::refresh::refresh_ttl();
+    match assertion.and_then(|assertion| assertion.refresh_ttl_cap) {
+        Some(cap) => global.min(Duration::from_secs(cap)),
+        None => global,
+    }
 }
 
 /// The audience a caller asked for, `felix-broker` when it did not say.
