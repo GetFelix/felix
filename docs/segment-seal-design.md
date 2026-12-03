@@ -74,23 +74,65 @@ seal drops that extra sync.
 
 1. **Prepare the spare early.** Build the next segment (create the file,
    sync the header and the directory: `RollPlan::build`) as soon as the
-   previous roll's seal finishes, not when the threshold is crossed. The roll
-   itself is then just `commit_roll` (`rollover.rs:120`): a pointer swap
-   under the append lock, no fsync.
+   previous roll's seal finishes, not when the threshold is crossed. Today
+   `commit_roll` (`rollover.rs:120`) still does file I/O under `append_lock`
+   and the `segments` write lock: `activate` (`segment/writer.rs:753-765`)
+   calls `IndexWriter::create` (`segment/index.rs:206-220`), which opens the
+   index with `O_CREAT|O_TRUNC`, writes its header, and opens it again. Move
+   the create and both opens into `RollPlan::build`. The index header holds
+   the base offset, which is only known at the swap, so `activate` writes
+   those 24 bytes with one `pwrite` on the descriptor it already has. The
+   roll is then a pointer swap plus one page-cache write, with no open and
+   no fsync.
 2. **No seal fsync of its own.** After `commit_roll`, the retired writer goes
-   into `pending_seal` (widened from `Arc<File>` to the writer itself) and
-   `roll_state` stays `Sealing`. The next flush that syncs the retired file,
-   periodic or group commit, already does so before the active one. After
-   that sync returns, a follow-up task on the blocking pool finishes the
-   seal: index flush, `set_len`, `.known`, `note_sealed_before`,
-   `store_snapshot`. Then it clears `pending_seal` and sets `roll_state` to
-   `Idle`. Exactly one path finishes the seal, whichever takes the writer out
-   of the slot.
-3. **At most one pending seal.** If the new segment reaches the overshoot
-   ceiling while the previous seal is still pending, the append falls back
-   to the existing inline roll. That roll calls `sync_pending_seal` first
-   (`append.rs:602`) and finishes the pending seal before sealing the active
-   segment.
+   into `pending_seal` (widened from `Arc<File>` to the writer itself, plus
+   a roll sequence number) and `roll_state` stays `Sealing`. The next flush
+   syncs the retired file before the active one, as every flush already
+   does. Once that flush returns, a task on the blocking pool finishes the
+   seal: index flush, `set_len`, `sync_data`, `.known`,
+   `note_sealed_before`, `store_snapshot`. Then it clears `pending_seal` and
+   sets `roll_state` to `Idle`.
+
+   Only a flush that captured this roll's `pending_seal` may start the tail.
+   A flush reads `pending_seal` after it takes the active handle
+   (`flush.rs:70`). A flush F0 that read `None` started before the roll. Its
+   `fdatasync` of segment N can race the last writes into N, so it does not
+   prove N is on disk. If F0's completion started the tail, the slot would
+   clear, the next flush F1 would sync only N+1, and the mark would move past
+   N. Under OnCommit, N's last records would then be acknowledged without
+   being synced, and a power cut would leave N torn behind the mark, which
+   recovery refuses to open. So the flush job returns the sequence number it
+   captured, and the tail starts only when that number equals the slot's.
+   Such a flush began after the roll. Writes to N end at the swap under
+   `append_lock`, so that flush's sync of N covers every record N holds.
+
+   The guard is the fix, and the tail keeps its `sync_data` after `set_len`
+   as well. The sync is off the append path, and dropping it is a separate
+   question (open question 4) that waits until the guard has a test.
+   Exactly one path finishes a seal: whichever takes the writer out of the
+   slot under its mutex.
+3. **At most one pending seal, with a bounded fallback.** The new segment
+   can reach the overshoot ceiling while the previous seal is still pending.
+   Today's inline roll would then sync the retired file and also seal the
+   active one, up to twice the configured size. That stall is worse than
+   today's. The fallback does less:
+   1. Take the pending seal out of the slot and run `sync_pending_seal`.
+      Most of the file is already on its way to disk from the flush in
+      flight, and a concurrent `fdatasync` waits only for what is left.
+      Finish its tail.
+   2. Roll to the prepared spare with `commit_roll`, a pointer swap. The
+      just-filled segment becomes the new pending seal, so no segment is
+      sealed inline.
+   3. Use a synchronous `RollPlan::build` (header and directory syncs) only
+      if no spare is ready.
+
+   The worst case is one `fdatasync` of the retired segment, at most
+   `segment_size_bytes` of dirty data. That is the stall every roll pays
+   today (2.0 to 3.3 s on this disk), and here it is paid only when a
+   segment fills faster than two flushes complete. To make that rare, size
+   the overshoot from the log's measured flush time: allow
+   `write_rate x 2 x flush p99`, capped at `max_overshoot_percent`, and
+   count each fallback in a metric.
 4. **On by default for Raft logs.** Set a threshold below 100 (for example
    90, with the 100% overshoot already allowed) for `raft_log` configs, and
    rewrite the `rollover_threshold_percent` doc (`log/config.rs:40-67`). Its
@@ -106,8 +148,8 @@ because the invariants it depends on still hold:
   keeps that true. `unsealed_retired` looks only at `sealed_ids.last()`
   (`recovery/plan.rs:463`).
 - Recovery learns that a segment was pending from `durable.mark`; there is
-  no new flag. A flush records the mark in the active segment only after it has
-  synced the retired one (`flush.rs:134-139`, then `note_synced_since`). So
+  no new flag. A flush moves the mark to point into the
+  active segment only after it has synced the retired one (`flush.rs:134-139`, then `note_synced_since`). So
   if the mark points into the retired segment or before it, the retired
   segment may be torn past `synced_through(mark, id)`
   (`durable_mark.rs:70-76`). If the mark points into the active segment, the
@@ -168,6 +210,13 @@ because the invariants it depends on still hold:
   `sync_pending_seal` (`disk_log.rs:915, 2396`). They change to finish the
   pending seal rather than only sync it. A purge that would remove the
   pending segment finishes it first.
+- **Tail, fallback and snapshot.** The tail and the fallback can both try to
+  finish the same seal. Whichever takes the writer out of `pending_seal`
+  under its mutex finishes it, and the other finds the slot empty or
+  holding a newer roll. The tail's `store_snapshot` can also run after a
+  fallback roll has stored a newer one. Each snapshot records the active
+  segment id it was taken at, and `store_snapshot` skips a snapshot older
+  than the one already stored.
 - **Seal failure.** Nothing changes here. A failed sync of the retired file
   goes through `record_flush_failure(had_pending_seal)` and poisons the log
   as a failed roll.
@@ -193,14 +242,27 @@ Each new test must fail with the change reverted.
   torn retired segment, a zeroed slack, rot (fatal), a cut below the mark
   (refused), and keeping a synced active segment. Add a case with the mark in
   the active segment and a torn retired segment, which must be fatal.
-- **Ordering.** A test that parks the flush between its two syncs and
-  asserts that `durable_upto` and the flushed position have not moved past
-  the retired segment's end.
+- **A flush from before the roll does not finish the seal.** Under
+  OnCommit with sim fs:
+  1. Start flush F0 with no seal pending, and park it after it captures its
+     handles and before its sync.
+  2. Append into segment N, roll, and append into N+1.
+  3. Release F0, then run flush F1 and cut the power after F1.
+
+  The log must open, and every acknowledged record must be intact. With
+  the sequence check removed, F0 finishes the seal, F1 syncs only N+1, and
+  the open fails on a torn N behind the mark.
 - **Guards.** Retention and offload skip the pending segment. A `truncate`
   issued while a seal is pending finishes the seal and then cuts.
-- **Core stall.** Extend `core_stall.rs` with a roll in place of a held
-  flush. With the leader's flush thread held for 3 s across a roll, the
-  core's longest answer must stay under the heartbeat interval.
+- **Core stall.** Extend `core_stall.rs` so the leader crosses a roll while
+  `slow_inline_roll_millis` is 3000 (the test hook that stretches an
+  inline roll, `append.rs:945`) and the sim fs delays syncs of the retired
+  file. The core's longest answer must stay under the heartbeat interval.
+  With the deferred seal reverted, the roll is inline, the hook fires, and
+  the test fails.
+- **Fallback.** Drive a segment to the overshoot ceiling while a seal is
+  parked. Assert that the active segment is not sealed inline and that the
+  stall is one sync of the retired file.
 - **TLA.** No spec models segments. `FelixRaftWritten.tla` treats the log as
   one sequence with a `synced` prefix, and the recovery rule above keeps
   "a power cut keeps a prefix no shorter than `synced`". No model change is
@@ -243,9 +305,10 @@ Each new test must fail with the change reverted.
 3. **Can a pending seal outlast the next segment's fill?** At about 100 MB/s
    and a 2.5 s flush, a 256 MiB segment plus 100% overshoot gives about 5 s,
    and the seal waits at most two flushes. That is tight. If inline
-   fallbacks show up, raise the overshoot for Raft logs before allowing two
-   pending seals, which would need a new recovery rule.
-4. **Is the `fdatasync` after `set_len` needed?** It only makes the release
-   of preallocated blocks durable. Leaving it out is safe for recovery, but
-   on ext4 it may force a journal commit (the other half of #3452). It is
-   off the append path either way.
+   fallbacks show up, size the overshoot from the flush time (point 3)
+   before allowing two pending seals, which would need a new recovery rule.
+4. **Can the `fdatasync` after `set_len` go?** It stays for now. It only
+   makes the release of preallocated blocks durable, and it is off the
+   append path. Consider removing it, since on ext4 it may force a journal
+   commit (the other half of #3452), only after the sequence-guard test in
+   point 2 of "The change" has landed.
