@@ -1,7 +1,7 @@
 # In-memory stream shards as single-voter Raft groups: design
 
-Status: decided. `MemLog` (step 2 of the pull request sequence) is built;
-nothing uses it yet. The release in "Moving a live owner's shard" runs on
+Status: decided. `MemLog` (step 2 of the pull request sequence) and the
+runtime's memory groups (step 3) are built; the broker opens none yet. The release in "Moving a live owner's shard" runs on
 today's in-memory path
 ([#3526](https://github.com/GetFelix/felix/issues/3526)). `FelixRaftReplace`
 is still only planned. Tracks
@@ -179,7 +179,7 @@ tests for the move:
 ### What exists
 
 Nothing openraft can use. `RaftLog` is a `DiskLog` read as an openraft log
-(`raft_log.rs:132` `RaftLog`, `raft_log.rs:190` `DiskLog`). The
+(`raft_log.rs:128` `RaftLog`, `raft_log.rs:186` `DiskLog`). The
 `AppendOnlyLog` trait has one implementation, the disk log
 (`felix-storage/src/log.rs:28` `AppendOnlyLog`), and `RaftLog` holds the
 concrete type, not the trait.
@@ -240,7 +240,12 @@ because a memory group has exactly one voter and can never get another:
 - **One voter, fixed.** The group is initialized with this broker's member as
   its only voter. Every membership change is refused before it is proposed,
   and the runtime admits no peer message for a memory group, so no other
-  member can ever vote in it. A restarted broker cannot rejoin it either: the
+  member can ever vote in it. As built, `initialize` and `retarget` refuse a
+  memory shard, a peer message for one is refused before any member sees it
+  (`runtime/admission.rs`), and the group's log refuses a membership entry
+  that names anyone else, which stops the group before the entry takes
+  effect (`memory_group/alone.rs` `OneVoterLog`). The group also sends
+  nothing: its network reaches no peer. A restarted broker cannot rejoin it either: the
   group's identity includes a member id drawn at random when it opens
   (`random_copy_id`), so the old group and the new one never share a voter.
 - **A restart is a new group.** The process that held the vote is gone, and
@@ -296,6 +301,11 @@ empty one, as `apply` does today (`shards/memory.rs:145-148` `closes`). A
 restart that the control plane did not see reopens at the same generation, as
 today.
 
+As built in the runtime, `open_memory` takes the generation, `memory_generation`
+and `memory_reads` report it, `continue_memory` raises it for the same owner,
+and `write_memory` refuses a write routed at any other nonzero generation
+(`a_memory_group_reports_the_generation_not_the_term`).
+
 ## The fence: an owner that is cut off
 
 Raft's own lease does not help here. A sole voter holds it without any
@@ -328,6 +338,17 @@ margin before the control plane can declare it down, and the control plane
 places the shard again only after that. What changes is where the check
 lives: one predicate inside the engine, instead of a gate every write path has
 to remember to enter.
+
+As built, the runtime reads the lease through a `BrokerLease` handed to
+`open_memory`, which the broker will implement over `LeaseState`'s clock
+check. A write reads it before it is proposed and again before it is
+answered. Refused at admission, nothing is appended. Refused at the answer,
+the write is in the log but is not acknowledged, and the client is told the
+outcome is unknown
+(`a_memory_group_stops_admitting_when_the_broker_lease_lapses`). Without the
+second read, a write admitted just before the lapse could be acknowledged
+while a successor on another broker already serves the shard. `memory_reads` refuses a new reader with `LeaseLapsed`
+(`a_lapsed_memory_group_refuses_a_new_subscribe`).
 
 `LeaseState` stays for its clock and for the head and placement the Raft
 engine already reads off each heartbeat. Its admission flag, headroom wait,
@@ -492,7 +513,7 @@ costs.
 
 An idle Raft member measures 115 KB on the pinned openraft, against a budget
 of 160 KiB, and that budget is what a 5,000-member-per-broker gate rests on
-(`raft_memory.rs:144-149` `MEMBER_BUDGET`):
+(`raft_memory.rs:148-153` `MEMBER_BUDGET`):
 
 > `an_idle_member_stays_within_the_designs_memory`: 40 groups on three
 > brokers, each member under the budget.
@@ -519,6 +540,16 @@ one writer's traffic, not a leader's. PR 3 pins the result with
 `an_idle_memory_group_stays_within_its_budget`, at a budget the maintainer
 sets (see "Decisions"). If openraft's core alone cannot meet it, the fallback
 is the memory member without openraft in "Alternatives".
+
+As built, a memory group runs no driver, no leadership task, no propose
+queue and no ticker, and openraft's tick, heartbeat, elections and snapshot
+policy are all off. It still costs about 72 KB idle (200 groups measured,
+group and empty log together), which misses the recommended 32 KiB. Nearly
+all of it is openraft's floor: each node spawns six tasks (its core, the
+state machine worker, a step-down watcher and three deadline notifiers) and
+allocates the first block of four channels, and no config setting turns
+these off. Smaller channel sizes do not help, because a channel's first
+block has a fixed size. The test pins 80 KiB until the budget is decided.
 
 ### The perf gate
 
@@ -737,6 +768,10 @@ Still open:
    `an_idle_memory_group_stays_within_its_budget`. Memory groups count toward
    the 5,000-member gate at that weight, not a full member's. If openraft's
    core cannot get under it, take the memory member without openraft.
+   Measured in PR 3: about 72 KB, so openraft's core cannot get under 32 KiB
+   (see "Memory and tasks"). The choice is between accepting about 72 KB, a
+   little under two thirds of a full member, and the memory member without
+   openraft. The test holds the cost at 80 KiB meanwhile.
 2. **Does a standalone broker's in-memory stream move too?** A standalone
    broker has no lease and no placement, so its in-memory path has no
    ownership code to delete, but it is the default for anyone trying Felix.

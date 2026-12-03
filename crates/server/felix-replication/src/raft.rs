@@ -40,6 +40,7 @@ mod lead;
 mod lease;
 mod machine;
 mod membership;
+mod memory_group;
 mod network;
 mod peer;
 mod propose;
@@ -70,6 +71,7 @@ pub use engine::{
 pub use group::driver::MembershipProgress;
 pub use group::placed::Placement;
 pub use membership::{Target, TargetVersion};
+pub use memory_group::{BrokerLease, MemoryRefusal};
 pub use network::{Addressee, AgreeingPeers, RaftReply, RaftRequest, RaftTransport, Refused};
 pub use peer::{PeerAddresses, PeerTransport};
 pub use propose::{AckAt, AnswerAt, Batch, Record, Sequenced};

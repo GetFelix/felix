@@ -27,6 +27,7 @@ use super::group::placed::{self, Placement};
 use super::group::{self, Group, Timers};
 use super::install::Unsendable;
 use super::membership::Target;
+use super::memory_group::MemoryGroup;
 use super::network::{RaftReply, RaftRequest, RaftTransport, Refused, Reply, Request};
 use super::propose::Clock;
 use super::reach::Reach;
@@ -37,6 +38,7 @@ use crate::engine::{EngineHost, Host};
 use crate::{ShardKey, ShardKind};
 
 mod admission;
+mod memory;
 
 pub(crate) use admission::Admission;
 
@@ -400,6 +402,9 @@ pub enum InitializeError {
     NotAMember(MemberId),
     #[error("the group was not formed: {0}")]
     Raft(String),
+    /// The shard runs as a memory group here, which has one member for good.
+    #[error("the shard's memory group takes no other member")]
+    MemoryGroup,
 }
 
 /// Why a member set was not found untouched by any group.
@@ -530,6 +535,10 @@ enum Slot {
     /// Reserved by an open that is still starting the member.
     Opening,
     Open(Arc<Group>),
+    /// A memory group. Only the memory calls reach it: every path that
+    /// takes a Raft member, peer messages and membership changes among them,
+    /// finds none here.
+    Memory(Arc<MemoryGroup>),
     /// Held by a close until the member has stopped, so no second member
     /// starts on the log while the first can still write to it.
     Closing(Arc<Group>),
@@ -598,7 +607,7 @@ impl Registry {
             .values()
             .filter_map(|slot| match slot {
                 Slot::Open(group) => Some(Arc::clone(group)),
-                Slot::Opening | Slot::Closing(_) => None,
+                Slot::Opening | Slot::Closing(_) | Slot::Memory(_) => None,
             })
             .collect();
         self.ticked.store(Arc::new(open));
@@ -609,6 +618,13 @@ impl Registry {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         match self.slots.read().by_shard.get(shard) {
             Some(Slot::Open(group)) => Some(Arc::clone(group)),
+            _ => None,
+        }
+    }
+
+    fn memory(&self, shard: &ShardKey) -> Option<Arc<MemoryGroup>> {
+        match self.slots.read().by_shard.get(shard) {
+            Some(Slot::Memory(group)) => Some(Arc::clone(group)),
             _ => None,
         }
     }
@@ -1053,7 +1069,10 @@ impl GroupRuntime {
         match slots.by_shard.get(&shard) {
             None => {}
             Some(Slot::Closing(_)) => return Err(OpenError::Closing),
-            Some(Slot::Opening | Slot::Open(_)) => return Err(OpenError::AlreadyOpen),
+            Some(Slot::Memory(group)) if group.stopping() => return Err(OpenError::Closing),
+            Some(Slot::Opening | Slot::Open(_) | Slot::Memory(_)) => {
+                return Err(OpenError::AlreadyOpen);
+            }
         }
         slots.by_shard.insert(shard.clone(), Slot::Opening);
         Ok(Reserved {
@@ -1150,6 +1169,9 @@ impl GroupRuntime {
         shard: &ShardKey,
         members: BTreeSet<MemberId>,
     ) -> Result<(), InitializeError> {
+        if self.holds_memory(shard) {
+            return Err(InitializeError::MemoryGroup);
+        }
         let group = self
             .inner
             .registry
@@ -1413,6 +1435,10 @@ impl GroupRuntime {
     /// unless [`Self::shutdown`] has taken the member over by then.
     pub async fn close(&self, shard: &ShardKey) -> bool {
         self.inner.stopped.lock().remove(shard);
+        if let Some(memory) = self.inner.registry.memory(shard) {
+            self.close_memory(memory).await;
+            return true;
+        }
         let registry = Arc::clone(&self.inner.registry);
         let (shard, group) = {
             let mut slots = registry.slots.write();
@@ -1420,6 +1446,7 @@ impl GroupRuntime {
                 Some((shard, Slot::Open(group) | Slot::Closing(group))) => {
                     (Arc::clone(shard), Arc::clone(group))
                 }
+                Some((_, Slot::Memory(_))) => return false,
                 // A slot still opening is its open's to place or free.
                 Some((_, Slot::Opening)) | None => return false,
             };
@@ -1459,6 +1486,10 @@ impl GroupRuntime {
     /// the leader acts only on one at least as new as its membership.
     /// False if it was not kept, or the shard has no group here.
     pub fn retarget(&self, shard: &ShardKey, target: Target, term: u64) -> bool {
+        if self.holds_memory(shard) {
+            tracing::warn!(shard = ?shard, "refusing a target for a memory group, which has one member");
+            return false;
+        }
         self.group(shard)
             .is_some_and(|group| group.retarget(target, term))
     }
@@ -1520,6 +1551,7 @@ impl GroupRuntime {
         if let Some(ticker) = ticker {
             let _ = ticker.await;
         }
+        let mut memory = Vec::new();
         let groups: Vec<Arc<Group>> = {
             let mut slots = inner.registry.slots.write();
             slots.closed = true;
@@ -1533,11 +1565,16 @@ impl GroupRuntime {
                         Some(group)
                     }
                     Slot::Opening => None,
+                    Slot::Memory(group) => {
+                        memory.push(group);
+                        None
+                    }
                 })
                 .collect();
             inner.registry.publish(&slots);
             groups
         };
+        futures::future::join_all(memory.iter().map(|group| group.shutdown())).await;
         futures::future::join_all(groups.iter().map(|group| group.shutdown())).await;
         // One last batch per root, so a planned stop leaves every batched log
         // mark at its flushed log, members closed before this included. A

@@ -139,6 +139,14 @@ impl GroupRuntime {
         admitted: Admitted,
         request: RaftRequest,
     ) -> Result<RaftReply, Refused> {
+        // A memory group is never a peer: a voter or leader it heard would
+        // be a second member.
+        if self.holds_memory(&request.group.shard) {
+            return Err(Refused::Unreachable(format!(
+                "{} is a memory group here, which takes no peer messages",
+                request.group
+            )));
+        }
         let RaftRequest {
             group,
             reform_epoch: _,

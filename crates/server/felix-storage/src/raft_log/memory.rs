@@ -33,7 +33,7 @@ use parking_lot::Mutex;
 /// startup, so it never learns what was dropped, and a follower would be
 /// sent from there. A read that reaches into dropped entries is an error,
 /// so Raft stops loudly rather than spinning or leaving a hole.
-pub(crate) struct MemLog<C: RaftTypeConfig> {
+pub struct MemLog<C: RaftTypeConfig> {
     inner: Arc<Mutex<Inner<C>>>,
 }
 
@@ -68,7 +68,7 @@ where
     C::Entry: Clone,
 {
     /// An empty log that keeps at most `keep` entries once they are applied.
-    pub(crate) fn new(keep: NonZeroUsize) -> Self {
+    pub fn new(keep: NonZeroUsize) -> Self {
         Self::with_first(keep, false)
     }
 
@@ -98,7 +98,7 @@ where
     /// at or below it may go once more than `keep` are held. Call it only
     /// after `RaftStateMachine::apply` has returned for that entry: the apply
     /// reads it from this log.
-    pub(crate) fn applied(&self, index: u64) {
+    pub fn applied(&self, index: u64) {
         let mut inner = self.inner.lock();
         if inner.applied.is_none_or(|applied| applied < index) {
             inner.applied = Some(index);
