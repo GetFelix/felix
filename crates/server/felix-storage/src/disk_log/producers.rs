@@ -1490,7 +1490,7 @@ fn decode_forgotten(bytes: &[u8]) -> Option<HashMap<u64, u64>> {
 /// log's carried batches and its records from its base up to `base`, fed
 /// in order. Nothing else this copy keeps goes in: not the live table, whose
 /// records past `base` may be cut back, and not its own forgotten batches.
-pub(super) struct CarriedFrom {
+pub(crate) struct CarriedFrom {
     state: ProducerState,
 }
 
@@ -1507,12 +1507,12 @@ impl CarriedFrom {
         Self { state }
     }
 
-    pub(super) fn observe(&mut self, offset: Offset, mark: RecordMark, payload: &[u8]) {
+    pub(crate) fn observe(&mut self, offset: Offset, mark: RecordMark, payload: &[u8]) {
         self.state
             .observe(offset, mark, marked_digest(mark, payload));
     }
 
-    pub(super) fn finish(mut self, base: Offset) -> ForgottenCuts {
+    pub(crate) fn finish(mut self, base: Offset) -> ForgottenCuts {
         self.state.prune(base);
         self.state.carried()
     }
@@ -1561,5 +1561,7 @@ pub(super) fn store_forgotten(dir: &Path, saved: &SavedForgotten) -> crate::Resu
     Ok(())
 }
 
+#[cfg(feature = "raft")]
+pub(crate) mod frames;
 #[cfg(test)]
 mod tests;

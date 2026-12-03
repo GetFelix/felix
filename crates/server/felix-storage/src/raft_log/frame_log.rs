@@ -680,6 +680,21 @@ impl FrameLog {
         })
     }
 
+    /// Where the oldest segment would start after [`Self::purge_through`]
+    /// `index`, which removes nothing yet.
+    pub fn oldest_after_purge(&self, index: u64) -> u64 {
+        let firsts: Vec<u64> = self
+            .sealed
+            .iter()
+            .map(|s| s.header.first_index)
+            .chain([self.active.header().first_index])
+            .collect();
+        firsts
+            .windows(2)
+            .find(|pair| pair[1] > index.saturating_add(1))
+            .map_or(self.active.header().first_index, |pair| pair[0])
+    }
+
     /// Drop every entry up to and including `index`.
     ///
     /// The caller stores `index` as its purged id before calling: from then

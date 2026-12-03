@@ -29,7 +29,10 @@ use super::entry_frame::{frame_from_record, record_from_frame};
 use super::frame_log::{EpochStart, FrameLog, FrameLogConfig, LogStart, offset_after};
 use super::purged;
 use super::store::{Appended, RaftStore};
-use crate::disk_log::{COMMIT_PERSIST_INTERVAL, Refused, VoteFile, WriteClock, WriterAt};
+use crate::disk_log::{
+    COMMIT_PERSIST_INTERVAL, ForgottenCuts, FrameProducers, ProducerSequence, Refused,
+    UnfinishedBatch, VoteFile, WriteClock, WriterAt,
+};
 use crate::log::{
     AppendRecord, FsyncMode, LogRecord, Offset, ReadRange, RecordMark, UNKNOWN_WRITER, WrittenBy,
 };
@@ -79,6 +82,8 @@ struct Inner {
     progress: OnceLock<Box<dyn Fn() + Send + Sync>>,
     vote: parking_lot::Mutex<VoteFile>,
     committed: parking_lot::Mutex<Committed>,
+    /// Taken under `log`, so it changes in the log's order.
+    producers: parking_lot::Mutex<FrameProducers>,
     /// Syncs that reached the disk.
     #[cfg(test)]
     syncs: AtomicU64,
@@ -146,6 +151,7 @@ impl FrameStore {
         }
         let vote = VoteFile::open(dir)?;
         let committed = load_committed(dir, &log)?;
+        let producers = producers_of(dir, &log)?;
         let tail = log.next_index();
         let inner = Arc::new(Inner {
             label: label.to_owned(),
@@ -171,6 +177,7 @@ impl FrameStore {
                 saved_at: None,
                 on_disk: committed,
             }),
+            producers: parking_lot::Mutex::new(producers),
             #[cfg(test)]
             syncs: AtomicU64::new(0),
             #[cfg(test)]
@@ -194,6 +201,91 @@ impl FrameStore {
         self.inner.closed.store(true, Ordering::Release);
         self.inner.stop();
         synced
+    }
+}
+
+/// The idempotent producers' table, with a record log's rules: see the
+/// methods of the same names on [`DiskLog`](crate::DiskLog).
+impl FrameStore {
+    pub fn producer_sequence(&self, producer_id: u64, sequence: u64) -> ProducerSequence {
+        self.inner
+            .producers
+            .lock()
+            .state()
+            .classify(producer_id, sequence)
+    }
+
+    pub fn producer_unfinished(&self, producer_id: u64, sequence: u64) -> Option<UnfinishedBatch> {
+        self.inner
+            .producers
+            .lock()
+            .state()
+            .unfinished(producer_id, sequence)
+    }
+
+    pub fn producer_next_sequence(&self, producer_id: u64) -> Option<u64> {
+        self.inner
+            .producers
+            .lock()
+            .state()
+            .next_sequence(producer_id)
+    }
+
+    pub fn producer_lift_basis(&self, producer_id: u64) -> Option<u64> {
+        self.inner.producers.lock().state().lift_basis(producer_id)
+    }
+
+    pub fn producer_highest_known(&self, ids: std::ops::RangeInclusive<u64>) -> Option<u64> {
+        self.inner.producers.lock().state().highest_known(ids)
+    }
+
+    /// The cut batches a copy of this log that starts at `base` has to
+    /// refuse by name. Read from the log's oldest record a few entries at a
+    /// time, so appends go on in between; a purge meanwhile starts it over.
+    pub async fn forgotten_cuts_from(&self, base: Offset) -> Result<ForgottenCuts> {
+        self.blocking(move |inner| {
+            'scan: loop {
+                let (oldest, mut from, mut carried) = {
+                    let log = inner.log.read();
+                    inner.check_usable()?;
+                    let carried = inner.producers.lock().carried_from();
+                    (log.oldest_index(), log.oldest_index(), carried)
+                };
+                while from < base {
+                    let frames = {
+                        let log = inner.log.read();
+                        inner.check_usable()?;
+                        if log.oldest_index() != oldest {
+                            continue 'scan;
+                        }
+                        held_frames(&log, from)?
+                    };
+                    let Some(last) = frames.last() else { break };
+                    from = last.index + 1;
+                    for frame in frames {
+                        let record = record_from_frame(frame).map_err(StorageError::Io)?;
+                        if record.offset >= base {
+                            break;
+                        }
+                        carried.observe(record.offset, record.mark, &record.payload);
+                    }
+                }
+                return Ok(carried.finish(base));
+            }
+        })
+        .await
+    }
+
+    /// Take in the cut batches a snapshot at `base` carries, saved before
+    /// this returns, ahead of the reset to `base`.
+    pub async fn remember_forgotten_cuts(&self, base: Offset, cuts: ForgottenCuts) -> Result<()> {
+        self.blocking(move |inner| {
+            // Held so a close cannot land between the check and the write.
+            let _log = inner.log.read();
+            inner.check_usable()?;
+            inner.producers.lock().install(base, cuts)
+        })
+        .await
     }
 }
 
@@ -252,11 +344,13 @@ impl Inner {
         if let Err(error) = self.check_usable() {
             return Err(refusal(error, Some(records)));
         }
+        let digests = FrameProducers::digests(&records);
         let mut log = self.log.write();
         if first != log.next_index() {
             return Ok(None);
         }
-        let frames = match frames(&records, first, log.next_offset(), &writers) {
+        let first_offset = log.next_offset();
+        let frames = match frames(&records, first, first_offset, &writers) {
             Ok(frames) => frames,
             Err(err) => return Err(refusal(StorageError::Io(err), None)),
         };
@@ -282,6 +376,9 @@ impl Inner {
                 return Err(refusal(error, None));
             }
         }
+        self.producers
+            .lock()
+            .observe(first_offset, &records, &digests);
         self.moved(&log);
         let pending = FramePending {
             target: log.next_index(),
@@ -617,6 +714,8 @@ impl RaftStore for FrameStore {
             let kept = (offset > log.first_index()).then(|| offset - 1);
             inner.poison_on("a truncation", log.truncate_after(kept))?;
             inner.cut(&log);
+            let producers = inner.poison_on("a truncation", producers_of(&inner.dir, &log))?;
+            *inner.producers.lock() = producers;
             Ok(())
         })
     }
@@ -628,6 +727,9 @@ impl RaftStore for FrameStore {
             if base == log.next_index() && log.last_held().is_none() {
                 return Ok(());
             }
+            // Saved before the records go: a batch the log held part of
+            // below the new base stays refused.
+            inner.poison_on("a reset", inner.producers.lock().forget_before(base))?;
             if let Some(purged) = base.checked_sub(1) {
                 inner.poison_on("a reset", log.purge_through(purged))?;
             }
@@ -637,6 +739,9 @@ impl RaftStore for FrameStore {
             };
             inner.poison_on("a reset", log.restart_at(start))?;
             inner.cut(&log);
+            inner.poison_on("a reset", inner.producers.lock().reset_done())?;
+            let producers = inner.poison_on("a reset", producers_of(&inner.dir, &log))?;
+            *inner.producers.lock() = producers;
             // Nothing below the new start is held, so nothing is owed.
             inner
                 .durable
@@ -677,6 +782,12 @@ impl RaftStore for FrameStore {
                 return Ok(());
             };
             let mut log = inner.log.write();
+            // The forgotten batches are saved first: once the segments go,
+            // no record holds them.
+            inner
+                .producers
+                .lock()
+                .prune(log.oldest_after_purge(purged))?;
             inner.poison_on("a purge", log.purge_through(purged))?;
             inner.moved(&log);
             Ok(())
@@ -851,6 +962,28 @@ pub(crate) fn saved_committed(dir: &Path) -> Result<(Offset, u64)> {
     let offset = u64::from_be_bytes(body[..8].try_into().expect("eight bytes"));
     let generation = u64::from_be_bytes(body[8..].try_into().expect("eight bytes"));
     Ok((offset, generation))
+}
+
+/// The producer table of `log`, read from every record it holds.
+fn producers_of(dir: &Path, log: &FrameLog) -> Result<FrameProducers> {
+    let mut from = log.oldest_index();
+    FrameProducers::rebuild(dir, log.oldest_index(), log.next_offset(), || {
+        let frames = held_frames(log, from)?;
+        if let Some(last) = frames.last() {
+            from = last.index + 1;
+        }
+        frames
+            .into_iter()
+            .map(|frame| record_from_frame(frame).map_err(StorageError::Io))
+            .collect()
+    })
+}
+
+/// A few entries from index `from` on, below the purged id too; none past
+/// the end.
+fn held_frames(log: &FrameLog, from: Offset) -> Result<Vec<crate::segment::frame::Frame>> {
+    const STEP: u64 = 64;
+    log.read_held(from, from.saturating_add(STEP))
 }
 
 /// The saved commit id, checked against `log`: lowered to the log's end when
