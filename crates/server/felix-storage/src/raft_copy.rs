@@ -24,6 +24,7 @@
 mod alone;
 mod base_discard;
 mod base_pull;
+mod commit_id;
 pub(crate) mod copy_file;
 pub(crate) mod epoch_file;
 mod fresh_epoch;

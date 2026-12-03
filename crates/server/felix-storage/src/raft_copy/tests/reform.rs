@@ -11,7 +11,7 @@ use super::*;
 use crate::DiskLog;
 use crate::raft_log::tests::writes::append_flushed;
 use crate::raft_log::tests::{Codec, Types, log_id, normal};
-use crate::raft_log::{LogPoint, RaftLog, reserved};
+use crate::raft_log::{LogPoint, RaftLog, held, reserved};
 
 type Log = RaftLog<Types, Codec>;
 
@@ -577,4 +577,54 @@ async fn a_copy_reads_its_floor_from_the_trim_records_below_its_commit() {
     let floor = read.floor.expect("a floor from the trim records");
     assert_eq!((floor.offset, floor.floor), (5, 4));
     assert_eq!(floor.headers, bytes::Bytes::from_static(b"trim:4"));
+}
+
+/// A kept frame log is read as frames, without opening it: its last entry,
+/// its saved commit, the term at an index and its membership entries, with
+/// a torn tail ignored and left in place. Read as a record log, it holds
+/// nothing and saved no commit, and a re-form would take it for empty.
+#[tokio::test]
+async fn a_kept_frame_log_reports_its_entries_and_commit() {
+    use crate::raft_log::tests::{membership, open_frames};
+    let dir = tempfile::tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    let mut entries: Vec<_> = (0..6).map(|index| normal(1, index, "one")).collect();
+    entries.push(membership(2, 6));
+    entries.extend((7..12).map(|index| normal(2, index, "two")));
+    append_flushed(&mut raft, &entries).await;
+    raft.save_committed(Some(log_id(2, 9)))
+        .await
+        .expect("commit id");
+    raft.frame_store().close().await.expect("close");
+    let newest = crate::raft_log::frame_log::segment_firsts(dir.path())
+        .expect("segments")
+        .into_iter()
+        .last()
+        .expect("a segment");
+    assert!(newest > 0, "the log spans several segments");
+    let newest = crate::raft_log::frame_log::segment_path(dir.path(), newest);
+    let mut torn = std::fs::read(&newest).expect("read");
+    torn.extend([0u8; 64]);
+    std::fs::write(&newest, &torn).expect("tear the tail");
+
+    let kept = read_kept(dir.path(), SPACING).expect("read");
+    assert_eq!(kept.last, Some(11));
+    assert_eq!(kept.committed, Some(9));
+    let label = dir.path().display().to_string();
+    let generation = |term| crate::raft_log::generation_of(term).expect("generation");
+    let at = |index| held::generation_at(dir.path(), &label, SPACING, index).expect("read");
+    assert_eq!(at(3), Some(Some(generation(1))));
+    assert_eq!(at(8), Some(Some(generation(2))));
+    assert_eq!(at(12), None);
+    let memberships: Vec<u64> = held::memberships(dir.path(), &label, SPACING, 0)
+        .expect("read")
+        .into_iter()
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(memberships, [6]);
+    assert_eq!(
+        std::fs::read(&newest).expect("read"),
+        torn,
+        "the copy was cut"
+    );
 }

@@ -967,7 +967,7 @@ fn whole_batches(frames: Vec<Frame>) -> Vec<Frame> {
 /// the disk whole: shorter than a header, or exactly a header's length
 /// that does not decode. Either way it holds no frame, since nothing is
 /// written after a header before the header is synced.
-fn unfinished(dir: &Path, first: u64) -> Result<bool> {
+pub(crate) fn unfinished(dir: &Path, first: u64) -> Result<bool> {
     let path = segment_path(dir, first);
     let len = crate::fs::metadata(&path)?.len();
     if len > FRAME_SEGMENT_HEADER_LEN {
@@ -1172,7 +1172,7 @@ fn remove_segment(dir: &Path, first: u64) -> Result<()> {
 }
 
 /// The first indexes of the segments in `dir`, in order.
-fn segment_firsts(dir: &Path) -> Result<Vec<u64>> {
+pub(crate) fn segment_firsts(dir: &Path) -> Result<Vec<u64>> {
     let mut firsts = Vec::new();
     for entry in read_dir(dir)? {
         let name = entry?.file_name();
@@ -1185,7 +1185,7 @@ fn segment_firsts(dir: &Path) -> Result<Vec<u64>> {
     Ok(firsts)
 }
 
-fn segment_path(dir: &Path, first: u64) -> PathBuf {
+pub(crate) fn segment_path(dir: &Path, first: u64) -> PathBuf {
     dir.join(format!("{first:020}{SEGMENT_SUFFIX}"))
 }
 

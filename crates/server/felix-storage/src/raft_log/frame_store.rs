@@ -823,17 +823,18 @@ async fn sync_every(inner: Weak<Inner>, interval: Duration) {
     }
 }
 
-fn store_committed(dir: &Path, offset: Offset, generation: u64) -> Result<()> {
+/// Save `offset` and its generation as `dir`'s commit id, whether or not a
+/// store has the directory open.
+pub(crate) fn store_committed(dir: &Path, offset: Offset, generation: u64) -> Result<()> {
     let body = [offset.to_be_bytes(), generation.to_be_bytes()].concat();
     let crc = crate::segment::format::crc32(&[&body]);
     crate::state_file::store(dir, COMMITTED_FILE, &[&body, &crc.to_be_bytes()])
         .map_err(StorageError::Io)
 }
 
-/// The saved commit id, checked against `log`: lowered to the log's end when
-/// a crash took entries it named, dropped when its entry is of another
-/// generation. A file that does not decode fails the open.
-fn load_committed(dir: &Path, log: &FrameLog) -> Result<(Offset, u64)> {
+/// The commit id `dir` saved, as written, read without opening the log:
+/// zeros when it saved none. A file that does not decode is an error.
+pub(crate) fn saved_committed(dir: &Path) -> Result<(Offset, u64)> {
     let Some(bytes) = crate::state_file::load(dir, COMMITTED_FILE)? else {
         return Ok((0, 0));
     };
@@ -849,6 +850,14 @@ fn load_committed(dir: &Path, log: &FrameLog) -> Result<(Offset, u64)> {
     }
     let offset = u64::from_be_bytes(body[..8].try_into().expect("eight bytes"));
     let generation = u64::from_be_bytes(body[8..].try_into().expect("eight bytes"));
+    Ok((offset, generation))
+}
+
+/// The saved commit id, checked against `log`: lowered to the log's end when
+/// a crash took entries it named, dropped when its entry is of another
+/// generation. A file that does not decode fails the open.
+fn load_committed(dir: &Path, log: &FrameLog) -> Result<(Offset, u64)> {
+    let (offset, generation) = saved_committed(dir)?;
     let Some(last) = log.last_held() else {
         return Ok((0, 0));
     };

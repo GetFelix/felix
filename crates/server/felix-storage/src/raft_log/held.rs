@@ -2,7 +2,8 @@
 //!
 //! Opening a `DiskLog` can repair a torn tail, lower a commit offset and
 //! write its marks, so a directory kept as evidence is read here instead:
-//! nothing is created, truncated or synced.
+//! nothing is created, truncated or synced. A directory that holds a frame
+//! log is read as frames, one entry per frame ([`frames`]).
 
 use std::io;
 use std::path::Path;
@@ -16,6 +17,20 @@ use crate::segment::scan::{
     ScanOutcome, ScanStart, TailRepair, record_generation_at, scan_segment_with,
 };
 use crate::segment::{ReadBudget, SegmentReader, TrimRecords};
+
+mod frames;
+
+/// Whether `dir` holds a frame log: a frame segment, or the commit id only a
+/// frame store writes. A directory with neither, a fresh or emptied one,
+/// holds no log of either kind.
+pub(crate) fn is_frame_log(dir: &Path) -> io::Result<bool> {
+    if crate::fs::try_exists(dir.join(crate::raft_log::frame_store::COMMITTED_FILE))? {
+        return Ok(true);
+    }
+    Ok(!crate::raft_log::frame_log::segment_firsts(dir)
+        .map_err(io::Error::other)?
+        .is_empty())
+}
 
 /// The records a directory holds, whether or not Raft still reads them as
 /// entries: a purge drops whole segments, so the segment that holds the purged
@@ -42,6 +57,17 @@ pub(crate) struct Held {
 /// id that does not decode, is an error. Nothing is written.
 pub(crate) fn read(dir: &Path, label: &str, index_spacing_bytes: u64) -> io::Result<Held> {
     let purged = purged::load(dir)?;
+    if is_frame_log(dir)? {
+        let segments = frames::FrameSegments::list(dir, label, index_spacing_bytes)?;
+        let frames::Ends { lowest, last } = frames::ends(&segments)?;
+        let purged = purged.map(|purged| purged.index);
+        return Ok(Held {
+            lowest,
+            purged,
+            last: last.map(|(index, _)| index).max(purged),
+            last_record: last.map(|(index, generation)| (index, Some(generation))),
+        });
+    }
     let listed = Segments::list(dir, label, index_spacing_bytes)?;
     let scan = |id: u64, path: &Path| listed.scan(id, path);
     let segments = &listed.files;
@@ -79,6 +105,10 @@ pub(crate) fn generation_at(
     index_spacing_bytes: u64,
     index: Offset,
 ) -> io::Result<Option<Option<u64>>> {
+    if is_frame_log(dir)? {
+        let segments = frames::FrameSegments::list(dir, label, index_spacing_bytes)?;
+        return Ok(frames::generation_at(&segments, index)?.map(Some));
+    }
     let segments = Segments::list(dir, label, index_spacing_bytes)?;
     for (id, path) in segments.files.iter().rev() {
         let scanned = segments.scan(*id, path)?;
@@ -109,6 +139,10 @@ pub(crate) fn trim_floor(
     index_spacing_bytes: u64,
     through: Offset,
 ) -> io::Result<Option<CarriedFloor>> {
+    if is_frame_log(dir)? {
+        let segments = frames::FrameSegments::list(dir, label, index_spacing_bytes)?;
+        return frames::trim_floor(&segments, through);
+    }
     let segments = Segments::list(dir, label, index_spacing_bytes)?;
     let mut highest: Option<CarriedFloor> = None;
     for (id, path) in &segments.files {
@@ -155,6 +189,10 @@ pub(crate) fn memberships(
     index_spacing_bytes: u64,
     from: Offset,
 ) -> io::Result<Vec<(Offset, bytes::Bytes)>> {
+    if is_frame_log(dir)? {
+        let segments = frames::FrameSegments::list(dir, label, index_spacing_bytes)?;
+        return frames::memberships(&segments, from);
+    }
     let segments = Segments::list(dir, label, index_spacing_bytes)?;
     let mut out = Vec::new();
     for (id, path) in &segments.files {

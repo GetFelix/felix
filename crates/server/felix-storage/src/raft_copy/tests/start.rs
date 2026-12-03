@@ -1198,9 +1198,9 @@ fn files_of(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<(String, Vec<u8>)> {
 }
 
 /// A start or restore on a frame log is refused before anything is
-/// written: they read the commit from the record log's replica state, which
-/// a frame log does not keep, so they would see 0 and could cut committed
-/// entries. A kept frame log is refused the same way.
+/// written: they cut and find the tail by opening a record log, which on a
+/// frame log's directory would start a second log beside it. A kept frame
+/// log is refused the same way.
 #[tokio::test]
 async fn a_start_or_restore_on_a_frame_log_is_refused_untouched() {
     use crate::segment::frame::parse_frame_segment_file_name;
