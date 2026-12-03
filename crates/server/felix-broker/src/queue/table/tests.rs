@@ -713,3 +713,32 @@ fn a_setting_survives_seek_and_delete() {
     assert_eq!(log.table.table().setting("g"), Some(ClaimsSetting::Durable));
     assert_eq!(log.table.table().setting("other"), None);
 }
+
+/// Backs `AttemptsKept`: a finish above the cursor keeps the record's count
+/// and claim. The ack or advance written with it settles the record; a
+/// change of leader can cut those and keep the finish, and the record must
+/// then go out with its count. `Step`'s `finish`.
+#[test]
+fn a_finish_above_the_cursor_keeps_the_count() {
+    let cre = hydrated(0);
+    let mut log = Log::new();
+    log.apply("g", GroupOp::Advance { cre, to: 0 });
+    log.apply("g", GroupOp::DeadLetter { cre, offset: 3 });
+    log.apply("g", GroupOp::Redrive { cre, offset: 3 });
+    log.apply("g", attempts(cre, &[(3, 2)]));
+    log.apply("g", claim(cre, None, &[(3, 2)]));
+    log.apply("g", GroupOp::FinishRedrive { cre, offset: 3 });
+    let state = log.state("g").expect("group");
+    assert!(state.redriven.is_empty());
+    assert_eq!(state.attempts.get(&3), Some(&2));
+    assert!(state.claims.contains_key(&3));
+
+    // Below the cursor the finish settles it, and the count goes.
+    log.apply("g", GroupOp::DeadLetter { cre, offset: 3 });
+    log.apply("g", GroupOp::Advance { cre, to: 5 });
+    log.apply("g", GroupOp::Redrive { cre, offset: 3 });
+    log.apply("g", attempts(cre, &[(3, 2)]));
+    assert_eq!(log.state("g").expect("group").attempts.get(&3), Some(&2));
+    log.apply("g", GroupOp::FinishRedrive { cre, offset: 3 });
+    assert!(log.state("g").expect("group").attempts.is_empty());
+}
