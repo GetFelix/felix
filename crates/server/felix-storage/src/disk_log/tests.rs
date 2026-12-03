@@ -41,6 +41,7 @@ mod v9_crash_points;
 mod v9_kinds;
 #[cfg(feature = "sim")]
 mod vote_crash_points;
+mod writeback;
 
 use std::time::Duration;
 

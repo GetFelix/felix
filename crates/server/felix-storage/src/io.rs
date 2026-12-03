@@ -536,6 +536,50 @@ pub(crate) fn os_file(file: &File) -> Option<&std::fs::File> {
     }
 }
 
+/// The kernel's page size, which writeback works in.
+pub(crate) fn page_bytes() -> u64 {
+    static PAGE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        #[cfg(unix)]
+        // SAFETY: `sysconf` reads a constant and touches no memory of ours.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        #[cfg(not(unix))]
+        let size = 4096;
+        u64::try_from(size)
+            .ok()
+            .filter(|size| *size > 0)
+            .unwrap_or(4096)
+    })
+}
+
+/// Start writing `len` bytes of `file` at `offset` back to the device, and
+/// return without waiting for them. Promises nothing about durability: it
+/// only leaves less for the next `fsync` to write. Linux only; elsewhere, and
+/// on the simulator's files, it does nothing.
+///
+/// Never waits on the writeback (no `SYNC_FILE_RANGE_WAIT_*`): a wait would
+/// take a writeback error that the next `fsync` on the same open file must
+/// report instead. Errors are ignored for the same reason; the `fsync` sees
+/// them.
+pub(crate) fn start_writeback(file: &File, offset: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    if let Some(file) = os_file(file) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is open for as long as `file` is borrowed,
+        // and the remaining arguments are plain integers.
+        let _ = unsafe {
+            libc::sync_file_range(
+                file.as_raw_fd(),
+                offset as libc::off64_t,
+                len as libc::off64_t,
+                libc::SYNC_FILE_RANGE_WRITE,
+            )
+        };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, offset, len);
+}
+
 /// [`os_file`] for a caller that has already handled the in-memory case.
 fn os(file: &File) -> &std::fs::File {
     os_file(file).expect("a file in memory has no descriptor")

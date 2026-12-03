@@ -202,6 +202,31 @@ impl LogThread {
             .unwrap_or_else(|_| Err(io::Error::other("the job panicked")))
     }
 
+    /// Run `work` on the thread without waiting for it, behind every job
+    /// already submitted. Work that only helps: when no thread can be
+    /// started, or under a simulator, it is dropped rather than sent to the
+    /// blocking pool, where it would queue ahead of work that matters.
+    /// Returns whether it was submitted.
+    pub(crate) fn try_detached(&self, work: impl FnOnce() + Send + 'static) -> bool {
+        if felix_common::blocking::on_runtime() {
+            return false;
+        }
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        let turn = Arc::clone(&self.turn);
+        let job: Job = Box::new(move |pending: &AtomicUsize| {
+            let _turn = turn.lock();
+            work();
+            pending.fetch_sub(1, Ordering::AcqRel);
+        });
+        match self.submit(job) {
+            Ok(()) => true,
+            Err(_) => {
+                self.pending.fetch_sub(1, Ordering::AcqRel);
+                false
+            }
+        }
+    }
+
     /// Hand `job` to the thread, starting one if there is none. Gives the job
     /// back if no thread could be started.
     fn submit(&self, job: Job) -> Result<(), Job> {

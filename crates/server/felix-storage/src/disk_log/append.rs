@@ -645,6 +645,7 @@ impl LogInner {
         let durable_target = segments.tail_offset();
         let prepare_roll = segments.should_prepare_roll();
         let extension = segments.active_mut().reservation_due();
+        self.start_writeback(segments.active());
         drop(segments);
 
         let pending = PendingAppend {
@@ -802,6 +803,57 @@ impl LogInner {
     /// Not awaited by anyone, so it holds the log only weakly, and a close
     /// waits for it through `extending`: it must neither keep the directory
     /// locked after the last handle goes nor reserve after a close returns.
+    /// Start writeback of the active segment once [`WRITEBACK_STEP_BYTES`]
+    /// more of it are dirty.
+    ///
+    /// Without this a segment's dirty bytes wait for the next flush, and on
+    /// a busy disk a flush falls seconds behind. The fsync that seals a full
+    /// segment then writes most of it, and an inline roll runs that fsync
+    /// under the append lock: on a Raft log, inside openraft's append, so the
+    /// group stops for as long, on every member at once.
+    ///
+    /// One job per log at a time, on the log's own thread: never the blocking
+    /// pool, where these would queue ahead of the flushes. The range stops at
+    /// the last whole page, because an append into a page under writeback
+    /// waits for it on a device that needs stable pages.
+    fn start_writeback(&self, active: &SegmentWriter) {
+        let page = crate::io::page_bytes();
+        let through = active.size_bytes() / page * page;
+        let mut at = self.written_back.lock();
+        if at.0 != active.id() {
+            *at = (active.id(), 0);
+        }
+        if through < at.1 + WRITEBACK_STEP_BYTES
+            || self.writeback_running.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let (from, file, running) = (
+            at.1,
+            active.sync_handle(),
+            Arc::clone(&self.writeback_running),
+        );
+        let submitted = self.writeback.try_detached(move || {
+            crate::io::start_writeback(&file, from, through - from);
+            running.store(false, Ordering::Release);
+        });
+        if submitted {
+            at.1 = through;
+        } else {
+            self.writeback_running.store(false, Ordering::Release);
+        }
+    }
+
+    /// How far writeback of the active segment has been started, once the
+    /// job in flight, if any, has finished. For tests.
+    #[cfg(test)]
+    pub(super) fn written_back(&self) -> (crate::log::SegmentId, u64) {
+        while self.writeback_running.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        *self.written_back.lock()
+    }
+
     fn extend_reservation(self: Arc<Self>, extension: Extension) {
         let weak = Arc::downgrade(&self);
         drop(self);
@@ -1227,3 +1279,6 @@ impl RollState {
         }
     }
 }
+
+/// Bytes written to the active segment between two starts of its writeback.
+pub(super) const WRITEBACK_STEP_BYTES: u64 = 8 * 1024 * 1024;

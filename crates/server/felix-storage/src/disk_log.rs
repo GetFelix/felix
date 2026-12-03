@@ -1730,6 +1730,9 @@ impl DiskLog {
             mark,
             appender: LogThread::spinning("felix-append", APPEND_SPIN),
             flusher: LogThread::new("felix-flush"),
+            writeback: LogThread::new("felix-writeback"),
+            written_back: Mutex::new((0, 0)),
+            writeback_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
 
         // Before anything reads the log, and before the install check below,
@@ -2657,6 +2660,15 @@ struct LogInner {
     appender: LogThread,
     /// Where this log's device flushes run.
     flusher: LogThread,
+    /// Where this log starts writeback of its active segment. See
+    /// `LogInner::start_writeback`.
+    writeback: LogThread,
+    /// The active segment, and the page-aligned byte up to which its
+    /// writeback was last started.
+    written_back: Mutex<(crate::log::SegmentId, u64)>,
+    /// Set while a writeback job is queued or running, so a log never has
+    /// more than one.
+    writeback_running: Arc<std::sync::atomic::AtomicBool>,
     /// How far the active segment is known to be synced, for recovery after
     /// a power loss. Written after every flush.
     mark: durable_mark::MarkFile,
