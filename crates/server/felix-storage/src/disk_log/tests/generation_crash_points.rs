@@ -80,7 +80,7 @@ impl Drop for Sim {
 /// Append the records at `from..to`, written by `generation`.
 async fn append(log: &DiskLog, from: Offset, to: Offset, generation: u64) {
     for offset in from..to {
-        log.append_at_generation_for_tests(&[record(offset)], generation)
+        log.append_at_generation_rolling_for_tests(&[record(offset)], generation)
             .await
             .expect("append");
     }
@@ -188,7 +188,7 @@ async fn recover(dir: &Path, acknowledged: Offset, written: Offset, generation: 
     check_generations(dir, &log);
 
     // The repaired log takes an append at its floor and opens again.
-    log.append_at_generation_for_tests(&[record(kept)], generation)
+    log.append_at_generation_rolling_for_tests(&[record(kept)], generation)
         .await
         .expect("append after recovery");
     log.shutdown().await.expect("shutdown");
@@ -247,7 +247,7 @@ async fn a_torn_append_is_repaired_after_each_step() {
             })
             .expect("arm");
             let _ = log
-                .append_at_generation_for_tests(&[record(written)], generation)
+                .append_at_generation_rolling_for_tests(&[record(written)], generation)
                 .await;
             assert!(
                 sim_fs::reboot(&sim.0).expect("reboot"),

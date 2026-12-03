@@ -349,11 +349,39 @@ impl DiskLog {
         records: &[AppendRecord],
         generation: u64,
     ) -> Result<AppendResult> {
+        self.append_stamped(records, generation, false).await
+    }
+
+    /// [`Self::append_at_generation_for_tests`] that rolls to a new segment
+    /// first when the batch would not fit, as a real append does.
+    #[doc(hidden)]
+    pub async fn append_at_generation_rolling_for_tests(
+        &self,
+        records: &[AppendRecord],
+        generation: u64,
+    ) -> Result<AppendResult> {
+        self.append_stamped(records, generation, true).await
+    }
+
+    async fn append_stamped(
+        &self,
+        records: &[AppendRecord],
+        generation: u64,
+        roll_when_full: bool,
+    ) -> Result<AppendResult> {
         let inner = &self.inner;
         let (result, target) = {
             let _appends = inner.append_lock.lock();
             let mut segments = inner.segments.write();
             inner.sync_pending_seal()?;
+            if roll_when_full && segments.would_roll_within(records, inner.roll_pending()) {
+                segments.roll()?;
+                inner.note_sealed_before(segments.active().id());
+                let snapshot = inner.snapshot(&segments);
+                drop(segments);
+                inner.store_snapshot(snapshot);
+                segments = inner.segments.write();
+            }
             let (first_offset, last_offset) =
                 segments.active_mut().append_at(records, generation)?;
             let digests: Vec<u64> = records
