@@ -824,43 +824,39 @@ async fn an_inline_jwks_overlaps_keys_during_a_rotation() {
 }
 
 #[tokio::test]
-async fn single_use_jti_refuses_a_replayed_assertion() {
+async fn single_use_jti_reports_the_jti_to_record() {
     let mut cfg = inline_cfg(&["k1"]);
     cfg.single_use_jti = true;
     cfg.max_token_lifetime_seconds = Some(120);
-    let validator = UpstreamOidcValidator::default();
-    let token = mint_claims("k1", claims_with(json!({"jti": "a"})));
-    validator
+    let validator = UpstreamOidcValidator::new(
+        std::time::Duration::from_secs(3600),
+        std::time::Duration::from_secs(3600),
+        30,
+    );
+    let claims = claims_with(json!({"jti": "a"}));
+    let exp = claims["exp"].as_i64().expect("exp");
+    let token = mint_claims("k1", claims);
+    let validated = validator
         .validate(&token, std::slice::from_ref(&cfg))
         .await
-        .expect("first use");
-    let err = validator
-        .validate(&token, std::slice::from_ref(&cfg))
-        .await
-        .unwrap_err();
-    assert!(matches!(err, OidcError::TokenReplayed), "{err:?}");
-
-    let other = mint_claims("k1", claims_with(json!({"jti": "b"})));
-    validator
-        .validate(&other, std::slice::from_ref(&cfg))
-        .await
-        .expect("a different jti");
+        .expect("validates");
+    let single_use = validated.single_use.expect("single use");
+    assert_eq!(single_use.jti, "a");
+    assert_eq!(single_use.until, exp + 30, "exp plus the clock skew");
 
     let missing = mint_claims("k1", claims_with(json!({})));
     assert!(validator.validate(&missing, &[cfg]).await.is_err());
 }
 
 #[tokio::test]
-async fn without_the_option_a_token_may_be_exchanged_again() {
+async fn without_the_option_there_is_nothing_to_record() {
     let cfg = inline_cfg(&["k1"]);
-    let validator = UpstreamOidcValidator::default();
     let token = mint_claims("k1", claims_with(json!({"jti": "a"})));
-    for _ in 0..2 {
-        validator
-            .validate(&token, std::slice::from_ref(&cfg))
-            .await
-            .expect("ok");
-    }
+    let validated = UpstreamOidcValidator::default()
+        .validate(&token, &[cfg])
+        .await
+        .expect("ok");
+    assert!(validated.single_use.is_none());
 }
 
 #[tokio::test]
@@ -879,39 +875,6 @@ async fn a_token_lifetime_over_the_bound_is_refused() {
     assert!(matches!(err, OidcError::InvalidClaim(_)), "{err:?}");
 }
 
-#[test]
-fn the_jti_record_is_bounded_and_forgets_only_expired_entries() {
-    let store = jti::JtiStore::with_cap(2);
-    let now = chrono::Utc::now().timestamp();
-    store.claim("i", "a", now, now + 60).expect("a");
-    store
-        .claim("i", "b", now, now - 1)
-        .expect("b, already expired");
-    // Full, but b has expired, so c replaces it and a stays.
-    store.claim("i", "c", now, now + 60).expect("c");
-    assert!(matches!(
-        store.claim("i", "a", now, now + 60),
-        Err(OidcError::TokenReplayed)
-    ));
-    assert!(matches!(
-        store.claim("i", "d", now, now + 60),
-        Err(OidcError::ReplayStoreFull)
-    ));
-}
-
-#[test]
-fn one_issuer_filling_its_record_does_not_affect_another() {
-    let store = jti::JtiStore::with_cap(2);
-    let now = chrono::Utc::now().timestamp();
-    store.claim("noisy", "a", now, now + 60).expect("a");
-    store.claim("noisy", "b", now, now + 60).expect("b");
-    assert!(matches!(
-        store.claim("noisy", "c", now, now + 60),
-        Err(OidcError::ReplayStoreFull)
-    ));
-    store.claim("quiet", "c", now, now + 60).expect("quiet");
-}
-
 #[tokio::test]
 async fn single_use_caps_the_lifetime_even_when_the_stored_config_does_not() {
     let mut cfg = inline_cfg(&["k1"]);
@@ -923,55 +886,11 @@ async fn single_use_caps_the_lifetime_even_when_the_stored_config_does_not() {
     assert!(matches!(err, OidcError::InvalidClaim(_)), "{err:?}");
 }
 
-#[test]
-fn the_jti_record_refuses_tokens_issued_before_it_started() {
-    let store = jti::JtiStore::with_cap(10);
-    let now = chrono::Utc::now().timestamp();
-    assert!(matches!(
-        store.claim("i", "a", now - 10, now + 60),
-        Err(OidcError::TokenReplayed)
-    ));
-}
-
-#[test]
-fn a_jti_is_held_through_the_last_second_its_token_is_accepted() {
-    let store = jti::JtiStore::with_cap(10);
-    let now = 1_000_000;
-    store.claim_for_test(now - 5, "i", "a", now).expect("first");
-    // exp + skew == now: the token still verifies, so its jti still counts.
-    assert!(matches!(
-        store.claim_for_test(now, "i", "a", now),
-        Err(OidcError::TokenReplayed)
-    ));
-    // A second later the token no longer verifies and the entry may go.
-    store
-        .claim_for_test(now + 1, "i", "a", now + 61)
-        .expect("after");
-}
-
-#[test]
-fn a_deleted_or_idle_issuer_gives_its_record_back() {
-    let store = jti::JtiStore::with_cap(10);
-    let now = 1_000_000;
-    store.claim_for_test(now, "gone", "a", now + 30).expect("a");
-    store.claim_for_test(now, "idle", "a", now + 30).expect("a");
-    assert_eq!(store.issuers_held(), 2);
-    store.forget_issuer("gone");
-    assert_eq!(store.issuers_held(), 1);
-    // Another issuer's claim, a minute on, sweeps the idle one.
-    store
-        .claim_for_test(now + 120, "busy", "b", now + 150)
-        .expect("b");
-    assert_eq!(store.issuers_held(), 1);
-}
-
 #[tokio::test]
 async fn an_overlong_jti_is_refused() {
     let mut cfg = inline_cfg(&["k1"]);
     cfg.single_use_jti = true;
     cfg.max_token_lifetime_seconds = Some(120);
-    // The validator goes first: its store refuses tokens issued before it
-    // started, so a token minted ahead of it can straddle a second boundary.
     let validator = UpstreamOidcValidator::default();
     let token = mint_claims("k1", claims_with(json!({"jti": "x".repeat(129)})));
     assert!(validator.validate(&token, &[cfg.clone()]).await.is_err());

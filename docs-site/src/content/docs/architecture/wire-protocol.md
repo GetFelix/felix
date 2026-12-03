@@ -9,13 +9,13 @@ the reference for implementing a compatible client or server.
 
 ## Design Goals
 
-The wire protocol is designed with the following priorities:
+The protocol aims for five things:
 
-1. **Language neutrality**: No Rust-specific types or semantics
-2. **Forward compatibility**: Negotiated flag and feature bits, with the version fixed at 1
-3. **Debuggability**: Human-readable messages in v1 with binary fast paths
-4. **Explicit framing**: Clear message boundaries over stream transport
-5. **Performance escape hatches**: Binary encodings for high-throughput workloads
+1. No Rust-specific types or semantics, so any language can implement it
+2. Forward compatibility, through negotiated flag and feature bits with the version fixed at 1
+3. Debuggability, with human-readable messages in v1 and binary fast paths
+4. Clear message boundaries over a stream transport
+5. Binary encodings for high-throughput workloads
 
 :::note[Stability Guarantee]
 The wire protocol v1 is considered stable. New capabilities arrive as negotiated flag and feature bits, so older peers keep working.
@@ -24,12 +24,12 @@ The wire protocol v1 is considered stable. New capabilities arrive as negotiated
 
 Felix uses **QUIC over TLS 1.3** (IETF QUIC) as its exclusive transport:
 
-- **Encrypted by default**: TLS 1.3 handshake integrated into connection setup
-- **Multiplexed streams**: Multiple independent streams per connection
-- **Flow control**: Built-in backpressure at connection and stream levels
-- **No head-of-line blocking**: Stream independence prevents HOL blocking
+- Connections are encrypted by default, because the TLS 1.3 handshake is part of connection setup
+- One connection carries many independent streams
+- Flow control (backpressure) applies at both the connection and stream level
+- Streams are independent, so a stall on one does not block the others
 
-The protocol is transport-agnostic in design and could theoretically run over TCP+TLS, but QUIC is the only supported transport in the initial implementation.
+The protocol does not depend on QUIC and could run over TCP+TLS, but QUIC is the only supported transport today.
 
 ## Frame Structure
 
@@ -88,7 +88,7 @@ All multi-byte integers are big-endian (network byte order).
 
 Fixed value: `0x464C5831` (ASCII "FLX1")
 
-Purpose: Protocol identification and frame synchronization. Decoders should reject frames with incorrect magic numbers.
+It identifies the protocol and marks where a frame starts. Decoders should reject frames with the wrong magic number.
 
 **version (u16, big-endian)**
 
@@ -123,9 +123,9 @@ Bit field for optional features:
 | 14  | 0x4000 | Each event in the batch is preceded by its record's append time (modifier on bits 1/2) |
 | 15  | 0x8000 | The payload starts with a `u32` extension word (modifier on bits 0, 1 and 2) |
 
-Receivers must **reject** a frame carrying a flag bit they do not recognise, rather
-than ignoring the bit. These bits select how the payload is parsed, so ignoring an
-unknown one means misparsing the body instead of failing cleanly. Bit 3 is the
+Receivers must reject a frame carrying a flag bit they do not recognise. These
+bits select how the payload is parsed, so ignoring an unknown one would
+misparse the body instead of failing cleanly. Bit 3 is the
 cautionary example: it prefixes the publish-batch body with a `request_id`, so a
 receiver that masked it off would read that prefix as a `tenant_len`.
 
@@ -142,7 +142,7 @@ and the rules are in `docs/protocol.md`, under "Extended frames and record heade
 
 Payload length in bytes: `0` to `2^32 - 1`
 
-This is the byte count of the payload following the header. The maximum practical frame size is typically much smaller (16 MB default limit).
+This is the byte count of the payload that follows the header. In practice frames are much smaller: the default limit is 16 MB.
 
 ### Frame Payload
 
@@ -356,7 +356,7 @@ Batched event delivery (optimization).
 ```
 
 **Semantics**:
-- Multiple events delivered in single frame
+- Carries several events in one frame
 - `base_offset` is the first event's log offset on a durable stream. Event `i`
   is at `base_offset + i`
 - Reduces framing overhead for high-throughput streams
@@ -374,9 +374,9 @@ First frame on a subscription event stream.
 ```
 
 **Semantics**:
-- Allows client to correlate stream with subscription request
-- Must be first frame on event stream
-- Subsequent frames are events
+- Lets the client match the stream to its subscription request
+- Always the first frame on the event stream
+- Every frame after it is an event
 
 #### CacheValue
 
@@ -609,8 +609,8 @@ For high-throughput publish workloads, Felix supports binary encodings that redu
 
 ### When to Use Binary Mode
 
-Binary mode is enabled by setting flag bit 0 (`flags | 0x0001`). **Every client
-publish is a binary frame**, acknowledged or not. The Rust client's
+You turn on binary mode by setting flag bit 0 (`flags | 0x0001`). Every client
+publish is a binary frame, acknowledged or not. The Rust client's
 `Publisher::publish`/`publish_batch` methods build it.
 
 An acknowledged publish additionally sets bit 3 (`flags | 0x0008`), which prefixes
@@ -712,8 +712,8 @@ above is prefixed with a correlation header:
 </svg>
 
 The prefix comes first so a receiver can read `request_id` without parsing the rest
-of the frame. That is what lets the broker answer a malformed body with an error the
-client can still match to its pending request, instead of leaving it blocked until
+of the frame. So when a body is malformed, the broker can still answer with an error
+the client can match to its pending request, instead of leaving it blocked until
 timeout.
 
 `ack_mode` has no encoding for "none": an unacknowledged publish uses the plain
@@ -782,7 +782,7 @@ The client offers its set, and the broker answers with its own:
 {"type":"auth_ok","server_flags":25}
 ```
 
-The client must decide encodings from the *advertised* value, never from its own set.
+The client must pick encodings from the value the broker advertised, never from its own set.
 
 Every 0.8 client and broker has to offer the whole baseline: the frame flags and
 features listed in the [specification](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#08-baseline).
@@ -967,15 +967,15 @@ u8[payload_len] payload
 ...
 ```
 
-**Why no subscription id in the frame**: the subscription is already bound to
-its uni-directional event stream by the `EventStreamHello` frame sent when
-the stream opens (see [EventStreamHello](#eventstreamhello)). Every
-subsequent frame on that stream belongs to that subscription, so repeating
-the id per batch is redundant. This is also what makes the encoding
+The frame has no subscription id because the `EventStreamHello` frame sent when
+the stream opens already binds the subscription to its uni-directional event
+stream (see [EventStreamHello](#eventstreamhello)). Every
+later frame on that stream belongs to that subscription, so repeating
+the id per batch would be redundant. It also makes the encoding
 *shareable*: the broker encodes one `Bytes` buffer per publish batch and
 fans out clones of the same buffer to every subscriber of that stream,
 instead of re-encoding a subscriber-specific frame for each one. Encode cost
-is then O(1) per publish batch regardless of fanout, rather than O(fanout).
+is then O(1) per publish batch regardless of fanout, instead of O(fanout).
 
 The legacy per-subscriber format (`flags & 0x0002`, `subscription_id` +
 `count` + payloads) remains decodable for backward compatibility, but the
@@ -1110,7 +1110,7 @@ is registered and refuses it if either landed in between.
 
 ## Stream Types and Lifecycle
 
-Felix uses different QUIC stream patterns for different workload characteristics:
+Felix uses a different QUIC stream pattern for each kind of work:
 
 ### Control Streams (Bidirectional)
 
@@ -1226,20 +1226,20 @@ cargo run -p felix-conformance
 - Round-trip serialization stability
 
 :::caution[Implementation Requirement]
-Any client or server claiming Felix protocol compatibility must pass the full conformance suite. This ensures interoperability and prevents subtle edge case bugs.
+Any client or server claiming Felix protocol compatibility must pass the full conformance suite. It catches interoperability bugs and subtle edge cases.
 :::
 ## Backward Compatibility
 
 ### Capability negotiation, not version negotiation
 
 Felix does not bump a protocol version to add a capability. There is no version
-list and no highest-mutually-supported handshake; a peer says what it can do and
-the other side answers with what it will do. There are two separate mechanisms:
+list and no highest-mutually-supported handshake. A peer says what it can do and
+the other side answers with what it will do. Two separate mechanisms do this:
 
 - **Frame flags** select the *payload layout*. A client offers `client_flags` on
   `auth` and the broker answers `server_flags` on `auth_ok`, as described under
   [Capability negotiation](#capability-negotiation) above. Because a flag decides how the body is
-  parsed, an unknown flag bit is **rejected rather than masked off**, because masking
+  parsed, an unknown flag bit is rejected, not masked off: masking
   one means misparsing the body. `ORIGINAL_V1_FLAGS` is what an absent
   advertisement means, and it is frozen: nothing is ever added to it, because a
   peer that predates negotiation cannot be asked.
@@ -1262,21 +1262,21 @@ request. Anything stronger would need a policy that does not exist today.
 
 ### Performance Optimization Tips
 
-1. **Avoid per-message allocation**: Pre-allocate buffers for frame headers
-2. **Use larger batches**: Improve throughput for larger payloads and fanout
-3. **Pool connections**: Amortize connection setup costs
-4. **Pipeline cache requests**: Don't wait for responses before sending next request
-5. **Batch events**: Reduce framing overhead by batching event deliveries
-6. **Monitor flow control**: Don't send faster than receiver can consume
+1. Pre-allocate buffers for frame headers instead of allocating per message.
+2. Use larger batches. They improve throughput for larger payloads and fanout.
+3. Keep a pool of connections, so you pay the setup cost once.
+4. Pipeline cache requests: send the next one without waiting for the response.
+5. Batch event deliveries to cut framing overhead.
+6. Watch flow control, and don't send faster than the receiver can consume.
 
 ## Future Protocol Extensions
 
 Planned protocol enhancements (not in v1):
 
-- **Compression**: Optional zstd or lz4 compression (negotiated via flags)
-- **Encryption metadata**: End-to-end encryption with key IDs in envelope
-- **Stream filtering**: Server-side filtering to reduce client bandwidth
-- **Quotas**: per-namespace limits
+- Optional zstd or lz4 compression, negotiated via flags
+- End-to-end encryption, with key IDs in the envelope
+- Server-side stream filtering, to reduce client bandwidth
+- Per-namespace quotas
 
 Since delivered, and no longer on this list: consumer acknowledgements for
 at-least-once delivery (consumer groups), historical replay from an offset or
@@ -1285,8 +1285,8 @@ that stops at an end offset (`stream_read`),
 tenant isolation, a per-tenant publish rate limit, and server-side filtering for the cache, which is what a
 keyed watch is (`cache_watch` delivers one key or prefix, filtered at the
 broker's fanout boundary). Stream filtering above refers to streams, where it
-remains future. Sequence numbers for exactly-once are **not** on this list;
-exactly-once is not planned.
+remains future. Sequence numbers for exactly-once are not on this list,
+because exactly-once is not planned.
 
 These extensions will be added the same way every capability has been: an
 additive flag or feature bit negotiated during the handshake, never a version

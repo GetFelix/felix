@@ -416,7 +416,7 @@ kubectl -n felix rollout status statefulset/felix-broker
 kubectl -n felix exec felix-broker-0 -- wget -qO- http://127.0.0.1:8080/metrics | grep felix_broker_raft_shards_stopped
 ```
 
-`0` is the answer to want. A release that changes `INTERNAL_VERSION` is not
+You want `0`. A release that changes `INTERNAL_VERSION` is not
 rolling: scale brokers to zero, upgrade, scale back.
 
 From 0.7 to 0.8 nothing rolls. A 0.8 control-plane pod refuses its 0.7

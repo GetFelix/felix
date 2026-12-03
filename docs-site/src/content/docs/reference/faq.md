@@ -2,9 +2,8 @@
 title: "Frequently Asked Questions"
 ---
 
-Answers here are kept consistent with the
-[status table](/getting-started/what-felix-is-for/), which is the page
-to trust when any two disagree.
+If these answers ever disagree with the
+[status table](/getting-started/what-felix-is-for/), trust the table.
 
 ## What is Felix?
 
@@ -27,9 +26,9 @@ It's ready for evaluation, prototyping and benchmarking.
 
 ## How is Felix different from Kafka?
 
-Different centre of gravity. Kafka is a durable log first: everything is
+The two have different priorities. Kafka is a durable log first: everything is
 persisted, consumers pull, latency is a throughput trade-off, and the
-ecosystem is enormous. Felix is latency-and-fanout first: streams can be
+ecosystem is enormous. Felix puts latency and fanout first: streams can be
 ephemeral (no disk on the hot path), each subscriber is isolated, and the
 same log also serves cache and queue semantics so you run one system instead
 of three.
@@ -40,8 +39,7 @@ can read is bounded by one machine's disk: sealed segments can be copied to a
 directory before retention deletes them, and nothing reads them back yet. It is built
 for live distribution, not for being your system of record.
 
-Felix does speak part of Kafka's wire protocol, so the two are not an
-either-or at the client: see the next question.
+Felix also speaks part of Kafka's wire protocol, so you don't have to pick one at the client. See the next question.
 
 ## Can I use my Kafka clients with Felix?
 
@@ -55,8 +53,7 @@ keeps its own offsets can read it. This is tested with kcat (librdkafka).
 
 What does not work is anything built on consumer groups or transactions:
 `subscribe()` with a `group.id`, committed offsets, `transactional.id`, and so
-Kafka Connect, Kafka Streams, ksqlDB, Debezium and MirrorMaker. Those are
-refused with an error that says why, rather than left hanging. Through the Kafka listener, record keys and
+Kafka Connect, Kafka Streams, ksqlDB, Debezium and MirrorMaker. Felix refuses those with an error that says why instead of leaving them hanging. Through the Kafka listener, record keys and
 headers are not stored. The whole picture, with use cases and troubleshooting,
 is on [Kafka compatibility](/features/kafka/).
 
@@ -71,20 +68,19 @@ cache separately, that's what Felix is for.
 
 ## Why QUIC instead of TCP?
 
-Mostly for one property: streams multiplex over a connection without
+Mostly for one reason: streams multiplex over a connection without
 head-of-line blocking, so a retransmission for one subscription never stalls
 another. Beyond that: TLS 1.3 is part of the protocol (no unencrypted mode
 to misconfigure), handshakes are one round trip, and flow control exists per
 stream as well as per connection, which is where Felix's backpressure story
-starts. The trade-off is real but small: some networks block UDP, and
+starts. The trade-off is small: some networks block UDP, and
 TCP has better debugging tooling. Details in
 [QUIC Transport](/features/quic-transport/).
 
 ## How does Felix handle backpressure?
 
-At every level, and always bounded. QUIC has flow-control windows per connection
-and per stream. The publish queue is bounded, and its overflow is a visible error
-rather than unbounded buffering. Each subscription has a bounded queue whose
+At every level, and always with a bound. QUIC has flow-control windows per connection
+and per stream. The publish queue is bounded, and overflowing it returns an error you can see, and nothing buffers without limit. Each subscription has a bounded queue whose
 overflow policy (drop-new by default) is the isolation mechanism: a slow
 subscriber loses its own events instead of slowing anyone else. See
 [Publish/Subscribe](/features/pubsub/) for the full story and the
@@ -143,7 +139,7 @@ Measured numbers live in one place, [Benchmarks](/features/benchmarks/),
 with methodology. The shape of it: single-message publish-and-ack round
 trips are low hundreds of microseconds on loopback, cache operations
 similar, and batched throughput runs trade per-message latency for rate.
-Always benchmark release builds (`--release`). Debug builds are 10–100x
+Always benchmark release builds (`--release`). Debug builds are 10 to 100 times
 slower and tell you nothing.
 
 ## What's the most important tuning knob?
@@ -155,7 +151,7 @@ throughput, `FELIX_EVENT_BATCH_MAX_EVENTS` and its byte sibling. For memory,
 the flow-control windows (`FELIX_*_RECV_WINDOW`), since window × connections
 bounds in-flight data. The
 [environment variable reference](/reference/environment-variables/)
-has the full list with defaults. Change things off a measurement.
+has the full list with defaults. Change a knob only after you have measured.
 
 ## Can I run Felix in Docker or Kubernetes?
 
@@ -171,9 +167,8 @@ different questions, and a bounded drain on SIGTERM
 ## How do I monitor Felix?
 
 Prometheus metrics on the metrics endpoint (`/metrics`), structured logs via
-`RUST_LOG`, and optional OTLP tracing. Which metrics answer which operational
-questions is the whole point of the
-[observability page](/features/observability/).
+`RUST_LOG`, and optional OTLP tracing. The [observability page](/features/observability/) shows which metrics answer which operational
+questions.
 
 ## How is Felix secured?
 
@@ -198,15 +193,14 @@ role permissions:
 ## Will there be clients for other languages?
 
 Rust, Python, TypeScript, C and C# ship today. Python and TypeScript are
-bindings over the Rust client, and the C# SDK (`sdks/dotnet`) binds the C ABI,
-rather than reimplementing anything. Each passes every required scenario in
+bindings over the Rust client, and the C# SDK (`sdks/dotnet`) binds the C ABI
+instead of reimplementing anything. Each passes every required scenario in
 the client conformance catalogue, and CI is gated on it. Go is not
 started; it would bind the C ABI too. `felix-capi`, the [C ABI](/clients/c/), covers connect,
 publishes, subscriptions, consumer groups on a shard, caches, counters and
 watches, atomic commits, conditional publishes and idempotent producers, all
 asynchronous through callbacks. It also has the sharded group, the group stream admin calls, and the record publisher and timestamp fields.
-The wire protocol is language-neutral and documented precisely for this
-reason (see [Wire Protocol](/architecture/wire-protocol/)), and a
+The wire protocol is language-neutral and documented precisely so other languages can use it (see [Wire Protocol](/architecture/wire-protocol/)), and a
 conformance runner exists to check an implementation against it.
 
 ## Why won't the broker start? / Why is latency high? / Connection issues?

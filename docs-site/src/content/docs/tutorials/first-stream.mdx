@@ -17,8 +17,9 @@ A running broker and the environment variables from the
 development stack from the [quickstart](/getting-started/quickstart/) and
 writes the broker address, a token and the broker's certificate to an env file
 you source in each terminal. You also need the client for your language, set up
-as the overview's "Set up once" tabs describe. The steps show Rust, Python, TypeScript and C#. The C
-client is callback based, so its version is one program at the end.
+as the overview's "Set up once" tabs describe. The steps show Rust, Python,
+TypeScript and C#. The C client is callback based, so its version is one
+program at the end.
 
 ## 1. Create a stream
 
@@ -43,8 +44,8 @@ podman compose run --rm felixctl stream create tutorial-events
 </Tabs>
 
 With an installed `felixctl`, drop the `docker compose run --rm felixctl` or
-`podman compose run --rm felixctl` prefix. A new stream is durable: its records are written to disk before the
-broker acknowledges them, and each one gets an offset, its position in the
+`podman compose run --rm felixctl` prefix. A new stream is durable: the broker
+writes its records to disk before acknowledging them, and each one gets an offset, its position in the
 stream's log. Offsets only grow, and they are what lets a reader say where it
 stopped.
 

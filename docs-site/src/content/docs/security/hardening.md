@@ -320,8 +320,7 @@ the old one.
 
 A member that is restarted out of order still talks to the rest: during step 2
 it sends the old token, which everyone accepts, and during step 3 it sends the
-new one, which every member that finished step 2 accepts. Skipping step 2 is the
-mistake to avoid. To back out after step 3, repeat it with the two tokens
+new one, which every member that finished step 2 accepts. Do not skip step 2. To back out after step 3, repeat it with the two tokens
 swapped, which is safe while `FELIX_RAFT_PEER_TOKEN_PREVIOUS` is still set. A member that sends the new token to one that only knows the
 old one is refused with `401`, counted in
 `felix_meta_raft_peer_rejected_total{reason="token"}`, and logged as

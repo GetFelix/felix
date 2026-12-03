@@ -57,8 +57,8 @@ dotnet test sdks/dotnet/Felix.sln
 A token lasts 15 minutes by default, and the broker checks it each time a stream
 authenticates, including the streams a reconnect opens. [Getting a
 token](/clients/overview/#getting-a-token) covers where one comes from. A process
-that outlives one gives `FelixClientOptions` a `TokenProvider`, and the client asks
-it for a token when it needs one. It asks lazily: when no token is held, when the
+that outlives one gives `FelixClientOptions` a `TokenProvider`, and the client calls
+it when it needs a token: when no token is held, when the
 held one has passed two thirds of its life, or when a broker has just refused it
 (one refetch per refused stream, retried only if the provider returns a different token, then the operation fails with the auth error). If
 a fetch fails while the held token is still valid, the client keeps using that one
@@ -73,14 +73,14 @@ already hold to use that first. A connect with neither throws `ArgumentException
 holds no token, the held one is due for replacement, or a broker just refused
 it. An idle client makes no calls, and there is no timer. The client never runs
 two calls at once: streams that open together wait on one and share its token.
-That is also what makes it safe to rotate a refresh token inside the provider.
+Because of that, the provider can safely rotate a refresh token.
 
 **Threading.** The provider runs on a thread-pool thread, never on the library's
 thread and never on a thread that is waiting on the broker, so it may block,
 though that delays the streams waiting for the token. It has no synchronization
 context.
 
-**Failure.** The provider fails when it throws, returns something that is not a
+**Failure.** The provider has failed if it throws, returns anything but a
 non-empty string, or does not answer within 30 seconds. A string the library
 cannot take (one with a NUL character or an unpaired surrogate) fails the same way.
 While the held token is still valid the client keeps it and asks again about five
@@ -106,7 +106,7 @@ a provider that is running.
 from an `async` lambda, or `new ValueTask<string>(token)` when you hold the token
 already. There is no separate synchronous form.
 
-The example does the control plane calls with `HttpClient`. The refresh token
+The example calls the control plane with `HttpClient`. A refresh token
 works once: every refresh returns a replacement, so the provider stores it before
 it returns. A 403 means the refresh token expired or was revoked: run the exchange
 again (fresh OIDC login) and connect a new client; the client keeps the last token
@@ -258,7 +258,7 @@ single shard, and enumeration ends once every shard's feed has.
 `Positions()` reports the offset of the last record delivered on each shard that has delivered
 one, and it is safe to call while a read is pending. Pass them to `ResubscribeShardedAsync` to
 resume: each listed shard continues just after its offset, and any other shard starts at the
-`StartPosition` you give, which is what a shard that delivered nothing should do. Listing a shard
+`StartPosition` you give. Listing a shard
 twice is an `InvalidArgument` error.
 
 ```csharp
@@ -281,8 +281,8 @@ in doubt is sent again, which can write it twice.
 `GetEndpointsAsync` lists the brokers the client would try, the seeds and the ones it learned
 from them; a client given one seed that lists more has discovered the cluster. `RefreshTopologyAsync`
 asks a broker which brokers a client may connect to and adds them to that list, returning how many the
-cluster named (zero is a legitimate answer for a broker with no cluster behind it; a broker that predates
-discovery fails the call). The configured seeds stay whatever the answer was, and a broker that has left
+cluster named (zero is a valid answer for a broker with no cluster behind it; a broker that predates
+discovery fails the call). Your configured seeds stay in the list whatever the answer, and a broker that has left
 the cluster stops being tried. `GetConnectionsPerNodeAsync` lists the live connections the client holds to
 each broker: one to start with, shared by all traffic, and more only when its streams are saturated.
 
@@ -322,7 +322,7 @@ while (true)
 }
 ```
 
-This is not `FelixSubscription.ReadAsync`, which waits for the next live event. `FelixSubscription.LiveOffset` is
+Unlike `FelixSubscription.ReadAsync`, it does not wait for the next live event. `FelixSubscription.LiveOffset` is
 the stream's tail when the subscription was registered: an event below it was already in the stream, and one at or
 past it was written after. A reader that reaches it has caught up. From `StartPosition.Latest` it equals `StartOffset`.
 
@@ -381,8 +381,7 @@ await using var client = await FelixClient.ConnectAsync(new FelixClientOptions
 ```
 
 These are seeds: the client asks whichever answers which brokers exist and adds
-them, and it keeps your seeds whatever the answer, so a stale one cannot leave
-it worse off. List more than one so the first connection survives a seed being
+them. It keeps your seeds whatever the answer, so a stale one costs nothing. List more than one so the first connection survives a seed being
 down. An empty list throws `ArgumentException`.
 
 - **A broker fails.** A call waiting on it fails once the connection has been
@@ -401,7 +400,7 @@ down. An empty list throws `ArgumentException`.
 
 ### Reconnecting
 
-Publishes, opening and following subscriptions, commits, `publish_if`, state reads, cache calls and consumer-group calls retry under these options. A read, and a group describe or dead-letter listing, retries on any error that is not terminal. A write, including a group poll, which claims records, retries only on a broker's retryable refusal, which says nothing was applied, so a write that may have applied is never sent twice. The deadline covers re-routes and, for a call over every shard of a stream, all its shards together. Four options tune the retrying, and all default to the Rust client's own policy, so a client that sets none of them behaves as it always did.
+Publishes, opening and following subscriptions, commits, `publish_if`, state reads, cache calls and consumer-group calls retry under these options. A read, and a group describe or dead-letter listing, retries on any error that is not terminal. A write, including a group poll, which claims records, retries only on a broker's retryable refusal, which says nothing was applied, so a write that may have applied is never sent twice. The deadline covers re-routes and, for a call over every shard of a stream, all its shards together. Four options tune the retrying, and all default to the Rust client's own policy, so a client that sets none of them behaves as before.
 
 - **Attempts** is how many times a call tries to reach a broker before it gives up. Each attempt tries every broker the client knows. The default is 5, and the minimum is 1.
 - **Deadline** is a ceiling on one call across every attempt and every wait between them. It is off by default, and it is checked between attempts, before each backoff sleep, so a call can last the deadline plus one attempt's own timeout. Attempt counts alone do not bound time: five attempts against a broker that takes its full publish timeout to answer is minutes.
@@ -434,12 +433,12 @@ catch (FelixException e)
 
 A deadline shorter than one attempt's own timeout means no retry happens: the first attempt spends the whole budget and the call returns after trying once. Set it to cover at least one attempt plus the backoff you can afford, and leave it off if you would rather wait out a failover.
 
-The Rust page covers [clusters](/clients/rust/operations/#clusters) in full. [Building Resilient Clients](/clients/resilient-clients/) shows reconnection, token refresh, retries, resuming and shutdown side by side in every language.
+The Rust page covers [clusters](/clients/rust/operations/#clusters) in full. [Building Resilient Clients](/clients/resilient-clients/) shows reconnection, token refresh, retries, resuming and shutdown in every language, side by side.
 
 ### Queue and transport options
 
-The Rust client's `ClientConfig` has more knobs than a program usually needs, and the defaults suit most.
-`FelixClientOptions` sets them when you must: every property is null (or `false`) by default, which keeps the
+The Rust client's `ClientConfig` has more knobs than most programs need, and the defaults suit most.
+Use `FelixClientOptions` to set them when you must: every property is null (or `false`) by default, which keeps the
 Rust client's own value. A count or size below 1, a window past 2^62 - 1, or a timeout under one millisecond or
 over one year throws `ArgumentOutOfRangeException` before anything is started.
 
@@ -553,8 +552,8 @@ Creating, seeking and deleting a group, and discarding or redriving a dead lette
 
 ### All shards
 
-`client.GetShardCountAsync` returns a stream's shard count, and zero for a stream the broker does
-not know, not one. `client.OpenShardedGroupAsync` opens a `FelixShardedGroup` over every shard; it
+`client.GetShardCountAsync` returns a stream's shard count: zero for a stream the broker does
+not know, never one. `client.OpenShardedGroupAsync` opens a `FelixShardedGroup` over every shard; it
 creates nothing, so create the group first with the stream-wide calls
 `CreateStreamGroupAsync`, `SeekStreamGroupAsync`, `DescribeStreamGroupAsync` and
 `DeleteStreamGroupAsync`. They run one request per shard and return a `GroupPosition` or
@@ -652,7 +651,7 @@ stands). The token is a bearer secret, so its `ToString` leaves it out.
 
 `WithIdentityAsync` makes a new `FelixClient` that acts as a tenant with a token, over the connections of the client
 it was made from. A gateway serving many principals needs no pool of its own: each identity is its own client with
-its own routing state, and the requests it makes are checked against its token's grants alone. Dispose it like any
+its own routing state, and the broker checks its requests against its token's grants only. Dispose it like any
 client; that closes only its own streams. It shares the runtime with its parent, so disposing the parent first does
 not stop it. Keep it alive while subscriptions made from it are in use. A refused token fails with `Auth`.
 
@@ -763,7 +762,7 @@ Every other refusal is a `FelixException` whose `Status` says what to do next:
 | `Auth` | the token lacks `stream.trim` | never |
 | `OutcomeUnknown` | the broker stopped waiting for the trim to commit, or the call was cancelled after it was sent | outcome unknown |
 
-Do not send a timed-out trim again as it is. If it landed, the same call is refused with a tail one past the
+Do not send a timed-out trim again unchanged. If it landed, the same call is refused with a tail one past the
 trim, which looks like a lost race. Read the shard's earliest offset, or read below the floor you asked for,
 to tell the two apart. A read below the floor fails with `Cursor`, and `FelixException.Cursor` carries the new floor and the trim's headers (see [When a start offset is refused](#when-a-start-offset-is-refused)). The call needs the `stream.trim`
 permission, which `stream.manage` includes.
@@ -880,7 +879,7 @@ if (await sub.ReadAsync(TimeSpan.FromSeconds(10)) is { } ev)
 ```
 
 The key stored with a record does not route it; the record goes where an unkeyed `PublishAsync` goes. A header
-name is UTF-8, not empty, and must not start with `felix.`, which the broker keeps for itself; one that does
+name must be non-empty UTF-8 and must not start with `felix.`, which the broker keeps for itself; one that does
 fails with `InvalidArgument` and nothing is sent. A name may repeat, and order is kept. A record with no key and
 no headers is published plain. A broker that did not accept record headers, or a client connected with
 `DisableRecordHeaders`, fails with `Unsupported`: the headers are never dropped quietly. `FelixEvent.Key` and
@@ -907,8 +906,8 @@ error.
 
 ## Inspecting the cluster
 
-A client can ask the broker it is connected to what it supports and how it is laid out. Check
-`GetSupportsAsync` first: a call the broker does not answer fails without being sent, and this tells that apart
+A client can ask its broker what it supports and how it is laid out. Check
+`GetSupportsAsync` first: a call the broker cannot answer fails without being sent, and this tells that apart
 from other failures. A tenant's token is enough for the layout questions. Inspecting a shard or a broker's
 subscriptions needs the `node.view:cluster:*` permission, which an operator's token has, and a broker answers for
 itself only: connect to the broker you want to ask.
@@ -978,7 +977,7 @@ field a broker leaves out is null, or an empty list.
 
 ## What is not wrapped
 
-The [Rust client](/clients/rust/) has one thing this binding leaves out on purpose:
+This binding leaves out one thing the [Rust client](/clients/rust/) has, on purpose:
 
 - **A custom `quinn` transport** (`connect_with_policy`, `connect_any_with_transport`). It is Rust-only by
   design: it takes a Rust transport object a .NET program cannot build. TLS, the server name and client

@@ -35,23 +35,23 @@ and the writer's [epoch](/built-on-felix/felixd/terminology/#epoch).
 An output's name is 1 to 64 bytes of `a-z`, `0-9` and `-`. Its key is optional, so
 a key flag says whether a key length and a key follow.
 
-The pieces fit together like this.
+Some notes on the kinds:
 
-- **The claim** is what fences the stream. A new owner appends it before it resumes,
+- The claim is what fences the stream. A new owner appends it before it resumes,
   so a stale owner's next `publish_if` is refused. Claims written before the node
   id was added end after the epoch, and a reader takes their node as unknown.
-- **The failure record** is the last record of a run. An owner of the same spec
+- The failure record is the last record of a run. An owner of the same spec
   version that finds it writes `failed` into the spec and stops. A claim under a spec
   also lets `felixd check` and `felixd replay --diff` judge each input under the limits
   of the spec that applied.
-- **Needs operator, trim, degraded and divergence** are notes, not outputs. No step
+- Needs operator, trim, degraded and divergence records are notes, not outputs. No step
   produced them, so the resume fold, `felixd check` and downstream workloads pass over
   them as they pass over a claim. A needs-operator note is written once per workload,
   spec record and reason, and a new spec record clears it. A degraded note is an
   observation only, and `felixd ps` shows `degraded` until the next claim. A divergence
   note names the output that differs, and is the record to read when a workload fails
   with `replayed output differs`.
-- **A rejection** is the only output its input has. The resume fold, the checks
+- A rejection is the only output its input has. The resume fold, the checks
   that skip already written outputs, reconcile and `felixd check` match it by
   `(input offset, index)` and compare it exactly like an output, so a stream with a
   rejection where a replay produces an output, or the other way round, diverges.
@@ -76,7 +76,7 @@ snapshot, which is how a chunk that did not change is not written again. Reading
 chunk back checks its bytes against the hash the manifest names, and a mismatch
 fails the workload. A snapshot has at most 65,536 chunks of at most 4 MiB each.
 
-The **output tail** in a manifest is what lets a resume know where the stream
+The output tail in a manifest lets a resume know where the stream
 stood. Every output of inputs up to the snapshot's input offset lies below it, and
 `felixd check` verifies that.
 

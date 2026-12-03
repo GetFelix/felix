@@ -276,7 +276,7 @@ control plane is back.
 **Some shards wait for the control plane.** A replica does not stand while its
 replica set has a change pending (most moves mid-way), or while the control
 plane records a different set from the one the replica keeps. Neither is unsafe
-to skip; the shard simply waits for the control plane as before.
+to skip; the shard waits for the control plane as before.
 
 **Mixed fleets do nothing.** Every serving broker must offer elections before
 the control plane lets you finalize `joint_fence` or `replica_election`, and
