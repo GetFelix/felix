@@ -314,8 +314,8 @@ engine that writes through `DiskLog` keeps all of them.
 | `purge(log_id)` of a committed prefix | `trim_before` (`disk_log.rs:864` `DiskLog::trim_before`) and retention (`disk_log/retention.rs`). |
 | `install_snapshot` on the state machine | `reset_to` (`disk_log.rs:882` `DiskLog::reset_to`), which also refuses to drop committed records with `BelowCommit`, then catch-up as a rebuild does today. |
 | Term of each entry (`LogId` with `leader_id_std::LeaderId`) | A generation field in every record's header, added in segment version 9 (see "Format version 9" under Decisions). The generation list in `disk_log/epochs.rs` stays a hint for finding truncation points and is never read as the term. |
-| `save_vote` / `read_vote` (`Vote` with its `committed` flag) | Two files, as today: the ballot (`disk_log/ballot.rs`, generation and leader) is written first and the replica state (`replica_state.rs`, generation) second, each by rename (`ballot.rs:524-553` `store`). The open takes the higher generation, so a crash between them never lowers the vote. openraft's `committed` flag on the vote is a new field in the ballot file, which bumps the ballot format (see Format version 9). Storage errors reach openraft as `io::Error`. |
-| `save_committed` / `read_committed` | The commit offset in `replica_state.rs` (`save_committed`, `disk_log.rs:2166` `DiskLog::save_committed`), written at most once a second on a Raft log. |
+| `save_vote` / `read_vote` (`Vote` with its `committed` flag) | Two files, as today: the ballot (`disk_log/ballot.rs`, generation and leader) is written first and the replica state (`replica_state.rs`, generation) second, each by rename (`ballot.rs:558-587` `store`). The open takes the higher generation, so a crash between them never lowers the vote. openraft's `committed` flag on the vote is a new field in the ballot file, which bumps the ballot format (see Format version 9). Storage errors reach openraft as `io::Error`. |
+| `save_committed` / `read_committed` | The commit offset in `replica_state.rs` (`save_committed`, `disk_log.rs:2181` `DiskLog::save_committed`), written at most once a second on a Raft log. |
 
 The offset is the Raft index: one record is one entry. The startup scan, the
 torn-tail rule and the derived indexes keep working as they do; version 9
@@ -1141,8 +1141,9 @@ membership record kind, the counter record kinds of decision 4, and the vote's
 `committed` flag in the ballot file. The last raises the ballot format from
 version 1 to 2 (`crates/server/felix-storage/src/disk_log/ballot.rs:38` `VERSION`), and
 only a committed vote is written as version 2. A ballot
-that does not decode fails the open (`ballot.rs:497` `load`), so a broker that
-predates the new ballot cannot open a shard that has one. With
+that does not decode fails the open (`ballot.rs:531` `load`), so a broker that
+predates the new ballot cannot open a shard that has one. It falls under the
+same fleet gate and rollback rule as the segment format. With
 openraft's `single-term-leader` feature turned on, a log id is just
 `(term, index)`: the term is the record's generation and the index its
 offset. The leader of a term is kept in the ballot, as today.
@@ -1528,7 +1529,7 @@ of durability rules (fsync modes, `F_FULLFSYNC`, torn-tail repair).
 - **The vote.** Saved as shard replicas save it today, in two files: the
   ballot (`disk_log/ballot.rs`, the generation and the leader it was given to)
   is written first and the replica state second, each to a temporary name,
-  fsynced and renamed (`ballot.rs:524-553` `store`). The open takes the higher
+  fsynced and renamed (`ballot.rs:558-587` `store`). The open takes the higher
   generation, so a crash between the two never lowers the vote. It is not one
   atomic file, and it does not need to be. openraft's `committed` flag is
   added to the ballot file, so it is saved in the same rename as the leader.
@@ -1630,8 +1631,8 @@ fixed in the Raft engine, or the decision is reopened with the numbers in
    [How many groups a broker carries](#how-many-groups-a-broker-carries)).
 7. **Size, reported only.** Lines of replication code and TLA+ specs and
    configs each protocol keeps. Baseline today: `felix-replication/src` has
-   about 26,000 lines of non-test code, and `docs/formal/FelixShard*.tla` is
-   about 8,000 lines across 425 configs. This is reported with the results and
+   about 26,000 lines of non-test code, and the hybrid's TLA+ specs (since deleted)
+   were about 8,000 lines across 425 configs. This is reported with the results and
    is not pass or fail.
 
 ### The test set
@@ -1864,5 +1865,5 @@ the cells in the test set above, run against the commit before the stage.
 | `raft_log` adapter | `felix-storage` group-commit and fan-in tests (`crates/server/felix-storage/tests/group_commit_fanin.rs`) unchanged | openraft storage suite; power-loss crash points at every append, vote, snapshot and purge step; format fuzz |
 | Control plane on the adapter | Metadata write latency and control-plane failover time no worse than redb | `raft_chaos.rs`; history control-plane-down nemesis; simulator restart-after-crash seeds |
 | Format version 9 (prerequisite of both tracks) | 1 KiB single-node and RF 3 steady cells for the 8-byte header field | Power-loss crash points for a torn header and a torn generation field; format fuzz; scan check that generations never fall; rollback refusal by a version 8 reader; no client read returns a membership or counter-checkpoint record |
-| Per-shard Raft prototype | Every A/B cell, the cache mixed cell, `Quorum` read p99, RF 3 `Leader` delivered latency and failover time with the Raft lease, against the gate | 2000 seeds in every simulator mode, `clocks` with drift up to the lease margin; every history nemesis, plus the `Leader` partition nemesis for two records at one offset, read by a QUIC subscriber, a Kafka consumer and a cache watcher; `scale-nightly.yml`; a standard Raft TLA+ model with Felix's log mapping and the leader lease in place of the `FelixShard*` set |
-| Delete the bespoke protocol | Same cells, no change from the prototype result | Same as above; `FelixShard*` specs and configs retired |
+| Per-shard Raft prototype | Every A/B cell, the cache mixed cell, `Quorum` read p99, RF 3 `Leader` delivered latency and failover time with the Raft lease, against the gate | 2000 seeds in every simulator mode, `clocks` with drift up to the lease margin; every history nemesis, plus the `Leader` partition nemesis for two records at one offset, read by a QUIC subscriber, a Kafka consumer and a cache watcher; `scale-nightly.yml`; a standard Raft TLA+ model with Felix's log mapping and the leader lease in place of the hybrid's set |
+| Delete the bespoke protocol | Same cells, no change from the prototype result | Same as above; the hybrid's specs and configs retired |

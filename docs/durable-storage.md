@@ -1000,7 +1000,9 @@ is read, so recovery never cuts it as a torn tail.
 ### Batch frames
 
 A Raft log will store each entry as one batch frame (`docs/storage-format.md`,
-"Batch frames"); the format and its scan are built, and no log writes it yet.
+"Batch frames"). The format, its scan and a log of frame segments
+(`docs/storage-format.md`, "A Raft log of frames") are built; the Raft log
+does not write them yet.
 Recovery treats a frame the way it treats a record above, so the unit it
 keeps or drops is a whole batch. A cut anywhere inside a frame drops that
 frame and everything after it, and the log ends at the previous whole frame.

@@ -81,8 +81,7 @@ work with its own status row.
 
 - **Conditional assignment writes** (merged, #660). A placement write lands only
   if the assignment is still at the generation it was planned from, in memory
-  and Raft. `FelixShardStalePlanner` and `FelixShardStalePromotion`
-  show the race without the check.
+  and Raft. The hybrid's TLA+ model showed the race without the check.
 - **Readers end when their shard moves** (merged, #664). A broker ends a shard's subscriptions
   and cache watches whenever it stops serving it, after what was already queued
   for them. Phase 3 builds on this: the last frame says where to resume, and
@@ -91,8 +90,8 @@ work with its own status row.
   claims its place in the log and stays counted until it is durable. The fence
   closes when the broker stops serving the shard, and a write reaching it after
   that is refused with the refusal its path already had. The drained report
-  waits for the fence to be closed and empty, so it is exact.
-  `FelixShardHandoffNoClaimFence` loses an acknowledged write without it.
+  waits for the fence to be closed and empty, so it is exact. The hybrid's
+  TLA+ model lost an acknowledged write without it.
 - **Group state and counters** (merged, #665). The drained report also waits until the
   group-cursor, dead-letter and counter logs are level on the destination.
 
@@ -150,9 +149,9 @@ Progress:
 - **The destination does not count toward the quorum while it copies.** A
   leader that saw the destination added leaves it out of the quorum mark, and
   ships the copy in 50 ms slices so a pass never waits for the whole copy.
-  `FelixShardStagedMove` and `FelixShardStagedMoveSingle` pass;
-  `FelixShardStagedMoveVotes`, which counts it, finds a `Quorum` write held on
-  the stream's own majority and waiting for the copy.
+  The hybrid's TLA+ model passed with this rule and, when it counted the
+  destination, found a `Quorum` write held on the stream's own majority and
+  waiting for the copy.
 - A `Quorum` stream placed with one replica is acknowledged by its leader.
   Nothing ships for such a shard, so the quorum wait used to read the missing
   mark as a lost leadership and refuse every publish.
@@ -289,12 +288,10 @@ conformance runner checks the frame on the wire, offered and not.
 - **Conditional, and decided again.** Every operator write lands only at the
   generation and placement token it was decided from; on a conflict the
   request is decided again from a new read, so a cancel racing a cut-over finds nothing to cancel.
-  `FelixShardCancel` passes with writes acknowledged on admission;
-  `FelixShardCancelStalePlanner`, with the cancel written unconditionally,
-  serves the shard on two brokers.
-  A retake keeps the leader's log and so the producer sequences in it:
-  `FelixShardCancelResend` re-sends writes across the cancel and none is
-  stored twice.
+  The hybrid's TLA+ model passed with writes acknowledged on admission and,
+  with the cancel written unconditionally, served the shard on two brokers.
+  A retake keeps the leader's log and so the producer sequences in it, so a
+  write re-sent across the cancel is not stored twice.
 - **Pausing.** A switch in the store (`placement_settings`, a Raft command,
   memory) that every instance's placement reads each pass. Paused, placement
   starts no move or replacement of its own, drains included. Moves in flight
@@ -343,9 +340,10 @@ second copy, and carry on, and
 `a_producer_publishing_through_its_leaders_death_loses_and_repeats_nothing`
 kills the leader while a producer is mid-stream and finds every record once,
 in order. All three failed before, with `unknown_producer`. The
-TLA+ configurations `FelixShardIdempotentHandoff` and
-`FelixShardIdempotentFailover` pass `NoDuplicate`; their `Memory` companions,
-with the sequences in the leader's memory, violate it.
+TLA+ configurations for handoff and failover passed `NoDuplicate` on the
+hybrid, and their `Memory` companions, with the sequences in the leader's
+memory, violated it. `FelixRaftIdempotent.cfg` and `FelixRaftIdempotentMemory.cfg`
+check the same on Raft.
 
 Cost: opening a 244 MiB shard in 17 segments with 1000 producers takes the
 same time with the snapshot as an unmarked shard (about 20 ms on a local
@@ -457,7 +455,7 @@ move was refused as `owner_unavailable`. The node listing now says
 brokers forward on that.
 
 The model needed nothing new: a held operation has not been admitted, which
-`FelixShard.tla` already allows for any write, and the logs that ride the
+the hybrid's model already allowed for any write, and the logs that ride the
 shard are modelled as writes to the one log.
 
 ### A group's in-flight state across a move away and back

@@ -34,7 +34,9 @@
 
 pub(crate) mod adopted;
 mod codec;
+pub mod entry_frame;
 mod flush_queue;
+pub mod frame_log;
 pub(crate) mod held;
 mod hide;
 pub(crate) mod purged;

@@ -234,12 +234,12 @@ writes the new pages.
 
 | Spec | Lines | Configs | Fate |
 | --- | --- | --- | --- |
-| `FelixShard.tla` | 5,559 | 355 | Configurations deleted. The module stays until `FelixShardReads` and `FelixShardSessions`, which extend it, are deleted |
+| `FelixShard.tla` | 5,559 | 355 | Deleted (done). Its configurations went first; the module went with `FelixShardReads` and `FelixShardSessions`, which extended it |
 | `FelixShardUnified.tla` | 575 | 40 | Deleted (done) |
-| `FelixShardMoveGiveUp.tla` | 445 | 13 | Deleted after its liveness check has a Raft twin (Gaps, 3) |
+| `FelixShardMoveGiveUp.tla` | 445 | 13 | Deleted (done). Its mechanism (a fenced move, a give-up probe) is gone. Move liveness under Raft membership has no model yet; #2268 tracks it |
 | `FelixShardFigure8.tla` | 145 | 8 | Deleted (done). `FelixRaft` has the current-term commit rule |
 | `FelixShardWalkElectStaleSetReplay.tla`, `FelixShardWalkSparesSeatEarlyReplay.tla` | 966 | 2 | Deleted (done). `.github/workflows/tla-walk.yml` stays for the Raft walks and nightly checks and lost its hybrid jobs |
-| `FelixShardReads.tla`, `FelixShardSessions.tla` | 304 | 8 | Re-based on `FelixRaft` as `FelixRaftReads.tla` and `FelixRaftSessions.tla`; the old files are deleted (Gaps, 1) |
+| `FelixShardReads.tla`, `FelixShardSessions.tla` | 304 | 8 | Re-based on `FelixRaft` as `FelixRaftReads.tla` and `FelixRaftSessions.tla`; the old files are deleted (done; Gaps, 1) |
 | `FelixHeadTrim.tla`, `FelixPlacementPacing.tla` | 614 | 16 | Kept. Their fence and promotion steps are restated (Gaps, 3) |
 | `FelixGroups.tla`, `FelixAtomicCommit.tla` | 450 | 10 | Kept unchanged |
 
@@ -430,7 +430,7 @@ twin that must fail where there is one.
 | `Counters*` | Retired. A cache shard has one log and one commit index | Retired |
 | `NoStaleRead`, `NoStaleGroupCommit`, `NoLostDelivery` | The same properties in `FelixRaftReads.cfg`, `FelixRaftReadsWritten.cfg`, `FelixRaftSessionsSubscriber.cfg` and `FelixRaftSessionsGroup.cfg`, each with a twin that drops the rule and fails (#2266) | Landed |
 | `NoDuplicate` (idempotent failover and handoff) | `NoDuplicate` in `FelixRaftIdempotent.cfg`, with the in-memory twin `FelixRaftIdempotentMemory.cfg` (#2267). A handoff is a change of leader under Raft | Landed |
-| `EventuallyAtFactor`, the move give-up configs | Gap 3 | Blocked on #2268 |
+| `EventuallyAtFactor`, the move give-up configs | Gap 3 | Deleted with the give-up spec, which held both. The Raft twin is tracked by #2268 |
 
 ### Gaps
 

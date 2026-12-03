@@ -50,3 +50,11 @@ fn claim_control_needs_the_broker_to_advertise_it() {
     assert!(refused.to_string().contains("cannot extend a claim"));
     require_claim_control(felix_wire::KNOWN_FEATURES).expect("supported");
 }
+
+/// **A refused redrive or discard names itself**, not the dead-letter call a
+/// worker makes, so the operator is pointed at the right permission.
+#[test]
+fn a_refused_dead_letter_change_names_its_operation() {
+    assert_eq!(dead_letter_change_refusal(true), "group redrive refused");
+    assert_eq!(dead_letter_change_refusal(false), "group discard refused");
+}

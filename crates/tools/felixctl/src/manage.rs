@@ -339,10 +339,9 @@ pub(crate) fn stream_body(args: &StreamCreateArgs) -> Value {
     if let Some(region) = &args.region {
         body["region"] = json!(region);
     }
-    // Left out when it is the default, so a control plane that predates
-    // routing choices still accepts the request.
-    if args.routing != RoutingArg::Modulo {
-        body["routing"] = json!(routing(args.routing));
+    // Absent lets the control plane pick the cluster default.
+    if let Some(asked) = args.routing {
+        body["routing"] = json!(routing(asked));
     }
     body
 }

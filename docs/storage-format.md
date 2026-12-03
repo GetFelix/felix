@@ -855,6 +855,17 @@ written. Damage to it is always an error.
 | 6 | trim | 0 | 8 bytes: the floor, an offset |
 | 7 | group | 0 | none |
 | 8 | refused | 0 | 8 bytes: the conditional batch's expected offset |
+| 9 | piece | exactly 1 | 28 bytes: producer id, sequence, position (u32), length (u32), flags (u32, bit 0 conditional) |
+
+A piece frame holds one record of a batch the Raft path still stores as an
+entry per record: an idempotent producer's batch of more than one record,
+or a conditional batch. It keeps the record's place in its batch, so a
+reader still treats a conditional batch as data only once its last piece is
+in. It goes once a publish is one entry, before format v9 freezes. The tag
+has one encoding: a flag bit other than bit 0, a position outside the
+batch, a producer or sequence on a conditional piece, or a producer's batch
+of one record (which is a data frame) is refused when written and when
+read.
 
 Each record in a frame is a 20-byte header and its body:
 
@@ -928,6 +939,51 @@ The writer repairs the file when it reopens a scanned segment: it cuts the
 file to the last whole frame and syncs before anything is appended. No byte
 before that point is changed, and no frame's index or offsets are
 rewritten.
+
+### A Raft log of frames
+
+`raft_log::frame_log` keeps a Raft log as a directory of frame segments,
+named `<first index, 20 digits>.frames` with the index beside it as
+`.fidx`. The Raft log does not use it yet; it still writes records.
+
+- **Every base offset is derived.** An entry's base offset is the previous
+  entry's base plus its record count, or plus one when it holds no record,
+  so offsets still equal indexes. An append stamped with any other base is
+  refused before anything is written, and a segment whose header does not
+  start at the previous segment's next index and derived offset fails the
+  open. Only an empty log's start and a restart after a snapshot set a base
+  that is not derived.
+- **A segment is synced before the next is created.** So only the newest
+  segment can have a torn tail. A sealed segment with one fails the open.
+- **Sealed segments open by their tail.** Their index is loaded and only
+  the frames after its last entry are checked, as for record segments; a
+  missing or stale index, or a tail that does not check out, costs a full
+  scan.
+- **Truncation goes from the end.** Segments wholly past the cut are
+  removed newest first, each removal synced, then the segment holding the
+  cut is cut at a frame boundary and synced. A crash leaves a prefix,
+  never a hole, and nothing removed comes back.
+- **Purge goes from the front.** The caller stores its purged id first.
+  Sealed segments whose every entry is at or below it are removed oldest
+  first, each removal synced; frames at or below it left in a kept segment
+  are never read. The open finishes an interrupted purge the same way.
+- **A restart follows a purge past the end.** The new segment, at the
+  snapshot's next index and next offset, is created and synced before the
+  old ones go, and it must not start below the log's next offset. A gap
+  between segments is accepted only when the purged id covers it. An open
+  whose log ends at or below the purged id restarts it at the start the
+  caller gives (the snapshot's), so a crash before the restart began does
+  not leave a log that refuses the next entry.
+- **A read by offset returns a conditional batch only whole.** A read that
+  starts inside one goes back to its first piece, and one whose first
+  pieces were purged reads as trimmed. A page that ends inside one reads
+  only the rest of that batch. A batch cut short by a leader change is
+  never returned, and one whose last piece is not in the log yet is held
+  back.
+- **A newest segment whose creation never finished is removed.** A
+  segment's header is synced before any frame goes after it, so a newest
+  file shorter than a header, or exactly a header that does not decode,
+  holds no frame. Any other segment like it fails the open.
 
 ## Known-generations file
 
