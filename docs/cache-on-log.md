@@ -326,7 +326,7 @@ watched included, is replayed from the member's Raft log: it folds the
 entries above its snapshot into a copy of the snapshot's state and hands
 out the changes from the resume offset to its applied edge. Only a resume
 from at or below the snapshot's entry is resnapshotted, because those
-changes are compacted into it, the same contract as the hybrid's retention.
+changes are compacted into it.
 That decision reads only the snapshot's covered index, not the file. A
 replay holds the snapshot and a restored copy of the cache in memory, so a
 group runs at most two at once and further resumes wait their turn. A
