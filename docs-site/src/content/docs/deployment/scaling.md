@@ -38,13 +38,15 @@ Three things, and an operator (see
   leads, per stream and in total. The broker leading the most of a stream's
   shards, when that is two or more more than another broker, hands one to the
   broker leading fewest of that stream. Once every stream is even, the same
-  rule applies to the totals, picking a shard of a stream the destination
-  leads fewer of. For the totals it prefers a stream shard and moves a cache
-  only when no stream shard can go, because every client of a cache waits
-  while it moves. Moves go one at a time by default, until every stream's
-  leaders and the totals are each within one of even. A broker gives
-  leaders only down to its even share and takes them only up to it, so a
-  leader is not moved away and then back. A new
+  rule applies to a broker whose total is more than one off its share,
+  picking a shard of a stream the destination leads fewer of. For the
+  totals it prefers a stream shard and moves a cache only when no stream
+  shard can go, because every client of a cache waits while it moves.
+  Moves go one at a time by default, until every stream's leaders are
+  within one of even and every total is within one of its share. A broker
+  gives leaders only down to its share and takes them only up to it, so
+  balance never moves a leader back: each move is a short outage on the
+  shard, and a count one off is not. A new
   broker registering is the usual cause: it starts with nothing and takes
   shards from whoever has the most. Balancing waits while the cluster
   recovers: see [Balancing waits during a failover](#balancing-waits-during-a-failover).

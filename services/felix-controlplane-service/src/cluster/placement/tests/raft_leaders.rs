@@ -1169,9 +1169,7 @@ fn a_raft_leader_balances_outside_its_set_by_swapping_the_busiest_follower() {
 }
 
 /// A swap that would put two of a set's three copies in one zone is not
-/// made, even for balance: nothing would spread the set again. `broker-d`
-/// can only take a seat `broker-a` follows in, so `broker-a` hands the lead
-/// to a member in another zone instead.
+/// made, even for balance: nothing would spread the set again.
 #[test]
 fn a_raft_leader_balances_outside_its_set_only_where_the_set_keeps_its_zones() {
     // `orders` alone: no broker leads two more in total than `broker-d`.
@@ -1187,27 +1185,7 @@ fn a_raft_leader_balances_outside_its_set_only_where_the_set_keeps_its_zones() {
 
     let plan = plan_with(&streams, &[], &nodes, &existing, &NothingCaughtUp, raft());
 
-    let moves: Vec<_> = plan.moves().collect();
-    assert_eq!(moves.len(), 2, "{plan:?}");
-    assert!(
-        matches!(moves[0].1, MoveStep::RaftLeader { from, to } if from == "broker-a" && to == "broker-b"),
-        "{plan:?}"
-    );
-    // `broker-b` now leads two, and gives `broker-d` the seat `broker-a`
-    // follows in on a shard it already led.
-    assert_ne!(moves[0].0, moves[1].0);
-    assert!(
-        matches!(moves[1].1, MoveStep::RaftReplace { from, to } if from == "broker-a" && to == "broker-d"),
-        "{plan:?}"
-    );
-    for (_, _, written) in &moves {
-        let zones: BTreeSet<&str> = written
-            .nodes()
-            .map(|id| nodes.iter().find(|n| &n.node_id == id).unwrap())
-            .map(|n| n.spec.zone.as_deref().unwrap())
-            .collect();
-        assert_eq!(zones.len(), 3, "{written:?}");
-    }
+    assert_eq!(plan.moves().count(), 0, "{plan:?}");
 }
 
 /// The follower in the new broker's zone gives its seat up, though another

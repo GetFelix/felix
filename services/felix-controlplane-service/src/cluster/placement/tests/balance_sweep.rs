@@ -142,10 +142,6 @@ fn check(seed: u64) -> Option<String> {
         .iter()
         .map(|a| (key_of(a), vec![counted_leader(a, &streams)]))
         .collect();
-    // Relays not yet passed on, as (stream, the broker relayed to): a
-    // leader change that left both potentials level. The broker must then
-    // hand a leader of that stream on, lowering them.
-    let mut relayed: Vec<(String, String)> = Vec::new();
     let debug = std::env::var("SWEEP_SEED").ok() == Some(seed.to_string());
     if debug {
         for a in &existing {
@@ -175,12 +171,7 @@ fn check(seed: u64) -> Option<String> {
             .map(|(k, step, next)| (k.clone(), step.clone(), next.clone()))
             .collect();
         if moves.is_empty() {
-            if let Some((stream, to)) = relayed.first() {
-                return Some(format!(
-                    "seed {seed}: a leader of {stream} relayed to {to}, which never passed one on"
-                ));
-            }
-            return None;
+            return uneven(seed, &ids, &nodes, &streams, &existing);
         }
         for (key, step, next) in moves {
             let before = potential(&existing, &streams);
@@ -209,20 +200,10 @@ fn check(seed: u64) -> Option<String> {
                     "seed {seed} pass {pass}: {shard:?} back on {now} after {seen:?} ({step:?}); brokers {ids:?}"
                 ));
             }
-            let from = seen.last().expect("one at least").clone();
-            seen.push(now.clone());
-            let from_relayed = relayed
-                .iter()
-                .position(|(stream, to)| *stream == key.stream && *to == from);
-            if after.0 < before.0 || (after.0 == before.0 && after.1 < before.1) {
-                if let Some(at) = from_relayed {
-                    relayed.remove(at);
-                }
-            } else if after.0 == before.0 && from_relayed.is_none() {
-                relayed.push((key.stream.clone(), now));
-            } else {
+            seen.push(now);
+            if after >= before {
                 return Some(format!(
-                    "seed {seed} pass {pass}: {shard:?} {step:?} raised the potential {before:?} -> {after:?}"
+                    "seed {seed} pass {pass}: {shard:?} {step:?} did not lower the potential {before:?} -> {after:?}"
                 ));
             }
         }
@@ -230,11 +211,61 @@ fn check(seed: u64) -> Option<String> {
     Some(format!("seed {seed}: still moving after 500 passes"))
 }
 
-/// 256 generated stable clusters each settle within 500 passes, no shard's
-/// leader goes back to a broker that led it before, and every leader change
-/// lowers the per-stream sum of squared leader counts (or the totals'
-/// with the streams' level), except a relay, whose shard moves on and lowers
-/// it next.
+/// Where any broker can take any seat (no zones, no caps), whether some
+/// stream's leaders end outside [floor, ceil] of its share, or some total
+/// more than one outside the cluster's.
+fn uneven(
+    seed: u64,
+    ids: &[String],
+    nodes: &[Node],
+    streams: &[Stream],
+    existing: &[ShardAssignment],
+) -> Option<String> {
+    let free = nodes
+        .iter()
+        .all(|n| n.spec.zone.is_none() && n.spec.capacity.max_shards.is_none());
+    if !free {
+        return None;
+    }
+    let brokers = ids.len() as u32;
+    let count = |name: Option<&str>| -> Vec<u32> {
+        ids.iter()
+            .map(|id| {
+                existing
+                    .iter()
+                    .filter(|a| name.is_none_or(|name| a.key.stream == name))
+                    .filter(|a| counted_leader(a, streams) == *id)
+                    .count() as u32
+            })
+            .collect()
+    };
+    for stream in streams {
+        let (floor, ceil) = (stream.shards / brokers, stream.shards.div_ceil(brokers));
+        let counts = count(Some(&stream.stream));
+        if counts.iter().any(|c| *c < floor || *c > ceil) {
+            return Some(format!(
+                "seed {seed}: {} ends {counts:?}, share {floor}..={ceil}",
+                stream.stream
+            ));
+        }
+    }
+    let shards: u32 = streams.iter().map(|s| s.shards).sum();
+    let (floor, ceil) = (shards / brokers, shards.div_ceil(brokers));
+    let totals = count(None);
+    if totals.iter().any(|t| t + 1 < floor || *t > ceil + 1) {
+        return Some(format!(
+            "seed {seed}: totals end {totals:?}, share {floor}..={ceil}"
+        ));
+    }
+    None
+}
+
+/// The balance contract (#3434), over 256 generated stable clusters: every
+/// fixture settles within 500 passes, every leader change strictly lowers
+/// (sum of squared stream counts, sum of squared totals), and no shard's
+/// leader goes back to a broker that led it before. Evenness is second to
+/// that: where any broker can take any seat, each stream ends within its
+/// share and each total within one of the cluster's.
 #[test]
 fn generated_stable_clusters_balance_without_moving_a_leader_back() {
     let failures: Vec<String> = (0..256).filter_map(check).collect();

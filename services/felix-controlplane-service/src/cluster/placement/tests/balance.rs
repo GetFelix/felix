@@ -137,16 +137,20 @@ fn within_one(counts: &[u32]) -> bool {
     counts.iter().max().unwrap_or(&0) - counts.iter().min().unwrap_or(&0) <= 1
 }
 
-/// No shard goes back to a broker it was moved off: the moves only ever
-/// narrow a spread, so none undoes another.
+/// Whether every count of `shards` leaders over `brokers` is within one of
+/// its share: what balance promises for the cluster's totals (#3434).
+fn within_share(counts: &[u32], shards: u32, brokers: u32) -> bool {
+    let (floor, ceil) = (shards / brokers, shards.div_ceil(brokers));
+    counts.iter().all(|c| c + 1 >= floor && *c <= ceil + 1)
+}
+
+/// No shard's leader goes back to a broker that led it before (#3434).
 fn assert_no_move_undone(moved: &[Moved]) {
-    for (i, (key, from, to)) in moved.iter().enumerate() {
-        assert!(
-            !moved[i + 1..]
-                .iter()
-                .any(|(k, f, t)| k == key && f == to && t == from),
-            "{key:?} moved {from} -> {to} and back: {moved:?}"
-        );
+    let mut held: HashMap<&ShardKey, Vec<&String>> = HashMap::new();
+    for (key, from, to) in moved {
+        let seen = held.entry(key).or_insert_with(|| vec![from]);
+        assert!(!seen.contains(&to), "{key:?} back on {to}: {moved:?}");
+        seen.push(to);
     }
 }
 
@@ -192,7 +196,7 @@ fn a_twelve_shard_stream_on_three_brokers_ends_four_four_four() {
 }
 
 /// Several streams, each lopsided a different way, balance per stream and
-/// in total, with no move undoing another and nothing moving once settled.
+/// end with totals within one of their share, with no leader handed back.
 #[test]
 fn several_streams_balance_per_stream_and_in_total() {
     let streams = vec![
@@ -217,17 +221,9 @@ fn several_streams_balance_per_stream_and_in_total() {
         let counts = spread(&existing, None, Some(name));
         assert!(within_one(&counts), "{name}: {counts:?}");
     }
-    assert!(within_one(&spread(&existing, None, None)));
+    let totals = spread(&existing, None, None);
+    assert!(within_share(&totals, 26, 3), "{totals:?}");
     assert_no_move_undone(&moved);
-    let shard_moves: HashMap<&ShardKey, usize> =
-        moved.iter().fold(HashMap::new(), |mut by, (key, _, _)| {
-            *by.entry(key).or_default() += 1;
-            by
-        });
-    assert!(
-        shard_moves.values().all(|n| *n == 1),
-        "a shard moved twice: {moved:?}"
-    );
 }
 
 /// A stream created beside brokers already at their share of the cluster's
@@ -267,7 +263,11 @@ fn zoned(id: &str, zone: &str) -> Node {
 }
 
 /// Six brokers in three zones, three copies a shard: balancing the stream's
-/// leaders keeps every shard in three zones.
+/// leaders keeps every shard in three zones. Every set starts as
+/// `a-0`/`b-0`/`c-0`, so `a-1` can only take the seat `a-0` holds, and only
+/// from a set another broker leads; that broker would have to go past its
+/// share first, and a later move could hand that leader back. So `a-0`
+/// keeps two over its share and `a-1` gets none (#3434).
 #[test]
 fn balancing_across_zones_keeps_each_shard_spread() {
     let ids = ["a-0", "b-0", "c-0", "a-1", "b-1", "c-1"];
@@ -278,7 +278,7 @@ fn balancing_across_zones_keeps_each_shard_spread() {
     let moved = converge_on(&nodes, &streams, &[], &mut existing, 2_000);
 
     let counts = spread_on(&ids, &existing, None, Some("s"));
-    assert!(within_one(&counts), "{counts:?} after {moved:?}");
+    assert_eq!(counts, vec![4, 2, 2, 0, 2, 2], "after {moved:?}");
     assert_no_move_undone(&moved);
     for a in &existing {
         let zones: BTreeSet<&str> = a.nodes().map(|n| &n[..1]).collect();
@@ -286,13 +286,12 @@ fn balancing_across_zones_keeps_each_shard_spread() {
     }
 }
 
-/// On a cluster nothing happens to, balance moves each leader at most once:
-/// every move is a leader change and so a short outage on the shard. A
-/// broker only gives leaders down to its share and only takes them up to
-/// it, so no broker gives one it later needs back. Settled, further passes
-/// move nothing.
+/// On a cluster nothing happens to, balance never hands a leader back to a
+/// broker that led it: every move is a leader change and so a short outage
+/// on the shard. A broker gives leaders only down to its share and takes
+/// them only up to it. Settled, further passes move nothing.
 #[test]
-fn a_stable_cluster_moves_each_leader_at_most_once() {
+fn a_stable_cluster_never_hands_a_leader_back() {
     let four = ["broker-0", "broker-1", "broker-2", "broker-3"];
     let cases: Vec<(&[&str], Vec<Stream>, Vec<ShardAssignment>)> = vec![
         (
@@ -323,13 +322,7 @@ fn a_stable_cluster_moves_each_leader_at_most_once() {
         let nodes = live(ids);
         let moved = converge_on(&nodes, &streams, &[], &mut existing, 2_000);
 
-        let mut seen = BTreeSet::new();
-        for (key, _, _) in &moved {
-            assert!(
-                seen.insert((key.stream.clone(), key.shard)),
-                "{key:?} moved twice: {moved:?}"
-            );
-        }
+        assert_no_move_undone(&moved);
         for stream in &streams {
             let counts = spread_on(ids, &existing, None, Some(&stream.stream));
             assert!(within_one(&counts), "{}: {counts:?}", stream.stream);
@@ -391,7 +384,9 @@ fn a_joining_broker_takes_its_share_without_thrash() {
             "{name}"
         );
     }
-    assert!(within_one(&spread_on(&ids, &existing, None, None)));
+    // Totals end within one of their share (#3434).
+    let totals = spread_on(&ids, &existing, None, None);
+    assert!(within_share(&totals, 21, 4), "{totals:?}");
     assert_no_move_undone(&moved);
     let mut seen = BTreeSet::new();
     for (key, _, _) in &moved {
@@ -424,7 +419,10 @@ fn a_draining_broker_is_left_out_of_the_balance() {
 }
 
 /// A broker capped by `max_shards` is never pushed past its cap to even a
-/// stream out, and the rest settle without trading shards.
+/// stream out, and the rest settle without trading shards. The cap leaves
+/// the stream's share of 4 out of reach: `broker-1` stops at its ceiling,
+/// and `broker-0` keeps the rest rather than push another broker past its
+/// share, which a later move could undo (#3434).
 #[test]
 fn a_capped_broker_is_not_filled_past_its_cap() {
     let ids = ["broker-0", "broker-1", "broker-2"];
@@ -435,7 +433,7 @@ fn a_capped_broker_is_not_filled_past_its_cap() {
 
     let moved = converge_on(&nodes, &streams, &[], &mut existing, 2_000);
 
-    assert_eq!(spread_on(&ids, &existing, None, Some("s")), vec![5, 5, 2]);
+    assert_eq!(spread_on(&ids, &existing, None, Some("s")), vec![6, 4, 2]);
     assert_no_move_undone(&moved);
 }
 
@@ -466,10 +464,12 @@ fn assert_no_cache_moved(moved: &[Moved]) {
     );
 }
 
-/// Streams deleted from one broker leave the totals two apart. The balance
-/// evens them with a stream shard, not a cache.
+/// Streams deleted from one broker leave the totals two apart, 3/3/1 on a
+/// share of 2 to 3. That is within one of the share, so balance moves
+/// nothing: a leader one off costs less than the election a move is
+/// (#3434), and no cache moves.
 #[test]
-fn a_delete_is_balanced_by_moving_a_stream_not_a_cache() {
+fn a_delete_leaves_totals_within_one_of_their_share_in_place() {
     let caches: Vec<Cache> = ["drains", "epochs", "leases"]
         .iter()
         .map(|name| quorum_cache(name, 1))
@@ -495,9 +495,8 @@ fn a_delete_is_balanced_by_moving_a_stream_not_a_cache() {
 
     let moved = converge(&streams, &caches, &mut existing, 100);
 
-    assert!(within_one(&spread(&existing, None, None)), "{moved:?}");
-    assert_eq!(moved.len(), 1, "{moved:?}");
-    assert_no_cache_moved(&moved);
+    assert!(moved.is_empty(), "{moved:?}");
+    assert_eq!(spread(&existing, None, None), vec![3, 3, 1]);
 }
 
 /// A drain on five brokers fills its destinations only up to the cluster's
@@ -551,10 +550,11 @@ fn a_drain_on_five_brokers_leaves_the_caches_in_place() {
     assert_no_cache_moved(&moved);
 }
 
-/// Streams first is a preference, not a rule: when no stream shard on the
-/// broker over its share can go, a cache does, and the totals still even out.
+/// Totals 3/1/1 on a share of 1 to 2 are within one of it, so no shard
+/// moves for them, a cache least of all: every client of a cache waits
+/// while it moves (#3434).
 #[test]
-fn a_cache_moves_for_the_totals_when_no_stream_shard_can() {
+fn totals_within_one_of_their_share_move_no_cache() {
     let caches: Vec<Cache> = ["drains", "epochs"]
         .iter()
         .map(|name| quorum_cache(name, 1))
@@ -570,9 +570,7 @@ fn a_cache_moves_for_the_totals_when_no_stream_shard_can() {
 
     let moved = converge(&streams, &caches, &mut existing, 100);
 
-    assert!(within_one(&spread(&existing, None, None)), "{moved:?}");
-    assert_eq!(moved.len(), 1, "{moved:?}");
-    assert_eq!(moved[0].0.kind, ShardKind::Cache, "{moved:?}");
+    assert!(moved.is_empty(), "{moved:?}");
 }
 
 /// Streams created a batch per pass, as an orchestrator creating a stream per

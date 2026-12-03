@@ -1919,23 +1919,28 @@ broker, then shrink once its copy votes (#3118). Each write takes a slot
 from the per-pass budget, and the move counts as a leader for the
 destination from the first write, so one gap starts one move. A move for
 the stream's spread is taken only where the destination also leads fewer in
-total than the leader, so it never trades a shard each way between two
-brokers. It is undone or stranded as an operator's RF 1 move is.
+total than the leader or is below the cluster's share rounded up, so a
+fresh cluster placed even on totals starts none. It is undone or stranded as an operator's RF 1 move is.
 
-Balance on Raft moves each leader once on a cluster nothing happens to
-(#3434). A leader change closes the shard for an election, so a leader
-moved away and back costs two outages for nothing. A broker gives a leader
-for balance only while it leads more than its even share rounded down, to
-one leading fewer than its share rounded up, for the stream and then for
-the totals. A broker that gave leaders never needs one back. The share is
-loosened only for a broker past its share rounded up whose takers are all
-at their share, such as one beside a broker capped by `max_shards`. Zones
-need one more step. A set holds one copy a zone, so a broker in the
-leader's own zone can only take the seat the leader holds. When that
-broker is the one below its share, the leader hands the lead to the member
-in another zone leading fewest, and that member gives the broker the old
-leader's seat. That shard changes leader twice, never back to where it
-was.
+Leader balance on Raft converges and never moves a leader back; totals
+end within one of their share (#3434). A leader change closes the shard
+for an election, so a leader moved away and back costs two outages for
+nothing, while a count one off its share costs nothing a client notices.
+A move for a stream's spread goes from a broker leading at least two more
+of that stream, above the stream's even share rounded down, to one below
+it rounded up. Neither broker's total may leave the range from one under
+the cluster's share rounded down to one over it rounded up. A move for the
+totals runs only while some broker is outside that range, between two
+brokers two apart in total and one apart in the stream. From this, a
+broker that gave a leader never falls below those floors and one that
+took a leader never rises past those ceilings, so no later move can run
+between them and the shard never goes back. Each move also lowers the
+sum of squared stream counts, or leaves it and lowers the sum of squared
+totals, so no layout repeats and balance settles. Placement leaves any
+imbalance these rules cannot reach. In a cluster spread over zones, a
+broker below its share in the leader's own zone can only take the seat
+the leader holds, so it gets a shard only from a set another broker
+leads, and it may stay short of its share.
 
 A drain whose leader has no live member to hand to moves the shard off
 through the same steps, and the draining broker stays leader and voter
@@ -2001,9 +2006,12 @@ shard".
 > `a_raft_leader_balances_outside_its_set_only_where_the_set_keeps_its_zones`
 > and `a_raft_leader_balances_outside_its_set_by_swapping_within_a_zone`;
 > `services/felix-controlplane-service/src/cluster/placement/tests/balance.rs`,
-> `a_stable_cluster_moves_each_leader_at_most_once`,
+> `a_stable_cluster_never_hands_a_leader_back`,
+> `a_delete_leaves_totals_within_one_of_their_share_in_place`,
 > `a_joining_broker_takes_its_share_without_thrash` and
 > `balancing_across_zones_keeps_each_shard_spread`;
+> `services/felix-controlplane-service/src/cluster/placement/tests/balance_sweep.rs`,
+> `generated_stable_clusters_balance_without_moving_a_leader_back`;
 > `crates/testing/felix-cluster/tests/routing/shutdown_handoff.rs`,
 > `a_broker_drained_out_of_every_set_leads_again_after_a_restart`.
 

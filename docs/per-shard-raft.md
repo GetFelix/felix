@@ -5575,9 +5575,9 @@ move from an older control plane added:
 - A balance pass gives a seat to a live broker outside the set when it
   leads two fewer than the shard's leader and no member does (#3113).
   Either way a broker gives leaders only down to its even share and takes
-  them only up to it, so balance never moves a leader away and back on a
-  cluster nothing happens to (#3434). `docs/control-plane.md`, "Raft
-  shards", has the rule and the zone case. A
+  them only up to it, so balance never moves a leader back, and totals end
+  within one of their share (#3434). `docs/control-plane.md`, "Raft
+  shards", has the rule. A
   broker a drain swapped out of every set, then restarted, is that broker:
   renaming within sets would never give it a shard again. One write swaps
   a follower for it and names it leader, under the same checks as a
