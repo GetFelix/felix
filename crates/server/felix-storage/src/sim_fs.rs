@@ -183,6 +183,21 @@ pub fn ignore_segment_flushes(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Make each later flush under `root` slow, as on a slow disk: a file's
+/// takes `files` and a directory's `dirs`, `None` being instant. The thread
+/// that flushes sleeps.
+///
+/// # Errors
+/// `NotFound` when `root` was not registered.
+pub fn slow_flushes(
+    root: &Path,
+    files: Option<std::time::Duration>,
+    dirs: Option<std::time::Duration>,
+) -> io::Result<()> {
+    tree(root)?.slow_flushes(files, dirs);
+    Ok(())
+}
+
 fn tree(root: &Path) -> io::Result<std::sync::Arc<crate::fs::Tree>> {
     crate::fs::tree_at(root).ok_or_else(|| {
         io::Error::new(
