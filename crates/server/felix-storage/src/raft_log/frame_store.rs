@@ -79,6 +79,9 @@ struct Inner {
     progress: OnceLock<Box<dyn Fn() + Send + Sync>>,
     vote: parking_lot::Mutex<VoteFile>,
     committed: parking_lot::Mutex<Committed>,
+    /// Syncs that reached the disk.
+    #[cfg(test)]
+    syncs: AtomicU64,
 }
 
 /// Everything below `through` is on disk. `stopped` is set once the log is
@@ -148,6 +151,8 @@ impl FrameStore {
                 saved_at: None,
                 on_disk: committed,
             }),
+            #[cfg(test)]
+            syncs: AtomicU64::new(0),
         });
         if let FsyncMode::Periodic { interval } = config.fsync_mode {
             let handle = tokio::runtime::Handle::try_current().map_err(|_| {
@@ -264,6 +269,8 @@ impl Inner {
             let mut log = self.log.write();
             let through = log.next_index();
             self.poison_on("a sync", log.sync())?;
+            #[cfg(test)]
+            self.syncs.fetch_add(1, Ordering::Relaxed);
             through
         };
         self.durable.send_if_modified(|durable| {
@@ -323,6 +330,18 @@ impl FrameStore {
             .wait_for(|durable| durable.through >= target || durable.stopped)
             .await;
         self.inner.synced_now(target).unwrap_or(Ok(()))
+    }
+}
+
+#[cfg(test)]
+impl FrameStore {
+    /// Hold every sync until the guard drops.
+    pub(crate) async fn hold_syncs(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.sync_turn.lock().await
+    }
+
+    pub(crate) fn syncs(&self) -> u64 {
+        self.inner.syncs.load(Ordering::Relaxed)
     }
 }
 

@@ -224,7 +224,9 @@ pub(crate) async fn store(raft: &RaftLog<Types, Codec>, entries: &[TestEntry]) -
     log.sync().await.map_err(io::Error::other)
 }
 
-pub(crate) async fn all(raft: &RaftLog<Types, Codec>) -> io::Result<Vec<TestEntry>> {
+pub(crate) async fn all<S: super::RaftStore>(
+    raft: &RaftLog<Types, Codec, S>,
+) -> io::Result<Vec<TestEntry>> {
     raft.reader().try_get_log_entries(..).await
 }
 
