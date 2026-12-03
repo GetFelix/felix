@@ -134,7 +134,7 @@ async fn a_root_behind_a_batched_log_mark_fails_the_gate() {
 async fn a_rotation_outside_the_gate_starts_the_mark_log_over() {
     let root = Root::new();
     three_writes(&root).await;
-    crate::run_state::copy_trust::rotate_storage_id(root.path(), [8; 16]).expect("rotate");
+    crate::run_state::rotation::rotate_storage_id(root.path(), [8; 16]).expect("rotate");
     assert!(!marks_file(&root).exists());
     root.forget_witness();
     match check(root.path(), NO_EVIDENCE).expect("gate") {
@@ -160,7 +160,7 @@ async fn a_rotation_under_an_open_mark_log_stops_it_and_leaves_no_marks() {
     let copy = marks.for_copy(Arc::from(SHARD), 5);
     copy.vote(vote(1, "a#5", false)).await.expect("vote");
 
-    crate::run_state::copy_trust::rotate_storage_id(root.path(), [8; 16]).expect("rotate");
+    crate::run_state::rotation::rotate_storage_id(root.path(), [8; 16]).expect("rotate");
     // Any write is past the floor, so the next one rewrites the file.
     marks.set_compaction_floor(0).await;
     copy.vote(vote(2, "a#5", false))

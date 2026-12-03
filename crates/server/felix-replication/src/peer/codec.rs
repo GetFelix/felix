@@ -87,7 +87,15 @@ pub(crate) async fn read_frame(recv: &mut RecvStream) -> Result<Incoming> {
         });
     }
 
-    Ok(Incoming::Message(
-        InternalMessage::decode(frame).context("decode internal frame")?,
-    ))
+    match InternalMessage::decode(frame.clone()) {
+        Ok(message) => Ok(Incoming::Message(message)),
+        // An envelope around a kind this build does not know, a retired one
+        // included. The frame was read whole, so it is refused like a bare
+        // unknown kind, against the envelope's correlation id.
+        Err(felix_wire::Error::UnsupportedInternalKind(kind)) => Ok(Incoming::UnknownKind {
+            kind,
+            correlation_id: correlation_id_in(&frame[InternalHeader::LEN..]).unwrap_or_default(),
+        }),
+        Err(err) => Err(err).context("decode internal frame"),
+    }
 }

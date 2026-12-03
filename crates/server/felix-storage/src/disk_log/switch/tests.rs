@@ -8,7 +8,6 @@ use bytes::Bytes;
 use tempfile::tempdir;
 
 use super::*;
-use crate::disk_log::{Member, Membership, ReplicaSet};
 use crate::log::{AppendRecord, FsyncMode, ProducerBatch};
 use crate::raft_log::RaftLog;
 use crate::raft_log::tests::{Codec, Types, all, blank, log_id, store};
@@ -81,24 +80,6 @@ async fn copy(dir: &Path, below: Below, payloads: &[&str], tail: &[&str]) -> Off
     log.append_at_generation_for_tests(&rest.iter().map(|p| record(p)).collect::<Vec<_>>(), 1)
         .await
         .expect("append");
-    log.accept_set(ReplicaSet {
-        current: Membership {
-            generation: 1,
-            members: ["a", "b", "c"]
-                .into_iter()
-                .map(|node| Member {
-                    node: node.to_string(),
-                    storage: None,
-                    learner: false,
-                    wiped: false,
-                })
-                .collect(),
-        },
-        leaving: None,
-        earlier: Vec::new(),
-    })
-    .await
-    .expect("set");
     lead(&log, SEAL).await;
     let n = log.tail_offset().await.expect("tail");
     let base = SwitchBase {
@@ -273,7 +254,8 @@ async fn a_voter_keeps_the_records_below_the_base_and_starts_after_it() {
     let dir = root.path().join("shard");
     let n = copy(&dir, Below::Unstamped, &["a", "b", "c", "d"], &["unacked"]).await;
     let base = base_of(&dir, n).await;
-    assert!(files(&dir).contains(&"replica-set".to_string()));
+    // A set the hybrid left; the start removes it unread.
+    std::fs::write(dir.join("replica-set"), b"not a set").expect("write");
 
     assert_eq!(start(&dir, &base).await, Ok(()));
     assert_eq!(

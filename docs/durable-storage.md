@@ -658,8 +658,8 @@ Four properties:
    A **failed fsync poisons the log**, whichever path issued it. That covers
    the group commit flush, the io_uring flusher, a seal and its index, a new
    segment's directory entry, a truncation, a retention removal, and the small
-   state files beside the segments (the ballot, the replica set, the replica
-   state with the commit offset, the generation history). A directory sync
+   state files beside the segments (the ballot, the replica state with the
+   commit offset, the generation history). A directory sync
    counts as a flush. The durable bound never moves again. The operation
    that hit the failure returns `StorageError::SyncFailed`, and so does every
    append waiting on that flush. Every later append, commit, flush, state
@@ -689,8 +689,7 @@ Four properties:
    - if it used a relaxed mode, those records were acknowledged, so they
      stay. The open reads every byte past the marked point back and writes it
      again before syncing, so the sync really reaches the disk;
-   - writes the ballot, the replica set, the replica state and the generation
-     history again, from the values read. That is a real write, unlike an
+   - writes the ballot, the replica state and the generation history again, from the values read. That is a real write, unlike an
      fsync of pages the kernel already calls clean;
    - removes the marker last, so a crash part way repeats all of it.
 
@@ -735,7 +734,7 @@ Four properties:
    broker's log. The process does not exit and `/live` stays ok. The broker also attests no trusted copy to a fence from then on.
    See "A failed flush" in [replication-engine.md](replication-engine.md) for
    what a replicated shard does. A failed sync of a node record, such as the
-   copy-trust record, also answers 503.
+   registration, also answers 503.
 
    A poisoned per-shard Raft log stops that shard's copy only, and `/ready`
    stays 200. The copy's group stops, so it takes no write, answers no read
@@ -794,7 +793,7 @@ Four properties:
      `replaced-storage`, `lost-copy`, `rotated-ids`,
      `relaxed-crash-id`,
      `last-rotation`, `registered-at`,
-     `copy-trust`, `copy-trust-kept`, `run-token`, `controlplane.view`
+     `run-token`, `controlplane.view`
      (written or removed), the stream incarnation markers under `.streams/`,
      and moving a deleted stream's directory into `.deleted/`. There is no
      log to poison, so a failed sync of one stops every later durable record
@@ -806,7 +805,7 @@ Four properties:
      included. The broker counts it as a poisoned log: it attests no trusted
      copy, the run record stops vouching for the boot, and a stop is not
      clean. `/ready` answers 503 with a line such as `a sync of the node
-     record copy-trust failed: (...)`. The control-plane view writer stops
+     record registration failed: (...)`. The control-plane view writer stops
      writing instead of trying again every tick. Because the run record no
      longer vouches for the boot, the next start gives the directory a new
      storage id, and peers send it their copies again.
@@ -1719,13 +1718,6 @@ still written back. So on Linux the id stays. `<root>/run-state` (format in
   instead. An empty record reads as a relaxed crash in an unknown boot, so it
   rotates too, and the cut needs no new file, nor a free block on ext4 or XFS.
 
-A rotation also tells the broker's own fence answers that a copy may be
-short. Before the new id is written, the start records in `<root>/copy-trust`
-that no copy on the directory is trusted. A copy becomes trusted again only
-when a leader ships it level with what that leader acknowledged, and the file
-keeps that across clean restarts until the next rotation. See
-`docs/replication-design.md`, "One fence rule for every change of leader".
-
 A rotation after a relaxed crash can also keep the Raft marks. Before it
 rotates, the start compares the root's mark sequence with the run witness's
 copy and the control plane's copy for the old id. When it is at or above
@@ -1866,28 +1858,12 @@ still needs `storage-id` deleted by hand; see
 `docs-site/src/content/docs/deployment/backup-and-restore.md`.
 
 **A start that rotated the id leads nothing from a copy that may be short
-of what it acknowledged** ([#1295](https://github.com/GetFelix/felix/issues/1295)):
-the copy it led before the crash, and one it followed at an older generation
-than it is named leader at, until a leader has shipped to it again. It gives
-each such replicated shard up instead of reopening it with the shorter log:
-the open is refused before it writes anything, and the shard's ballot is
-rewritten to name no leader (`DiskLog::give_up_generation`), so no later start
-leads that copy either until a newer leader has shipped to it. Nor does it
-answer a successor's promotion fence from that copy meanwhile. It asks every
-follower where its copy ends and reports that; placement promotes a follower
-that holds at least as much as it kept, or, when every follower holds less,
-names the same broker leader again at a new generation, and the broker then
-leads its copy. A shard with no followers
-is led as before, from its only copy. See `docs/replication-design.md`, "A
-leader's own crash", for the whole of it and what it costs.
-
-Rotating the id does not reset a broker's election promises: the accepted
-generation and ballot are synced whatever the fsync mode, so a crash keeps
-them. Giving a copy up only narrows them: the ballot it writes accepts no
-leader at the generation it had already accepted. The start records the id it
-rotated away in `rotated-ids` (`docs/storage-format.md`), so a set that still
-names the copy under that id is read as naming this directory's own copy, with
-its promises, and not a lost one.
+of what it acknowledged** ([#1295](https://github.com/GetFelix/felix/issues/1295)).
+Each of its Raft members comes back as a new copy that its group does not
+know, and the group's leader catches it up as a learner before it votes, so
+records the crash may have cost it are never counted. The ballot keeps the
+vote the copy gave, synced whatever the fsync mode, and the start records the
+id it rotated away in `rotated-ids` (`docs/storage-format.md`).
 
 A standalone broker has no other copy to catch a rotated one up. The start
 records a relaxed crash's rotation in `relaxed-crash-id`, and each Raft group
@@ -1919,33 +1895,17 @@ a VM restored is not detected and can reuse offsets
 ([#3048](https://github.com/GetFelix/felix/issues/3048)). See
 `docs/per-shard-raft.md`, "A standalone broker re-forms itself".
 
-Losing the directory does reset them. So a copy with no promise on disk, on
-any broker, answers a fence only as its routing view backs it: with no route
-for the shard it refuses, retryably, and at the view's generation it answers
-only the leader the view names ([#1267](https://github.com/GetFelix/felix/issues/1267)).
-Because the view can lag the control plane, such a copy also checks the
-shard's assignment as the control plane's Raft leader confirms it before it
-takes any leader ([#1332](https://github.com/GetFelix/felix/issues/1332)).
-See `docs/replication-design.md`, "A directory that lost its ballots".
-
-The shard directory also has room for a `replica-set` file: the replicas a
-copy counts for its assignment, and the set it is leaving while a change is
-pending. It is written durably before a copy answers at a set, so a restart
-cannot make the copy forget which majority it was asked to count, and it is
-the one place the old set survives. It is the storage half of replicas
-electing a leader without the control plane; see `docs/replication-design.md`,
-"Electing without the control plane", and `docs/storage-format.md`,
-"`replica-set`". Nothing reads it yet.
-
-`ballot` and `replica-set` are separate renames, so a crash can leave one
-ahead of the other. The code that starts reading them must fix the order it
-writes them in and compare their generations when it loads, as the open does
-for `ballot` and `replica`.
+The hybrid engine also kept `replica-set` in a shard directory and
+`copy-trust` at the durable root. Nothing reads them now: an open or a start
+removes them unread. A root that still holds a shard directory the hybrid
+wrote is refused at start, clustered or standalone, and keeps its
+`copy-trust`, which a rollback to 0.7 reads. See `docs/storage-format.md`,
+"Retired files".
 
 A ballot can also mark its vote committed, meaning a majority granted it.
 That bit is format v2 of the file, written only for a committed vote, and
-`DiskLog::commit_vote` waits for no gate. Nothing in a broker commits a vote
-yet. A save writes the
+a Raft log's `DiskLog::save_vote` writes it for openraft's committed vote. A
+save writes the
 ballot before `replica` (a Raft log's `save_vote` leaves `replica` to its next
 commit write), so a crash at any step of it opens with the vote
 from before the save or the vote it saved, never a mark on a vote that did

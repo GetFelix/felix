@@ -22,6 +22,8 @@ mod cancel;
 mod moves;
 #[path = "raft_shards/reform.rs"]
 mod reform;
+#[path = "raft_shards/window.rs"]
+mod window;
 
 const STREAM: &str = "orders";
 const OPT_IN: &str = "FELIX_TEST_RAFT_SHARDS";

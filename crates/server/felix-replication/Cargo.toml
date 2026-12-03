@@ -24,8 +24,10 @@ fuzzing = ["raft"]
 # checks. Not an API.
 testing = ["raft", "felix-broker/test-support"]
 # Peer-partition injection (`peer/partition.rs`, `FELIX_PEER_PARTITION_FILE`)
-# in an optimised build. Debug and test builds have it regardless; a release
-# broker without it has no partition code and ignores the variable.
+# and withheld Raft voter changes (`raft/withhold.rs`,
+# `FELIX_RAFT_WITHHOLD_FILE`) in an optimised build. Debug and test builds
+# have them regardless; a release broker without it has neither and ignores
+# both variables.
 fault-injection = ["felix-common/fault-injection", "felix-storage/fault-injection"]
 
 [dependencies]

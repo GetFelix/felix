@@ -306,6 +306,7 @@ scenario can cut a leader's links and speed up its clock at once.
 | `Clock` | Time stepped or running at a different rate | `FELIX_CLOCK_FAULT_FILE` |
 | `Fsync` | Flushes delayed, failing with `EIO`, or failing once | `FELIX_STORAGE_FAULT_FILE` |
 | `Write` | Segment writes failing with `ENOSPC` or `EIO`, or failing once | `FELIX_STORAGE_FAULT_FILE` |
+| `WithholdVoter` | A Raft leader keeps a voter change, and every entry after it, from one member | `FELIX_RAFT_WITHHOLD_FILE` (debug and `fault-injection` builds only) |
 
 Process-level faults are methods: `stop_node`, `kill_node`, `pause_node`,
 `partition_node`, `restart_control_plane`, `crash_control_plane` with

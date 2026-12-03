@@ -16,7 +16,7 @@ use std::io;
 use std::path::Path;
 
 use super::marks::MarkLog;
-use crate::run_state::{copy_trust, witness};
+use crate::run_state::{rotation, witness};
 use crate::storage_identity::{self, StorageId};
 
 /// What a start knows about its data root from outside it. Every field is
@@ -105,7 +105,7 @@ pub struct Unchecked {
 
 impl Behind {
     /// Give the checked root the storage id `fresh`, through
-    /// [`copy_trust::rotate_storage_id`], so every copy in it rotates when
+    /// [`rotation::rotate_storage_id`], so every copy in it rotates when
     /// it opens. The rotation starts the mark log over, so the root passes
     /// at sequence 0, and the witness records that under the new id.
     pub fn rotate(self, fresh: [u8; 16]) -> io::Result<GatePassed> {
@@ -113,7 +113,7 @@ impl Behind {
         let witness = self.marks.witness_dir().map(Path::to_path_buf);
         // The rotation removes the mark log, so this one must be closed.
         drop(self.marks);
-        let id = copy_trust::rotate_storage_id(&root, fresh).map_err(io::Error::other)?;
+        let id = rotation::rotate_storage_id(&root, fresh).map_err(io::Error::other)?;
         let marks = MarkLog::open(&root, id, witness)?;
         marks.record_witness();
         Ok(GatePassed { marks })

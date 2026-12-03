@@ -26,11 +26,11 @@ mod power_loss;
 mod producers;
 mod provider;
 mod publisher;
-mod replica_set;
 mod replica_state;
 mod reservation;
 mod restore;
 mod retention;
+mod retired_files;
 mod rollover;
 #[cfg(feature = "sim")]
 mod simulated_fs;

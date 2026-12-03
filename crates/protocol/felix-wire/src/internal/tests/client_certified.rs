@@ -161,24 +161,14 @@ fn the_encoder_refuses_what_an_owner_would_refuse() {
         chain(),
         InternalMessage::ForwardCacheOp(cache_op("", None))
     ));
-    assert!(refused(chain(), replicate()));
-    assert!(refused(chain(), certified(authorized_forward())));
     assert!(refused(
         chain(),
-        InternalMessage::FromCopy(FromCopy {
-            copy: [1; 16],
-            message: Box::new(authorized_forward()),
+        InternalMessage::Raft(RaftCall {
+            correlation_id: 42,
+            body: Bytes::from_static(b"raft"),
         })
     ));
-    // Nor may a copy's envelope go around this one.
-    assert!(
-        InternalMessage::FromCopy(FromCopy {
-            copy: [1; 16],
-            message: Box::new(certified(authorized_forward())),
-        })
-        .encode()
-        .is_err()
-    );
+    assert!(refused(chain(), certified(authorized_forward())));
     // At the bounds is fine.
     assert!(!refused(
         vec![Bytes::from_static(b"c"); MAX_CLIENT_CERTS],
@@ -212,43 +202,23 @@ fn the_decoder_refuses_every_malformed_envelope() {
     assert!(!decodes(&body));
     // A correlation id that is not the inner request's.
     assert!(!decodes(&envelope(43, &[b"leaf"], &inner)));
-    // Inside: a forward with no credential, a cache op with none, a
-    // replication batch, another envelope, a copy's envelope.
+    // Inside: a forward with no credential, a cache op with none, a Raft
+    // message, another envelope.
     let legacy = forward().encode().expect("encode");
     assert!(!decodes(&envelope(42, &[b"leaf"], &legacy)));
     let bare_cache = InternalMessage::ForwardCacheOp(cache_op("", None))
         .encode()
         .expect("encode");
     assert!(!decodes(&envelope(42, &[b"leaf"], &bare_cache)));
-    let batch = replicate().encode().expect("encode");
-    assert!(!decodes(&envelope(42, &[b"leaf"], &batch)));
-    let nested = certified(authorized_forward()).encode().expect("encode");
-    assert!(!decodes(&envelope(42, &[b"leaf"], &nested)));
-    let copied = InternalMessage::FromCopy(FromCopy {
-        copy: [1; 16],
-        message: Box::new(authorized_forward()),
+    let raft = InternalMessage::Raft(RaftCall {
+        correlation_id: 42,
+        body: Bytes::from_static(b"raft"),
     })
     .encode()
     .expect("encode");
-    assert!(!decodes(&envelope(42, &[b"leaf"], &copied)));
-    // An incarnation envelope around something that is not a forward.
-    let incarnated_batch = match replicate() {
-        InternalMessage::ReplicateRecords(mut m) => {
-            m.shard.incarnation = Some(3);
-            InternalMessage::ReplicateRecords(m)
-        }
-        _ => unreachable!(),
-    }
-    .encode()
-    .expect("encode");
-    assert!(!decodes(&envelope(42, &[b"leaf"], &incarnated_batch)));
-    // Nor does a copy's envelope carry this one.
-    let mut body = BytesMut::new();
-    body.put_u64(42);
-    body.put_slice(&[1; 16]);
-    body.put_u16(Kind::ClientCertified as u16);
-    body.extend_from_slice(&nested[InternalHeader::LEN..]);
-    assert!(InternalMessage::decode(frame(Kind::FromCopy, &body)).is_err());
+    assert!(!decodes(&envelope(42, &[b"leaf"], &raft)));
+    let nested = certified(authorized_forward()).encode().expect("encode");
+    assert!(!decodes(&envelope(42, &[b"leaf"], &nested)));
     // Every truncation.
     let whole = envelope(42, &[b"leaf"], &inner);
     for cut in 0..whole.len() {

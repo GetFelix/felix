@@ -591,7 +591,10 @@ async fn the_vote_is_read_from_the_ballot() {
         (0, 7, false)
     );
 
-    raft.disk_log().commit_vote(4, "2").await.expect("commit");
+    raft.disk_log()
+        .save_vote(4, "2", true)
+        .await
+        .expect("commit");
     let vote = reader.read_vote().await.expect("vote").expect("some");
     assert_eq!(
         (

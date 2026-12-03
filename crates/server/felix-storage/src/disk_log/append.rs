@@ -559,13 +559,6 @@ pub(super) enum WriteIf {
     },
     /// The batch must start at exactly this offset.
     At(Offset),
-    /// The batch is a switch seal's record: it must start at exactly
-    /// `offset`, and the promise to the seal at `generation` must still hold.
-    #[cfg(feature = "raft")]
-    Sealing {
-        offset: Offset,
-        generation: u64,
-    },
 }
 
 impl LogInner {
@@ -601,15 +594,6 @@ impl LogInner {
         if gone() {
             return Some(Ok(Err(self.segments.read().tail_offset())));
         }
-        // A later generation is accepted under this lock, so none lands
-        // between the promise check below and the record. Taken before
-        // `segments`, which its other holders read.
-        #[cfg(feature = "raft")]
-        let _accepting = match condition {
-            WriteIf::Sealing { .. } if may_wait => Some(self.replica_persisted.lock()),
-            WriteIf::Sealing { .. } => Some(self.replica_persisted.try_lock()?),
-            _ => None,
-        };
         let segments = if may_wait {
             self.segments.write()
         } else {
@@ -657,10 +641,6 @@ impl LogInner {
                 sequence,
             } => self.batch_open_at_tail(&segments, producer_id, sequence),
             WriteIf::At(offset) => segments.tail_offset() == offset,
-            #[cfg(feature = "raft")]
-            WriteIf::Sealing { offset, generation } => {
-                segments.tail_offset() == offset && self.promises_seal(generation)
-            }
         };
         if !holds {
             return Ok(Err(segments.tail_offset()));

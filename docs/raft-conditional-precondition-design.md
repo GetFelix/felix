@@ -128,7 +128,7 @@ By the previous section this is not an approximation: the precondition holds
 if and only if the write would land at `X`. It cannot refuse a write that
 would have landed at its offset, and it cannot admit one that would not.
 The term is always known: every served route admits a conditional write at a
-term (`services/felix-broker-service/src/shards/engine.rs:586` `raft_term`).
+term (`services/felix-broker-service/src/shards/engine.rs:585` `raft_term`).
 A write expecting `X = 0` has no `X - 1` to name, and a writable leader's
 log is never empty (it holds at least its blank), so it is refused without
 proposing, with the leader's tail.
@@ -382,7 +382,7 @@ commit a prefix of a kept batch.
 No wire change. A refusal is `publish_refused` with `offset_mismatch` and
 `tail`, the frame every client already handles, mapped from
 `CommitError::OffsetMismatch`
-(`crates/server/felix-replication/src/engine.rs:48` `OffsetMismatch`,
+(`crates/server/felix-replication/src/engine.rs:47` `OffsetMismatch`,
 `services/felix-broker-service/src/serving/commit_ops.rs:173` `OffsetMismatch`).
 No fleet setting is needed: the precondition is the leader's own business,
 and what reaches disk and followers is a plain record, as before.
