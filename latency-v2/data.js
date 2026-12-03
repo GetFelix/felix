@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796265184668,
+  "lastUpdate": 1796268755363,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -99066,6 +99066,72 @@ window.BENCHMARK_DATA = {
             "range": "789.59",
             "unit": "us",
             "extra": "trials: 5\nmedian: 257.00\nmean: 624.60\nstdev: 789.59\ncv: 126.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2a7b569a24856f56d12f704b4e1e7aac702eda2e",
+          "message": "docs(site): plainer prose across the docs site (#3552)\n\nEdits the wording of 105 pages so they read less stiffly: bold-label\nbullet lists become sentences, staged openers and one-line closers go,\ncontrasts used only for effect are stated directly, passive sentences get\nan actor, and Title Case headings in the broker API page move to sentence\ncase (anchors are unchanged). No fact, number, command, code block, link\nor status marker changes.\n\nThe Rust client examples file is re-blessed because it records the line\neach example sits on.",
+          "timestamp": "2026-12-02T19:09:38-08:00",
+          "tree_id": "f1a847c7cee4d76406923908f362df82bbd960b0",
+          "url": "https://github.com/GetFelix/felix/commit/2a7b569a24856f56d12f704b4e1e7aac702eda2e"
+        },
+        "date": 1796268731797,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 60,
+            "range": "1.41",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 60.00\nmean: 61.00\nstdev: 1.41\ncv: 2.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 86,
+            "range": "29.06",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 86.00\nmean: 97.20\nstdev: 29.06\ncv: 29.89%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 115,
+            "range": "43.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 115.00\nmean: 133.40\nstdev: 43.45\ncv: 32.57%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 76,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 76.00\nmean: 76.40\nstdev: 1.14\ncv: 1.49%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 169,
+            "range": "4.62",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 169.00\nmean: 169.60\nstdev: 4.62\ncv: 2.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 269,
+            "range": "179.66",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 269.00\nmean: 351.20\nstdev: 179.66\ncv: 51.16%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
