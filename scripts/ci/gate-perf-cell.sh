@@ -109,6 +109,22 @@ else
   [ "$use_cluster" = true ] && load+=(--cluster)
   echo "loadgen mode: $side $cell round $round cluster=$use_cluster (CLUSTER=$cluster_mode)"
 fi
+
+# diag (#3452): bytes the brokers write, per broker and by file kind.
+diag_io() {
+  for pid in $(pgrep -x felix-broker); do
+    printf '%s %s\n' "$pid" "$(awk '/^write_bytes/{print $2}' /proc/$pid/io 2>/dev/null || echo 0)"
+  done
+}
+diag_files() {
+  find "$work" -type f -path '*storage*' -printf '%s %p\n' 2>/dev/null | awk '
+    { n=$2; sub(/.*\//,"",n); kind=n;
+      if (n ~ /\.log$/) kind="segment.log"; else if (n ~ /\.index$/) kind="segment.index"; else if (n ~ /\.gen$/) kind="segment.gen";
+      d=$2; sub(/\/[^\/]*$/,"",d); sub(/.*\//,"",d); sub(/-[0-9a-f]{8,}$/,"",d);
+      s[d"/"kind]+=$1 }
+    END { for (k in s) print k, s[k] }' | sort -k1,1
+}
+diag_io | sort -k1,1 >"$work/io.before"; diag_files >"$work/files.before"; disk_before=$(awk '$3 ~ /^(sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+)$/ {s+=$10} END {print s*512}' /proc/diskstats)
 echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat "$bin/loadgen.version" 2>/dev/null || echo unknown)"
 "$bin/felix-loadgen" --brokers "$brokers" \
   --tenant "$(jq -r .tenant_id "$session")" --namespace "$(jq -r .namespace "$session")" \
@@ -117,6 +133,12 @@ echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat 
   --environment "gate-$side-$cell" >"$work/loadgen.out" 2>"$work/loadgen.err" \
   || { tail -20 "$work/loadgen.err"; echo "loadgen failed" >&2; exit 1; }
 
+diag_io | sort -k1,1 >"$work/io.after"; diag_files >"$work/files.after"
+disk_after=$(awk '$3 ~ /^(sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+)$/ {s+=$10} END {print s*512}' /proc/diskstats)
+acked_diag=$(grep '^LOADGEN_JSON ' "$work/loadgen.out" | head -1 | cut -d' ' -f2- | jq -r '.acked_sends // 0')
+per_broker=$(join "$work/io.before" "$work/io.after" | awk '{printf "%s:%d ", $1, $3-$2; t+=$3-$2} END {printf "total:%d", t}')
+echo "DIAG_BYTES $side $cell r$round batch=$batch payload=$payload acked_sends=$acked_diag disk_bytes=$((disk_after - disk_before)) broker_write_bytes=[$per_broker]"
+join -a2 -e 0 -o 0,1.2,2.2 "$work/files.before" "$work/files.after" | awk -v t="$side $cell r$round" '$3-$2 != 0 {print "DIAG_FILES", t, $1, $3-$2}'
 markers=$(find "$work" -type f -name engine -exec grep -lx raft {} + 2>/dev/null | wc -l | tr -d ' ')
 echo "engine check: $side $cell round $round asked for ${engine:-the release default}, $markers shard directories carry the raft marker"
 case "${engine:-default}:$markers" in
