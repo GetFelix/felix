@@ -180,6 +180,19 @@ before the seal lock, and check the poison under it.
 Nothing takes the seal lock while holding `log`, and nothing takes
 `sync_turn` while holding either.
 
+Every change the store makes to its directory (an append and the roll it
+may start, a rename, a truncation, a reset, a purge, an epoch start, a
+spare build, a vote or commit-id save) holds a shared `fence` from its
+poison check until the change is done. `RaftStore::poison` sets the poison
+and then takes the fence exclusively, so once it returns nothing changes
+the directory. A crash test poisons the store and reboots the simulated
+disk right away. Without the fence, a writer that had passed its check
+could change the rebooted disk, for example by giving a live name to a
+provisional segment whose header never arrived. The fence is the
+outermost lock and no thread takes it twice. A poison can wait out one
+fsync, such as a truncation's. A poison from inside the store never takes
+the fence.
+
 `sync_now` captures the active `SyncPoint`, the pending slot (N's file
 handle and a roll sequence number) and `cuts` under one `log.read()`
 (`frame_store.rs:302-306`). Then, with no lock held:
@@ -191,11 +204,8 @@ handle and a roll sequence number) and `cuts` under one `log.read()`
    sequence, that both syncs succeeded, and that the log is not poisoned.
    Under `log.write()`, rename `pending-<n>.frames` and `.fidx` to their
    real names, update the active path field and mark the slot renamed.
-   The poison check and the rename both run under the failure mutex, so a
-   poison either stops the rename or waits for it to finish. A crash test
-   poisons the store and reboots the simulated disk right away. Without
-   this, a flush that had passed the check could rename on the rebooted
-   disk a provisional segment whose header never arrived.
+   The poison check and the rename both run inside the store's fence (see
+   below), so a poison either stops the rename or waits for it to finish.
    Release `log` and the seal lock.
 4. `sync_dir`, with no lock held. It is a journal commit on ext4, and
    truncate and purge take the seal lock on the core path, so neither

@@ -603,6 +603,55 @@ async fn a_poison_waits_for_a_rename_it_raced() {
     }
 }
 
+/// **Once a poison returns, a truncation removes nothing.** A truncation
+/// that checked the poison just before one must finish before the poison
+/// returns, or it would remove segments from the disk a crash test has
+/// just rebooted into.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_poison_waits_for_a_truncation_it_raced() {
+    for seed in 0..SEEDS {
+        let at = format!("seed {seed}");
+        let sim = Sim::new("poison-truncate", seed);
+        let mut raft = sim.open(FsyncMode::OnCommit);
+        let store = raft.frame_store().clone();
+        let _release = Releasing(store.clone());
+        append_flushed(&mut raft, &entries(0..30)).await;
+        store.hold_seal(SealStep::CutChecked);
+        let truncation = {
+            let store = store.clone();
+            tokio::spawn(async move { store.truncate(5).await })
+        };
+        until("the truncation's poison check", || {
+            store.seal_reached(SealStep::CutChecked) > 0
+        })
+        .await;
+        let tree = crate::fs::tree_at(&sim.0).expect("a tree");
+        let dying = store.clone();
+        let poisoned = std::thread::spawn(move || {
+            dying.poison("cut".to_owned());
+            tree.save(std::path::Path::new("shard")).expect("save")
+        });
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while !poisoned.is_finished() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        release(&store);
+        let at_poison = poisoned.join().expect("poison");
+        let _ = tokio::time::timeout(BOUND, truncation)
+            .await
+            .expect("the truncation finished");
+        let after = crate::fs::tree_at(&sim.0)
+            .expect("a tree")
+            .save(std::path::Path::new("shard"))
+            .expect("save");
+        assert!(
+            at_poison == after,
+            "{at}: the directory changed after the poison returned"
+        );
+        drop((raft, store));
+    }
+}
+
 /// **The ceiling waits without a lock or a blocking worker.** With one
 /// blocking thread and every flush held back, an append past the ceiling
 /// waits, syncs nothing itself, and finishes once the seal can run.
