@@ -438,7 +438,7 @@ thread_local! {
 
 /// Files whose last write may have failed, each read back from the page
 /// cache as if it were durable.
-const STATE_FILES: [&str; 4] = ["ballot", "replica", "replica-set", "epochs"];
+const STATE_FILES: [&str; 3] = ["ballot", "replica", "epochs"];
 
 /// Drop everything past `mark`: the segments after its own, and its own
 /// bytes past `synced_bytes`, then write `mark` as the durable mark. A mark

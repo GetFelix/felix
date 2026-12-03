@@ -38,43 +38,10 @@ use super::tls;
 /// what one stream can make this broker hold.
 const MAX_CONCURRENT_FORWARDS_PER_STREAM: usize = 256;
 
-/// Fences, tail fetches and pre-votes one stream may hold at once. The same
-/// as the requester's default in-flight limit per peer, so a requester at its
-/// defaults reaches it only with requests it timed out on still running here.
-pub(super) const MAX_CONTROLS_PER_STREAM: usize = 1024;
-
 /// Raft messages one stream may have being answered at once. Past it a
 /// message is refused, and Raft sends it again. A group's appends all come on
 /// one stream, each up to its window.
 const MAX_RAFT_PER_STREAM: usize = 1024 * super::RAFT_APPEND_WINDOW;
-
-/// Of those, tail fetches that may run at once. Each answer holds up to 4 MiB
-/// of records until it is written; the rest wait their turn off the stream.
-const MAX_CONCURRENT_FETCHES_PER_STREAM: usize = 16;
-
-/// Record batches one stream may have being stored at once. Stored one at a
-/// time, a batch waited behind every other batch on its stream, so a leader's
-/// round trip grew with how many shards it was shipping while the store itself
-/// stayed fast (#1968). Past this the stream stops reading until one finishes,
-/// so a stream holds at most this many batches plus the one it read.
-pub(super) const MAX_CONCURRENT_BATCHES_PER_STREAM: usize = 16;
-
-/// Record batches being stored at once across every connection. Without it
-/// the batches a follower holds grow with peers and streams; with it, at most
-/// this many, each about the leader's 1 MiB batch budget plus one record.
-pub(super) const MAX_SERVED_BATCHES: usize = 256;
-
-/// Record batches one peer node may have being stored at once, on any of its
-/// connections. A peer whose stores stall would otherwise take every
-/// broker-wide permit and stop all other peers' streams reading. 64 is four
-/// streams at their own limit, and about three times the depth a leader
-/// reached on one lane at failover scale (mean 16 to 23).
-pub(super) const MAX_SERVED_BATCHES_PER_PEER: usize = 64;
-
-/// Per-peer batch limits by the peer's node id, so a reconnect does not
-/// reset one. One entry per node that ever greeted this broker.
-pub(super) type PeerBatches =
-    Arc<parking_lot::Mutex<felix_common::random::HashMap<Arc<str>, Arc<Semaphore>>>>;
 
 /// What answers a peer's request.
 ///
@@ -89,8 +56,8 @@ pub trait PeerRequestHandler: Send + Sync + 'static {
     async fn handle(&self, request: InternalMessage) -> InternalMessage;
 
     /// Answer one request from `peer`, the node id it gave in its `Hello`,
-    /// which offered `caller`. `peer` is `None` when this broker does not
-    /// keep ballots, or the peer has not said who it is; `caller` is empty
+    /// which offered `caller`. `peer` is `None` when the peer has not said
+    /// who it is; `caller` is empty
     /// before the `Hello` and for a peer that predates the bits. Handlers
     /// that do not care who asked need not implement it.
     async fn handle_from(
@@ -235,8 +202,6 @@ pub struct PeerServer {
     max_inbound_per_source: usize,
     handler_timeout: std::time::Duration,
     served_forwards: Arc<Semaphore>,
-    served_batches: Arc<Semaphore>,
-    peer_batches: PeerBatches,
     /// `Some` when peers must present a certificate, and the name a peer
     /// claims in `Hello` is held to it.
     tls: Option<Arc<tls::PeerTls>>,
@@ -295,8 +260,6 @@ impl PeerServer {
             max_inbound_per_source: config.max_inbound_per_source,
             handler_timeout: config.request_timeout,
             served_forwards: Arc::new(Semaphore::new(config.max_served_forwards.max(1))),
-            served_batches: Arc::new(Semaphore::new(MAX_SERVED_BATCHES)),
-            peer_batches: PeerBatches::default(),
             tls,
             app,
             capabilities: config.capabilities(),
@@ -457,8 +420,6 @@ impl PeerServer {
                 serving: self.serving.clone(),
                 handler_timeout: self.handler_timeout,
                 served_forwards: Arc::clone(&self.served_forwards),
-                served_batches: Arc::clone(&self.served_batches),
-                peer_batches: Arc::clone(&self.peer_batches),
                 raft: self.raft.clone(),
             };
             connection.spawn_pump(async move {
@@ -485,10 +446,6 @@ struct Offered {
     handler_timeout: std::time::Duration,
     /// Forwards being served across every connection.
     served_forwards: Arc<Semaphore>,
-    /// Record batches being stored across every connection.
-    served_batches: Arc<Semaphore>,
-    /// Record batches being stored, by the node that sent them.
-    peer_batches: PeerBatches,
     raft: Option<Arc<dyn RaftHandler>>,
 }
 
@@ -552,7 +509,6 @@ async fn serve_connection(
     // Who the peer's `Hello` proved it is, for every stream it opens. Set
     // once; every other request is refused until it is.
     let identity: Arc<parking_lot::Mutex<Option<Arc<str>>>> = Arc::default();
-    let connection_batches = Arc::new(Semaphore::new(MAX_SERVED_BATCHES_PER_PEER));
     // Whether the peer replaces a stream it gets no answer on, from its
     // `Hello`. Until it says so, a stream is never dropped under it.
     let renews = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -610,7 +566,6 @@ async fn serve_connection(
         let app = app.clone();
         let offered = offered.clone();
         let identity = Arc::clone(&identity);
-        let connection_batches = Arc::clone(&connection_batches);
         let renews = Arc::clone(&renews);
         let caller = Arc::clone(&caller);
         connection.spawn_pump(async move {
@@ -620,18 +575,11 @@ async fn serve_connection(
             // `write_frame` per lock, so frames never interleave.
             let send = Arc::new(tokio::sync::Mutex::new(send));
             let forwards = Arc::new(Semaphore::new(MAX_CONCURRENT_FORWARDS_PER_STREAM));
-            let controls = Arc::new(Semaphore::new(MAX_CONTROLS_PER_STREAM));
-            let fetches = Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES_PER_STREAM));
-            let batches = Arc::new(Semaphore::new(MAX_CONCURRENT_BATCHES_PER_STREAM));
             let rafts = Arc::new(Semaphore::new(MAX_RAFT_PER_STREAM));
             let order = Arc::new(super::order::Order::default());
-            // Cancelled when a batch's handler overran or panicked: the
-            // stream is given up as a request answered in turn would be.
-            let given_up = CancellationToken::new();
             loop {
                 let request = tokio::select! {
                     _ = shutdown.cancelled() => break,
-                    _ = given_up.cancelled() => break,
                     frame = read_frame(&mut recv) => match frame {
                         Ok(Incoming::Message(request)) => request,
                         // A kind from a later build. The body has been read, so
@@ -640,13 +588,18 @@ async fn serve_connection(
                         // other in-flight request is sharing. This is what makes
                         // "add a kind" an additive change rather than a cutover.
                         Ok(Incoming::UnknownKind { kind, correlation_id }) => {
+                            // A retired kind was a request that needed a
+                            // `Hello` first, and still ends the connection
+                            // without one.
+                            if felix_wire::internal::retired_kind(kind).is_some()
+                                && identity.lock().is_none()
+                            {
+                                refuse_before_hello(kind, correlation_id, &send, &connection).await;
+                                return;
+                            }
                             tracing::debug!(kind, "refusing a frame kind this broker does not know");
                             metrics::record_served(metrics::OUTCOME_UNSUPPORTED);
-                            let refusal = InternalMessage::ForwardPublishError(ForwardPublishError {
-                                correlation_id,
-                                code: ErrorCode::UnsupportedKind,
-                                detail: format!("this broker does not know frame kind {kind}"),
-                            });
+                            let refusal = unknown_kind_refusal(kind, correlation_id);
                             if write_frame(&mut *send.lock().await, &refusal).await.is_err() {
                                 break;
                             }
@@ -676,26 +629,13 @@ async fn serve_connection(
                     request => match bound {
                         Some(from) => Some(from),
                         None => {
-                            tracing::warn!(
-                                kind = ?request.kind(),
-                                peer = %connection.info().peer_addr,
-                                "refusing an internal peer: it sent a request before its Hello",
-                            );
-                            metrics::record_inbound_rejected("no_hello");
-                            let refusal =
-                                InternalMessage::ForwardPublishError(ForwardPublishError {
-                                    correlation_id: request.correlation_id(),
-                                    code: ErrorCode::Unauthorized,
-                                    detail: "a peer must say Hello before anything else"
-                                        .to_string(),
-                                });
-                            let mut send = send.lock().await;
-                            let _ = write_frame(&mut send, &refusal).await;
-                            let _ = send.finish();
-                            connection.close(
-                                HELLO_REQUIRED_CLOSE_CODE.into(),
-                                b"request before Hello",
-                            );
+                            refuse_before_hello(
+                                request.kind() as u16,
+                                request.correlation_id(),
+                                &send,
+                                &connection,
+                            )
+                            .await;
                             return;
                         }
                     },
@@ -866,29 +806,10 @@ async fn serve_connection(
                         }
                         continue;
                     }
-                    // Refused as a build without the fence would refuse it, so
-                    // a broker with the fence turned off is exactly an older one
-                    // to whoever sends it.
-                    request @ (InternalMessage::Fence(_)
-                    | InternalMessage::SealFence(_)
-                    | InternalMessage::ReplicateFetch(_))
-                        if !offered.capabilities.contains(PeerCapabilities::FENCE) =>
-                    {
-                        metrics::record_served(metrics::OUTCOME_UNSUPPORTED);
-                        let refusal = InternalMessage::ForwardPublishError(ForwardPublishError {
-                            correlation_id: request.correlation_id(),
-                            code: ErrorCode::UnsupportedKind,
-                            detail: "this broker does not answer the fence".to_string(),
-                        });
-                        if write_frame(&mut *send.lock().await, &refusal).await.is_err() {
-                            break;
-                        }
-                        continue;
-                    }
                     // Answered by the serving runtime, not the pump, so a
                     // broker whose runtime is stuck reads as unreachable. Out
                     // of order and without a permit, so a ping never waits
-                    // behind a slow fence: that would read as a dead leader.
+                    // behind a slow request: that would read as a dead leader.
                     InternalMessage::Ping(ping) => {
                         let send = Arc::clone(&send);
                         // Anything but a `Pong` is silence to a pinger, an
@@ -910,53 +831,6 @@ async fn serve_connection(
                                 })
                             };
                             answer_out_of_order(&send, offered_by, async { pong }).await;
-                        });
-                        continue;
-                    }
-                    // Fences, tail fetches and pre-votes run side by side and
-                    // are answered as they finish, so a promotion fence slow
-                    // to persist does not hold up a read round's fence or a
-                    // ping behind it (#1796). None relies on its place on the
-                    // stream: a requester waits for the answer before anything
-                    // that depends on it. Past the limit a request is
-                    // refused rather than read later, so a ping is never
-                    // left unread behind them.
-                    request @ (InternalMessage::Fence(_)
-                    | InternalMessage::SealFence(_)
-                    | InternalMessage::SealAck(_)
-                    | InternalMessage::PreVote(_)
-                    | InternalMessage::ReplicateFetch(_)) => {
-                        let Ok(queued) = Arc::clone(&controls).try_acquire_owned() else {
-                            metrics::record_served(metrics::OUTCOME_REFUSED);
-                            let refusal = InternalMessage::ReplicateError(ReplicateError {
-                                correlation_id: request.correlation_id(),
-                                code: ErrorCode::Overload,
-                                expected_offset: 0,
-                                detail: "this broker is serving as many control requests as it allows"
-                                    .to_string(),
-                                reason: None,
-                            });
-                            // Off the loop, so a refusal never waits behind
-                            // a large fetch answer and the pings after it.
-                            let send = Arc::clone(&send);
-                            app.spawn(async move {
-                                answer_out_of_order(&send, offered_by, async { refusal }).await;
-                            });
-                            continue;
-                        };
-                        let fetching = matches!(request, InternalMessage::ReplicateFetch(_))
-                            .then(|| Arc::clone(&fetches));
-                        let handler = Arc::clone(&handler);
-                        let peer = ballot_identity(&offered, &identity);
-                        let send = Arc::clone(&send);
-                        app.spawn(async move {
-                            let _queued = queued;
-                            // The semaphore is never closed.
-                            let _running = match fetching {
-                                Some(fetches) => fetches.acquire_owned().await.ok(),
-                                None => None,
-                            };
-                            answer_out_of_order(&send, offered_by, handler.handle_from(peer, offered_by, request)).await;
                         });
                         continue;
                     }
@@ -1048,7 +922,7 @@ async fn serve_connection(
                             continue;
                         };
                         let handler = Arc::clone(&handler);
-                        let peer = ballot_identity(&offered, &identity);
+                        let peer = identity.lock().clone();
                         let send = Arc::clone(&send);
                         app.spawn(async move {
                             let _permit = permit;
@@ -1056,86 +930,11 @@ async fn serve_connection(
                         });
                         continue;
                     }
-                    // Batches for different logs have nothing to wait on each
-                    // other for, so they are stored side by side and answered
-                    // as they finish. Stream order never kept a log's batches
-                    // in turn: a requester spreads its requests over several
-                    // streams, and a leader has one batch in flight per
-                    // follower and log. Bootstraps and rebuilds stay in turn
-                    // below, as before.
-                    request if request.is_records() => {
-                        // The stream's permit first, so no stream takes more
-                        // of the broker-wide limit than its own.
-                        let permit = tokio::select! {
-                            _ = shutdown.cancelled() => break,
-                            _ = given_up.cancelled() => break,
-                            permit = Arc::clone(&batches).acquire_owned() => {
-                                permit.expect("the batch semaphore is never closed")
-                            }
-                        };
-                        // Then the peer's, so a peer past its share waits here
-                        // without holding a broker-wide permit.
-                        let of_peer = peer_batch_limit(&offered, &identity, &connection_batches);
-                        let of_peer = tokio::select! {
-                            _ = shutdown.cancelled() => break,
-                            _ = given_up.cancelled() => break,
-                            permit = of_peer.acquire_owned() => {
-                                permit.expect("the batch semaphore is never closed")
-                            }
-                        };
-                        let served = tokio::select! {
-                            _ = shutdown.cancelled() => break,
-                            _ = given_up.cancelled() => break,
-                            permit = Arc::clone(&offered.served_batches).acquire_owned() => {
-                                permit.expect("the batch semaphore is never closed")
-                            }
-                        };
-                        let handler = Arc::clone(&handler);
-                        let peer = ballot_identity(&offered, &identity);
-                        let send = Arc::clone(&send);
-                        let caller = Arc::clone(&caller);
-                        let given_up = given_up.clone();
-                        let bound = handler_bound(&renews, &offered);
-                        // The peer and broker-wide permits go with the handler,
-                        // which runs on after an overrun and still holds its batch.
-                        let handling = app.spawn(async move {
-                            let _served = (of_peer, served);
-                            handler.handle_from(peer, offered_by, request).await
-                        });
-                        app.spawn(async move {
-                            let _permit = permit;
-                            let handled = tokio::time::timeout(bound, handling).await;
-                            let Ok(Ok(response)) = handled else {
-                                // As for a request answered in turn: the
-                                // requester has given up, and a panicked
-                                // handler may have stored the batch. The
-                                // handler finishes on its own.
-                                tracing::warn!(
-                                    timeout = ?bound,
-                                    "replication batch handler failed or overran; dropping its stream",
-                                );
-                                metrics::record_served(metrics::OUTCOME_ERROR);
-                                given_up.cancel();
-                                return;
-                            };
-                            let response = for_caller(
-                                response,
-                                PeerCapabilities::from_bits(
-                                    caller.load(std::sync::atomic::Ordering::Relaxed),
-                                ),
-                            );
-                            match write_frame(&mut *send.lock().await, &response).await {
-                                Ok(()) => metrics::record_served(metrics::OUTCOME_OK),
-                                Err(_) => metrics::record_served(metrics::OUTCOME_ERROR),
-                            }
-                        });
-                        continue;
-                    }
                     // Off the pump's runtime; the pump only waits. Everything
                     // else on a stream is answered one request at a time.
                     request => {
                         let handler = Arc::clone(&handler);
-                        let peer = ballot_identity(&offered, &identity);
+                        let peer = identity.lock().clone();
                         let handling =
                             app.spawn(async move { handler.handle_from(peer, offered_by, request).await });
                         let bound = handler_bound(&renews, &offered);
@@ -1180,8 +979,6 @@ async fn serve_connection(
                 _ = async {
                     tokio::join!(
                         forwards.acquire_many(MAX_CONCURRENT_FORWARDS_PER_STREAM as u32),
-                        controls.acquire_many(MAX_CONTROLS_PER_STREAM as u32),
-                        batches.acquire_many(MAX_CONCURRENT_BATCHES_PER_STREAM as u32),
                         rafts.acquire_many(MAX_RAFT_PER_STREAM as u32),
                     )
                 } => {}
@@ -1191,33 +988,50 @@ async fn serve_connection(
     }
 }
 
-/// `response` as a caller that offered `caller` reads it: a learner's answer
-/// to one that did not offer [`PeerCapabilities::LEARNER_ACKS`], or a
-/// kept-ballot fence answer to one that did not offer
-/// [`PeerCapabilities::KEPT_BALLOTS`], or an attested one to one that did not
-/// offer [`PeerCapabilities::UNIFIED_FENCE`], goes as the original kind, which such
-/// a caller reads as it always has; and a refusal to one that did not offer
-/// [`PeerCapabilities::REFUSAL_REASONS`] goes without its reason, a body such
-/// a caller would not decode.
+/// Refuse a request that came before the peer's `Hello`, and end the
+/// connection.
+async fn refuse_before_hello(
+    kind: u16,
+    correlation_id: u64,
+    send: &tokio::sync::Mutex<quinn::SendStream>,
+    connection: &QuicConnection,
+) {
+    tracing::warn!(
+        kind,
+        peer = %connection.info().peer_addr,
+        "refusing an internal peer: it sent a request before its Hello",
+    );
+    metrics::record_inbound_rejected("no_hello");
+    let refusal = InternalMessage::ForwardPublishError(ForwardPublishError {
+        correlation_id,
+        code: ErrorCode::Unauthorized,
+        detail: "a peer must say Hello before anything else".to_string(),
+    });
+    let mut send = send.lock().await;
+    let _ = write_frame(&mut send, &refusal).await;
+    let _ = send.finish();
+    connection.close(HELLO_REQUIRED_CLOSE_CODE.into(), b"request before Hello");
+}
+
+/// The answer to a frame whose kind this build does not decode. A retired
+/// kind gets the answer the broker gave it before it was retired, so a peer
+/// that still sends one sees no change.
+pub(crate) fn unknown_kind_refusal(kind: u16, correlation_id: u64) -> InternalMessage {
+    match felix_wire::internal::retired_kind(kind) {
+        Some(retired) => retired.refuse(correlation_id),
+        None => InternalMessage::ForwardPublishError(ForwardPublishError {
+            correlation_id,
+            code: ErrorCode::UnsupportedKind,
+            detail: format!("this broker does not know frame kind {kind}"),
+        }),
+    }
+}
+
+/// `response` as a caller that offered `caller` reads it: a refusal to one
+/// that did not offer [`PeerCapabilities::REFUSAL_REASONS`] goes without its
+/// reason, a body such a caller would not decode.
 pub fn for_caller(response: InternalMessage, caller: PeerCapabilities) -> InternalMessage {
     match response {
-        InternalMessage::ReplicateOk(ok)
-            if ok.learner && !caller.contains(PeerCapabilities::LEARNER_ACKS) =>
-        {
-            InternalMessage::ReplicateOk(felix_wire::internal::ReplicateOk {
-                learner: false,
-                ..ok
-            })
-        }
-        InternalMessage::FenceOk(mut ok) => {
-            if !caller.contains(PeerCapabilities::UNIFIED_FENCE) {
-                ok.attestation = None;
-            }
-            if !caller.contains(PeerCapabilities::KEPT_BALLOTS) {
-                ok.kept_ballot = false;
-            }
-            InternalMessage::FenceOk(ok)
-        }
         InternalMessage::ReplicateError(err)
             if err.reason.is_some() && !caller.contains(PeerCapabilities::REFUSAL_REASONS) =>
         {
@@ -1288,45 +1102,4 @@ fn overloaded(request: &InternalMessage) -> InternalMessage {
             detail,
         }),
     }
-}
-
-/// The limit for the peer a stream belongs to. A stream that has not said
-/// hello has no node id yet, so its connection gets a limit of its own.
-fn peer_batch_limit(
-    offered: &Offered,
-    identity: &parking_lot::Mutex<Option<Arc<str>>>,
-    connection_limit: &Arc<Semaphore>,
-) -> Arc<Semaphore> {
-    let Some(node) = identity.lock().clone() else {
-        return Arc::clone(connection_limit);
-    };
-    peer_limit(&offered.peer_batches, node)
-}
-
-/// The node's limit, made on first use. Entries nothing holds and that have
-/// every permit back are dropped here, so changing node ids do not grow the map.
-pub(super) fn peer_limit(peers: &PeerBatches, node: Arc<str>) -> Arc<Semaphore> {
-    let mut peers = peers.lock();
-    peers.retain(|_, limit| {
-        Arc::strong_count(limit) > 1 || limit.available_permits() < MAX_SERVED_BATCHES_PER_PEER
-    });
-    Arc::clone(
-        peers
-            .entry(node)
-            .or_insert_with(|| Arc::new(Semaphore::new(MAX_SERVED_BATCHES_PER_PEER))),
-    )
-}
-
-/// Who the peer said it is, for a handler that keeps ballots. Ballots name a
-/// leader by this identity, so it goes to the handler only when this broker
-/// keeps them.
-fn ballot_identity(
-    offered: &Offered,
-    identity: &parking_lot::Mutex<Option<Arc<str>>>,
-) -> Option<Arc<str>> {
-    offered
-        .capabilities
-        .contains(PeerCapabilities::BALLOTS)
-        .then(|| identity.lock().clone())
-        .flatten()
 }

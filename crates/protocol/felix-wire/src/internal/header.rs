@@ -27,16 +27,14 @@ pub const INTERNAL_VERSION: u16 = 1;
 /// a peer-provided number.
 pub const MAX_BODY_BYTES: u32 = 64 * 1024 * 1024;
 
-/// Most bytes the incarnation and set-stamp envelopes add around a body.
+/// Most bytes envelopes add around a body. Room for two, as when the retired
+/// set stamp could wrap the incarnation envelope, so the inner body limit did
+/// not move when it went.
 pub const MAX_ENVELOPE_BYTES: u32 = 36;
 
 /// Largest body `encode` accepts before wrapping it, so a body that fits stays
-/// under [`MAX_BODY_BYTES`] once both envelopes go around it.
+/// under [`MAX_BODY_BYTES`] once an envelope goes around it.
 pub const MAX_INNER_BODY_BYTES: u32 = MAX_BODY_BYTES - MAX_ENVELOPE_BYTES;
-
-/// Bytes the `FromCopy` envelope puts in front of a body: the correlation
-/// id, the copy id and the inner kind. They count toward [`MAX_BODY_BYTES`].
-pub const FROM_COPY_BYTES: u32 = 26;
 
 /// Fixed-size header preceding every internal body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,21 +92,12 @@ pub enum Kind {
     NotLeader = 4,
     Hello = 5,
     HelloOk = 6,
-    ReplicateRecords = 7,
-    ReplicateOk = 8,
+    /// A refusal. Once the hybrid's replication answer, now how a listener
+    /// refuses a Raft message it is too busy for or could not answer in time.
     ReplicateError = 9,
-    ReplicateBootstrap = 10,
     ForwardCacheOp = 11,
     ForwardCacheOk = 12,
     ForwardCacheError = 13,
-    ReplicateCacheRecords = 14,
-    ReplicateCacheBootstrap = 15,
-    ReplicateGroupRecords = 16,
-    ReplicateGroupBootstrap = 17,
-    ReplicateDeadLetterRecords = 18,
-    ReplicateDeadLetterBootstrap = 19,
-    ReplicateCounterRecords = 20,
-    ReplicateCounterBootstrap = 21,
     /// `ForwardPublish` plus the publisher's credential. A separate kind
     /// because existing body layouts are frozen: an owner that predates it
     /// refuses the kind, and one that knows it refuses the old kind instead,
@@ -116,20 +105,6 @@ pub enum Kind {
     AuthorizedForwardPublish = 22,
     /// `ForwardCacheOp` plus the caller's credential, by the same reasoning.
     AuthorizedForwardCacheOp = 23,
-    /// The leader tells a halted follower to discard its copy of a shard's log
-    /// and start again from the leader's oldest record.
-    ReplicateRebuild = 24,
-    /// `ReplicateRecords` whose records carry idempotent producers' marks.
-    /// A separate kind so an unmarked batch stays byte for byte what an older
-    /// follower reads, and a marked one is refused by it rather than stored
-    /// without the marks.
-    ReplicateMarkedRecords = 25,
-    /// Any of a shard's logs' records, with their marks, the log they belong
-    /// to, and the leader's commit offset. Sent only when there is a commit
-    /// offset to carry; without one a batch travels as its log's own kind, so
-    /// an older follower reads exactly what it always did, and it refuses
-    /// this kind rather than storing records without learning the offset.
-    ReplicateCommittedRecords = 26,
     /// `Hello` followed by the caller's capability bits. A separate kind so a
     /// peer that predates the bits refuses it, and the caller learns that in
     /// one round trip instead of guessing.
@@ -137,30 +112,12 @@ pub enum Kind {
     /// `HelloOk` followed by the responder's capability bits; the answer to
     /// `HelloCapable`.
     HelloCapableOk = 28,
-    /// A promoted leader fences a replica.
-    Fence = 29,
-    /// The replica took the fence.
-    FenceOk = 30,
-    /// The leader that fenced a replica reads its log's tail.
-    ReplicateFetch = 31,
-    /// Any of a shard's logs' records, as `ReplicateCommittedRecords` carries
-    /// them, with the generations that wrote them. An older follower refuses
-    /// it rather than labelling the records with the sender's generation.
-    ReplicateLabelledRecords = 32,
-    /// `ReplicateFetch`, answered with `ReplicateLabelledRecords`.
-    ReplicateLabelledFetch = 33,
     /// `ForwardCacheOp` with a condition, answered with
     /// `ConditionalForwardCacheOk`. A separate kind so an older owner refuses
     /// it instead of making the write unconditionally.
     ConditionalForwardCacheOp = 34,
     /// `ForwardCacheOk` with whether the write was made and a version.
     ConditionalForwardCacheOk = 35,
-    /// `ReplicateLabelledRecords` followed by each record's append time on
-    /// the sender. An older follower refuses it rather than stamping the
-    /// records with its own clock.
-    ReplicateTimedRecords = 36,
-    /// `ReplicateLabelledFetch`, answered with `ReplicateTimedRecords`.
-    ReplicateTimedFetch = 37,
     /// A follower asks the broker leading one of its shards whether it is
     /// there. Sent only to a peer that offered [`PeerCapabilities::PING`].
     ///
@@ -168,40 +125,14 @@ pub enum Kind {
     Ping = 38,
     /// The answer to `Ping`, given by the broker's serving runtime.
     Pong = 39,
-    /// A replication request (records, bootstrap, rebuild, fence or fetch)
-    /// or a forwarded publish or cache op, with the stream or cache
-    /// incarnation it is for: the correlation id, the incarnation, the inner
-    /// kind and the inner body. A replication request is wrapped only once
-    /// the fleet finalized incarnations, so every peer reads it; a forward
-    /// only to a peer that offered [`PeerCapabilities::FORWARD_INCARNATION`],
-    /// since a broker that predates it refuses the envelope around a forward.
+    /// A forwarded publish or cache op with the stream or cache incarnation
+    /// it is for: the correlation id, the incarnation, the inner kind and the
+    /// inner body. Sent only to a peer that offered
+    /// [`PeerCapabilities::FORWARD_INCARNATION`], since a broker that
+    /// predates it refuses the envelope around a forward.
     ///
     /// [`PeerCapabilities::FORWARD_INCARNATION`]: super::PeerCapabilities::FORWARD_INCARNATION
     Incarnated = 40,
-    /// `Fence` followed by the election fields: whether the sender is a
-    /// candidate, the set (which carries its generation) and the set being
-    /// left. Sent
-    /// only to a peer that offered [`PeerCapabilities::ELECTION`]; without
-    /// the fields a fence travels as kind 29, byte for byte as before.
-    ///
-    /// [`PeerCapabilities::ELECTION`]: super::PeerCapabilities::ELECTION
-    ElectionFence = 41,
-    /// A records batch with the generation of the replica set the sender
-    /// counts: the correlation id, the set generation, the inner kind and the
-    /// inner body. The inner kind is any records kind or [`Kind::Incarnated`]
-    /// around one. Sent only to a peer that offered
-    /// [`PeerCapabilities::ELECTION`].
-    ///
-    /// [`PeerCapabilities::ELECTION`]: super::PeerCapabilities::ELECTION
-    SetStamped = 42,
-    /// A would-be candidate asks a replica whether it would vote, without
-    /// either side persisting anything. Sent only to a peer that offered
-    /// [`PeerCapabilities::ELECTION`].
-    ///
-    /// [`PeerCapabilities::ELECTION`]: super::PeerCapabilities::ELECTION
-    PreVote = 43,
-    /// The answer to `PreVote`: granted, or refused with a reason.
-    PreVoteAnswer = 44,
     /// `ConditionalForwardCacheOp` for a put that asks the owner to mint a
     /// lease token if it applies, answered with `LeaseForwardCacheOk`. A
     /// separate kind so an older owner refuses it instead of writing without
@@ -210,23 +141,6 @@ pub enum Kind {
     /// The conditional write's outcome and the lease token, or why there is
     /// none.
     LeaseForwardCacheOk = 46,
-    /// `ReplicateOk` from a follower whose copy is a learner. Same body; a
-    /// separate kind so an answer that does not say it is one stays byte for
-    /// byte what an older leader reads.
-    ReplicateLearnerOk = 47,
-    /// `ElectionFence` followed by the older sets the fence also needs a
-    /// majority of: a count (at least one) and the sets. Sent only to a peer
-    /// that offered [`PeerCapabilities::KEPT_SETS`]; a fence with no older
-    /// set travels as kind 41, byte for byte as before.
-    ///
-    /// [`PeerCapabilities::KEPT_SETS`]: super::PeerCapabilities::KEPT_SETS
-    ElectionKeptFence = 48,
-    /// `ReplicateTimedRecords` followed by each record's key-and-headers
-    /// block. An older follower refuses it rather than storing the records
-    /// without their blocks.
-    ReplicateHeaderedRecords = 49,
-    /// `ReplicateTimedFetch`, answered with `ReplicateHeaderedRecords`.
-    ReplicateHeaderedFetch = 50,
     /// `AuthorizedForwardPublish` followed by each record's key-and-headers
     /// block. An older owner refuses it rather than writing the records
     /// without their blocks.
@@ -235,22 +149,6 @@ pub enum Kind {
     /// sequence it is applied under. An older owner refuses it rather than
     /// writing the batch without the sequence check.
     SequencedForwardPublish = 52,
-    /// `FenceOk` from a replica whose kept ballot named the sender at the
-    /// generation before. Same body; a separate kind so an answer without
-    /// the attestation stays byte for byte what an older leader reads.
-    FenceKeptOk = 53,
-    /// `FenceOk` followed by the replica's attestation: the set generation
-    /// its promises count from and a flags byte (trusted, kept ballot). An
-    /// older leader refuses the kind rather than reading the answer without
-    /// it.
-    FenceAttestedOk = 54,
-    /// `ReplicateHeaderedRecords` followed by a `u32` count and that many
-    /// (generation, start offset) pairs: the generation that wrote each run of
-    /// records. An older follower refuses it rather than labelling the records
-    /// with the sender's generation.
-    ReplicateStampedRecords = 55,
-    /// `ReplicateHeaderedFetch`, answered with `ReplicateStampedRecords`.
-    ReplicateStampedFetch = 56,
     /// One Raft message for a member of a per-shard group: the correlation
     /// id, then a body the replication crate lays out. Sent only to a peer
     /// that offered [`PeerCapabilities::RAFT`].
@@ -259,30 +157,6 @@ pub enum Kind {
     Raft = 57,
     /// The answer to `Raft`, laid out the same way.
     RaftAnswer = 58,
-    /// `Fence` (never with election fields) followed by the sealing copy's
-    /// 16-byte id. Sent only to a peer that offered
-    /// [`PeerCapabilities::SWITCH_SEAL`].
-    ///
-    /// [`PeerCapabilities::SWITCH_SEAL`]: super::PeerCapabilities::SWITCH_SEAL
-    SealFence = 59,
-    /// The answer to `SealFence`: `FenceOk`, a flags byte (kept ballot), and
-    /// the start of the shard's log, its dead letters and its cursors.
-    SealFenceOk = 60,
-    /// The seal's record for a follower to check and append: the shard, the
-    /// sealing copy's id, the offset, the timestamp, then the payload to the
-    /// end of the frame. Sent only to a peer that offered
-    /// [`PeerCapabilities::SWITCH_SEAL`].
-    ///
-    /// [`PeerCapabilities::SWITCH_SEAL`]: super::PeerCapabilities::SWITCH_SEAL
-    SealAck = 61,
-    /// The answer to `SealAck`: the follower's copy id.
-    SealAckOk = 62,
-    /// A request from a named copy: the correlation id, the 16-byte copy id,
-    /// the inner kind and the inner body. Outermost, never nested. Sent only
-    /// to a peer that offered [`PeerCapabilities::SWITCH_SEAL`].
-    ///
-    /// [`PeerCapabilities::SWITCH_SEAL`]: super::PeerCapabilities::SWITCH_SEAL
-    FromCopy = 63,
     /// `AuthorizedForwardPublish` followed by the producer id and batch
     /// sequence: a sequenced forward with no key-and-headers block, which
     /// `SequencedForwardPublish` has no encoding for. Sent only to a peer
@@ -319,63 +193,25 @@ impl Kind {
             4 => Ok(Kind::NotLeader),
             5 => Ok(Kind::Hello),
             6 => Ok(Kind::HelloOk),
-            7 => Ok(Kind::ReplicateRecords),
-            8 => Ok(Kind::ReplicateOk),
             9 => Ok(Kind::ReplicateError),
-            10 => Ok(Kind::ReplicateBootstrap),
             11 => Ok(Kind::ForwardCacheOp),
             12 => Ok(Kind::ForwardCacheOk),
             13 => Ok(Kind::ForwardCacheError),
-            14 => Ok(Kind::ReplicateCacheRecords),
-            15 => Ok(Kind::ReplicateCacheBootstrap),
-            16 => Ok(Kind::ReplicateGroupRecords),
-            17 => Ok(Kind::ReplicateGroupBootstrap),
-            18 => Ok(Kind::ReplicateDeadLetterRecords),
-            19 => Ok(Kind::ReplicateDeadLetterBootstrap),
-            20 => Ok(Kind::ReplicateCounterRecords),
-            21 => Ok(Kind::ReplicateCounterBootstrap),
             22 => Ok(Kind::AuthorizedForwardPublish),
             23 => Ok(Kind::AuthorizedForwardCacheOp),
-            24 => Ok(Kind::ReplicateRebuild),
-            25 => Ok(Kind::ReplicateMarkedRecords),
-            26 => Ok(Kind::ReplicateCommittedRecords),
             27 => Ok(Kind::HelloCapable),
             28 => Ok(Kind::HelloCapableOk),
-            29 => Ok(Kind::Fence),
-            30 => Ok(Kind::FenceOk),
-            31 => Ok(Kind::ReplicateFetch),
-            32 => Ok(Kind::ReplicateLabelledRecords),
-            33 => Ok(Kind::ReplicateLabelledFetch),
             34 => Ok(Kind::ConditionalForwardCacheOp),
             35 => Ok(Kind::ConditionalForwardCacheOk),
-            36 => Ok(Kind::ReplicateTimedRecords),
-            37 => Ok(Kind::ReplicateTimedFetch),
             38 => Ok(Kind::Ping),
             39 => Ok(Kind::Pong),
             40 => Ok(Kind::Incarnated),
-            41 => Ok(Kind::ElectionFence),
-            42 => Ok(Kind::SetStamped),
-            43 => Ok(Kind::PreVote),
-            44 => Ok(Kind::PreVoteAnswer),
             45 => Ok(Kind::LeaseForwardCacheOp),
             46 => Ok(Kind::LeaseForwardCacheOk),
-            47 => Ok(Kind::ReplicateLearnerOk),
-            48 => Ok(Kind::ElectionKeptFence),
-            49 => Ok(Kind::ReplicateHeaderedRecords),
-            50 => Ok(Kind::ReplicateHeaderedFetch),
             51 => Ok(Kind::HeaderedForwardPublish),
             52 => Ok(Kind::SequencedForwardPublish),
-            53 => Ok(Kind::FenceKeptOk),
-            54 => Ok(Kind::FenceAttestedOk),
-            55 => Ok(Kind::ReplicateStampedRecords),
-            56 => Ok(Kind::ReplicateStampedFetch),
             57 => Ok(Kind::Raft),
             58 => Ok(Kind::RaftAnswer),
-            59 => Ok(Kind::SealFence),
-            60 => Ok(Kind::SealFenceOk),
-            61 => Ok(Kind::SealAck),
-            62 => Ok(Kind::SealAckOk),
-            63 => Ok(Kind::FromCopy),
             64 => Ok(Kind::PlainSequencedForwardPublish),
             65 => Ok(Kind::RecordSequencedForwardPublish),
             66 => Ok(Kind::ClientCertified),

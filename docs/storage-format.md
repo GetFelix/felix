@@ -67,8 +67,6 @@ a segment, should be rejected on its first four bytes rather than misparsed.
   last-rotation                              ← the id the last rotation gave the directory, the one before, and the registration then
   minted-id                                  ← an id a start wrote new, and the registration that bound it
   registered-at                              ← the node record's registration time, beside the incarnation
-  copy-trust                                 ← which copies a leader vouched for since the id last rotated
-  copy-trust-kept                            ← a release that keeps copy-trust ran here
   raft-marks-before-<id>                     ← the Raft marks a relaxed crash set aside under the id it rotated away
   run-token                                  ← this run's token, which the run witness outside the directory names
   node-id                                    ← the id offloaded keys start with, when offload is on without FELIX_NODE_ID
@@ -82,7 +80,6 @@ a segment, should be rejected on its first four bytes rather than misparsed.
     rewind-pending                           ← a reset or truncation a crash cut short, finished at the next open
     replica                                  ← accepted generation and commit offset, once replicated
     ballot                                   ← the leader that generation was accepted from
-    replica-set                              ← the replicas this one counts, and the set it is leaving
     engine                                   ← only in a Raft shard's directory: which engine writes it
     raft-purged                              ← a Raft log's last purged id
     raft-base-adopted                        ← empty; a pulled re-form base Raft is not shown until its gap snapshot installs
@@ -1475,14 +1472,7 @@ generation, the four bytes `SEAL`, a version byte (`1`), the seal's start,
 the 32-byte digest of the records from the start to the record, and for the
 dead-letter log and then the group-cursor log a start, an end and a digest,
 149 bytes in all, big-endian. A reader that takes the generation from the
-first eight bytes reads it as before. And each copy that takes the seal
-writes a `switch-seal` file in the shard's directory: the magic `FLSP`, a
-version (`1`), the generation, the sealing copy's 16-byte storage id, a
-claimed flag (`0` or `1`) and a CRC-32 over the rest, 35 bytes. It is
-written as the ballot is (a temporary file, fsync, rename, fsync of the
-directory). One that does not decode fails the open: it cannot be rebuilt.
-
-> `crates/server/felix-storage/src/disk_log/switch/seal/tests.rs`.
+first eight bytes reads it as before.
 
 A directory the hybrid wrote becomes a Raft log only through the switch to
 Raft (`docs/per-shard-raft.md`, "Moving a shard from the hybrid to Raft").
@@ -2130,7 +2120,7 @@ an empty leader, does not decode.
 
 The mark belongs to the vote in the same file, so it is on disk exactly when
 that vote is. The open reads it only when it takes the ballot's leader: a
-ballot behind `replica`, or behind a newer `replica-set`, belongs to an older
+ballot behind `replica` belongs to an older
 generation, and the shard opens with no leader and no mark.
 
 Written the same way as `replica`, and before it when a generation is raised,
@@ -2146,102 +2136,22 @@ carries the generation into `replica`, so a vote costs one file's fsyncs
 `replica` does. A separate file so that a build that predates ballots ignores
 it and still opens the shard.
 
-An empty leader (`leader_len` 0) is a generation given up: a broker back from
-a crash that may have cost it records it acknowledged writes it over its own
-ballot, so no leader is accepted at that generation, this broker included,
-and only a newer one replaces it (`DiskLog::give_up_generation`; see
-`docs/replication-design.md`, "A leader's own crash").
+An empty leader (`leader_len` 0) is a generation an older release gave up:
+no leader is accepted at that generation and only a newer one replaces it. No
+current build writes one, and a Raft vote never names an empty leader.
 
-## `replica-set`: the replicas this one counts
+## Retired files
 
-Beside `ballot`, once a broker that keeps replica sets has recorded the set of
-an assignment: the assignment's generation, its members, and while a change of
-set is pending the set being left.
+The hybrid engine kept files that nothing reads any more. A shard open
+removes `replica-set`, its `replica-set.tmp.<pid>.<n>` temporaries,
+`switch-seal` and `switch-seal.tmp` from the shard's directory, and a start
+removes `copy-trust`, `copy-trust-kept` and their `.tmp` temporaries from the
+durable root. Neither reads them first, so one that does not decode no longer
+fails the open.
 
-```text
- 0   4  magic        u32  "FLRS"
- 4   2  version      u16  1
- 6   2  flags        u16  bit 0: a set being left follows;
-                          bit 1: a wiped mark follows;
-                          bit 2: earlier sets follow; other bits must be 0
- 8   .  set          the current set
- .   .  leaving      the set being left, only when flags bit 0 is set
- .   .  wiped        this copy's wiped mark, only when flags bit 1 is set:
-                       2  node_len   u16  at most 1024
-                       n  node       utf-8 node id the copy answers as
-                       1  learner    u8   1 while still a learner, else 0
- .   .  earlier      only when flags bit 2 is set: a count (u16, 1 to 16),
-                     then that many sets, newest first
- .   4  crc          u32  crc32 over everything before it
-```
-
-Each set is:
-
-```text
- 0   8  generation   u64  the assignment's generation
- 8   2  count        u16  at most 64
-10   .  members      count entries, each:
-                       2  node_len   u16  at most 1024
-                       n  node       utf-8 node id
-                       1  flags     u8   bit 0: a storage id follows;
-                                     bit 1: learner; bit 2: wiped;
-                                     other bits must be 0
-                      16  storage    the storage id the fence counts the member
-                                     under, only when flags bit 0 is set
-```
-
-A learner is listed but not counted: it is re-admitted to the set and not yet
-caught up, so it does not vote and no majority includes it.
-
-Only a copy sets the wiped bit, on its own entry, when it finds it lost what it
-held. It tells a wiped learner from a staged one, and outlasts the learner bit
-until the copy's group logs have caught up too. The file keeps the mark a
-second time, in the `wiped` section, apart from the member lists. A newer set
-can list the copy only as leaving, or not at all, and name it again later; the
-section survives all of those, and each newer set that lists the copy gets the
-mark copied onto its entry. Only re-admission ends it. A build that predates
-the mark refuses the file, as it would any unknown flag; brokers set it only
-once `joint_fence` is finalized and the build allows it.
-
-The earlier sets are older sets a fence may still need a majority of: sets
-of generations this log holds no record of, and the sets their fences were
-leaving. Accepting a newer set carries the kept ones forward until the log
-durably holds a record of the set being replaced, so they are dropped only on
-evidence that a later generation opened. They are newest first, each is older
-than the current set, and none names the same members as another kept set;
-a file breaking any of that is refused. A raise that adds a set is refused
-once the file would hold more than 17 distinct sets, counting the current set
-and the set being left, so a raise naming only kept sets always fits. A file without them is byte for byte what an older
-build writes; a build that predates them refuses a file that has them, which
-fails the open. Brokers write them only once `joint_fence` is finalized, so
-a fleet that can still roll back has none. The one exception is a replica
-that restarted and has not yet learned whether it is: it keeps them, since
-dropping sets a finalized fleet needs is unsafe, and drops them at its next
-set once it learns the feature is off.
-
-A set is refused, on write and on read, when it lists a node id twice or a
-storage id twice, or when the set being left is not older than the current one.
-Each write has a temporary of its own (`replica-set.tmp.<pid>.<n>`), so
-concurrent writes never share a file; two to one shard leave whichever renames
-last, and the caller orders them. The open removes leftover temporaries.
-Writing is blocking and meant for `spawn_blocking`.
-
-Written the same way as `ballot`: a temporary file next to it,
-fsynced, renamed into place, then the directory fsynced. A crash leaves the old
-set or the new one, and a leftover temporary is never read. The write returns only after all of that, so a replica that
-answers at a set afterwards has made a promise that survives a restart. The
-pending set is cleared by writing a set without it.
-
-A missing file means no set was ever recorded: a shard from a build that
-predates it, or a new one. A file that is present and does not decode, whether
-by checksum, a bad flag or count, a duplicate member, a truncation, or bytes after the last
-member, fails the open, as `ballot` does: it cannot be rebuilt from the log,
-and reading it as no set would let the replica count the wrong majority. A
-separate file so that a build that predates it ignores it and still opens the
-shard.
-
-Nothing reads or writes it yet. The replica's set checks will, as described in
-`docs/replication-design.md`, "Electing without the control plane".
+> `crates/server/felix-storage/src/disk_log/tests/retired_files.rs` and
+> `a_start_removes_the_retired_copy_trust_files_unread` in
+> `crates/server/felix-storage/src/run_state/tests.rs`.
 
 ## `offload.manifest`: segments with a copy in the object store
 
@@ -2917,94 +2827,6 @@ every re-form's base with the new epoch's last (`bases`), the start
 (`start`), and the copy's last index when planned (`last`). A start that
 finds it under the current storage id finishes it; one minted under another
 id is dropped and the group is planned again.
-
-## `copy-trust`: which copies hold what they acknowledged
-
-One text file at the durable root, kept apart from every copy's ballot so
-that taking a ballot never changes it. Every start writes it if it is
-missing, before anything reads it. Every write goes through `copy-trust.tmp`,
-synced, renamed and the directory synced.
-
-```text
-copy_trust
-storage_id <the directory's storage id, 32 hex digits>
-untrusted all
-untrusted except <key>
-doubted <key>
-unkept <key>
-unkept_since <key> <generation>
-readmitted <key> <generation> <storage id, 32 hex digits>
-```
-
-The first line is fixed. `storage_id` names the id the file was written
-under. A file that names another id than `storage-id` holds, or none, reads
-as every mark on every copy: an older release may have rotated the id after
-a crash without touching this file, so after a downgrade and an upgrade its
-vouches say nothing. A rotation writes the file under the id it is about to
-take, before it takes it. Each later line names one of three marks and either
-`all`, or a key. After `<mark> all`, `<mark> except <key>` names a copy
-without the mark. Without `all`, `<mark> <key>` names a copy with it. A key
-is the shard's replication key (tenant, namespace, stream, shard and kind) as
-JSON, in lowercase hex. Lines are sorted.
-
-- **untrusted**: the copy may lack records its seat acknowledged. A start
-  that rotates the storage id (`run-state`) writes `untrusted all` before it
-  writes the new id, so a crash in between still distrusts every copy. A copy
-  loses the mark when a leader ships it a batch that leaves it level through
-  the leader's generation start and the batch's commit offset, above zero,
-  or, on a shard that never held a record, when an empty batch from a leader
-  whose generation starts at 0 finds the copy empty
-  (`docs/replication-design.md`, "One fence rule for every change of
-  leader"). The next rotation marks every copy again.
-- **doubted**: a copy this broker led before such a crash. Written before the
-  copy takes a newer leader's ballot, and a batch that cannot write it is
-  refused. Cleared when a newer leader ships the copy level with its
-  generation start.
-- **unkept**: a copy that took a ballot while its promises counted for
-  nothing, as a learner answering a unified fence does. Written before that
-  ballot, with `unkept_since` naming the newest generation such a ballot was
-  taken at (absent reads as 0). Cleared only by a readmission: the copy's log
-  counts a set newer than that generation naming it, under its own storage
-  id, as a voter, and holds that set's generation start, shipped by that
-  set's leader or a later one. A batch alone does not clear it. Such a ballot is no
-  kept promise, even after a crash that keeps it.
-
-A `readmitted` line is for a directory that lost its ballots (a wipe, a
-restore, or a replacement for a lost copy). Its lost-copy marker never
-clears, so on its own no copy there would keep a promise again. The line
-names a copy the same kind of readmission brought back, the generation of
-the set that did, and the storage id the copy had then. From then on the
-copy's promises count for that set and later ones. It counts only while the
-directory still has that storage id, so any rotation since, a restore among
-them, ends it. The first readmission under an id stands. Writing the line
-also marks the copy untrusted, so only a vouch from after the readmission
-trusts it. The line counts only while the broker knows the fleet has not
-finalized `replica_election` (`docs/replication-design.md`, "Readmission and
-elections").
-
-A rotation keeps `doubted`, `unkept` and the `readmitted` lines, which then
-no longer match the id. A file that does not decode reads as every mark on
-every copy, and the next write keeps that, so each copy clears only by the
-rules above. A directory that ran before without the file, such
-as one an older release ran on, starts with `untrusted all` only, and only
-when `copy-trust-kept` is absent too. It doubts
-nothing, since nothing says which copy it led and doubting all of them would
-refuse an older caller's fence on every idle shard, and it marks nothing
-unkept, since an older release never gave a learner a ballot. When the file
-does not say since when a copy is unkept, the broker writes its current
-ballot's generation as `unkept_since` before the copy takes a newer ballot. An older release
-neither reads nor writes the file. A release from before `readmitted` lines
-reads a file holding one as one that does not decode.
-
-## `copy-trust-kept`: a release that keeps `copy-trust` ran here
-
-One text file at the durable root holding `copy_trust` and a newline,
-written, synced, the first time a start writes `copy-trust`, before it does,
-and never removed. It is what tells a directory an older release ran on
-from one whose `copy-trust` was lost: with it, a missing `copy-trust` reads
-as every mark on every copy. It is a file of its own because `run-state` and
-`storage-id` decode strictly, and an older release would take a changed one
-for a crash or a new directory. An older release neither reads nor writes it.
 
 ## `run-token`: the run the witness names
 

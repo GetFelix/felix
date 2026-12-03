@@ -879,7 +879,7 @@ fn an_unreadable_rotated_ids_record_claims_no_id() {
 fn a_deleted_storage_id_starts_the_raft_marks_over() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut fresh = counter(0);
-    let marks = dir.path().join(copy_trust::RAFT_MARKS);
+    let marks = dir.path().join(rotation::RAFT_MARKS);
     begin_on(dir.path(), ON_COMMIT, &mut fresh);
     std::fs::write(&marks, b"marks").expect("marks");
     mark_clean(
@@ -941,7 +941,7 @@ fn dated(registered_at_millis: u64, incarnation: u64) -> Binding {
 }
 
 fn rotate(root: &Path, fresh: u8) -> StorageId {
-    copy_trust::rotate_storage_id(root, [fresh; 16]).expect("rotate")
+    rotation::rotate_storage_id(root, [fresh; 16]).expect("rotate")
 }
 
 /// **A rotation is bound to the registration the directory held then, and a
@@ -1265,7 +1265,7 @@ fn a_later_rotation_voids_the_evidence() {
     let mut fresh = counter(0);
     begin_on(dir.path(), PERIODIC, &mut fresh);
     begin_in(dir.path(), PERIODIC, REBOOTED, &mut fresh);
-    let operator = copy_trust::rotate_storage_id(dir.path(), [200; 16]).expect("rotate");
+    let operator = rotation::rotate_storage_id(dir.path(), [200; 16]).expect("rotate");
     assert!(relaxed_crash_sources(dir.path()).expect("read").is_empty());
     begin_on(dir.path(), PERIODIC, &mut fresh);
     assert_eq!(
@@ -1412,4 +1412,22 @@ fn a_restored_directory_whose_last_run_crashed_relaxed_is_recorded_as_a_restore(
             restore: true
         }]
     );
+}
+
+/// **A data directory with the hybrid's `copy-trust` files starts**, and the
+/// start removes them without reading them.
+#[test]
+fn a_start_removes_the_retired_copy_trust_files_unread() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut fresh = counter(0);
+    let begun = begin_on(dir.path(), PERIODIC, &mut fresh);
+    mark_clean(dir.path(), begun.id).expect("stop");
+    for name in RETIRED_FILE_NAMES {
+        std::fs::write(dir.path().join(name), b"\xffnot a copy-trust record").expect("write");
+    }
+    let again = begin_on(dir.path(), PERIODIC, &mut fresh);
+    assert_eq!(again.id, begun.id, "a clean stop keeps the id");
+    for name in RETIRED_FILE_NAMES {
+        assert!(!dir.path().join(name).exists(), "{name} was kept");
+    }
 }

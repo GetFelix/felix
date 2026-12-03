@@ -736,7 +736,7 @@ Four properties:
    broker's log. The process does not exit and `/live` stays ok. The broker also attests no trusted copy to a fence from then on.
    See "A failed flush" in [replication-engine.md](replication-engine.md) for
    what a replicated shard does. A failed sync of a node record, such as the
-   copy-trust record, also answers 503.
+   registration, also answers 503.
 
    A poisoned per-shard Raft log stops that shard's copy only, and `/ready`
    stays 200. The copy's group stops, so it takes no write, answers no read
@@ -795,7 +795,7 @@ Four properties:
      `replaced-storage`, `lost-copy`, `rotated-ids`,
      `relaxed-crash-id`,
      `last-rotation`, `registered-at`,
-     `copy-trust`, `copy-trust-kept`, `run-token`, `controlplane.view`
+     `run-token`, `controlplane.view`
      (written or removed), the stream incarnation markers under `.streams/`,
      and moving a deleted stream's directory into `.deleted/`. There is no
      log to poison, so a failed sync of one stops every later durable record
@@ -807,7 +807,7 @@ Four properties:
      included. The broker counts it as a poisoned log: it attests no trusted
      copy, the run record stops vouching for the boot, and a stop is not
      clean. `/ready` answers 503 with a line such as `a sync of the node
-     record copy-trust failed: (...)`. The control-plane view writer stops
+     record registration failed: (...)`. The control-plane view writer stops
      writing instead of trying again every tick. Because the run record no
      longer vouches for the boot, the next start gives the directory a new
      storage id, and peers send it their copies again.
@@ -1696,13 +1696,6 @@ still written back. So on Linux the id stays. `<root>/run-state` (format in
   instead. An empty record reads as a relaxed crash in an unknown boot, so it
   rotates too, and the cut needs no new file, nor a free block on ext4 or XFS.
 
-A rotation also tells the broker's own fence answers that a copy may be
-short. Before the new id is written, the start records in `<root>/copy-trust`
-that no copy on the directory is trusted. A copy becomes trusted again only
-when a leader ships it level with what that leader acknowledged, and the file
-keeps that across clean restarts until the next rotation. See
-`docs/replication-design.md`, "One fence rule for every change of leader".
-
 A rotation after a relaxed crash can also keep the Raft marks. Before it
 rotates, the start compares the root's mark sequence with the run witness's
 copy and the control plane's copy for the old id. When it is at or above
@@ -1848,7 +1841,7 @@ the copy it led before the crash, and one it followed at an older generation
 than it is named leader at, until a leader has shipped to it again. It gives
 each such replicated shard up instead of reopening it with the shorter log:
 the open is refused before it writes anything, and the shard's ballot is
-rewritten to name no leader (`DiskLog::give_up_generation`), so no later start
+rewritten to name no leader, so no later start
 leads that copy either until a newer leader has shipped to it. Nor does it
 answer a successor's promotion fence from that copy meanwhile. It asks every
 follower where its copy ends and reports that; placement promotes a follower
@@ -1905,24 +1898,14 @@ shard's assignment as the control plane's Raft leader confirms it before it
 takes any leader ([#1332](https://github.com/GetFelix/felix/issues/1332)).
 See `docs/replication-design.md`, "A directory that lost its ballots".
 
-The shard directory also has room for a `replica-set` file: the replicas a
-copy counts for its assignment, and the set it is leaving while a change is
-pending. It is written durably before a copy answers at a set, so a restart
-cannot make the copy forget which majority it was asked to count, and it is
-the one place the old set survives. It is the storage half of replicas
-electing a leader without the control plane; see `docs/replication-design.md`,
-"Electing without the control plane", and `docs/storage-format.md`,
-"`replica-set`". Nothing reads it yet.
-
-`ballot` and `replica-set` are separate renames, so a crash can leave one
-ahead of the other. The code that starts reading them must fix the order it
-writes them in and compare their generations when it loads, as the open does
-for `ballot` and `replica`.
+The hybrid engine also kept `replica-set` in a shard directory and
+`copy-trust` at the durable root. Nothing reads them now: an open or a start
+removes them unread. See `docs/storage-format.md`, "Retired files".
 
 A ballot can also mark its vote committed, meaning a majority granted it.
 That bit is format v2 of the file, written only for a committed vote, and
-`DiskLog::commit_vote` waits for no gate. Nothing in a broker commits a vote
-yet. A save writes the
+a Raft log's `DiskLog::save_vote` writes it for openraft's committed vote. A
+save writes the
 ballot before `replica` (a Raft log's `save_vote` leaves `replica` to its next
 commit write), so a crash at any step of it opens with the vote
 from before the save or the vote it saved, never a mark on a vote that did
