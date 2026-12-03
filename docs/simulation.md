@@ -425,7 +425,7 @@ A failing seed is sorted by its log:
 
 | Kind | What it is | Effect |
 | --- | --- | --- |
-| Real bug | A history violation, a safety finding or a crash. | Fails the shard. A scheduled run opens an issue labelled `dst-nightly`, which a green night closes. |
+| Real bug | A history violation, a group finding, a seed that exercised too little to count, or a crash. | Fails the shard. A scheduled run opens an issue labelled `dst-nightly`, which a green night closes. |
 | Tracked stall | Only the `stalled` finding. | Listed apart in the summary. Fails nothing. |
 
 Each line in the run summary gives the seed, its categories and the exact

@@ -480,10 +480,7 @@ stands is 409 `conflict`; read the shard and retry. A start on an in-memory stre
 shard releases it to the destination, answered with step `owner_released`:
 the owner is named again `draining` with the destination as successor, and
 the destination is named owner once the owner reports the shard closed on a
-heartbeat. The new owner starts empty. Under `replica_election`, a start is
-409 `set_change_pending` while a cut-over's change of replica set waits for
-the leader to report it on both sets; a cancel drops that change and keeps
-the old set (`pending_set_cancelled`).
+heartbeat. The new owner starts empty.
 
 `GET /v1/shard-moves` lists each move's `step` (`staged`, `fenced`,
 `replacing`, `restoring`), `reason` (`drain`, `balance`, `operator`,
