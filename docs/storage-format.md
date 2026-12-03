@@ -2147,10 +2147,13 @@ removes `replica-set`, its `replica-set.tmp.<pid>.<n>` temporaries,
 `switch-seal` and `switch-seal.tmp` from the shard's directory, and a start
 removes `copy-trust`, `copy-trust-kept` and their `.tmp` temporaries from the
 durable root. Neither reads them first, so one that does not decode no longer
-fails the open.
+fails the open. A root that still holds a shard directory the hybrid wrote
+keeps its `copy-trust` files: a broker refuses to start on it, and a rollback
+to 0.7 needs the marks in them.
 
-> `crates/server/felix-storage/src/disk_log/tests/retired_files.rs` and
-> `a_start_removes_the_retired_copy_trust_files_unread` in
+> `crates/server/felix-storage/src/disk_log/tests/retired_files.rs`,
+> `a_start_removes_the_retired_copy_trust_files_unread` and
+> `a_start_on_a_hybrid_root_keeps_the_copy_trust_files` in
 > `crates/server/felix-storage/src/run_state/tests.rs`.
 
 ## `offload.manifest`: segments with a copy in the object store

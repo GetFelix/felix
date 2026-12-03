@@ -208,12 +208,12 @@ where
     let shard_raft = crate::config::shard_raft_settings()?;
     // Before storage opens, so nothing is claimed on a root Raft cannot use.
     #[cfg(feature = "raft")]
-    if let Some(durable) = &durable_config
-        && config.membership.is_none()
-        && shard_engine == crate::config::ShardEngine::Raft
-    {
-        startup::refuse_hybrid_data(&durable.root)?;
-    }
+    startup::refuse_unservable_root(
+        durable_config
+            .as_ref()
+            .map(|durable| durable.root.as_path()),
+        shard_engine,
+    )?;
     log_shard_engine(shard_engine, durable_config.is_some());
     // Only a broker that registers shares shards, so only its engine has to
     // be the cluster's.

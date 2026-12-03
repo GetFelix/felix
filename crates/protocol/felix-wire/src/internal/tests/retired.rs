@@ -110,3 +110,62 @@ fn a_retired_kind_is_refused_as_before() {
         assert_eq!(code, expected, "{}", retired.name);
     }
 }
+
+/// **The retired numbers are exactly these.** Pinned as literals, so taking
+/// an entry off the list (to reuse its number) fails here, not only in the
+/// tests that read the list.
+#[test]
+fn the_retired_numbers_are_pinned() {
+    let kinds: Vec<u16> = RETIRED_KINDS.iter().map(|kind| kind.number).collect();
+    assert_eq!(
+        kinds,
+        [
+            7, 8, 10, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 29, 30, 31, 32, 33, 36, 37, 41,
+            42, 43, 44, 47, 48, 49, 50, 53, 54, 55, 56, 59, 60, 61, 62, 63,
+        ]
+    );
+    let bits: Vec<u8> = RETIRED_CAPABILITY_BITS.iter().map(|bit| bit.bit).collect();
+    assert_eq!(bits, [0, 1, 2, 4, 5, 6, 8, 9, 14, 15, 16, 20, 21, 22, 24]);
+}
+
+/// **Every kind number up to the highest live one is live or retired**, never
+/// free: a gap is a number some build may have used.
+#[test]
+fn every_kind_up_to_the_highest_is_live_or_retired() {
+    let highest = (0..=u16::MAX)
+        .filter(|number| Kind::from_u16(*number).is_ok())
+        .max()
+        .expect("a live kind");
+    assert_eq!(highest, 66);
+    for number in 1..=highest {
+        let live = Kind::from_u16(number).is_ok();
+        let retired = retired_kind(number).is_some();
+        assert!(
+            live != retired,
+            "kind {number}: live {live}, retired {retired}"
+        );
+    }
+}
+
+/// **Every capability bit up to the highest live one is live or retired.**
+#[test]
+fn every_bit_up_to_the_highest_is_live_or_retired() {
+    let source = include_str!("../capabilities.rs");
+    let live: Vec<u8> = source
+        .split("Self(1 << ")
+        .skip(1)
+        .map(|rest| {
+            rest[..rest.find(')').expect("a closing paren")]
+                .parse()
+                .expect("a bit")
+        })
+        .collect();
+    let highest = *live.iter().max().expect("a live bit");
+    assert_eq!(highest, 30);
+    for bit in 0..=highest {
+        let retired = RETIRED_CAPABILITY_BITS
+            .iter()
+            .any(|retired| retired.bit == bit);
+        assert!(live.contains(&bit) != retired, "bit {bit}");
+    }
+}

@@ -659,8 +659,8 @@ Four properties:
    A **failed fsync poisons the log**, whichever path issued it. That covers
    the group commit flush, the io_uring flusher, a seal and its index, a new
    segment's directory entry, a truncation, a retention removal, and the small
-   state files beside the segments (the ballot, the replica set, the replica
-   state with the commit offset, the generation history). A directory sync
+   state files beside the segments (the ballot, the replica state with the
+   commit offset, the generation history). A directory sync
    counts as a flush. The durable bound never moves again. The operation
    that hit the failure returns `StorageError::SyncFailed`, and so does every
    append waiting on that flush. Every later append, commit, flush, state
@@ -690,8 +690,7 @@ Four properties:
    - if it used a relaxed mode, those records were acknowledged, so they
      stay. The open reads every byte past the marked point back and writes it
      again before syncing, so the sync really reaches the disk;
-   - writes the ballot, the replica set, the replica state and the generation
-     history again, from the values read. That is a real write, unlike an
+   - writes the ballot, the replica state and the generation history again, from the values read. That is a real write, unlike an
      fsync of pages the kernel already calls clean;
    - removes the marker last, so a crash part way repeats all of it.
 
@@ -1836,28 +1835,12 @@ still needs `storage-id` deleted by hand; see
 `docs-site/src/content/docs/deployment/backup-and-restore.md`.
 
 **A start that rotated the id leads nothing from a copy that may be short
-of what it acknowledged** ([#1295](https://github.com/GetFelix/felix/issues/1295)):
-the copy it led before the crash, and one it followed at an older generation
-than it is named leader at, until a leader has shipped to it again. It gives
-each such replicated shard up instead of reopening it with the shorter log:
-the open is refused before it writes anything, and the shard's ballot is
-rewritten to name no leader, so no later start
-leads that copy either until a newer leader has shipped to it. Nor does it
-answer a successor's promotion fence from that copy meanwhile. It asks every
-follower where its copy ends and reports that; placement promotes a follower
-that holds at least as much as it kept, or, when every follower holds less,
-names the same broker leader again at a new generation, and the broker then
-leads its copy. A shard with no followers
-is led as before, from its only copy. See `docs/replication-design.md`, "A
-leader's own crash", for the whole of it and what it costs.
-
-Rotating the id does not reset a broker's election promises: the accepted
-generation and ballot are synced whatever the fsync mode, so a crash keeps
-them. Giving a copy up only narrows them: the ballot it writes accepts no
-leader at the generation it had already accepted. The start records the id it
-rotated away in `rotated-ids` (`docs/storage-format.md`), so a set that still
-names the copy under that id is read as naming this directory's own copy, with
-its promises, and not a lost one.
+of what it acknowledged** ([#1295](https://github.com/GetFelix/felix/issues/1295)).
+Each of its Raft members comes back as a new copy that its group does not
+know, and the group's leader catches it up as a learner before it votes, so
+records the crash may have cost it are never counted. The ballot keeps the
+vote the copy gave, synced whatever the fsync mode, and the start records the
+id it rotated away in `rotated-ids` (`docs/storage-format.md`).
 
 A standalone broker has no other copy to catch a rotated one up. The start
 records a relaxed crash's rotation in `relaxed-crash-id`, and each Raft group
@@ -1889,18 +1872,12 @@ a VM restored is not detected and can reuse offsets
 ([#3048](https://github.com/GetFelix/felix/issues/3048)). See
 `docs/per-shard-raft.md`, "A standalone broker re-forms itself".
 
-Losing the directory does reset them. So a copy with no promise on disk, on
-any broker, answers a fence only as its routing view backs it: with no route
-for the shard it refuses, retryably, and at the view's generation it answers
-only the leader the view names ([#1267](https://github.com/GetFelix/felix/issues/1267)).
-Because the view can lag the control plane, such a copy also checks the
-shard's assignment as the control plane's Raft leader confirms it before it
-takes any leader ([#1332](https://github.com/GetFelix/felix/issues/1332)).
-See `docs/replication-design.md`, "A directory that lost its ballots".
-
 The hybrid engine also kept `replica-set` in a shard directory and
 `copy-trust` at the durable root. Nothing reads them now: an open or a start
-removes them unread. See `docs/storage-format.md`, "Retired files".
+removes them unread. A root that still holds a shard directory the hybrid
+wrote is refused at start, clustered or standalone, and keeps its
+`copy-trust`, which a rollback to 0.7 reads. See `docs/storage-format.md`,
+"Retired files".
 
 A ballot can also mark its vote committed, meaning a majority granted it.
 That bit is format v2 of the file, written only for a committed vote, and
