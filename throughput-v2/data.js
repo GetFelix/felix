@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796263063384,
+  "lastUpdate": 1796265188170,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -77948,6 +77948,58 @@ window.BENCHMARK_DATA = {
             "range": "31132.83",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1522588.78\nmean: 1523930.32\nstdev: 31132.83\ncv: 2.04%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9ba5f3d25a0f10d5547fde67ab7bb4bac3b508d6",
+          "message": "controlplane: a single-use token's jti is recorded through the metadata log (#2844) (#3547)\n\n* fix(controlplane): record single-use jti values through the metadata log (#2844)\n\nEach control plane replica kept the upstream jti values it had accepted in\nits own memory, so a single-use token replayed to another replica, or after\na restart or leader change, exchanged again.\n\nAn exchange for an issuer with single_use_jti now proposes a ClaimJti entry\n(metadata level 58) and answers only once it has applied. The first claim of\na jti to apply wins on every member; a failed or timed-out write refuses the\nexchange. Expired entries are dropped on apply by the clock the claim carries,\nbehind a horizon that only moves forward, and a claim behind the horizon is\nrefused, so pruning never opens a replay. The record rides in the snapshot.\nIssuers without single use write nothing.\n\nSpec-Unaffected: the jti record is control plane auth state; no TLA model covers token exchange or the metadata store's auth commands\n\n* fix(controlplane): carry used jti values in the store-trait export (#2844)\n\nA backup or import built on export_state_from would otherwise lose the\nrecord and let a token used against the source exchange again. Also say\nplainly that switching single_use_jti on takes effect per replica once\nit applies the change, like every other issuer setting.\n\nSpec-Unaffected: the jti record is control plane auth state; no TLA model covers token exchange or the metadata store's auth commands",
+          "timestamp": "2026-12-03T02:23:30Z",
+          "tree_id": "83d0291617e29522ed9df9d51d3c3b46e3f78559",
+          "url": "https://github.com/GetFelix/felix/commit/9ba5f3d25a0f10d5547fde67ab7bb4bac3b508d6"
+        },
+        "date": 1796265187420,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 796133.72,
+            "range": "50546.67",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 796133.72\nmean: 779190.31\nstdev: 50546.67\ncv: 6.49%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 796133.72,
+            "range": "50546.67",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 796133.72\nmean: 779190.31\nstdev: 50546.67\ncv: 6.49%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 180738.41,
+            "range": "4063.39",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 180738.41\nmean: 180535.70\nstdev: 4063.39\ncv: 2.25%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1807384.1,
+            "range": "40633.88",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1807384.10\nmean: 1805357.03\nstdev: 40633.88\ncv: 2.25%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
