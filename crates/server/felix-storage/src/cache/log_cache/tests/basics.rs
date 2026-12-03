@@ -279,7 +279,7 @@ async fn the_index_steps_over_membership_and_counter_records() {
         version: None,
     }
     .encode();
-    log.append_v9_for_tests(
+    log.append_at_generation_for_tests(
         &[
             record(crate::log::RecordMark::Membership, not_a_cache_op()),
             record(crate::log::RecordMark::CounterDelta, not_a_cache_op()),

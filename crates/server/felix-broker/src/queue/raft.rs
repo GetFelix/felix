@@ -149,7 +149,7 @@ struct Tracked {
 const PAGE_BYTES: usize = 64 * 1024;
 
 /// How long a group goes untouched before its tracker may be dropped, as
-/// on the hybrid reader.
+/// on the in-memory reader (`queue/reader.rs`).
 const TRACKER_IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// How often an operation also sweeps for idle trackers.

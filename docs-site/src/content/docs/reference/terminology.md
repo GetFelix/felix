@@ -132,12 +132,9 @@ and the node catalog. A node and a broker are the same thing.
 
 The service that holds cluster metadata (tenants, namespaces, streams, caches,
 nodes and shard assignments) and decides where shards live. Brokers read it at
-startup and follow its changes. Clients never call it to publish or read, but a
-replicated write can still wait on it: by default, the leader acknowledges only
-after its [replica report](#replica-report) has reached the control plane and
-it has re-checked its [lease](#leader-lease). With the `majority_ack`
-[fleet feature](#fleet-feature) finalized, `Quorum` streams skip both waits;
-`Leader` streams and caches keep them. See [System Design](/architecture/system-design/).
+startup and follow its changes. Clients never call it to publish or read, and a
+replicated write does not wait on it: a Raft shard acknowledges once a majority
+of its copies has committed the write. See [System Design](/architecture/system-design/).
 
 ### Data plane
 
@@ -320,10 +317,9 @@ and fence messages only from that leader, and refuses older ones as
 ### Linearizable read
 
 A get or counter get on a `Quorum` cache that returns only after a majority
-holds the value and the leader has confirmed it is still the leader. By default
-the confirmation is the leader's lease, which trusts the clocks. With the
-`lease_free_reads` fleet feature, it is a round of fences answered by a
-majority, which needs no clocks.
+holds the value and the leader has confirmed it is still the leader. The
+confirmation is a read-index round answered by a majority, which needs no
+clocks.
 
 ### Replica report
 
@@ -726,8 +722,8 @@ resolve by sending it again.
 Cluster-wide behavior that stays off until it is [finalized](#finalize).
 Brokers report which fleet features they support when they register. On an
 upgraded cluster an operator finalizes each feature, which is refused unless
-every serving broker supports it. A new cluster finalizes them for itself. Examples are `majority_ack`, `lease_free_reads` and
-`stream_incarnations`. See [Upgrades & Compatibility](/deployment/upgrades/).
+every serving broker supports it. A new cluster finalizes them for itself. Examples are `jump_hash_routing`,
+`stream_incarnations` and `atomic_commit`. See [Upgrades & Compatibility](/deployment/upgrades/).
 
 ### Finalize
 

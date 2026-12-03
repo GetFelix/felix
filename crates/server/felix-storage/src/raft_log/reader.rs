@@ -11,8 +11,9 @@ use openraft::vote::{RaftLeaderId, RaftVote};
 use openraft::{OptionalSend, RaftTypeConfig};
 
 use super::codec::entry_from_record;
-use super::{EntryCodec, LogTypes, Shared, invalid, term_of_generation};
-use crate::log::{AppendOnlyLog, Offset, ReadRange};
+use super::{EntryCodec, LogTypes, RaftStore, Shared, invalid, term_of_generation};
+use crate::DiskLog;
+use crate::log::{Offset, ReadRange};
 
 /// Payload bytes one read of the log asks for. A range larger than this is
 /// read in pages, and a read that is not of the whole range returns one
@@ -22,12 +23,12 @@ use crate::log::{AppendOnlyLog, Offset, ReadRange};
 pub(super) const PAGE_BYTES: usize = if cfg!(test) { 8 << 10 } else { 4 << 20 };
 
 /// Reads entries and the vote. Made by [`super::RaftLog::reader`].
-pub struct LogReader<C, K> {
-    shared: Arc<Shared<K>>,
+pub struct LogReader<C, K, S: RaftStore = DiskLog> {
+    shared: Arc<Shared<K, S>>,
     types: std::marker::PhantomData<fn() -> C>,
 }
 
-impl<C, K> Clone for LogReader<C, K> {
+impl<C, K, S: RaftStore> Clone for LogReader<C, K, S> {
     fn clone(&self) -> Self {
         Self {
             shared: Arc::clone(&self.shared),
@@ -36,13 +37,13 @@ impl<C, K> Clone for LogReader<C, K> {
     }
 }
 
-impl<C, K> LogReader<C, K>
+impl<C, K, S: RaftStore> LogReader<C, K, S>
 where
     C: LogTypes,
     CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
     K: EntryCodec<C>,
 {
-    pub(super) fn new(shared: Arc<Shared<K>>) -> Self {
+    pub(super) fn new(shared: Arc<Shared<K, S>>) -> Self {
         Self {
             shared,
             types: std::marker::PhantomData,
@@ -176,7 +177,7 @@ where
 }
 
 #[cfg(test)]
-impl<C, K> LogReader<C, K> {
+impl<C, K, S: RaftStore> LogReader<C, K, S> {
     /// Stop here if a test asked the next read to: after its first page
     /// from the segments, or after its records from memory.
     async fn pause(&self) {
@@ -188,7 +189,7 @@ impl<C, K> LogReader<C, K> {
     }
 }
 
-impl<C, K> RaftLogReader<C> for LogReader<C, K>
+impl<C, K, S: RaftStore> RaftLogReader<C> for LogReader<C, K, S>
 where
     C: LogTypes,
     CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,

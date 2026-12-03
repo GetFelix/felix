@@ -1,6 +1,13 @@
 # Raft entries as record batches: design
 
-Status: decided, not built. Tracks
+Status: decided. The storage frame (step 2) is built. Of step 3, the log of
+frame segments and the entry-to-frame mapping are built
+(`raft_log::frame_log`, `raft_log::entry_frame`), and the frame log takes a
+re-form epoch's start past its base. `RaftLog` runs over a storage trait
+(`raft_log::store`) with two stores, the record log and a frame store
+(`raft_log::frame_store`) that has its own group commit, vote and commit
+id. Every group still opens on the record log.
+Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk
 lands before format v9 freezes (see "Format v9 freeze" below).
@@ -135,6 +142,53 @@ What this keeps and what it changes:
   starting past the previous end, which the frame already says.
 - **Bits 31 and 30 and the conditional piece code** are no longer written.
   `RecordMark::Piece`, `CondPiece` and `Continues` leave the Raft path.
+
+**Built as.** The frame is part of format v9, not a new version: a frame
+segment is a v9 segment with flag bit 1 set, which every record-only reader
+refuses. Its header is 36 bytes and adds `first_index`. A record inside a
+frame is a 20-byte header (length and flags, key-and-headers length, its
+position in the frame, timestamp) and its body, so the smallest record is 20
+bytes as the burst bound assumes. A frame that holds no record carries one
+opaque body (membership's payload, a group write). The scan checks that the
+index rises by one and the base offset never falls below the previous
+frame's end; whether the base is the derived one is the adapter's check.
+The layout is in `docs/storage-format.md`, "Batch frames".
+
+### What recovery can do to a batch
+
+A crash or power cut mid-append leaves a prefix of the last frame, or zeros
+from a sector boundary to the end of the file. Either way the scan finds a
+frame cut short (fewer bytes left than the smallest frame, or a verified
+header whose length runs past the end of the file) or a zero-filled tail,
+and it drops that frame whole with everything after it. A header cut short
+by what its unverified kind bits ask for could be a whole frame with a
+rotted kind, so it is repaired only with `repair_checksum_tail`. A frame is kept only when all of it is present and
+both checksums hold, so recovery never keeps part of a batch, whatever the
+ack level or fsync mode.
+
+It never loses an acknowledged batch that reached the disk. Under `OnCommit`
+an entry counts toward a commit only after the fsync that covers its last
+byte, so a synced frame cannot be a torn tail; if one is damaged later, that
+is rot, and the open fails unless the frame is the file's last and the
+operator set `repair_checksum_tail`. Damage past the durable mark is repaired,
+since nothing there was reported synced. Under relaxed fsync (a Quorum copy
+on `Periodic`) a copy counts an entry before its fsync, so a power cut can
+take an acknowledged frame from that copy. The scan drops it whole; the
+other copies hold it, and `raft-reserved` keeps its offsets from being given
+out again (`ReservedCovers`, `FelixRaftReform`).
+
+It never renumbers. Recovery only cuts the file at a frame boundary and
+never rewrites bytes before it, and every kept frame carries its own index
+and base offset. The next entry after a cut takes the dropped entry's index,
+which is Raft replacing an entry this copy never made durable; its base
+offset is derived from the last kept frame, as for any append.
+
+The storage rules hold as before. Frames are never rewritten. A torn tail
+is repaired and interior corruption is fatal. The frame index is derived:
+it is not loaded for another segment, its entries are dropped if out of
+order or past the last whole frame, a read checks the frame at an entry
+before starting there, and a scan rebuilds it. Preallocation reserves blocks without
+changing the file size, so valid frames still end at EOF.
 
 ## Offsets and indexes
 
@@ -445,7 +499,24 @@ its index, so index bounds still cover offsets.
    position (read bound, publish answer, a conditional's comparison, cache
    versions and watch offsets, trim and retention floors, delivery) moves
    to offset-typed calls here, while offset and index are still equal, so
-   the next step changes values and not call sites.
+   the next step changes values and not call sites. Decided: the Raft path
+   writes `Opens` of more than one record, `Piece` and `CondPiece` until
+   step 7, so the frame gains a temporary piece kind that holds one record
+   and its place in the batch, and step 8 deletes it. A plain frame per
+   piece would be unsafe: a reader could see part of a conditional batch,
+   and an idempotent batch's dedupe would change after a prefix commit.
+   The steps cannot be reordered, and v9 freezes only after step 9, so
+   the kind never reaches a frozen format.
+   Step 3 lands as four PRs. 3a is the frame log and the entry mapping.
+   3b(i) puts `RaftLog` over a storage backend, with a frame backend, and
+   brings step 5's gap rule forward: a re-form epoch's first entry starts a
+   frame segment past its base, accepted only at an epoch start named from
+   `raft-epoch`, with no header flag. 3b(ii) moves the copy machinery
+   (`raft_copy`, `transfer.rs`) to frames. 3b(iii) opens every Raft group
+   kind (stream and cache) on frames, moves the broker read path,
+   retention, `felix-log-tool` and the position consumers, and deletes the
+   record backend and gap segments for Raft logs. Only 3b(iii) changes what
+   serves.
 4. **Offsets leave indexes.** One PR, never split: count-0 entries stop
    taking offsets, every member decides a conditional from its own derived
    base, and the models swap (`FelixRaftReads`, `FelixRaftWritten`,
@@ -469,14 +540,16 @@ its index, so index bounds still cover offsets.
    offset from the report's next offset, and the broker's copy of it
    (`shards/watch.rs`, `RaftFloor`) gains the field. The folded bounds split
    in `shards/raft/alone_cluster.rs` (`offset_floor`, `request`) and
-   `raft_reform/abandon.rs`. Gap segments removed. Needs a metadata level.
+   `raft_reform/abandon.rs`. Gap segments are already gone from Raft logs
+   (step 3). Needs a metadata level.
 6. **Skip reasons on the wire.** `skip_reason` in the 0.8 event batch layout
    and `skipped_reason` on group records and cache watches, as baseline
    (#3362), the client changes and `docs/protocol.md`. Lands with step 5.
 7. **Propose batches.** A publish is one entry; idempotent dedupe per
    batch.
    `FelixRaftBatch`, `FelixRaftIdempotent`. Needs steps 5 and 6 on main.
-8. **Delete the piece machinery** listed in "What goes away", and retire
+8. **Delete the piece machinery** listed in "What goes away", the piece
+   frame kind with it, and retire
    `FelixRaftCond`.
 9. **Cache shards batch writes per entry.** Versions are already offsets
    from step 4.

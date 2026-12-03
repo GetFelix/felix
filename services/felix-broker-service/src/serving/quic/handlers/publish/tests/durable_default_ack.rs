@@ -45,13 +45,15 @@ async fn answered_while_queued(durable: bool, ack_durable_on_commit: bool) -> bo
     let (throttle_tx, _throttle_rx) = watch::channel(false);
     let (cancel_tx, _cancel_rx) = watch::channel(false);
     let commit_acks = CommitAcks::for_test(&out_tx, Arc::new(Semaphore::new(4)));
-    handle_publish_message(
+    handle_publish_batch_message(
         &broker,
         &ctx,
+        None,
         &mut HashMap::default(),
         &mut String::new(),
         false,
         false,
+        AckEncoding::Binary,
         &out_tx,
         &Arc::new(AtomicUsize::new(0)),
         &throttle_tx,
@@ -63,13 +65,15 @@ async fn answered_while_queued(durable: bool, ack_durable_on_commit: bool) -> bo
         "t1".to_string(),
         "ns".to_string(),
         "orders".to_string(),
-        b"payload".to_vec(),
+        vec![bytes::Bytes::from_static(b"payload")],
+        None,
         None,
         None,
         Some(1),
-        Some(felix_wire::AckMode::PerMessage),
+        Some(felix_wire::AckMode::PerBatch),
         false,
         String::new(),
+        None,
     )
     .await
     .expect("publish handled");

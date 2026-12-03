@@ -219,6 +219,15 @@ impl IngressRouter {
         let _ = self.memory.set(memory);
     }
 
+    /// The in-memory shards released from this broker and closed here, for
+    /// the heartbeat. Empty until the feed runs.
+    pub(crate) fn released_memory_shards(&self) -> Vec<(ShardKey, u64)> {
+        self.memory
+            .get()
+            .map(|memory| memory.released())
+            .unwrap_or_default()
+    }
+
     /// Where another engine sends `key`, when one runs it here. A local
     /// answer has no place in the hybrid's fence and needs no broker lease.
     ///

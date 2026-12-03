@@ -389,31 +389,31 @@ async fn pipelining_stream(
     Ok((connection, send, recv, granted))
 }
 
-fn keyed_publish(key: &bytes::Bytes, request_id: u64) -> Message {
-    Message::Publish {
-        shard: None,
-        tenant_id: "t1".to_string(),
-        namespace: "default".to_string(),
-        stream: "orders".to_string(),
-        payload: format!("record-{request_id}").into_bytes(),
-        key: Some(key.clone()),
-        request_id: Some(request_id),
-        ack: Some(AckMode::PerMessage),
-    }
+fn keyed_publish(key: &bytes::Bytes, request_id: u64) -> bytes::Bytes {
+    felix_wire::binary::encode_acked_publish_batch_bytes_keyed(
+        request_id,
+        AckMode::PerBatch,
+        Some(key),
+        "t1",
+        "default",
+        "orders",
+        &[format!("record-{request_id}").into_bytes()],
+    )
+    .expect("encode keyed publish")
 }
 
 async fn next_answer(recv: &mut quinn::RecvStream, wait: Duration) -> Result<u64> {
     let mut scratch = felix_broker_service::serving::quic::FrameScratch::new();
-    match timeout(
+    let frame = timeout(
         wait,
-        felix_broker_service::serving::quic::read_message_limited(recv, 1 << 20, &mut scratch),
+        felix_broker_service::serving::quic::read_frame_limited_into(recv, 1 << 20, &mut scratch),
     )
     .await
     .context("no answer in time")??
-    {
-        Some(Message::PublishOk { request_id, .. }) => Ok(request_id),
-        other => anyhow::bail!("expected publish_ok, got {other:?}"),
-    }
+    .context("the stream ended")?;
+    let ack = felix_wire::binary::decode_publish_ack(&frame)?;
+    anyhow::ensure!(ack.error.is_none(), "publish refused: {ack:?}");
+    Ok(ack.request_id)
 }
 
 /// **A plain publish is answered as it completes.** A client that offered
@@ -431,10 +431,8 @@ async fn a_plain_publish_is_answered_ahead_of_a_stalled_one_on_its_stream() -> R
     );
     let (stalled_key, healthy_key) = (fixture.key_for(1, 0), fixture.key_for(0, 0));
     let held = fixture.stall_shard_one().await?;
-    felix_broker_service::serving::quic::write_message(&mut send, keyed_publish(&stalled_key, 1))
-        .await?;
-    felix_broker_service::serving::quic::write_message(&mut send, keyed_publish(&healthy_key, 2))
-        .await?;
+    send.write_all(&keyed_publish(&stalled_key, 1)).await?;
+    send.write_all(&keyed_publish(&healthy_key, 2)).await?;
     let first = next_answer(&mut recv, Duration::from_secs(2))
         .await
         .context("the healthy shard's answer was held behind the stalled one")?;

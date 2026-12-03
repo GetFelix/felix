@@ -1,17 +1,14 @@
-//! Records stored with a key and headers: only in a v8 segment, and read
-//! back after a restart.
+//! Records stored with a key and headers, read back after a restart.
 
 use super::*;
 use crate::log::RecordMark;
 
-/// A log moves onto a v8 segment only for the first record with headers, so
-/// a build that predates them reads everything before it.
+/// A record with headers goes in among plain ones and survives a restart.
 #[tokio::test]
-async fn the_first_record_with_headers_rolls_the_log_and_survives_a_restart() {
+async fn a_record_with_headers_survives_a_restart() {
     let dir = tempdir().expect("dir");
     let log = open(&dir, FsyncMode::OnCommit);
     log.append(&records(&["before"])).await.expect("append");
-    let segments = log.segments().len();
     let headers = Bytes::from_static(b"encoded key and headers");
     log.append(&[AppendRecord {
         payload: Bytes::from_static(b"keyed"),
@@ -22,7 +19,6 @@ async fn the_first_record_with_headers_rolls_the_log_and_survives_a_restart() {
     }])
     .await
     .expect("append");
-    assert_eq!(log.segments().len(), segments + 1, "rolled first");
     log.append(&records(&["after"])).await.expect("append");
     log.shutdown().await.expect("shutdown");
     drop(log);
@@ -49,8 +45,7 @@ async fn the_first_record_with_headers_rolls_the_log_and_survives_a_restart() {
     );
 }
 
-/// A record refused for its size is refused before the log rolls, so the log
-/// does not move onto v8 for a record it never stored.
+/// A record refused for its size is refused before the log rolls.
 #[tokio::test]
 async fn an_oversized_record_with_headers_does_not_roll_the_log() {
     let dir = tempdir().expect("dir");

@@ -1,4 +1,4 @@
-//! Commit records: stored with their mark, and only in a v5 segment.
+//! Commit records: stored with their mark.
 
 use super::*;
 use crate::log::RecordMark;
@@ -13,12 +13,10 @@ fn commit(payload: &'static str) -> AppendRecord {
     }
 }
 
-/// A v4 segment is rolled before a commit record goes in, so a build that
-/// predates the record refuses the new segment instead of reading the flag
-/// bit as a length. Records after it stay in the v5 segment, and recovery
-/// reads the mark back.
+/// A commit record goes in after a generation start, and recovery reads the
+/// marks back.
 #[tokio::test]
-async fn a_commit_is_never_written_into_a_v4_segment() {
+async fn a_commit_record_reads_back_after_a_restart() {
     let dir = tempdir().expect("dir");
     let log = open(&dir, FsyncMode::OnCommit);
     log.append(&[AppendRecord {
@@ -30,13 +28,7 @@ async fn a_commit_is_never_written_into_a_v4_segment() {
     }])
     .await
     .expect("append");
-    let segments = log.segments().len();
     log.append(&[commit("c")]).await.expect("append");
-    assert_eq!(
-        log.segments().len(),
-        segments + 1,
-        "the commit rolled first"
-    );
     log.append(&records(&["after"])).await.expect("append");
     log.shutdown().await.expect("shutdown");
     drop(log);

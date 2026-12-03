@@ -112,31 +112,22 @@ Payload:
 Message schemas below are the JSON objects carried in a `flags = 0` frame. Byte
 fields such as `payload` are base64 strings.
 
-### Publish / PublishBatch (compatibility only)
-```
-{ "type": "publish", "tenant_id": "<string>", "namespace": "<string>", "stream": "<string>", "payload": "<base64>", "key": "<base64, optional>", "shard": <u32, optional>, "ack": "<none|per_message>" }
-{ "type": "publish_batch", "tenant_id": "<string>", "namespace": "<string>", "stream": "<string>", "payloads": ["<base64>", ...], "key": "<base64, optional>", "shard": <u32, optional>, "ack": "<none|per_batch>" }
-```
+### Publish and PublishBatch (retired)
 
-**These are not the data path.** A publish travels as a binary frame (see
-[Binary PublishBatch](#binary-publishbatch) and
-[Binary keyed PublishBatch](#binary-keyed-publishbatch)), and a routing key has
-ridden in that frame since `0x0040`. The JSON forms measured **645.8 MB/s
-against 917** for the same keyed workload on the same rig, with user CPU up from
-20% to 28%, and they now buy nothing the binary frames do not cover.
+There is no JSON `publish` or `publish_batch` message. Every publish is a binary
+batch frame: plain, keyed, acknowledged or idempotent (see
+[Binary PublishBatch](#binary-publishbatch),
+[Binary keyed PublishBatch](#binary-keyed-publishbatch),
+[Binary acked PublishBatch](#binary-acked-publishbatch) and
+[Binary idempotent PublishBatch](#binary-idempotent-publishbatch)).
 
-They are still accepted, but **no Felix client emits one**: the binary frames are
-in the [0.8 baseline](#08-baseline), so there is no broker to fall back for.
-Brokers count what still arrives on this path as
-`felix_broker_json_publishes_total{frame="publish"|"publish_batch"}`, which is
-the evidence a deployment would need before this arm could ever be dropped.
+A broker that receives a JSON `publish` or `publish_batch` answers
+`unsupported`, naming the `request_type` and `request_id`, and keeps the stream
+open. Every client that offers `FEATURE_UNSUPPORTED`, which is every 0.8 client,
+gets that answer.
 
-`publish_idempotent` is unaffected: it is the form a client sends to a broker
-that did not advertise `0x0100`, which carries the producer id and sequence in a
-binary frame (see [Binary idempotent PublishBatch](#binary-idempotent-publishbatch)).
-
-The one publish a current client sends as JSON on purpose is one that names its
-shard, because the binary frames have no room for one. See
+`publish_idempotent`, `publish_if` and `commit` are still JSON messages. A
+binary batch names its shard with `EXT_PUBLISH_SHARD`. See
 [Named shards](#named-shards).
 
 ### ProducerInit
@@ -548,9 +539,7 @@ On a Raft stream shard a poll's claims (offsets, attempts, the member, the
 visibility) are a group entry in the shard's log, applied before the poll is
 answered, so the next leader holds them. It records them as held on a
 connection older than any of its own, so a member's first `reclaim` there takes
-them back. On the hybrid engine claims and members live in the shard leader's
-memory, so after a failover there is nothing to reclaim: the group resumes from
-its durable position.
+them back.
 
 Both fields are optional and left out when unused, so an older broker reads the
 request it always did. Only a broker that advertised `FEATURE_GROUP_CONSUMER`
@@ -691,9 +680,8 @@ leader would otherwise answer from state its successor has moved past.
 where it stands. In `group_info`, `committed` is left out for a group with no
 cursor, `tail` is the shard's committed tail, so `tail - committed` is how far
 behind the group is, and `owed` counts records owed again after a nack or a
-lapsed claim. `owed` is the leader's memory, and so is `in_flight` on the
-hybrid engine: a snapshot that starts again from zero when the shard changes
-leader. On a Raft shard `in_flight` starts from the claims the new leader rebuilt.
+lapsed claim. `owed` is the leader's memory, and starts again from zero when the shard
+changes leader. `in_flight` starts from the claims the new leader rebuilt.
 
 ### GroupAck / GroupNack
 ```
@@ -756,17 +744,14 @@ granted. `extend_ms` of `0` is refused with `invalid_request`.
 delivery. The extension is refused with `stale_claim` (`fatal`: retrying cannot
 bring the claim back) once that claim no longer stands: it lapsed, the record
 was handed out again at another attempt (a reclaim by the same member keeps
-the attempt, so the delivery still stands), or a seek, eviction, or a
-failover on the hybrid engine rebuilt the group's in-flight state. Without the check, a consumer
+the attempt, so the delivery still stands), or a seek or eviction rebuilt the group's in-flight state. Without the check, a consumer
 that lost a record could extend the claim of whoever holds it now, and keep it
 from the group should that consumer die. A record nacked with a delay is not a
 claim and cannot be extended either.
 
 On a Raft stream shard an extension is a group entry like a poll's claims, and
 the next leader holds the record for the whole extension again from when it
-takes over. On the hybrid engine an extension is the leader's memory, like
-every claim, and a failover redelivers the record from the group's durable
-position, sooner than the extension said. A
+takes over. A
 group's in-flight state is not evicted while a claim stands, however long.
 
 ### GroupDeadLetter
@@ -1073,8 +1058,9 @@ advertised `FEATURE_ATOMIC_COMMIT`.
 
 ### Named shards
 
-`publish`, `publish_batch`, `publish_idempotent`, `publish_if`, `commit` and
-`state_get` take an optional `shard`. When it is present the broker uses it as
+`publish_idempotent`, `publish_if`, `commit` and `state_get` take an optional
+`shard`, and a binary publish batch names one with
+[`EXT_PUBLISH_SHARD`](#naming-a-shard-in-a-binary-batch). When it is present the broker uses it as
 the shard and does not hash `key` or `entity_key`; they still travel, and
 mean what they did to anything else that reads them. It is for a writer that
 owns its partitioning, one shard per partition, which otherwise has to search
@@ -1104,8 +1090,10 @@ for keys that happen to hash where it wants them.
 Sent only to a broker that advertised `FEATURE_EXPLICIT_SHARD`. An older broker
 ignores the unknown field and routes by the key, so the record lands on some
 other shard and nothing says so. Absent, every frame is byte-identical to the
-one sent before the field existed. The binary publish frames carry no shard, so
-a named-shard publish is JSON.
+one sent before the field existed. A binary publish names its shard with
+`EXT_PUBLISH_SHARD`, which a broker always serves, so a client that offered it
+needs no feature bit; one that did not get it in `server_flags_ext` sends
+nothing.
 
 ### StateValue (server -> client)
 ```
@@ -1292,7 +1280,7 @@ shard. If the stream is deleted and created again at another width, a client
 that has not heard keeps the old one, and two keys that now share a shard can
 go out on two writers, reaching the shard in either order. So the broker holds
 the last `publish_width` per control stream and checks every keyed batch to
-the stream it names (`publish_batch`, `publish_idempotent` and the binary batch
+the stream it names (`publish_idempotent` and the binary batch
 frames) against its own routing snapshot. A batch whose declared width or
 mapping differs is not written: refused with `stale_width` when acknowledged,
 dropped when not. Unkeyed batches, single `publish` messages and batches to
@@ -1562,8 +1550,8 @@ are always sent. Every field of `detail` is optional. See [Error codes](#error-c
 - A subscription has no end unless `subscribe` carries `end`: otherwise replay
   runs on into live delivery. To read a bounded range and stop, give it an
   `end`, or page it with [`stream_read`](#streamread).
-- Publish returns `ok` when accepted by the broker unless `ack` is `none`.
-- PublishBatch returns `ok` once for the batch unless `ack` is `none`.
+- An acknowledged publish is answered once for the whole batch. An unacknowledged
+  one is not answered.
 - A stream may carry several acked publishes before any is answered. Answers
   come back in completion order, matched by `request_id`, unless the client
   negotiated [pipelining](#pipelined-publishes), in which case they come back
@@ -1711,8 +1699,8 @@ publish window, answered in `auth_ok`:
 ```
 
 The grant is two promises about every acked publish on that connection
-(`publish` or `publish_batch` with a `request_id` and an ack, any binary frame
-with `FLAG_BINARY_PUBLISH_ACKED`, and every `publish_idempotent`):
+(any binary frame with `FLAG_BINARY_PUBLISH_ACKED`, and every
+`publish_idempotent`):
 
 - **Answers keep request order per stream.** The broker holds an answer back
   until every publish the stream carried before it has been answered. Nothing
@@ -1767,8 +1755,7 @@ to `FEATURE_PUBLISH_PIPELINE`. A broker that grants a window and sees the bit
 answers it back in `server_features_hi`, and from then on:
 
 - **A plain acked publish is answered as soon as it completes.** That is every
-  acked `publish`, `publish_batch` and binary batch without
-  `FLAG_BINARY_PUBLISH_IDEMPOTENT`. Its answer waits for no other.
+  acked binary batch without `FLAG_BINARY_PUBLISH_IDEMPOTENT`. Its answer waits for no other.
 - **An idempotent publish keeps request order** among the stream's other
   idempotent publishes: `publish_idempotent` and binary batches with
   `FLAG_BINARY_PUBLISH_IDEMPOTENT`. It never waits for a plain one.
@@ -1841,7 +1828,7 @@ sequenceDiagram
     Pub->>B: ClientHello (QUIC/TLS)
     B-->>Pub: ServerHello + OK
     Pub->>B: Open control stream (bi)
-    Pub->>B: publish / publish_batch
+    Pub->>B: binary publish batch
     B->>Q: enqueue publish
     alt ack = none
         Note over Pub,B: No ok frame is sent
@@ -1926,10 +1913,8 @@ repeated count times:
   u8[payload_len] payload
 ```
 
-This is the encoding for client publishes. JSON is reached only as the
-compatibility fallback described under
-[Publish / PublishBatch](#publish--publishbatch-compatibility-only). A client
-does not choose it; it falls back to it.
+This is the encoding for every client publish. There is no JSON form (see
+[Publish and PublishBatch](#publish-and-publishbatch-retired)).
 
 ## Forwarded publish acks
 
@@ -1973,9 +1958,7 @@ acknowledges a publish that *succeeded*. An ack with no owner is byte-identical
 to one from before the bit existed.
 
 The JSON `PublishOk` carries no owner. It has nowhere to put one without
-changing a message every client parses, and the JSON path is compatibility
-traffic that is not worth optimising: a client on it is already paying more
-than forwarding costs.
+changing a message every client parses.
 
 ## Binary keyed PublishBatch
 When `flags & 0x0040 != 0` (always together with `0x0001`), the publish batch body
@@ -2002,8 +1985,7 @@ follows it, so `request_id` stays readable at offset 0 whether or not a key foll
 **Compatibility:** `0x0040` was added after `0x0008`. A broker predating it matches
 on `0x0001`, knows nothing of the key prefix, and would misparse `key_len` as
 `tenant_len`. Clients therefore MUST NOT send `0x0040` unless the broker has
-advertised it (see Capability negotiation below). A client talking to such a broker
-sends a keyed publish with the JSON encoding instead.
+advertised it (see Capability negotiation below).
 
 ## Binary acked PublishBatch
 When `flags & 0x0008 != 0` (always together with `0x0001`), the publish batch above
@@ -2124,7 +2106,7 @@ An offset in an ack is as durable as the write it reports. Under
 `FELIX_DURABLE_FSYNC_MODE=on_commit` the record is on disk. Under the other
 fsync modes a machine crash can still lose it, along with its offset.
 
-The same offer adds `offset` to the JSON `publish_ok`, under the same rules:
+The same offer adds `offset` to the JSON `publish_ok` that answers an idempotent publish, under the same rules:
 
 ```json
 {"type":"publish_ok","request_id":7,"offset":42}
@@ -2134,8 +2116,7 @@ The same offer adds `offset` to the JSON `publish_ok`, under the same rules:
 sent after the write.
 
 This is the response to a `0x0008` publish. It carries exactly the information the
-JSON `publish_ok` / `publish_error` messages do; a client that published with the
-JSON encoding still receives those JSON messages instead.
+JSON `publish_ok` / `publish_error` messages do, which answer `publish_idempotent`.
 
 **Compatibility:** `0x0008` and `0x0010` were added after the initial v1 release. A
 broker predating them matches on `0x0001`, does not know about the prefix, and would
@@ -2224,8 +2205,8 @@ offered, but for baseline bits that is every client.
 What the baseline removed:
 
 - The plain `ok` in answer to `auth`. A broker only sends `auth_ok`.
-- The JSON fallback in the Rust client for acked, keyed and idempotent publishes.
-  Each goes out as its binary frame.
+- The JSON `publish` and `publish_batch` messages. Every publish goes out as its
+  binary frame.
 - Per-bit stripping on the broker: error codes, `detail`, retry classes, publish
   ack offsets and trim headers are always sent, and a binary ack always carries
   its code, detail and offset.
@@ -2289,7 +2270,7 @@ Bits in the extended word (see [Extended feature word](#extended-feature-word)):
 | `0x1` | `FEATURE_INSPECT` | The broker answers `shard_inspect` with `shard_inspect_info` and `subscriptions_list` with `subscriptions_list_info`, for a token holding `node.view:cluster:*`. See [ShardInspect](#shardinspect) and [SubscriptionsList](#subscriptionslist) |
 | `0x2` | `FEATURE_STREAM_DELETED` | The client reads `stream_deleted` at the end of an event stream. See [StreamDeleted](#streamdeleted-server---client) |
 | `0x4` | `FEATURE_PUBLISH_WIDTH` | The broker takes `publish_width` and refuses a keyed batch routed by a width the stream does not have with `stale_width`. See [PublishWidth](#publishwidth) |
-| `0x8` | `FEATURE_EXPLICIT_SHARD` | The broker honours `shard` on `publish`, `publish_batch`, `publish_idempotent`, `publish_if`, `commit` and `state_get`. See [Named shards](#named-shards) |
+| `0x8` | `FEATURE_EXPLICIT_SHARD` | The broker honours `shard` on `publish_idempotent`, `publish_if`, `commit` and `state_get`. See [Named shards](#named-shards) |
 | `0x10` | `FEATURE_HEAD_TRIM` | From a broker: it answers `trim_before`, though it refuses every trim with `feature_not_enabled` until its fleet finalizes `head_trim`. From a client: it reads `trim_headers` on `subscribe_cursor_error`. See [TrimBefore](#trimbefore) |
 | `0x20` | `FEATURE_LEASE_TOKEN` | The broker mints a lease token on a `cache_put_if` with `lease_token: true`. Advertised only by a broker configured with a lease key (`FELIX_LEASE_TOKEN_KEY_FILE`). See [CachePutIf](#cacheputif) |
 | `0x40` | `FEATURE_PUBLISH_ANSWER_ON_COMPLETION` | Offered by a client with `FEATURE_PUBLISH_PIPELINE`, answered by a broker that grants it a window: plain acked publishes are answered as they complete, and only idempotent ones keep request order. See [answers on completion](#answers-on-completion) |
@@ -2808,9 +2789,8 @@ Where the publisher comes from:
   delivery, a replay from any offset, a follower promoted to leader and a
   consumer group all see the same value. The record stores the principal id,
   at most 255 bytes, never the token. A subject longer than that is not
-  recorded. Storing it needs storage format v6 (see
-  [`storage-format.md`](storage-format.md)), which an older build refuses to
-  open, so it is off until enabled: in a cluster by finalizing the
+  recorded. It is off until enabled (see
+  [`storage-format.md`](storage-format.md)): in a cluster by finalizing the
   `publisher_principal` fleet feature, and on a broker outside a cluster with
   `FELIX_RECORD_PUBLISHERS=true`. Records written before then have no
   publisher, and neither do records from a connection with no principal.
@@ -2854,6 +2834,9 @@ later than the leader's by the replication delay.
 
 ## Extended frames and record headers
 
+The extension word carries two layout changes: record headers, below, and a
+[named shard](#naming-a-shard-in-a-binary-batch) on a publish batch.
+
 A record can carry a key and headers: named byte values, such as a trace id or a
 content type, that travel with the record but are not part of its payload. The
 key is the record's own and does not route; a batch's shard still comes from its
@@ -2870,6 +2853,7 @@ that word selects a layout change, the way a flag does:
 | Bit | Name | Meaning |
 | --- | --- | --- |
 | `0x0000_0001` | `EXT_RECORD_HEADERS` | Each record is preceded by a record headers block |
+| `0x0000_0002` | `EXT_PUBLISH_SHARD` | A binary publish batch names its shard. See [Naming a shard in a binary batch](#naming-a-shard-in-a-binary-batch) |
 
 `EXTENDED` is valid only on a binary publish batch (`0x0001`, with or without
 `0x0008`), a per-subscriber event batch (`0x0002`) and a shared event batch
@@ -2884,14 +2868,14 @@ Offers travel in `auth` and `auth_ok` like the extended feature word does. The
 frame flag says a second word exists, and the word says which extension bits:
 
 ```json
-{"type":"auth","tenant_id":"t1","token":"...","client_flags":32793,"client_flags_ext":1}
-{"type":"auth_ok","server_flags":32793,"server_flags_ext":1}
+{"type":"auth","tenant_id":"t1","token":"...","client_flags":32793,"client_flags_ext":3}
+{"type":"auth_ok","server_flags":32793,"server_flags_ext":3}
 ```
 
 JSON has no hex, so for reading: `32793` is `0x8019`, which is `EXTENDED` (`0x8000`)
 with `BINARY_PUBLISH_BATCH` (`0x0001`), `BINARY_PUBLISH_ACKED` (`0x0008`) and
-`BINARY_PUBLISH_ACK` (`0x0010`). `client_flags_ext` and `server_flags_ext` of `1`
-are `EXT_RECORD_HEADERS`.
+`BINARY_PUBLISH_ACK` (`0x0010`). `client_flags_ext` and `server_flags_ext` of `3`
+are `EXT_RECORD_HEADERS` (`1`) and `EXT_PUBLISH_SHARD` (`2`).
 
 - A client sets `0x8000` in `client_flags` and sends `client_flags_ext` only when
   it offers an extension bit. A client that offers none sends the `auth` it
@@ -2904,12 +2888,13 @@ are `EXT_RECORD_HEADERS`.
   extension bit.
 
 A broker refuses a frame that carries `0x8000` with an `unsupported frame flags`
-error unless the connection negotiated it, so a client that skips the offer would
+error unless the connection negotiated it, and likewise a frame whose extension
+word has a bit the connection did not negotiate, so a client that skips the offer would
 only learn that from a failed publish. On the control stream the refusal is an
 `error` message and the stream goes on; on a publish-only uni stream, which has
 no way to answer, it ends the stream.
 
-A broker answers with `server_flags_ext` of `1` only when it accepts record
+A broker answers `EXT_RECORD_HEADERS` only when it accepts record
 headers when the client authenticates. A broker in a cluster does so once its
 fleet has finalized `record_headers`, and until then the answer carries neither
 `0x8000` nor the word. A uni stream gets no
@@ -2919,7 +2904,34 @@ told.
 `0x8000` is not part of `KNOWN_FLAGS`, which is what a peer that has no extension
 advertises, and not part of `ORIGINAL_V1_FLAGS`. The Rust helpers are
 `offer_flags`, `answer_flags` and `peer_flags_ext` in `felix-wire`, with
-`FLAG_EXTENDED`, `EXT_RECORD_HEADERS` and `KNOWN_EXT_FLAGS` as the constants.
+`FLAG_EXTENDED`, `EXT_RECORD_HEADERS`, `EXT_PUBLISH_SHARD` and `KNOWN_EXT_FLAGS`
+as the constants.
+
+### Naming a shard in a binary batch
+
+`EXT_PUBLISH_SHARD` (`0x0000_0002`) is valid only on a binary publish batch. It
+puts a big-endian `u32 shard` in the payload after the acked prefix (`u64
+request_id`, `u8 ack_mode`) and the idempotent producer prefix (`u64
+producer_id`, `u64 sequence`), when the frame has them, and before the routing
+key prefix (`u16 key_len` and the key):
+
+```
+u32 extension_word          # 0x0000_0002
+u64 request_id, u8 ack_mode # when 0x0008 is set
+u64 producer_id, u64 sequence # when 0x0100 is set
+u32 shard
+u16 key_len, u8[key_len] key  # when 0x0040 is set
+... then the Binary PublishBatch body
+```
+
+The batch goes to that shard instead of the one its key hashes to. A key can
+still travel with it and routes nothing. A shard the stream does not have is
+refused `invalid_request` when the batch is acknowledged and dropped when it is
+not. An event batch never carries it, and a broker refuses one that does.
+
+A client offers it in `client_flags_ext` (with `0x8000` in `client_flags`). A
+broker always serves it and answers it in `server_flags_ext`. See
+[Named shards](#named-shards) for what the shard means.
 
 ### The record headers block
 
@@ -3076,7 +3088,7 @@ omits it otherwise.
 Client implementations MUST validate against shared vectors in:
 `crates/protocol/felix-wire/tests/vectors/`
 
-The extended layout has one, `binary_publish_headers`: a publish batch for tenant
+The extended layout has two. `binary_publish_headers`: a publish batch for tenant
 `t`, namespace `n`, stream `s` with two records. The first has a block holding
 one header, `a: 1`; the second has none. The frame is:
 
@@ -3090,6 +3102,16 @@ one header, `a: 1`; the second has none. The frame is:
 00000002 7031                    record 0: payload "p1"
 00000000                         record 1: no block
 00000002 7032                    record 1: payload "p2"
+```
+
+`binary_publish_shard` is the same stream with one record, `p1`, named to shard 3:
+
+```
+464c5831 0001 8001 0000001b      header: flags 0x8001 (EXTENDED | BINARY_PUBLISH_BATCH)
+00000002                         extension word: EXT_PUBLISH_SHARD
+00000003                         shard 3
+0001 74  0001 6e  0001 73        tenant, namespace, stream
+00000001 00000002 7031           count 1, payload "p1"
 ```
 
 ## Conformance

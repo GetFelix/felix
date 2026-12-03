@@ -15,6 +15,7 @@ use openraft::storage::{IOFlushed, LogState, RaftLogStorage};
 use openraft::type_config::alias::{CommittedLeaderIdOf, LogIdOf, VoteOf};
 use openraft::vote::{RaftLeaderId, RaftVote};
 
+use super::RaftStore;
 use super::codec::record_from_entry;
 use super::purged::Purged;
 use super::slow::WriteTimes;
@@ -22,21 +23,21 @@ use super::{
     EntryCodec, LogPoint, LogReader, LogTypes, RaftLog, VoteTimer, generation_of, invalid, log_id,
     term_at, term_of_generation,
 };
-use crate::disk_log::{PendingAppend, WriteClock, WriterAt};
-use crate::log::{
-    AppendOnlyLog, AppendRecord, Epoch, LogRecord, Offset, RecordMark, UNKNOWN_WRITER, WrittenBy,
-};
+#[cfg(any(doc, test))]
+use crate::DiskLog;
+use crate::StorageError;
+use crate::disk_log::{WriteClock, WriterAt};
+use crate::log::{AppendRecord, Epoch, LogRecord, Offset, RecordMark, UNKNOWN_WRITER, WrittenBy};
 use crate::raft_copy::VoteMark;
-use crate::segment::{GENERATION_VERSION, SEGMENT_HEADER_LEN, record_header_len};
-use crate::{DiskLog, StorageError};
+use crate::segment::{RECORD_HEADER_LEN, SEGMENT_HEADER_LEN};
 
-impl<C, K> RaftLogStorage<C> for RaftLog<C, K>
+impl<C, K, S: RaftStore> RaftLogStorage<C> for RaftLog<C, K, S>
 where
     C: LogTypes,
     CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
     K: EntryCodec<C>,
 {
-    type LogReader = LogReader<C, K>;
+    type LogReader = LogReader<C, K, S>;
 
     async fn get_log_state(&mut self) -> io::Result<LogState<C>> {
         let shared = &self.shared;
@@ -162,11 +163,8 @@ where
         let now = now_micros();
         // The log writes a batch into one segment whole, so the entries go
         // down in batches of about a segment each.
-        let batch_bytes = log
-            .config()
-            .segment_size_bytes
-            .saturating_sub(SEGMENT_HEADER_LEN);
-        let record_header = record_header_len(GENERATION_VERSION);
+        let batch_bytes = log.segment_size_bytes().saturating_sub(SEGMENT_HEADER_LEN);
+        let record_header = RECORD_HEADER_LEN;
         // Only an append larger than a segment fills `earlier`.
         let mut earlier: Vec<Batch> = Vec::new();
         let entries = entries.into_iter();
@@ -366,7 +364,7 @@ where
             // sync, still needs the flush task to do it.
             if mark.is_none()
                 && shared.synced.told
-                && let Some((target, last)) = pending.sync_target(log).zip(last)
+                && let Some((target, last)) = log.sync_target(&pending).zip(last)
             {
                 shared.raise_when_synced(target, last);
                 return Ok(());
@@ -589,7 +587,7 @@ where
     }
 }
 
-impl<C, K> RaftLog<C, K>
+impl<C, K, S: RaftStore> RaftLog<C, K, S>
 where
     C: LogTypes,
     CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
@@ -662,7 +660,7 @@ impl Batch {
                     mark: record.mark,
                     publisher: record.publisher,
                     headers: record.headers,
-                    generation: Some(generation),
+                    generation,
                 }
             })
     }
@@ -708,13 +706,13 @@ const REFUSED_WRITE_RETRY: Duration = Duration::from_secs(60);
 ///
 /// Each try's time on the append thread is added to `clock`, and each
 /// backoff to `backed_off`, so a slow append's warning says which it was.
-async fn write_until_taken(
-    log: &DiskLog,
+async fn write_until_taken<S: RaftStore>(
+    log: &S,
     stopping: &tokio::sync::watch::Sender<bool>,
     batch: &mut Batch,
     clock: &Arc<WriteClock>,
     backed_off: &mut Duration,
-) -> io::Result<Option<(PendingAppend, Vec<AppendRecord>)>> {
+) -> io::Result<Option<(S::Pending, Vec<AppendRecord>)>> {
     let give_up = tokio::time::Instant::now() + REFUSED_WRITE_RETRY;
     let mut backoff = Duration::from_millis(10);
     let mut stop = stopping.subscribe();

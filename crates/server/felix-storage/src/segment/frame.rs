@@ -1,0 +1,740 @@
+//! The batch frame: a segment whose unit is a whole Raft entry.
+//!
+//! A frame holds one entry: its Raft index, its leader's generation, the
+//! offset of its first record and how many records it holds. Index and
+//! offset are separate numbers. A frame is written, scanned, repaired and
+//! read as one unit, so no reader and no recovery ever sees part of one.
+//!
+//! The layout is in `docs/storage-format.md`, "Batch frames", and the reasons
+//! for it in `docs/raft-batch-entries-design.md`.
+
+use bytes::Bytes;
+
+use crate::log::Offset;
+use crate::segment::format::{
+    DecodeResult, FORMAT_VERSION, MAX_PAYLOAD_BYTES, MAX_PUBLISHER_BYTES, SEGMENT_MAGIC, crc32,
+};
+use crate::{Corruption, CorruptionKind};
+
+/// One past the offsets of a frame at `base_offset` holding `count`
+/// records: the base offset the frame after it must carry in the same
+/// segment. `None` past `u64::MAX`.
+///
+/// Every frame takes at least one offset, records or not, so a Raft log's
+/// offsets still equal its indexes. Frames that hold no record stop taking
+/// one in a later change, and this is the one place it changes.
+pub fn offset_after(base_offset: Offset, count: u32) -> Option<Offset> {
+    base_offset.checked_add(u64::from(count.max(1)))
+}
+
+pub mod index;
+pub mod reader;
+pub mod scan;
+pub mod writer;
+
+/// The segment header flag that says the segment holds batch frames. A build
+/// that reads only records refuses it as an unknown flag.
+pub const FRAMES_FLAG: u16 = 1 << 1;
+/// Bytes in a frame segment's header.
+pub const FRAME_SEGMENT_HEADER_LEN: u64 = 36;
+/// Bytes in a frame header without its kind tag.
+pub const FRAME_HEADER_LEN: u64 = 44;
+/// Bytes in a record header inside a frame. The restore time line's burst
+/// bound counts offsets per entry with this as the smallest record.
+pub const FRAME_RECORD_HEADER_LEN: u64 = 20;
+/// The most bytes after a frame's length word. Checked before anything is
+/// allocated for a length read from disk.
+pub const MAX_FRAME_BYTES: u32 = MAX_PAYLOAD_BYTES;
+
+const KIND_SHIFT: u32 = 28;
+const PIECE_TAG_LEN: u64 = 28;
+const FLAG_PRODUCER: u32 = 1 << 27;
+/// The bits of a frame's first word that hold its length.
+pub(crate) const FRAME_LEN_MASK: u32 = FLAG_PRODUCER - 1;
+const RECORD_PUBLISHER: u32 = 1 << 31;
+const RECORD_HEADERS: u32 = 1 << 30;
+const RECORD_LEN_MASK: u32 = RECORD_HEADERS - 1;
+
+/// The fixed prefix of a segment of batch frames.
+///
+/// ```text
+///  0   4  magic              u32  "FLSG"
+///  4   2  version            u16  9
+///  6   2  flags              u16  FRAMES_FLAG
+///  8   8  base_offset        u64  no frame here holds an offset below it
+/// 16   8  created_at_micros  u64
+/// 24   8  first_index        u64  the Raft index of the segment's first frame
+/// 32   4  header_crc         u32  crc32 over bytes 0..32
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSegmentHeader {
+    pub base_offset: Offset,
+    pub first_index: u64,
+    pub created_at_micros: u64,
+}
+
+impl FrameSegmentHeader {
+    pub fn encode(&self) -> [u8; FRAME_SEGMENT_HEADER_LEN as usize] {
+        let mut buf = [0u8; FRAME_SEGMENT_HEADER_LEN as usize];
+        buf[0..4].copy_from_slice(&SEGMENT_MAGIC.to_be_bytes());
+        buf[4..6].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
+        buf[6..8].copy_from_slice(&FRAMES_FLAG.to_be_bytes());
+        buf[8..16].copy_from_slice(&self.base_offset.to_be_bytes());
+        buf[16..24].copy_from_slice(&self.created_at_micros.to_be_bytes());
+        buf[24..32].copy_from_slice(&self.first_index.to_be_bytes());
+        let crc = crc32(&[&buf[0..32]]);
+        buf[32..36].copy_from_slice(&crc.to_be_bytes());
+        buf
+    }
+
+    /// Only a v9 header with exactly [`FRAMES_FLAG`] is a frame segment.
+    pub fn decode(buf: &[u8]) -> DecodeResult<Self> {
+        if (buf.len() as u64) < FRAME_SEGMENT_HEADER_LEN {
+            return Err(truncated(FRAME_SEGMENT_HEADER_LEN, buf.len() as u64));
+        }
+        let magic = read_u32(buf, 0);
+        if magic != SEGMENT_MAGIC {
+            return Err(Corruption::new(CorruptionKind::SegmentMagic {
+                found: magic,
+            }));
+        }
+        let version = read_u16(buf, 4);
+        if version != FORMAT_VERSION {
+            return Err(Corruption::new(CorruptionKind::SegmentVersion {
+                found: version,
+            }));
+        }
+        let flags = read_u16(buf, 6);
+        if flags != FRAMES_FLAG {
+            return Err(Corruption::new(CorruptionKind::SegmentFlags {
+                found: flags,
+            }));
+        }
+        let expected = read_u32(buf, 32);
+        let found = crc32(&[&buf[0..32]]);
+        if expected != found {
+            return Err(Corruption::new(CorruptionKind::SegmentHeaderChecksum {
+                expected,
+                found,
+            }));
+        }
+        Ok(Self {
+            base_offset: read_u64(buf, 8),
+            created_at_micros: read_u64(buf, 16),
+            first_index: read_u64(buf, 24),
+        })
+    }
+}
+
+/// An idempotent producer's batch: who sent it and its first sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProducerTag {
+    pub producer_id: u64,
+    pub first_sequence: u64,
+}
+
+/// What an entry is. Data, commit and cache frames hold records; the rest
+/// hold none and take no offset of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameKind {
+    /// A publish, with its producer when it is idempotent.
+    Data { producer: Option<ProducerTag> },
+    /// An atomic commit record.
+    Commit,
+    /// A cache shard's writes.
+    Cache,
+    /// A new leader's no-op.
+    Blank,
+    /// A replica-set change; the body is the engine's.
+    Membership,
+    /// A head trim to `floor`.
+    Trim { floor: Offset },
+    /// A consumer group's write.
+    Group,
+    /// A conditional batch that did not land at `expected`.
+    Refused { expected: Offset },
+    /// One record of a batch stored as an entry per record. Goes once a
+    /// publish is one entry; until then a reader puts the batch back
+    /// together from its pieces.
+    Piece(PieceTag),
+}
+
+/// Where a record sits in a batch stored as an entry per record: an
+/// idempotent producer's batch (`producer_id`, `sequence`) or, with
+/// [`PIECE_CONDITIONAL`] set, a conditional batch with no producer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PieceTag {
+    pub producer_id: u64,
+    pub sequence: u64,
+    /// The record's place in the batch, from zero.
+    pub position: u32,
+    /// Records in the whole batch.
+    pub len: u32,
+    /// [`PIECE_CONDITIONAL`] or nothing. Any other bit is refused: a bit
+    /// this build does not know may change what the frame means.
+    pub flags: u32,
+}
+
+/// The piece flag for a conditional batch's record.
+pub const PIECE_CONDITIONAL: u32 = 1;
+
+impl PieceTag {
+    pub fn conditional(&self) -> bool {
+        self.flags & PIECE_CONDITIONAL != 0
+    }
+
+    /// Whether this tag is the one encoding of a place in a batch: known
+    /// flags only, a position inside the batch, a producer's batch of more
+    /// than one record (one record is a data frame), and no producer or
+    /// sequence on a conditional batch's piece.
+    pub(crate) fn well_formed(&self) -> bool {
+        let known = self.flags & !PIECE_CONDITIONAL == 0;
+        let placed = self.position < self.len;
+        let shaped = if self.conditional() {
+            self.producer_id == 0 && self.sequence == 0
+        } else {
+            self.len > 1
+        };
+        known && placed && shaped
+    }
+}
+
+impl FrameKind {
+    fn code(self) -> u32 {
+        match self {
+            Self::Data { .. } => 1,
+            Self::Commit => 2,
+            Self::Cache => 3,
+            Self::Blank => 4,
+            Self::Membership => 5,
+            Self::Trim { .. } => 6,
+            Self::Group => 7,
+            Self::Refused { .. } => 8,
+            Self::Piece(_) => 9,
+        }
+    }
+
+    /// Bytes of kind tag a frame of `code` carries, or `None` for a code
+    /// this build does not know.
+    fn tag_len_of(code: u32, producer: bool) -> Option<u64> {
+        match (code, producer) {
+            (1, true) => Some(16),
+            (6 | 8, false) => Some(8),
+            (9, false) => Some(PIECE_TAG_LEN),
+            (1..=8, false) => Some(0),
+            _ => None,
+        }
+    }
+
+    fn tag_len(self) -> u64 {
+        match self {
+            Self::Data { producer: Some(_) } => 16,
+            Self::Trim { .. } | Self::Refused { .. } => 8,
+            Self::Piece(_) => PIECE_TAG_LEN,
+            _ => 0,
+        }
+    }
+
+    fn write_tag(self, out: &mut Vec<u8>) {
+        match self {
+            Self::Data {
+                producer: Some(producer),
+            } => {
+                out.extend_from_slice(&producer.producer_id.to_be_bytes());
+                out.extend_from_slice(&producer.first_sequence.to_be_bytes());
+            }
+            Self::Trim { floor: at } | Self::Refused { expected: at } => {
+                out.extend_from_slice(&at.to_be_bytes());
+            }
+            Self::Piece(piece) => {
+                out.extend_from_slice(&piece.producer_id.to_be_bytes());
+                out.extend_from_slice(&piece.sequence.to_be_bytes());
+                out.extend_from_slice(&piece.position.to_be_bytes());
+                out.extend_from_slice(&piece.len.to_be_bytes());
+                out.extend_from_slice(&piece.flags.to_be_bytes());
+            }
+            _ => {}
+        }
+    }
+
+    fn from_parts(code: u32, tag: &[u8]) -> Self {
+        match code {
+            1 if tag.is_empty() => Self::Data { producer: None },
+            1 => Self::Data {
+                producer: Some(ProducerTag {
+                    producer_id: read_u64(tag, 0),
+                    first_sequence: read_u64(tag, 8),
+                }),
+            },
+            2 => Self::Commit,
+            3 => Self::Cache,
+            4 => Self::Blank,
+            5 => Self::Membership,
+            6 => Self::Trim {
+                floor: read_u64(tag, 0),
+            },
+            7 => Self::Group,
+            9 => Self::Piece(PieceTag {
+                producer_id: read_u64(tag, 0),
+                sequence: read_u64(tag, 8),
+                position: read_u32(tag, 16),
+                len: read_u32(tag, 20),
+                flags: read_u32(tag, 24),
+            }),
+            _ => Self::Refused {
+                expected: read_u64(tag, 0),
+            },
+        }
+    }
+
+    /// Whether a frame of this kind holds records rather than one opaque body.
+    pub fn holds_records(self) -> bool {
+        matches!(
+            self,
+            Self::Data { .. } | Self::Commit | Self::Cache | Self::Piece(_)
+        )
+    }
+}
+
+/// One record inside a frame. Its offset is the frame's base offset plus its
+/// position in the frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameRecord {
+    pub timestamp_micros: u64,
+    pub payload: Bytes,
+    /// The record's encoded key and headers; storage does not look inside.
+    pub headers: Option<Bytes>,
+    /// The principal that published the record, at most
+    /// [`MAX_PUBLISHER_BYTES`].
+    pub publisher: Option<Bytes>,
+}
+
+impl FrameRecord {
+    fn body_len(&self) -> usize {
+        self.headers.as_ref().map_or(0, Bytes::len)
+            + self.payload.len()
+            + self.publisher.as_ref().map_or(0, |p| p.len() + 1)
+    }
+
+    /// Bytes this record takes inside a frame.
+    pub fn encoded_len(&self) -> u64 {
+        FRAME_RECORD_HEADER_LEN + self.body_len() as u64
+    }
+}
+
+/// What a frame carries after its header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameBody {
+    /// The records of a data, commit or cache frame, at least one.
+    Records(Vec<FrameRecord>),
+    /// The one body of a frame that holds no record, possibly empty.
+    Opaque(Bytes),
+}
+
+/// One Raft entry as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub kind: FrameKind,
+    pub index: u64,
+    /// The generation (term plus one) of the leader that wrote it.
+    pub generation: u64,
+    /// The offset of the first record, or for a frame with none, the next
+    /// offset.
+    pub base_offset: Offset,
+    pub body: FrameBody,
+}
+
+impl Frame {
+    /// Records in the frame: the offsets it holds.
+    pub fn count(&self) -> u32 {
+        match &self.body {
+            FrameBody::Records(records) => records.len() as u32,
+            FrameBody::Opaque(_) => 0,
+        }
+    }
+
+    /// One past the frame's last offset, or `None` when that is past
+    /// `u64::MAX`: such a frame would wrap and give low offsets out again.
+    pub fn end_offset(&self) -> Option<Offset> {
+        self.base_offset.checked_add(u64::from(self.count()))
+    }
+
+    pub fn records(&self) -> &[FrameRecord] {
+        match &self.body {
+            FrameBody::Records(records) => records,
+            FrameBody::Opaque(_) => &[],
+        }
+    }
+
+    /// The records at `offset` and after. Empty when `offset` is at or past
+    /// the frame's end.
+    pub fn records_from(&self, offset: Offset) -> &[FrameRecord] {
+        let records = self.records();
+        let skip = offset
+            .saturating_sub(self.base_offset)
+            .min(records.len() as u64);
+        &records[skip as usize..]
+    }
+
+    fn body_len(&self) -> u64 {
+        match &self.body {
+            FrameBody::Records(records) => records.iter().map(FrameRecord::encoded_len).sum(),
+            FrameBody::Opaque(body) => body.len() as u64,
+        }
+    }
+
+    /// Bytes the frame takes on disk.
+    pub fn encoded_len(&self) -> u64 {
+        FRAME_HEADER_LEN + self.kind.tag_len() + self.body_len()
+    }
+
+    /// Why this frame cannot be written, if it cannot: a body its kind does
+    /// not hold, a record that does not fit, or a frame over the limit.
+    pub fn check(&self) -> Result<(), &'static str> {
+        match (&self.body, self.kind) {
+            (FrameBody::Records(records), kind) if kind.holds_records() => {
+                if records.is_empty() {
+                    return Err("a frame of records holds at least one");
+                }
+                if let FrameKind::Piece(piece) = kind
+                    && !piece.well_formed()
+                {
+                    return Err("a piece frame's tag is not a place in a batch");
+                }
+                if matches!(kind, FrameKind::Commit | FrameKind::Piece(_)) && records.len() != 1 {
+                    return Err("a commit or piece frame holds exactly one record");
+                }
+                for record in records {
+                    if record.body_len() > MAX_PAYLOAD_BYTES as usize {
+                        return Err("record exceeds the maximum supported size");
+                    }
+                    if record
+                        .publisher
+                        .as_ref()
+                        .is_some_and(|p| p.len() > MAX_PUBLISHER_BYTES)
+                    {
+                        return Err("record publisher exceeds the maximum supported size");
+                    }
+                }
+            }
+            (FrameBody::Opaque(_), kind) if !kind.holds_records() => {}
+            _ => return Err("frame body does not match its kind"),
+        }
+        if self.end_offset().is_none() {
+            return Err("frame offsets run past the largest offset");
+        }
+        if self.encoded_len() - 4 > u64::from(MAX_FRAME_BYTES) {
+            return Err("frame exceeds the maximum supported size");
+        }
+        Ok(())
+    }
+}
+
+/// The fixed part of a frame, decoded and checked against its header
+/// checksum, before the body is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub kind: FrameKind,
+    pub index: u64,
+    pub generation: u64,
+    pub base_offset: Offset,
+    pub count: u32,
+    /// Bytes the whole frame takes, header included.
+    pub total_len: u64,
+    checksum: u32,
+}
+
+impl FrameHeader {
+    /// One past the frame's last offset, or `None` when that is past
+    /// `u64::MAX`.
+    pub fn end_offset(&self) -> Option<Offset> {
+        self.base_offset.checked_add(u64::from(self.count))
+    }
+
+    fn header_len(&self) -> u64 {
+        FRAME_HEADER_LEN + self.kind.tag_len()
+    }
+}
+
+/// Append `frame` to `out`, returning the bytes written. The caller has
+/// checked it with [`Frame::check`].
+///
+/// ```text
+///  0   4  word         u32  kind << 28 | producer bit 27 | bytes after this word
+///  4   8  index        u64
+/// 12   8  generation   u64
+/// 20   8  base_offset  u64
+/// 28   4  count        u32
+/// 32   4  stream       u32  always 0 until a group holds several streams
+/// 36   t  kind tag          producer id and first sequence, a trim floor,
+///                           or a refused batch's expected offset
+/// 36+t 4  header_crc   u32  over bytes 0..36+t
+/// 40+t 4  checksum     u32  over bytes 0..40+t and the body
+/// 44+t    body              the records, or the opaque body
+/// ```
+///
+/// A record is a 20-byte header and its body:
+///
+/// ```text
+///  0   4  word         u32  publisher bit 31 | headers bit 30 | body length
+///  4   4  headers_len  u32  0 without the headers bit
+///  8   4  position     u32  the record's place in the frame
+/// 12   8  timestamp    u64
+/// 20      headers, payload, then the publisher and its length byte
+/// ```
+pub fn encode_frame(out: &mut Vec<u8>, frame: &Frame) -> u64 {
+    debug_assert_eq!(frame.check(), Ok(()));
+    let start = out.len();
+    let total = frame.encoded_len();
+    let producer = matches!(frame.kind, FrameKind::Data { producer: Some(_) });
+    let word = (frame.kind.code() << KIND_SHIFT)
+        | if producer { FLAG_PRODUCER } else { 0 }
+        | (total - 4) as u32;
+    out.reserve(total as usize);
+    out.extend_from_slice(&word.to_be_bytes());
+    out.extend_from_slice(&frame.index.to_be_bytes());
+    out.extend_from_slice(&frame.generation.to_be_bytes());
+    out.extend_from_slice(&frame.base_offset.to_be_bytes());
+    out.extend_from_slice(&frame.count().to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    frame.kind.write_tag(out);
+    let header_crc = crc32(&[&out[start..]]);
+    out.extend_from_slice(&header_crc.to_be_bytes());
+    let checksum_at = out.len();
+    out.extend_from_slice(&[0; 4]);
+    match &frame.body {
+        FrameBody::Records(records) => {
+            for (position, record) in records.iter().enumerate() {
+                encode_record(out, position as u32, record);
+            }
+        }
+        FrameBody::Opaque(body) => out.extend_from_slice(body),
+    }
+    let checksum = crc32(&[&out[start..checksum_at], &out[checksum_at + 4..]]);
+    out[checksum_at..checksum_at + 4].copy_from_slice(&checksum.to_be_bytes());
+    debug_assert_eq!((out.len() - start) as u64, total);
+    total
+}
+
+fn encode_record(out: &mut Vec<u8>, position: u32, record: &FrameRecord) {
+    let flag = |set: bool, bit: u32| if set { bit } else { 0 };
+    let word = record.body_len() as u32
+        | flag(record.publisher.is_some(), RECORD_PUBLISHER)
+        | flag(record.headers.is_some(), RECORD_HEADERS);
+    let headers_len = record.headers.as_ref().map_or(0, Bytes::len) as u32;
+    out.extend_from_slice(&word.to_be_bytes());
+    out.extend_from_slice(&headers_len.to_be_bytes());
+    out.extend_from_slice(&position.to_be_bytes());
+    out.extend_from_slice(&record.timestamp_micros.to_be_bytes());
+    if let Some(headers) = &record.headers {
+        out.extend_from_slice(headers);
+    }
+    out.extend_from_slice(&record.payload);
+    if let Some(publisher) = &record.publisher {
+        out.extend_from_slice(publisher);
+        out.push(publisher.len() as u8);
+    }
+}
+
+/// Bytes the header of the frame starting with `word` takes, or the error
+/// for a kind this build does not know.
+pub fn header_len_of(word: u32) -> DecodeResult<u64> {
+    FrameKind::tag_len_of(word >> KIND_SHIFT, word & FLAG_PRODUCER != 0)
+        .map(|tag| FRAME_HEADER_LEN + tag)
+        .ok_or_else(|| Corruption::new(CorruptionKind::FrameKind { found: word }))
+}
+
+/// Decode and verify the header at the front of `buf`. Nothing in it is used
+/// before its checksum holds. `buf` must hold at least
+/// [`header_len_of`] bytes, or the error is `Truncated`.
+pub fn decode_frame_header(buf: &[u8]) -> DecodeResult<FrameHeader> {
+    if buf.len() < 4 {
+        return Err(truncated(4, buf.len() as u64));
+    }
+    let word = read_u32(buf, 0);
+    let header_len = header_len_of(word)?;
+    if (buf.len() as u64) < header_len {
+        return Err(truncated(header_len, buf.len() as u64));
+    }
+    let crc_at = header_len as usize - 8;
+    let expected = read_u32(buf, crc_at);
+    let found = crc32(&[&buf[0..crc_at]]);
+    if expected != found {
+        return Err(Corruption::new(CorruptionKind::FrameHeaderChecksum {
+            expected,
+            found,
+        }));
+    }
+    let frame_len = word & FRAME_LEN_MASK;
+    if frame_len > MAX_FRAME_BYTES {
+        return Err(Corruption::new(CorruptionKind::FrameTooLarge {
+            frame_len,
+            limit: MAX_FRAME_BYTES,
+        }));
+    }
+    let total_len = 4 + u64::from(frame_len);
+    if total_len < header_len {
+        return Err(shape("is shorter than its header", total_len));
+    }
+    let kind = FrameKind::from_parts(word >> KIND_SHIFT, &buf[36..crc_at]);
+    if let FrameKind::Piece(piece) = kind
+        && !piece.well_formed()
+    {
+        return Err(shape(
+            "has a piece tag that is not a place in a batch",
+            u64::from(piece.flags),
+        ));
+    }
+    let count = read_u32(buf, 28);
+    let stream = read_u32(buf, 32);
+    // Another stream's offsets read as this one's would be wrong offsets, so
+    // a frame for one is refused until groups hold several streams.
+    if stream != 0 {
+        return Err(shape("names a stream other than 0", u64::from(stream)));
+    }
+    let fits = match kind {
+        FrameKind::Commit | FrameKind::Piece(_) => count == 1,
+        kind if kind.holds_records() => count >= 1,
+        _ => count == 0,
+    };
+    if !fits {
+        return Err(shape("count does not fit its kind", u64::from(count)));
+    }
+    Ok(FrameHeader {
+        kind,
+        index: read_u64(buf, 4),
+        generation: read_u64(buf, 12),
+        base_offset: read_u64(buf, 20),
+        count,
+        total_len,
+        checksum: read_u32(buf, crc_at + 4),
+    })
+}
+
+/// Decode the frame at the front of `buf`, verifying its checksum, and
+/// return it with the bytes it took.
+///
+/// `Truncated` means the bytes present are a prefix of a frame; every other
+/// error means they are not a frame.
+pub fn decode_frame(buf: &[u8]) -> DecodeResult<(Frame, u64)> {
+    let header = decode_frame_header(buf)?;
+    decode_frame_after(header, buf).map(|frame| (frame, header.total_len))
+}
+
+/// [`decode_frame`] for a caller that already decoded the header.
+pub fn decode_frame_after(header: FrameHeader, buf: &[u8]) -> DecodeResult<Frame> {
+    let total = header.total_len;
+    if (buf.len() as u64) < total {
+        return Err(truncated(total, buf.len() as u64));
+    }
+    let checksum_at = header.header_len() as usize - 4;
+    let body = &buf[checksum_at + 4..total as usize];
+    let found = crc32(&[&buf[0..checksum_at], body]);
+    if found != header.checksum {
+        return Err(Corruption::new(CorruptionKind::FrameChecksum {
+            expected: header.checksum,
+            found,
+        }));
+    }
+    // One copy for the whole body; records are slices of it.
+    let body = Bytes::copy_from_slice(body);
+    let body = if header.kind.holds_records() {
+        FrameBody::Records(decode_records(&body, header.count)?)
+    } else {
+        FrameBody::Opaque(body)
+    };
+    Ok(Frame {
+        kind: header.kind,
+        index: header.index,
+        generation: header.generation,
+        base_offset: header.base_offset,
+        body,
+    })
+}
+
+/// Split a verified body into exactly `count` records that fill it.
+fn decode_records(body: &Bytes, count: u32) -> DecodeResult<Vec<FrameRecord>> {
+    let mut records = Vec::with_capacity(count.min(1 << 16) as usize);
+    let mut at = 0usize;
+    for position in 0..count {
+        let rest = &body[at..];
+        if (rest.len() as u64) < FRAME_RECORD_HEADER_LEN {
+            return Err(shape("records end before its count", u64::from(position)));
+        }
+        let word = read_u32(rest, 0);
+        let body_len = (word & RECORD_LEN_MASK) as usize;
+        let headers_len = read_u32(rest, 4) as usize;
+        let has_headers = word & RECORD_HEADERS != 0;
+        if body_len > MAX_PAYLOAD_BYTES as usize {
+            return Err(shape("record exceeds the size limit", body_len as u64));
+        }
+        if read_u32(rest, 8) != position {
+            return Err(shape("record is out of place", u64::from(position)));
+        }
+        if (!has_headers && headers_len != 0) || headers_len > body_len {
+            return Err(shape("record headers do not fit", headers_len as u64));
+        }
+        let start = at + FRAME_RECORD_HEADER_LEN as usize;
+        let end = start + body_len;
+        if end > body.len() {
+            return Err(shape("record runs past the frame", u64::from(position)));
+        }
+        let mut payload_end = end;
+        let publisher = if word & RECORD_PUBLISHER != 0 {
+            let len = usize::from(body[end - 1]);
+            if body_len < headers_len + len + 1 {
+                return Err(shape("record publisher does not fit", body_len as u64));
+            }
+            payload_end = end - 1 - len;
+            Some(body.slice(payload_end..end - 1))
+        } else {
+            None
+        };
+        records.push(FrameRecord {
+            timestamp_micros: read_u64(rest, 12),
+            headers: has_headers.then(|| body.slice(start..start + headers_len)),
+            payload: body.slice(start + headers_len..payload_end),
+            publisher,
+        });
+        at = end;
+    }
+    if at != body.len() {
+        return Err(shape("records do not fill it", (body.len() - at) as u64));
+    }
+    Ok(records)
+}
+
+fn shape(detail: &'static str, found: u64) -> Corruption {
+    Corruption::new(CorruptionKind::FrameShape { detail, found })
+}
+
+fn truncated(needed: u64, available: u64) -> Corruption {
+    Corruption::new(CorruptionKind::Truncated { needed, available })
+}
+
+fn read_u16(buf: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([buf[at], buf[at + 1]])
+}
+
+fn read_u32(buf: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
+}
+
+fn read_u64(buf: &[u8], at: usize) -> u64 {
+    let mut word = [0u8; 8];
+    word.copy_from_slice(&buf[at..at + 8]);
+    u64::from_be_bytes(word)
+}
+
+/// A frame segment's file name ends in this; the stem is its first index.
+#[cfg(any(feature = "raft", feature = "sim"))]
+pub(crate) const FRAME_SEGMENT_SUFFIX: &str = ".frames";
+
+/// The first index a frame segment's file name names, if it is one.
+#[cfg(any(feature = "raft", feature = "sim"))]
+pub(crate) fn parse_frame_segment_file_name(name: &str) -> Option<u64> {
+    name.strip_suffix(FRAME_SEGMENT_SUFFIX)?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests;

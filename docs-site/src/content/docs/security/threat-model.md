@@ -188,11 +188,6 @@ The short version:
 
 **Open**
 
-- **Hybrid replication does not check membership per request.** On the
-  hybrid engine, a broker with a certificate from the internal CA can send
-  fetch, replicate, fence and seal requests to a replica set it is not in;
-  only the ballot and generation bound them
-  ([#2920](https://github.com/GetFelix/felix/issues/2920)).
 - **A compromised broker can replay what it was shown.** It can forward a
   client's token and certificate chain until either expires. Closing that
   needs proof that the client holds its key
@@ -261,8 +256,6 @@ a new tenant before any admin token exists.
   signing key keeps verifying for up to 24 hours after the last successful
   fetch. Monitor `felix_revocation_feed_last_success_seconds` and
   `felix_jwks_oldest_age_seconds`.
-- **Single-use upstream tokens are single-use per control-plane member**, not
-  across the group ([#2844](https://github.com/GetFelix/felix/issues/2844)).
 - **The tenant JWKS route tells an anonymous caller whether a tenant exists**
   ([#2918](https://github.com/GetFelix/felix/issues/2918)).
 - **An open connection outlives its client certificate.** The REST listener
@@ -291,7 +284,10 @@ the bootstrap listener, behind a separate operator token.
   router, and each certificate names one member
   (`felix:principal:raft-member:<cluster_id>:<member_id>`). A vote, append,
   snapshot or forming record that speaks for another member is refused, so a
-  stolen member key speaks only as that member. A single certificate can be
+  stolen member key speaks only as that member. The dialling side checks the
+  same: a connection to member `N` completes only if the server's certificate
+  names member `N`, so a host that takes over a member's address cannot
+  answer for it with another member's certificate. A single certificate can be
   revoked with `FELIX_RAFT_TLS_REVOKED`. See
   [Raft member certificates](/security/hardening/#raft-member-certificates).
 - **A peer token without TLS.** Without certificates, every request must carry
@@ -305,9 +301,6 @@ the bootstrap listener, behind a separate operator token.
 
 - **Token-only groups have no per-member identity.** Without Raft mTLS, every
   member holds the same peer token, and any holder can speak as any member.
-- **The dialling side does not check which member answered**, only that the
-  certificate names a member of this cluster
-  ([#2912](https://github.com/GetFelix/felix/issues/2912)).
 - **No incarnation in the vote record.** A member wiped and rejoined under the
   same id is told apart from its old self only by issuing a new certificate
   and revoking the old one
@@ -330,8 +323,8 @@ the bootstrap listener, behind a separate operator token.
 **Controls present**
 
 - **Corruption is detected.** Every segment record carries a CRC-32. A torn
-  tail is repaired at startup, and interior corruption stops the broker
-  rather than silently dropping acknowledged records. See
+  tail is repaired at startup, and interior corruption stops the broker,
+  so acknowledged records are never dropped silently. See
   [Durable storage](/architecture/durable-storage/).
 - **Indexes are rebuilt, not trusted.** A missing or stale index is derived
   again from its segment.

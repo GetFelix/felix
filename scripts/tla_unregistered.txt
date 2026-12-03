@@ -6,7 +6,6 @@
 FelixHeadTrim  runs past a CI runner's six hours
 FelixRaftLeaseAckWide  measuring in dispatch 44384289786
 FelixRaftLeaseRestoreTransferThreeTermsWrite  about ten hours on a CI runner; a box run checks it
-FelixRaftPlacementDirectTerms  runs past a CI runner's six hours
 FelixRaftPlacementMoveWipeFailover  measuring in dispatch 44384289786
 FelixRaftPlacementMoveWipeFull  measuring in dispatch 44384289786
 FelixRaftPlacementMoveWipeTwoMoves  runs past a CI runner's six hours
@@ -16,6 +15,7 @@ FelixRaftPlacementFormFiveFloor  runs past a CI runner's job limit (15M distinct
 FelixRaftPlacementSameIdFiveFloor  runs past the 60 min job limit (PR #2825 run 44622667317); tracked in #2853
 FelixRaftPlacementStaleReturnWipe  measuring in dispatch 44384289786
 FelixRaftPlacementStaleReturnWipeAnyVersion  measuring in dispatch 44384289786
+FelixRaftPlacementStaleWipeRewind  about eight hours: run by scripts/tla-long-gcp.sh on a VM before each release tag
 FelixRaftPlacementStaleWipeRewindNoAck  expected violation not shown yet: no result in six hours
 FelixRaftPlacementTransferMoveFull  runs past a CI runner's six hours
 FelixRaftPlacementTransferMoveWipe  runs past a CI runner's six hours
@@ -47,9 +47,11 @@ FelixRaftWrittenReformReplaced  past a pull request's time, never run to the end
 FelixRaftWrittenReformReplacedFull  past a pull request's time, never run to the end; re-form bounds in #2729
 FelixRaftWrittenTerms  measuring in dispatch 44384289786
 FelixRaftCondBatchThreeTerms  measuring by dispatch, run id in the lane's PR
+FelixRaftPipelineCrash  did not finish in five hours on a CI runner, no violation at 460M distinct (dispatch 46999748059); PipelineCrashSmall and its twin are what CI checks
 FelixRaftReformBatchKeptTwoReforms  past three hours on a CI runner, no violation at 196M distinct (dispatch 46104122614)
 FelixRaftReformBatchKeptTwoReformsNoEarlier  past three hours on a CI runner, no violation at 123M distinct (dispatch 46104122614)
 FelixRaftReformBatchKeptOldKept  past three hours on a CI runner, no violation at 165M distinct (dispatch 46104122614)
 FelixRaftReformBatchKeptOldKeptNoEarlier  past three hours on a CI runner, no violation at 185M distinct (dispatch 46104122614)
 FelixRaftReformKeptPurge  runs past four hours on a CI runner (172M distinct states to depth 19, no violation, dispatch 46336875614); KeptPurgeSmall is its bounded twin
 FelixRaftGroupsTransferOps  runs past a CI runner's six hours (263M distinct, run 47060477205); TransferOpsSmall is its bounded twin
+FelixRaftReplaceDrift  runs past a CI runner's six hours (710M distinct, 264M queued, run 47000830385)

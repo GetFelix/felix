@@ -47,8 +47,7 @@ gap) at messaging-system fanout and throughput. The point of that combination is
 keeping large populations of services, agents, and edge nodes synchronized with
 rapidly changing state.
 
-The gap between those two sentences is the roadmap. The rest of this page makes
-that gap explicit.
+The gap between those two sentences is the roadmap.
 
 ---
 
@@ -128,7 +127,7 @@ rebuilt per deployment: **watch semantics as a first-class primitive on
 infrastructure designed for fanout and throughput from the start, rather than
 bolted in front of a quorum store.**
 
-That bet is unproven, and it is the load-bearing claim of this entire document.
+That bet is unproven, and the rest of this page depends on it.
 It fails if coordination stores turn out to be fast enough for most real
 workloads, or if the consistency Felix gives up to get fanout turns out to be the
 part that mattered. Both are live possibilities.
@@ -195,8 +194,8 @@ Rows marked ✅ are shipped and measured; 🚧 rows are partial, and the Notes c
 | Consistent backup point | 🚧 Partial | `felixctl backup-point` records each shard leader's committed offset after one barrier instant, and `felixctl data restore-point` cuts a copied directory back to it, and on a Raft cluster `felixctl raft reform plan --restore-point` re-forms each group from the cut copy. Each restored shard's other copies rejoin as learners and catch up across the re-form, stream shards by pulling the records below the gap from a voter. Partial because offsets are read one broker at a time with no write pause, so a point can be inconsistent across shards, and control-plane metadata is backed up separately. Details: [Backup and restore](/deployment/backup-and-restore/) |
 | Zone-aware placement | ✅ Today | A broker registers its failure domain with `FELIX_NODE_ZONE`, and placement puts each shard's followers in zones the shard has no copy in yet; a shard that cannot be spread is placed anyway with a warning. A broker without a zone is treated as alone in its own. Details: [Moving shards](/deployment/moving-shards/) |
 | Internal brokers | ✅ Today | A broker started with `FELIX_NODE_ROLE=internal` is never given a stream or cache shard by placement, balancing, failover or restore, and an operator move onto it is refused; a shard already on it is moved off. For machines that must serve no tenant traffic. Details: [Environment variables](/reference/environment-variables/) |
-| Quorum acknowledgement | ✅ Today | A `Quorum` publish is acknowledged once a majority of the replica set, counting the leader, holds it durably, and one unreachable replica does not stall it. With no reachable majority it fails with `quorum_timeout`, and the outcome is unknown. Replicated `Quorum` caches acknowledge the same way once `fenced_caches` is finalized. Details: [Semantics](/architecture/semantics/) |
-| Linearizable `Quorum` reads | ✅ Today | Once `lease_free_reads` is finalized, a get on a replicated `Quorum` cache is confirmed by a majority with no clock, so a leader cut off from its replicas cannot serve a stale read. Subscriptions, replay and group operations on `Quorum` shards follow the same rule. Until finalized, and on `Leader` streams, reads follow the lease. Details: [Semantics](/architecture/semantics/) |
+| Quorum acknowledgement | ✅ Today | A `Quorum` publish is acknowledged once a majority of the replica set, counting the leader, holds it durably, and one unreachable replica does not stall it. With no reachable majority it fails with `quorum_timeout`, and the outcome is unknown. Replicated `Quorum` caches acknowledge the same way. Details: [Semantics](/architecture/semantics/) |
+| Linearizable `Quorum` reads | ✅ Today | A get or counter get on a replicated `Quorum` cache is confirmed by a majority with a read-index round and no clock, so a leader cut off from its replicas cannot serve a stale read. Subscriptions, replay and cache watches see only committed records. A consumer-group poll and an atomic-commit state read take the same round. Details: [Semantics](/architecture/semantics/) |
 | Client surviving a broker failure | ✅ Today | `Client` takes several broker addresses, holds one QUIC connection per broker, and rebuilds its connection from the rest when one fails, so an application outlives the broker it connected to. Subscriptions resume with no gap or report the loss, and Python, TypeScript and C# get the same behaviour. `publish` reports a failure; `publish_at_least_once` also resends and can duplicate. Details: [Rust client](/clients/rust/) |
 | Kafka wire compatibility: consumers | ✅ Today | With `FELIX_KAFKA_LISTEN` set, every broker serves Kafka consumers that assign their own partitions: durable streams are `<namespace>.<stream>` topics and partitions are shards. Consumer groups are refused with an error that says why, so Connect, Streams and ksqlDB do not work. Details: [Kafka compatibility](/features/kafka/) |
 | Kafka Produce | ✅ Today | Kafka producers write to durable streams through the shard leader, with compression, `acks` 0, 1 and all, and idempotent producers. Keys and headers are stored with the record when `FELIX_KAFKA_RECORD_HEADERS=true` and the broker accepts record headers, and dropped otherwise; producer timestamps are dropped, and transactions are refused. Details: [Kafka compatibility](/features/kafka/) |
@@ -291,8 +290,8 @@ own code and are not a measure of a deployment.
 
 ## 3. What Felix is being built to become
 
-None of the following exists today. It is listed so the intent is legible, not so
-it can be planned around. Capabilities move up into the table above when they
+None of the following exists today. It is listed to show the intent; do not plan
+around it. Capabilities move up into the table above when they
 ship rather than being marked off here.
 
 | Capability | Status | Current state of the code |
@@ -335,11 +334,10 @@ whether you could build it on the current release.
 | Complex broker routing, workflow messaging | Weak | No | Use RabbitMQ |
 | Strongly-consistent coordination, leader election, locks | Weak | No | Use etcd, Consul, or ZooKeeper |
 
-Read the two columns together and the current position is uncomfortable but
-worth stating plainly: **the workloads Felix is differentiated for are the ones
+Read together, the two columns say something uncomfortable: **the workloads Felix is differentiated for are the ones
 it cannot serve yet, and the workloads it serves today are ones several mature
-systems already serve well.** That is a normal place for an early project to be.
-It is not a place to make strong adoption claims from.
+systems already serve well.** That is a normal place for an early project to
+be, but not one to make strong adoption claims from.
 
 ### What the target workloads actually carry
 
@@ -385,7 +383,7 @@ The second of those exists for durable streams: a subscriber that records
 the offsets it handles can resume from them. Because offsets are
 contiguous apart from the generation starts the broker reports, it can also *detect* a
 drop rather than diverging silently. That narrows
-the case rather than closing it. It does not help a non-durable stream, it
+the case without closing it. It does not help a non-durable stream, it
 requires the application to checkpoint, and a resume reaches only as far back
 as retention keeps: unbounded when retention is unset, and no further than
 the configured bound when it is.
@@ -423,8 +421,8 @@ Felix should not be positioned against any of these, now or later.
 - **Not "a faster message broker."** That is a crowded category and the claim
   would rest on single-node loopback numbers.
 
-Likewise, "Rust" and "QUIC" are implementation choices rather than the value
-proposition, though QUIC is load-bearing for the eventual edge story
+Likewise, "Rust" and "QUIC" are implementation choices, not the value
+proposition, though QUIC matters for the eventual edge story
 (connection migration, 0-RTT resumption, no head-of-line blocking).
 
 ### Where that leaves Felix

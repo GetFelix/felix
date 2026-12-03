@@ -84,8 +84,8 @@ The suite's faults do not reach one interleaving: a leader that acknowledges and
 dies before its next report, leaving a fresh report that names a replica without
 the record. The leader closes it by ordering: it waits for the report naming who
 holds a record to land before moving the quorum mark that releases the
-acknowledgement (#268). The model check (`FelixShard.cfg`) verifies that design,
-and `FelixShardNoReportOrder.cfg` shows the loss without the ordering. See
+acknowledgement (#268). The hybrid's model check verified that design and showed the loss without the
+ordering (deleted with the engine; the v0.7.0 tag holds it). See
 `docs/replication-design.md` under "Who may be promoted". The guarantee rests on
 "landed" meaning the control plane recorded the report; it now answers each
 shard's report on its own merits rather than success for the whole batch, so a
@@ -101,7 +101,8 @@ device first. An in-memory stream acknowledges when the publish is queued, and
 has nothing to commit.
 
 **With `FELIX_ACK_ON_COMMIT=0` (or `ack_on_commit: false`), a `Leader` ack is
-sent when the publish is queued, before it is written.** The record is lost if the leader crashes before the
+sent when the publish is queued, before it is written.** A read right after the
+ack may not see the record yet. The record is lost if the leader crashes before the
 write, or if its lease lapses while the record waits in the queue. The worker
 refuses that write, and has to: another broker may lead the shard by then, and
 writing it late is the split brain the lease exists to prevent. To narrow the
@@ -306,6 +307,19 @@ stopped growing, and only then does the destination lead.
 `docs/replication-design.md` ("Planned handoff") has the mechanism; this is
 what a client sees.
 
+An in-memory stream has no log to copy, so its shard is released instead.
+The old owner stops taking writes, closes the shard and says so on its next
+heartbeat, and only then is the new owner named, which starts empty. Two
+brokers never take writes for the shard at once, during a drain, an
+operator move or a change of region or role. A move costs about one
+heartbeat interval, during which publishes are held as below. A write still
+unanswered two seconds after the old owner closed is refused rather than
+acknowledged, though it may already have reached the old owner's
+subscribers, so sent again it can reach a subscriber twice.
+
+> `a_drained_owner_whose_feed_lags_is_the_only_one_that_admits` and
+> `a_write_unanswered_at_the_close_is_refused_at_its_answer`.
+
 - **Nothing acknowledged is lost, and nothing is stored twice.** Every write
   the old leader accepted lands in its log before it reports drained, and the
   new owner holds it before it leads. A write that finds the fence closed is
@@ -372,9 +386,7 @@ before keys existed and what a single-shard stream does regardless.
 > `an_unkeyed_publish_still_lands_on_shard_zero`.
 
 Keyed publishes use the binary encoding, like unkeyed ones. The key rides in the
-frame under `FLAG_BINARY_PUBLISH_KEYED` (`0x0040`), negotiated on the handshake;
-a broker that predates the bit gets the JSON encoding instead, which costs
-throughput rather than correctness.
+frame under `FLAG_BINARY_PUBLISH_KEYED` (`0x0040`), negotiated on the handshake.
 
 > `a_keyed_publish_negotiates_the_binary_frame`,
 > `an_unacked_keyed_publish_reaches_its_shard`.
@@ -678,25 +690,22 @@ of the shard's replicas hold it, and survives the loss of its leader.
 > and `a_quorum_cache_write_without_a_majority_is_refused`.
 
 Counter updates on a `Quorum` cache are acknowledged the same way: the
-counter log has its own quorum mark, published by the same replication pass
-after a report the control plane stored. Reads of a `Quorum` cache (get,
-counter get, watch) hand out nothing past the mark. A broker whose lease has
-lapsed refuses reads of the shards it led, and ends their subscriptions and
-watches the way a shard move does.
-
-Once the fleet finalizes `lease_free_reads`, a get or counter get on a
-replicated `Quorum` cache is linearizable without the lease: after taking its
-value, the broker sends the promotion fence at its own generation to the
-shard's replicas and answers only once a majority, itself included, confirms
-that no newer leader has reached it. A leader cut off from its replicas
-refuses the read (`leadership_lost`, retryable) as soon as the round fails,
-lease or not, and one cut off only from the control plane keeps serving reads.
-`FELIX_QUORUM_READS=lease` keeps a broker on the lease. Watches still follow
-the lease. See "Reads without the lease" in `docs/replication-design.md`.
+counter log is its own Raft log, and an update is answered once a majority
+holds it. Reads of a `Quorum` cache (get, counter get, watch) hand out nothing
+past the commit index. A get or counter get first takes a read-index round
+(`confirm_read`): a majority confirms this broker still leads, the broker
+applies the read index, and only then takes its value, so a leader cut off
+from its replicas refuses the read (`leadership_lost`, retryable) and one cut
+off only from the control plane keeps serving. No clock is involved. A cache
+watch that resumes from an offset past the log's end takes the same round
+before it decides the offset was never given out. A shard with no Raft group,
+an in-memory cache, still checks the broker's control-plane lease on a read
+and ends its subscriptions and watches when the lease lapses.
+`FELIX_QUORUM_READS` picks no read path; see its entry in
+`docs-site/src/content/docs/reference/environment-variables.md`.
 
 > `crates/testing/felix-cluster/tests/failures/lease_free_reads.rs::a_cut_off_leader_cannot_serve_a_quorum_read_once_a_new_leader_took_writes`,
-> `quorum_reads_continue_while_the_control_plane_is_partitioned`,
-> `without_the_fleet_feature_a_quorum_read_follows_the_lease`.
+> and `quorum_reads_continue_while_the_control_plane_is_partitioned`.
 
 ## Authorization
 

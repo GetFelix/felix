@@ -24,7 +24,7 @@
 (* Leadership is Raft-shaped and deliberately plain: a candidate whose log *)
 (* is at least as up to date as a majority's takes the next generation,    *)
 (* and the mark counts only records of the leader's own generation.        *)
-(* FelixShard.tla models the lease, fence and promotion in full; this      *)
+(* FelixRaft.tla models elections and the commit rule in full; this        *)
 (* model asks only what a mixed batch adds on top of them.                 *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets

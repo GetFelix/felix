@@ -88,7 +88,7 @@ pub enum StorageError {
         generation: u64,
         floor: u64,
     },
-    /// A v9 segment needs the generation that wrote each record, and this
+    /// A Raft log stamps the generation that wrote each record, and this
     /// append cannot name it honestly: a copied batch whose sender did not
     /// say, or a leader whose log accepted a generation other than the one it
     /// leads at.

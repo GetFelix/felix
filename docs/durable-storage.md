@@ -280,6 +280,15 @@ thread cannot be started, the flush falls back to the blocking pool.
 [storage-performance.md](storage-performance.md#9-each-log-flushes-on-its-own-thread)
 has the measurements.
 
+The small files a Raft log keeps beside its segments (the ballot, the replica
+state, the mark log, the purged id, the snapshot) are synced on the blocking
+pool. The caller awaits that sync, so a vote is still answered only after its
+ballot and vote mark are on disk. A vote, an append and its flush, a commit
+save, a truncation and a purge issue no sync on the thread that polls them
+(`the_raft_write_path_syncs_nothing_on_the_runtime_thread`). In a profile, the
+broker renames runtime workers to `felix-rt-worker` when they first park, so
+syncs on threads still named `tokio-rt-worker` are on the blocking pool.
+
 ### Periodic timers
 
 The `Periodic` flush and the retention pass do not get a task per log. Each
@@ -351,8 +360,7 @@ The size bound keeps the blocking `write` on a runtime worker to one small
 copy into the page cache. A throttled `write` would still hold the worker, so
 after any append `write` slower than 10 ms the log keeps its appends on the
 thread for a second (`a_slow_write_keeps_appends_on_the_thread`). `block_in_place` is not used: it panics on a
-current-thread runtime and costs more than the write it would wrap. Hybrid
-logs keep the hand-off.
+current-thread runtime and costs more than the write it would wrap.
 
 > `an_append_never_passes_one_queued_before_it` and
 > `a_burst_mixing_inline_and_queued_appends_keeps_their_order` check the
@@ -520,8 +528,8 @@ the tail. The paths that read the raw log for a client (the replay ring,
 consumer groups, Kafka, cache watches) apply the same predicate. Skipped
 offsets stay taken: a reader sees the offset after one follow the offset
 before it, and a subscriber with skip counts is told the gap held no event.
-The membership and counter records of format v9 are skipped the same way;
-nothing writes them yet (`docs/storage-format.md`, "Record kinds").
+Membership and counter records are skipped the same way
+(`docs/storage-format.md`, "Record kinds").
 
 Clients reach this read directly through `stream_read`
 ([protocol](protocol.md#streamread)), which `Broker::read_range` serves with
@@ -692,8 +700,7 @@ Four properties:
 
    A per-shard Raft copy is the exception. On a `Quorum` stream under
    `Periodic` or `None`, a leader answers the publisher once a majority has
-   written the record, before it is synced (`await_quorum_ack`), as the
-   hybrid does. So the cut could remove a record that was acknowledged. Such a
+   written the record, before it is synced (`await_quorum_ack`). So the cut could remove a record that was acknowledged. Such a
    record is lost only if a majority of copies each lose their unsynced tail,
    by a power cut or a failed flush. Once the fleet finalizes
    `raft_written_commit`, as a new cluster does, the Raft log itself fsyncs on
@@ -719,7 +726,7 @@ Four properties:
    the old one or the new one, and memory keeps the old value. Stopping the
    log keeps anything from being decided on that difference.
 
-   A broker with a poisoned hybrid log answers `/ready` with 503, so a load
+   A broker with a poisoned log answers `/ready` with 503, so a load
    balancer or an orchestrator takes it out of rotation. The body has one
    line per poisoned log, naming its tenant and what stopped it, for example
    `a log of tenant acme is poisoned: a flush of the replica state failed
@@ -785,7 +792,7 @@ Four properties:
 
    - *Node records* under the durable root: the storage id, `run-state`,
      the registration, `head-trimmed`, `record-headers`,
-     `record-generations`, `replaced-storage`, `lost-copy`, `rotated-ids`,
+     `replaced-storage`, `lost-copy`, `rotated-ids`,
      `relaxed-crash-id`,
      `last-rotation`, `registered-at`,
      `copy-trust`, `copy-trust-kept`, `run-token`, `controlplane.view`
@@ -977,13 +984,44 @@ stale one is replaced by reading the sealed segments' marks, which
 `felix_storage_producer_state_rebuilt_total` counts. See
 the producer snapshot section of `docs/storage-format.md`.
 
-From segment format v9 each record also carries a generation, and the open
-refuses a log whose generations fall, inside a segment or from one segment to
-the next. A crash that cuts the longer v9 header, generation included, is a
-torn tail like any other. A stream log moves onto v9 at its next segment once
-the fleet has finalized `record_generations`, and the floor that keeps its
+Each record also carries a generation, and the open refuses a log whose
+known generations fall, inside a segment or from one segment to the next. A
+crash that cuts the 36-byte header, generation included, is a torn tail like
+any other. A Raft log stamps the generation its leader leads at; every other
+log stamps 0, an unknown writer that is never compared. The floor that keeps
 generations from falling survives a roll, a reopen and a truncation. See
 `docs/storage-format.md`, "Generations".
+
+A segment of any version other than 9 is refused at open, before any record
+is read, so recovery never cuts it as a torn tail.
+
+### Batch frames
+
+A Raft log will store each entry as one batch frame (`docs/storage-format.md`,
+"Batch frames"). The format, its scan and a log of frame segments
+(`docs/storage-format.md`, "A Raft log of frames") are built, and so is a
+frame store the Raft log can run on, with its own group commit: one sync
+answers every append waiting when it starts, and an append counts as durable
+only once a sync that began after its write has returned. The fsync runs
+without the log's lock, so appends and reads go on during it, and it counts
+only what was written before it began, or nothing if a truncation came in
+between.
+A frame write the disk refuses is cut back off and tried again, as a record
+write is. No group opens on it yet.
+Recovery treats a frame the way it treats a record above, so the unit it
+keeps or drops is a whole batch. A cut anywhere inside a frame drops that
+frame and everything after it, and the log ends at the previous whole frame.
+No recovery keeps part of a batch. A frame that is all there and fails its
+checksum, with anything after it, is interior corruption and stops the open.
+Recovery never renumbers: it only cuts the file at a frame boundary, and each
+kept frame carries its own Raft index and base offset.
+
+Under `OnCommit` a member counts an entry only after the fsync that covers
+its last byte, so an acknowledged frame is never a torn tail; damage to it is
+rot and is fatal. A copy that counts entries before their fsync (relaxed
+fsync) can lose its last frames to a power cut. The scan drops them whole,
+and the Raft layer's reservations keep their offsets from being given out
+again (`docs/raft-batch-entries-design.md`).
 
 ### What is validated at startup
 
@@ -1883,9 +1921,8 @@ for `ballot` and `replica`.
 
 A ballot can also mark its vote committed, meaning a majority granted it.
 That bit is format v2 of the file, written only for a committed vote, and
-`DiskLog::commit_vote` refuses one until the log's gate allows segment format
-v9 (in a cluster, `record_generations` finalized). Nothing in a broker commits
-a vote yet. A save writes the
+`DiskLog::commit_vote` waits for no gate. Nothing in a broker commits a vote
+yet. A save writes the
 ballot before `replica` (a Raft log's `save_vote` leaves `replica` to its next
 commit write), so a crash at any step of it opens with the vote
 from before the save or the vote it saved, never a mark on a vote that did
@@ -2020,6 +2057,14 @@ so both resume when the disk does. Restoring a single shard
 directory is unsupported for that reason. See `docs/per-shard-raft.md`, "What
 this does not catch".
 
+The file is grown with zeros 64 KiB at a time, in the same write and sync as
+the frame that needs the room, and later frames are written over the zeros.
+Most mark syncs then change neither the size nor the blocks, so they flush
+data without a journal commit, and the segment flushes do not wait behind
+one (`writes_land_on_zeros_ahead_of_the_frames`). Zeros never decode as a
+frame, so an open reads them as the end of the frames and keeps them. A
+torn write over them is cut as before (`a_torn_last_write_is_cut`).
+
 ## Restoring to a backup point
 
 A backup point (see
@@ -2090,6 +2135,10 @@ itself. Whatever writes inside a log directory holds it while it writes:
   for it before letting go. A broker stopping,
   a shard closing and a store shutting down all close their logs, so an
   open in the same process right after never finds the directory busy.
+  Code that serves a `Broker` itself must call `Broker::shutdown_storage`
+  before opening its directory again. Aborting the serve loop is not
+  enough: each client connection it spawned keeps the broker, and so its
+  logs, until that client goes.
 - a Raft copy's open, from the first look at its copy file through any
   rotation into the open log.
 - a re-form's stop, its start, and a group of one's re-form, from the
@@ -2414,17 +2463,17 @@ segment is still on disk.
 
 The floor is derived, like the indexes. Each trim record the log holds is one
 entry `(record offset, floor, headers)`, kept in memory. The `head` file
-saves an open from reading the sealed segments for them. It is written at each
-roll once the log holds a v7 segment, as of the new segment's base, after the
+saves an open from reading the sealed segments for them. Every log writes it
+at each roll, as of the new segment's base, after the
 retired segment is sealed, like the producer snapshot, and not flushed (format
 in `docs/storage-format.md`).
 
 At open, the file is used only if its checksum holds, it is not from past the
 tail, and every entry at or above the base names the trim record the log
 holds at that offset. Entries below the base were deleted with their records.
-The trims after the file's offset come from the sealed v7 segments in
+The trims after the file's offset come from the sealed segments in
 between, read header by header, and from recovery's scan of the active
-segment. Without a usable file the open reads every v7 segment the same way
+segment. Without a usable file the open reads every segment the same way
 and saves a fresh file. A truncation forgets the entries it cuts and removes
 the file durably before anything is written past the cut, and a reset
 forgets every entry.
@@ -2547,11 +2596,10 @@ of broker tokens until the fleet has finalized `head_trim`, because a broker
 that predates the action refuses a token naming it (see `docs/auth.md`,
 "Head trims").
 
-The new kind needs a segment format version 7, which a cluster writes only
-once the fleet has finalized `head_trim`, since an older broker cannot read
-it. A lone broker trims from the start, so its data directory could later
-join a fleet that has not finalized it, and an older leader promoted over
-those logs would fail to read them. So before its first trim writes anything
+A trim record goes into the log's segment like any other record. A cluster
+writes one only once the fleet has finalized `head_trim`. A lone broker trims
+from the start, so its data directory could later join a fleet that has not
+finalized it. So before its first trim writes anything
 the broker records a `head-trimmed` marker in the data directory
 (`run_state::record_head_trimmed`), synced with the directory, and a trim
 whose marker cannot be written is refused with nothing written. A broker

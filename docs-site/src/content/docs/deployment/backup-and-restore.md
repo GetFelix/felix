@@ -289,11 +289,7 @@ offset gap above). Run these in order.
 :::caution[Never touch one shard directory]
 Do not delete, empty, move or restore a single shard directory under a broker's
 data directory. To recover a broker's storage, stop the broker and replace or
-wipe its whole data directory. On the deprecated hybrid engine the broker keeps its storage id, its copy
-trust and its kept ballots in the data directory root, so if only a shard
-directory changes, it still reports that shard's copy as kept and trusted,
-and a promotion can count an empty copy and lose an acknowledged write
-([#2376](https://github.com/GetFelix/felix/issues/2376)). Raft detects a
+wipe its whole data directory. Raft detects a
 shard directory put back to an older state, except one put back to a state
 from the last second with no election since. That window is longer while the
 mark writer is backed up, up to about six seconds. A whole data directory put

@@ -210,8 +210,16 @@ refuses a request carrying that certificate
 connect to a server presenting it (`reason="revoked_server"`). After you
 wipe a member, issue a new certificate for the new incarnation and revoke the
 old one, so the old machine's key can neither call nor answer for the new
-member. A member's client checks that the server's certificate names a member
-of this cluster, but not yet that it names the member it dialed ([#2912](https://github.com/GetFelix/felix/issues/2912)).
+member.
+
+A member's client also checks which member answered. A connection to member
+`N` completes only if the server's certificate names member `N` of this
+cluster, so a host that takes over another member's address with some other
+valid member certificate cannot answer for it
+(`felix_meta_raft_peer_rejected_total{reason="server_member"}`, or
+`reason="server_identity"` for a certificate that names no member of this
+cluster). Each member gets its own client and connection pool, so a
+connection checked against one member never carries a request to another.
 
 With TLS set, `FELIX_RAFT_PEER_TOKEN` is optional. A group with only the
 token still starts, but the token says only that the caller is some member,
@@ -266,8 +274,7 @@ process sees only its own key, but a compromised node, or anyone who can
 attach a debug container to the pod, can read them all.
 
 The member does not record an incarnation in its vote record, so one
-certificate per incarnation plus revocation stands in for it, and a member's
-own client checks only the CA on the server certificate it connects to.
+certificate per incarnation plus revocation stands in for it.
 
 ## Rotating the Raft peer token
 
@@ -313,8 +320,7 @@ the old one.
 
 A member that is restarted out of order still talks to the rest: during step 2
 it sends the old token, which everyone accepts, and during step 3 it sends the
-new one, which every member that finished step 2 accepts. Skipping step 2 is the
-mistake to avoid. To back out after step 3, repeat it with the two tokens
+new one, which every member that finished step 2 accepts. Do not skip step 2. To back out after step 3, repeat it with the two tokens
 swapped, which is safe while `FELIX_RAFT_PEER_TOKEN_PREVIOUS` is still set. A member that sends the new token to one that only knows the
 old one is refused with `401`, counted in
 `felix_meta_raft_peer_rejected_total{reason="token"}`, and logged as

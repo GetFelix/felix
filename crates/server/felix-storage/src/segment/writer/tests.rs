@@ -2,6 +2,7 @@ use bytes::Bytes;
 use tempfile::{TempDir, tempdir};
 
 use super::*;
+use crate::log::RecordMark;
 use crate::segment::format::MAX_PAYLOAD_BYTES;
 use crate::segment::format::crc32;
 use crate::segment::{ScanOutcome, ScanStart, index_file_name, scan_segment};
@@ -187,7 +188,6 @@ fn reopen_resumes_appending_where_recovery_left_off() {
             next_offset: outcome.next_offset,
             record_count: outcome.record_count,
             index: outcome.index,
-            version: outcome.header.version,
             generation_floor: outcome.last_generation,
             known: None,
         },
@@ -233,7 +233,6 @@ fn reopen_truncates_a_torn_tail_off_the_file() {
             next_offset: outcome.next_offset,
             record_count: outcome.record_count,
             index: outcome.index,
-            version: outcome.header.version,
             generation_floor: outcome.last_generation,
             known: None,
         },
@@ -453,8 +452,8 @@ fn creating_over_an_existing_segment_fails() {
     assert!(SegmentWriter::create(dir.path(), 0, 0, 1, 0, 4096).is_err());
 }
 
-/// Each version's records and the batch that needs it.
-fn records_for(version: u16) -> Vec<AppendRecord> {
+/// A record of every kind a stream log writes.
+fn every_kind() -> Vec<AppendRecord> {
     let mut records = vec![record("plain")];
     for mark in RecordMark::for_batch(4, 1, 2) {
         records.push(AppendRecord {
@@ -462,103 +461,57 @@ fn records_for(version: u16) -> Vec<AppendRecord> {
             ..record("batch")
         });
     }
-    if version >= 4 {
+    for mark in [
+        RecordMark::GenerationStart,
+        RecordMark::Commit,
+        RecordMark::Trim { floor: 0 },
+    ] {
         records.push(AppendRecord {
-            mark: RecordMark::GenerationStart,
-            ..record("g")
+            mark,
+            ..record("m")
         });
     }
-    if version >= 5 {
-        records.push(AppendRecord {
-            mark: RecordMark::Commit,
-            ..record("c")
-        });
-    }
-    if version >= 6 {
-        records.push(AppendRecord {
-            publisher: Some(Bytes::from_static(b"alice")),
-            ..record("p")
-        });
-    }
+    records.push(AppendRecord {
+        publisher: Some(Bytes::from_static(b"alice")),
+        headers: Some(Box::new(Bytes::from_static(b"key and headers"))),
+        ..record("p")
+    });
     records
 }
 
-/// A segment holding every kind its version allows is byte for byte what
-/// the build before trim records wrote, index included. The checksums were
-/// taken from that build.
+/// A segment holding every kind is byte for byte stable, index included.
+/// A change here is a format change.
 #[test]
-fn segments_without_trims_are_byte_for_byte_unchanged() {
+fn a_segment_of_every_kind_is_byte_for_byte_stable() {
     let dir = tempdir().expect("dir");
-    let expected: [(u16, u64, u32, u64, u32); 4] = [
-        (3, 151, 0xA12E_2EB3, 56, 0x7583_DF27),
-        (4, 180, 0xD19A_A8CC, 56, 0x7583_DF27),
-        (5, 209, 0x8E83_4724, 56, 0x7583_DF27),
-        (6, 244, 0x548A_6A28, 72, 0xE44F_3774),
-    ];
-    for (version, seg_len, seg_crc, idx_len, idx_crc) in expected {
-        let id = u64::from(version);
-        let mut writer = SegmentWriter::create_at_version(dir.path(), id, 10, 1, 0, 64, version)
-            .expect("create");
-        let records = records_for(version);
-        assert!(writer.successor_version(&records) <= version);
-        writer.append(&records).expect("append");
-        writer.sync().expect("sync");
-        drop(writer);
-        let segment = std::fs::read(dir.path().join(segment_file_name(id))).expect("segment");
-        let index = std::fs::read(dir.path().join(index_file_name(id))).expect("index");
-        assert_eq!(
-            (segment.len() as u64, crc32(&[&segment])),
-            (seg_len, seg_crc),
-            "v{version} segment"
-        );
-        assert_eq!(
-            (index.len() as u64, crc32(&[&index])),
-            (idx_len, idx_crc),
-            "v{version} index"
-        );
-    }
+    let mut writer = SegmentWriter::create(dir.path(), 0, 10, 1, 0, 64).expect("create");
+    writer.append_at(&every_kind(), 3).expect("append");
+    writer.sync().expect("sync");
+    drop(writer);
+    let segment = std::fs::read(dir.path().join(segment_file_name(0))).expect("segment");
+    let index = std::fs::read(dir.path().join(index_file_name(0))).expect("index");
+    assert_eq!(
+        (segment.len() as u64, crc32(&[&segment])),
+        (356, 0x7816_7ED9),
+        "segment"
+    );
+    assert_eq!(
+        (index.len() as u64, crc32(&[&index])),
+        (88, 0xE7BB_449F),
+        "index"
+    );
 }
 
-/// Only a trim record moves a log onto v7: no other record asks for it,
-/// and a segment older than v7 refuses one.
+/// Every kind goes into a segment and scans back, the trim last.
 #[test]
-fn only_a_trim_needs_a_v7_segment() {
+fn a_trim_scans_back_with_its_floor() {
     let dir = tempdir().expect("dir");
-    let trim = AppendRecord {
+    let mut writer = new_writer(&dir, 0);
+    let mut batch = every_kind();
+    batch.push(AppendRecord {
         mark: RecordMark::Trim { floor: 0 },
         ..record("headers")
-    };
-    let mut writer =
-        SegmentWriter::create_at_version(dir.path(), 0, 0, 1, 0, 64, 6).expect("create");
-    assert_eq!(writer.successor_version(&records_for(6)), 6);
-    assert!(!writer.holds(std::slice::from_ref(&trim)));
-    assert!(matches!(
-        writer.append(std::slice::from_ref(&trim)),
-        Err(StorageError::Unsupported(_))
-    ));
-    // A trim with a publisher still needs v7, not v6.
-    let published = AppendRecord {
-        publisher: Some(Bytes::from_static(b"alice")),
-        ..trim.clone()
-    };
-    assert_eq!(writer.successor_version(&[published]), TRIM_VERSION);
-    let baseline_dir = tempdir().expect("dir");
-    let baseline = new_writer(&baseline_dir, 0);
-    assert_eq!(
-        baseline.successor_version(&records_for(3)),
-        BASELINE_VERSION
-    );
-    assert_eq!(
-        baseline.successor_version(std::slice::from_ref(&trim)),
-        TRIM_VERSION
-    );
-
-    let dir = tempdir().expect("dir");
-    let mut writer =
-        SegmentWriter::create_at_version(dir.path(), 0, 0, 1, 0, 64, TRIM_VERSION).expect("create");
-    assert!(writer.holds_trims());
-    let mut batch = records_for(6);
-    batch.push(trim);
+    });
     writer.append(&batch).expect("append");
     writer.sync().expect("sync");
     let outcome = scan(&dir);
@@ -573,43 +526,18 @@ fn only_a_trim_needs_a_v7_segment() {
     );
 }
 
-/// Only a record with a key and headers moves a log onto v8, whatever its
-/// mark, and a segment older than v8 refuses one.
+/// A record's key and headers go in with any mark, and the projected size is
+/// what was written.
 #[test]
-fn only_headers_need_a_v8_segment() {
-    let keyed = AppendRecord {
+fn headers_go_in_with_any_mark() {
+    let dir = tempdir().expect("dir");
+    let mut writer = new_writer(&dir, 0);
+    let mut batch = every_kind();
+    batch.push(AppendRecord {
+        mark: RecordMark::Trim { floor: 0 },
         headers: Some(Box::new(Bytes::from_static(b"key and headers"))),
         ..record("value")
-    };
-    let dir = tempdir().expect("dir");
-    let mut writer =
-        SegmentWriter::create_at_version(dir.path(), 0, 0, 1, 0, 64, TRIM_VERSION).expect("create");
-    let mut every_older_kind = records_for(6);
-    every_older_kind.push(AppendRecord {
-        mark: RecordMark::Trim { floor: 0 },
-        ..record("t")
     });
-    assert_eq!(writer.successor_version(&every_older_kind), TRIM_VERSION);
-    assert!(!writer.holds(std::slice::from_ref(&keyed)));
-    assert!(matches!(
-        writer.append(std::slice::from_ref(&keyed)),
-        Err(StorageError::Unsupported(_))
-    ));
-    let trim_with_headers = AppendRecord {
-        mark: RecordMark::Trim { floor: 0 },
-        ..keyed.clone()
-    };
-    assert_eq!(
-        writer.successor_version(&[trim_with_headers]),
-        HEADERS_VERSION
-    );
-
-    let dir = tempdir().expect("dir");
-    let mut writer = SegmentWriter::create_at_version(dir.path(), 0, 0, 1, 0, 64, HEADERS_VERSION)
-        .expect("create");
-    assert!(writer.holds_headers());
-    let mut batch = every_older_kind;
-    batch.push(keyed);
     batch.push(AppendRecord {
         mark: RecordMark::Commit,
         publisher: Some(Bytes::from_static(b"alice")),
@@ -623,7 +551,7 @@ fn only_headers_need_a_v8_segment() {
     let outcome = scan(&dir);
     assert_eq!(outcome.record_count, batch.len() as u64);
     assert!(outcome.torn_tail.is_none());
-    // A plain read leaves the trim out.
+    // A plain read leaves the trims out.
     let read = crate::segment::test_support::read_all(writer.path(), &outcome, 0);
     let headers: Vec<_> = read.iter().map(|record| record.headers.clone()).collect();
     let expected: Vec<_> = batch
@@ -638,8 +566,7 @@ fn only_headers_need_a_v8_segment() {
 #[test]
 fn headers_on_a_full_size_body_are_refused() {
     let dir = tempdir().expect("dir");
-    let mut writer = SegmentWriter::create_at_version(dir.path(), 0, 0, 1, 0, 64, HEADERS_VERSION)
-        .expect("create");
+    let mut writer = new_writer(&dir, 0);
     let full = AppendRecord {
         payload: Bytes::from(vec![0u8; MAX_PAYLOAD_BYTES as usize - 4]),
         headers: Some(Box::new(Bytes::new())),
@@ -656,32 +583,18 @@ fn headers_on_a_full_size_body_are_refused() {
     writer.append(&[fits]).expect("one byte short fits");
 }
 
-fn v9_writer(dir: &TempDir) -> SegmentWriter {
-    SegmentWriter::create_at_version(
-        dir.path(),
-        0,
-        0,
-        1,
-        0,
-        64,
-        crate::segment::format::GENERATION_VERSION,
-    )
-    .expect("create")
-}
-
-/// A v9 writer stamps every record of a batch with the batch's generation,
+/// A writer stamps every record of a batch with the batch's generation,
 /// and the scan and the projected size agree with what it wrote.
 #[test]
-fn a_v9_writer_stamps_each_record_with_its_generation() {
+fn a_writer_stamps_each_record_with_its_generation() {
     let dir = tempdir().expect("dir");
-    let mut writer = v9_writer(&dir);
-    assert!(writer.holds_generations());
+    let mut writer = new_writer(&dir, 0);
     let batch = [record("a"), record("bb")];
     let projected = writer.projected_size(&batch);
-    writer.append_at(&batch, Some(3)).expect("append");
+    writer.append_at(&batch, 3).expect("append");
     assert_eq!(writer.size_bytes(), projected);
-    writer.append_at(&[record("c")], Some(3)).expect("same");
-    writer.append_at(&[record("d")], Some(7)).expect("higher");
+    writer.append_at(&[record("c")], 3).expect("same");
+    writer.append_at(&[record("d")], 7).expect("higher");
     writer.sync().expect("sync");
 
     let outcome = scan(&dir);
@@ -693,13 +606,13 @@ fn a_v9_writer_stamps_each_record_with_its_generation() {
 /// A batch at a lower generation than the last is refused before anything
 /// is written, naming the floor: the scan would call the segment corrupt.
 #[test]
-fn a_v9_writer_refuses_a_falling_generation() {
+fn a_writer_refuses_a_falling_generation() {
     let dir = tempdir().expect("dir");
-    let mut writer = v9_writer(&dir);
-    writer.append_at(&[record("a")], Some(5)).expect("append");
+    let mut writer = new_writer(&dir, 0);
+    writer.append_at(&[record("a")], 5).expect("append");
     let before = writer.size_bytes();
     assert!(matches!(
-        writer.append_at(&[record("b")], Some(4)),
+        writer.append_at(&[record("b")], 4),
         Err(StorageError::GenerationBelowFloor {
             offset: 1,
             generation: 4,
@@ -716,10 +629,10 @@ fn a_v9_writer_refuses_a_falling_generation() {
 /// them is checked at its first known run: storing 5, 0, 4 would read as a
 /// falling generation on the next start.
 #[test]
-fn a_v9_writer_checks_the_first_known_run_against_the_floor() {
+fn a_writer_checks_the_first_known_run_against_the_floor() {
     let dir = tempdir().expect("dir");
-    let mut writer = v9_writer(&dir);
-    writer.append_at(&[record("a")], Some(5)).expect("append");
+    let mut writer = new_writer(&dir, 0);
+    writer.append_at(&[record("a")], 5).expect("append");
     let before = writer.size_bytes();
     let runs = [
         crate::log::Epoch {
@@ -732,7 +645,7 @@ fn a_v9_writer_checks_the_first_known_run_against_the_floor() {
         },
     ];
     assert!(matches!(
-        writer.stage_at(&[record("b"), record("c")], Some(Stamps::Runs(&runs))),
+        writer.stage_at(&[record("b"), record("c")], Stamps::Runs(&runs)),
         Err(StorageError::GenerationBelowFloor {
             offset: 2,
             generation: 4,
@@ -743,60 +656,45 @@ fn a_v9_writer_checks_the_first_known_run_against_the_floor() {
     assert_eq!(writer.next_offset(), 1);
 }
 
-/// A v9 segment needs a generation on every record, and an older one has
-/// nowhere to keep it, so either mismatch is refused.
+/// An append that names no writer is stamped as an unknown one, which sets
+/// no floor.
 #[test]
-fn a_generation_goes_only_into_a_v9_segment() {
-    let dir = tempdir().expect("dir");
-    let mut writer = v9_writer(&dir);
-    assert!(matches!(
-        writer.append(&[record("a")]),
-        Err(StorageError::Unsupported(_))
-    ));
-
+fn an_append_without_a_generation_is_an_unknown_writer() {
     let dir = tempdir().expect("dir");
     let mut writer = new_writer(&dir, 0);
-    assert!(!writer.holds_generations());
-    assert!(matches!(
-        writer.append_at(&[record("a")], Some(1)),
-        Err(StorageError::Unsupported(_))
-    ));
-    assert_eq!(writer.size_bytes(), SEGMENT_HEADER_LEN);
+    writer.append(&[record("a")]).expect("append");
+    writer.append_at(&[record("b")], 2).expect("append");
+    writer.append(&[record("c")]).expect("append");
+    writer.append_at(&[record("d")], 2).expect("at the floor");
+    writer.sync().expect("sync");
+    assert_eq!(scan(&dir).last_generation, Some(2));
 }
 
-/// Nothing this build does on its own moves a log onto v9: the successor of
-/// any segment, for any record, stays below it.
+fn take_sync_sites() -> Vec<crate::io::IoSite> {
+    crate::io::SYNC_SITES.with(|sites| std::mem::take(&mut *sites.borrow_mut()))
+}
+
+/// A segment's data flushes are the ones `fsync_to=segments` fails, so the
+/// cluster test that aims a one-off failure at them hits the flush that makes
+/// acknowledged records durable.
 #[test]
-fn no_record_moves_a_log_onto_v9() {
+fn a_segment_data_flush_is_tagged_as_a_segment_flush() {
     let dir = tempdir().expect("dir");
-    let writer = SegmentWriter::create_at_version(
-        dir.path(),
-        0,
-        0,
-        1,
-        0,
-        64,
-        crate::segment::format::HEADERS_VERSION,
-    )
-    .expect("create");
-    let every_kind = [
-        AppendRecord {
-            headers: Some(Box::new(Bytes::from_static(b"h"))),
-            publisher: Some(Bytes::from_static(b"p")),
-            ..record("a")
-        },
-        AppendRecord {
-            mark: RecordMark::Trim { floor: 0 },
-            ..record("t")
-        },
-        AppendRecord {
-            mark: RecordMark::GenerationStart,
-            ..record("g")
-        },
-        AppendRecord {
-            mark: RecordMark::Commit,
-            ..record("c")
-        },
-    ];
-    assert!(writer.successor_version(&every_kind) < crate::segment::format::GENERATION_VERSION);
+    let mut writer = new_writer(&dir, 0);
+    writer.append(&[record("a")]).expect("append");
+    take_sync_sites();
+    writer.sync().expect("sync");
+    assert_eq!(take_sync_sites(), [crate::io::IoSite::Segment]);
+    writer.append(&[record("b")]).expect("append");
+    take_sync_sites();
+    writer.seal().expect("seal");
+    let sites = take_sync_sites();
+    assert_eq!(
+        sites
+            .iter()
+            .filter(|site| **site == crate::io::IoSite::Segment)
+            .count(),
+        2,
+        "the sync before the seal and the one after the trim: {sites:?}"
+    );
 }

@@ -2046,13 +2046,20 @@ mod watch;
 
 /// A cache group does not share a thread with stream groups: with every
 /// stream group thread held, as hundreds of shards opening at once hold it,
-/// the cache still takes a write and answers a read (#3470).
+/// the cache still takes a write, answers a read, and keeps its lease
+/// through heartbeats (#3470, #3545).
+///
+/// The threads stay held for the whole test, so a cache that waited on one
+/// would never answer. The bound only ends such a hung run, and is loose
+/// enough that a loaded CI runner answering slowly does not trip it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cache_answers_while_the_stream_groups_thread_is_busy() {
+    use std::sync::atomic::Ordering::Relaxed;
     let threads = RuntimeConfig {
         group_threads: 1,
         ..timers()
     };
+    let lease = threads.lease;
     let mut cluster = Cluster::with(threads, true);
     cluster.form(0).await;
     cluster.form(N).await;
@@ -2067,11 +2074,9 @@ async fn a_cache_answers_while_the_stream_groups_thread_is_busy() {
         let stream = cluster.runtime(broker).group(&shard(0)).expect("group");
         held.push(hold_group_thread(&stream).await.expect("a group thread"));
     }
-    // Well under an election timeout: a cache core that waited on the held
-    // thread would not answer at all.
-    let bound = Duration::from_millis(500);
+    let hung = Duration::from_secs(20);
     let wrote = tokio::time::timeout(
-        bound,
+        hung,
         engine.cache_write(&shard(N), put("k", b"one", 1), 0, PATIENCE),
     )
     .await;
@@ -2079,10 +2084,23 @@ async fn a_cache_answers_while_the_stream_groups_thread_is_busy() {
         matches!(wrote, Ok(Ok(_))),
         "the write waited on the stream groups' thread: {wrote:?}"
     );
-    let read = tokio::time::timeout(bound, engine.cache_read(&shard(N), "k", PATIENCE)).await;
+    let read = tokio::time::timeout(hung, engine.cache_read(&shard(N), "k", PATIENCE)).await;
     assert!(
         matches!(read, Ok(Ok(Some(_)))),
         "the read waited on the stream groups' thread: {read:?}"
+    );
+    // Past the lease, so the next read needs heartbeats answered while the
+    // stream threads are still held.
+    let beats = cluster.net.empty_appends.load(Relaxed);
+    tokio::time::sleep(lease + Duration::from_millis(500)).await;
+    let read = tokio::time::timeout(hung, engine.cache_read(&shard(N), "k", PATIENCE)).await;
+    assert!(
+        matches!(read, Ok(Ok(Some(_)))),
+        "the lease read waited on the stream groups' thread: {read:?}"
+    );
+    assert!(
+        cluster.net.empty_appends.load(Relaxed) > beats,
+        "no heartbeat went out while the stream threads were held"
     );
     drop(held);
     cluster.stop().await;

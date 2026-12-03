@@ -30,7 +30,8 @@
 //! limits hold however many instances write. See `docs/control-plane.md`.
 //!
 //! **In-memory shards.** No log, so none of the above: one owner, placed
-//! again in the same pass once it cannot keep the shard. See `in_memory`.
+//! again in the same pass once it is lost, and released first while it is
+//! up, so it closes before the next owner opens. See `in_memory`.
 //!
 //! **Zones.** A shard's copies are spread across the zones brokers register,
 //! and a move never narrows that spread when it can avoid it; see `zones`.
@@ -55,6 +56,7 @@ mod zones;
 
 pub use caught_up::{AsOf, CaughtUp, NothingCaughtUp};
 pub use decision::{Blocked, Decision, Leaving, MoveStep, Unplaceable};
+pub use in_memory::place_released;
 pub use moves::{DEFAULT_PLACEMENT_SETTLE_MILLIS, DEFAULT_RESTORE_AFTER_MILLIS, MovePolicy};
 pub use operator::{
     Catalog, OperatorError, OperatorStep, Refused, ZoneImpact, abandon_raft_log, abandon_refused,

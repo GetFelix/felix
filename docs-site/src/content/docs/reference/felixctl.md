@@ -1142,7 +1142,7 @@ felixctl stream create [OPTIONS] <STREAM>
 | `--retention-secs` | `<SECS>` | - | Keep records this many seconds [default: the broker's own bound] |
 | `--retention-bytes` | `<BYTES>` | - | Keep at most this many bytes per shard [default: the broker's own bound] |
 | `--region` | `<REGION>` | - | Region the stream's data must stay in; fixed at creation [default: anywhere] |
-| `--routing` | `<ROUTING>` | `modulo` | How routing keys map to shards; fixed at creation. `jump-hash` needs the jump_hash_routing fleet feature finalized. One of `modulo`, `jump-hash`. |
+| `--routing` | `<ROUTING>` | - | How routing keys map to shards; fixed at creation [default: jump-hash once the jump_hash_routing fleet feature is finalized, else modulo]. `jump-hash` needs that feature finalized. One of `modulo`, `jump-hash`. |
 
 Examples:
 

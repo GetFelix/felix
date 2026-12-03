@@ -76,7 +76,7 @@
 (* least as up to date as a majority takes the next generation and writes  *)
 (* a generation-start record, and the mark counts only records of the      *)
 (* leader's own generation. A leader serves once its mark covers what it   *)
-(* inherited. FelixShard.tla models the lease, fence and promotion in      *)
+(* inherited. FelixRaft.tla models elections and the commit rule in        *)
 (* full; this model asks what a trim adds on top of them.                  *)
 (*                                                                         *)
 (* Any member may serve a read that could start below a floor: a resume    *)

@@ -1,6 +1,7 @@
 //! The read side against logs written the way the write side will write
 //! them: one v9 record per entry, stamped with the entry's term plus one.
 
+mod both;
 mod commit_save;
 #[cfg(feature = "sim")]
 mod crash_points;
@@ -9,6 +10,8 @@ mod flush_queue;
 mod install_crash_points;
 mod machine;
 mod marks;
+mod memory;
+mod off_runtime;
 mod positions;
 mod purge;
 mod receive;
@@ -29,7 +32,8 @@ use openraft::type_config::alias::{CommittedLeaderIdOf, LogIdOf};
 use tempfile::{TempDir, tempdir};
 
 use super::codec::{entry_from_record, record_from_entry};
-use super::{EntryCodec, RaftLog};
+use super::frame_log::FrameLogConfig;
+use super::{EntryCodec, FrameStore, FrameStoreConfig, RaftLog};
 use crate::DiskLog;
 use crate::disk_log::WriterAt;
 use crate::log::{
@@ -130,6 +134,52 @@ pub(super) fn open(dir: &TempDir) -> RaftLog<Types, Codec> {
     RaftLog::new(log, Codec).expect("a Raft log")
 }
 
+/// [`config`] as a frame log takes it.
+pub(super) fn frame_config(fsync_mode: FsyncMode) -> FrameStoreConfig {
+    FrameStoreConfig {
+        frames: FrameLogConfig {
+            segment_bytes: 200,
+            index_spacing_bytes: 48,
+            preallocate: false,
+            repair_checksum_tail: false,
+        },
+        fsync_mode,
+    }
+}
+
+pub(super) fn open_frames(dir: &TempDir) -> RaftLog<Types, Codec, FrameStore> {
+    let store = FrameStore::open(dir.path(), "t/ns/raft/0", frame_config(FsyncMode::OnCommit))
+        .expect("open");
+    RaftLog::on_frames(store, Codec, super::TailBudget::process()).expect("a Raft log")
+}
+
+/// A store a test suite runs over: each test runs once per store.
+pub(crate) trait Backend: super::RaftStore {
+    fn open_raft(dir: &TempDir) -> RaftLog<Types, Codec, Self>;
+    /// Close the store, so the directory can be opened again.
+    async fn close(raft: RaftLog<Types, Codec, Self>);
+}
+
+impl Backend for DiskLog {
+    fn open_raft(dir: &TempDir) -> RaftLog<Types, Codec, Self> {
+        open(dir)
+    }
+
+    async fn close(raft: RaftLog<Types, Codec, Self>) {
+        raft.disk_log().close().await.expect("close");
+    }
+}
+
+impl Backend for FrameStore {
+    fn open_raft(dir: &TempDir) -> RaftLog<Types, Codec, Self> {
+        open_frames(dir)
+    }
+
+    async fn close(raft: RaftLog<Types, Codec, Self>) {
+        raft.frame_store().close().await.expect("close");
+    }
+}
+
 pub(crate) fn log_id(term: u64, index: u64) -> LogIdOf<Types> {
     LogIdOf::<Types>::new(term.into(), index)
 }
@@ -142,7 +192,7 @@ pub(crate) fn normal(term: u64, index: u64, data: &str) -> TestEntry {
     TestEntry::new_normal(log_id(term, index), data.to_string())
 }
 
-fn membership(term: u64, index: u64) -> TestEntry {
+pub(crate) fn membership(term: u64, index: u64) -> TestEntry {
     let voters = [(1, Default::default()), (2, Default::default())];
     TestEntry::new_membership(
         log_id(term, index),
@@ -177,7 +227,7 @@ pub(crate) async fn store(raft: &RaftLog<Types, Codec>, entries: &[TestEntry]) -
             generation = stamped;
             records.push(record);
         }
-        log.append_v9_for_tests(&records, generation)
+        log.append_at_generation_for_tests(&records, generation)
             .await
             .map_err(io::Error::other)?;
         // The hook never rolls on size, so each run gets its own segment.
@@ -186,7 +236,9 @@ pub(crate) async fn store(raft: &RaftLog<Types, Codec>, entries: &[TestEntry]) -
     log.sync().await.map_err(io::Error::other)
 }
 
-pub(crate) async fn all(raft: &RaftLog<Types, Codec>) -> io::Result<Vec<TestEntry>> {
+pub(crate) async fn all<S: super::RaftStore>(
+    raft: &RaftLog<Types, Codec, S>,
+) -> io::Result<Vec<TestEntry>> {
     raft.reader().try_get_log_entries(..).await
 }
 
@@ -402,7 +454,7 @@ async fn an_unknown_writer_is_never_a_term_zero_entry() {
     let raft = open(&dir);
     store(&raft, &[blank(0, 0)]).await.expect("store");
     raft.disk_log()
-        .append_v9_for_tests(&[record(RecordMark::None, b"copied")], UNKNOWN_WRITER)
+        .append_at_generation_for_tests(&[record(RecordMark::None, b"copied")], UNKNOWN_WRITER)
         .await
         .expect("append");
     assert_eq!(
@@ -428,10 +480,9 @@ async fn an_unknown_writer_is_never_a_term_zero_entry() {
     );
 }
 
-/// A record in a segment older than v9 has no generation at all, and is no
-/// entry either.
+/// A record of an unknown writer has no term, and is no entry.
 #[tokio::test]
-async fn a_record_without_a_generation_is_no_entry() {
+async fn a_record_of_an_unknown_writer_is_no_entry() {
     let dir = tempdir().expect("dir");
     // Written before the directory became a Raft log's.
     let plain = LogConfig {
@@ -447,7 +498,7 @@ async fn a_record_without_a_generation_is_no_entry() {
     let raft = open(&dir);
     assert_eq!(
         raft.disk_log().writer_at(0).await.expect("writer"),
-        WriterAt::Unstamped
+        WriterAt::Generation(crate::log::UNKNOWN_WRITER)
     );
     assert_eq!(
         raft.log_state().await.expect_err("state").kind(),
@@ -507,7 +558,7 @@ async fn a_blank_entry_must_name_its_own_generation() {
     let dir = tempdir().expect("dir");
     let raft = open(&dir);
     raft.disk_log()
-        .append_v9_for_tests(
+        .append_at_generation_for_tests(
             &[record(RecordMark::GenerationStart, &7u64.to_be_bytes())],
             3,
         )
@@ -540,10 +591,7 @@ async fn the_vote_is_read_from_the_ballot() {
         (0, 7, false)
     );
 
-    raft.disk_log()
-        .commit_vote_for_tests(4, "2")
-        .await
-        .expect("commit");
+    raft.disk_log().commit_vote(4, "2").await.expect("commit");
     let vote = reader.read_vote().await.expect("vote").expect("some");
     assert_eq!(
         (

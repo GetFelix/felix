@@ -1046,3 +1046,105 @@ async fn an_exchange_between_the_revoke_writes_keeps_no_chain() {
     );
     assert_eq!(live_chains(&state).await, 0);
 }
+
+/// An identity provider whose tokens are single use, with its key held
+/// inline so nothing is fetched.
+struct SingleUseIdp {
+    cfg: IdpIssuerConfig,
+    pkcs8: Vec<u8>,
+}
+
+impl SingleUseIdp {
+    const ISSUER: &str = "https://idp.invalid";
+
+    fn new() -> Self {
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).expect("ec key");
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref())
+            .expect("ec pkcs8");
+        // Uncompressed point: 0x04 || x || y.
+        let point = key.public_key().as_ref();
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let jwks = json!({"keys": [{
+            "kty": "EC", "kid": "k1", "alg": "ES256", "use": "sig", "crv": "P-256",
+            "x": b64(&point[1..33]), "y": b64(&point[33..65]),
+        }]});
+        Self {
+            cfg: IdpIssuerConfig {
+                issuer: Self::ISSUER.to_string(),
+                audiences: vec!["felix".to_string()],
+                jwks: Some(serde_json::from_value(jwks).expect("jwks")),
+                single_use_jti: true,
+                max_token_lifetime_seconds: Some(120),
+                ..Default::default()
+            },
+            pkcs8: pkcs8.as_ref().to_vec(),
+        }
+    }
+
+    fn token(&self, jti: &str) -> String {
+        let now = chrono::Utc::now().timestamp();
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        header.kid = Some("k1".to_string());
+        let claims = json!({
+            "iss": Self::ISSUER, "sub": "machine", "aud": "felix",
+            "iat": now, "exp": now + 60, "jti": jti,
+        });
+        jsonwebtoken::encode(
+            &header,
+            &claims,
+            &jsonwebtoken::EncodingKey::from_ec_der(&self.pkcs8),
+        )
+        .expect("token")
+    }
+}
+
+async fn exchange_with(state: &AppState, token: &str) -> Result<(), axum::http::StatusCode> {
+    exchange_token(
+        Path("t1".to_string()),
+        State(state.clone()),
+        bearer_header(token),
+        None,
+        None,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| err.status)
+}
+
+/// **A single-use token is refused by every replica once one accepted it**
+/// (#2844). Each `AppState` stands for a control plane replica with its own
+/// validator; they share only the store, which is what Raft replicates. A
+/// record held by the validator would let the second replica accept the
+/// replay.
+#[tokio::test]
+async fn a_single_use_token_exchanges_once_across_replicas() {
+    let idp = SingleUseIdp::new();
+    let (store, _keys) = crate::test_support::one_shard_cluster().await;
+    let principal = crate::auth::principal::from_claims(SingleUseIdp::ISSUER, "machine", vec![]);
+    store
+        .add_rbac_policy("t1", reader_grant(&principal.principal_id))
+        .await
+        .expect("policy");
+    store
+        .upsert_idp_issuer("t1", idp.cfg.clone())
+        .await
+        .expect("issuer");
+    let first = crate::test_support::app_state_ready(store.clone());
+    let second = crate::test_support::app_state_ready(store);
+
+    let token = idp.token("a");
+    exchange_with(&first, &token).await.expect("first use");
+    for replica in [&second, &first] {
+        assert_eq!(
+            exchange_with(replica, &token).await,
+            Err(axum::http::StatusCode::UNAUTHORIZED),
+            "a replay exchanged"
+        );
+    }
+    exchange_with(&second, &idp.token("b"))
+        .await
+        .expect("another jti");
+}

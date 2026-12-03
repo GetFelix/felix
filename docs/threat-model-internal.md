@@ -97,9 +97,7 @@ group's membership drops it and the leader reports the new voters, not from
 the placement change; after that it is in neither set.
 Both sets come from the broker's feed of the control plane and lapse a minute
 after its last answer: while the feed is down a member hears only from its
-own membership, and a blank copy from no one. On the hybrid path the replica's ballot and routing checks still bound
-replication, fences and seals, and a seal's `sealer` copy id is not yet tied to
-the bound node.
+own membership, and a blank copy from no one.
 
 Without mTLS, `Hello` carries a `node_id` and nothing verifies it. The check
 runs in the other direction only, `HelloOk`'s id against the node dialled,
@@ -240,14 +238,14 @@ the connection. Neither leaves the reader mid-frame.
 | # | Abuse case | Status | Owner |
 |---|---|---|---|
 | 1 | Publish to any tenant via forwarding | Mitigated: the owner verifies the client's credential (#503) and, when it binds subjects, the client's certificate chain (#2812); mTLS proves which broker forwarded it (#125). A compromised broker can replay a token and chain it was shown until either expires | None |
-| 2 | Inject records via replication | Peer identity mitigated under mTLS, plus role + generation. Raft messages are refused from a broker outside the group's membership (#2909); hybrid replication relies on the ballot and generation | #2920 |
+| 2 | Inject records via replication | Peer identity mitigated under mTLS, plus role + generation. Raft messages are refused from a broker outside the group's membership (#2909) | None |
 | 3 | Truncate a follower via bootstrap | Mitigated | None |
 | 4 | Memory exhaustion via lengths | Mitigated | None |
 | 5 | Connection exhaustion | Mitigated: accept-side caps, total and per source (#504) | None |
 | 6 | Amplification | Low | None |
 | 7 | Replay of a forwarded publish | Mitigated for idempotent producers (`SequencedForwardPublish`, deduplicated by the owner); **unmitigated** for plain forwards | None |
 | 8 | Malformed frames | Mitigated | None |
-| 9 | A non-member broker acts on a Raft group or replica set under its own name (including the seal `sealer` copy id, which the receiver takes from the request) | Mitigated for Raft; open for hybrid: vote, pre-vote, append, snapshot, transfer, written and read index are refused unless the sender is in the member's effective or committed membership, or, for a blank copy or a member that missed a change, in the group now by the control plane's placement, target or reported voters, as of a feed answer under a minute old (#2909). The hybrid path, retired in 0.8, keeps the ballot bound on seals | #2920, #2921 |
+| 9 | A non-member broker acts on a Raft group or replica set under its own name (including the seal `sealer` copy id, which the receiver takes from the request) | Mitigated: vote, pre-vote, append, snapshot, transfer, written and read index are refused unless the sender is in the member's effective or committed membership, or, for a blank copy or a member that missed a change, in the group now by the control plane's placement, target or reported voters, as of a feed answer under a minute old (#2909) | #2921 |
 
 ## Residual risk and operating assumptions
 

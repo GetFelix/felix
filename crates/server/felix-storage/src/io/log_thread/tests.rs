@@ -498,19 +498,29 @@ async fn the_inline_turn_excludes_queued_and_running_jobs() {
     };
     running.await.expect("started");
     assert!(thread.try_inline().is_none(), "granted while a job runs");
+    let queued_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let queued = {
         let thread = Arc::clone(&thread);
-        tokio::spawn(async move { thread.run(|| Ok(())).await })
+        let queued_ran = Arc::clone(&queued_ran);
+        tokio::spawn(async move {
+            thread
+                .run(move || {
+                    queued_ran.store(true, Ordering::Release);
+                    Ok(())
+                })
+                .await
+        })
     };
     while thread.pending() < 2 {
         tokio::task::yield_now().await;
     }
     release.send(()).expect("release");
     first.await.expect("join").expect("run");
-    // The first job is done, the second may not have started.
+    // The second job may not have started. Judge it by whether its work ran,
+    // not by the task awaiting its reply, which lags behind the job.
     let inline = thread.try_inline();
     assert!(
-        inline.is_none() || queued.is_finished(),
+        inline.is_none() || queued_ran.load(Ordering::Acquire),
         "granted while a job was queued"
     );
     drop(inline);

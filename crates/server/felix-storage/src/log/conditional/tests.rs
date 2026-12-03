@@ -20,7 +20,7 @@ fn at(offset: Offset, mark: RecordMark) -> LogRecord {
         mark,
         publisher: None,
         headers: None,
-        generation: Some(1),
+        generation: 1,
     }
 }
 
@@ -286,7 +286,9 @@ async fn paged_reads_from_a_log_match_one_whole_read() {
             .enumerate()
             .map(|(offset, (mark, _))| append_record(*mark, offset))
             .collect();
-        log.append_v9_for_tests(&batch, 1).await.expect("append");
+        log.append_at_generation_for_tests(&batch, 1)
+            .await
+            .expect("append");
         let tail = batch.len() as Offset;
         let records = read_of(&generated);
 
@@ -343,7 +345,9 @@ async fn a_page_grows_by_at_most_the_batch_it_ends_inside() {
             ..append_record(piece(offset % 3, 3), offset as usize)
         })
         .collect();
-    log.append_v9_for_tests(&batch, 1).await.expect("append");
+    log.append_at_generation_for_tests(&batch, 1)
+        .await
+        .expect("append");
     let page = read_range(
         &log,
         ReadRange {

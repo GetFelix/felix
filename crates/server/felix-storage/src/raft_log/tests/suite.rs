@@ -16,16 +16,17 @@ use openraft::{OptionalSend, StorageError};
 use tempfile::TempDir;
 
 use super::machine::Machine;
-use super::{Codec, Types, open};
-use crate::raft_log::{LogReader, RaftLog};
+use super::{Backend, Codec, Types};
+use crate::DiskLog;
+use crate::raft_log::{FrameStore, LogReader, RaftLog, RaftStore};
 
 /// The second field, when set, is stored before each purge.
-pub(crate) struct Store(
-    pub(crate) RaftLog<Types, Codec>,
+pub(crate) struct Store<S: RaftStore = DiskLog>(
+    pub(crate) RaftLog<Types, Codec, S>,
     pub(crate) Option<super::machine::Unstored>,
 );
 
-impl RaftLogReader<Types> for Store {
+impl<S: RaftStore> RaftLogReader<Types> for Store<S> {
     async fn try_get_log_entries<RB>(&mut self, range: RB) -> io::Result<Vec<super::TestEntry>>
     where
         RB: std::ops::RangeBounds<u64> + Clone + std::fmt::Debug + OptionalSend,
@@ -46,8 +47,8 @@ impl RaftLogReader<Types> for Store {
     }
 }
 
-impl RaftLogStorage<Types> for Store {
-    type LogReader = LogReader<Types, Codec>;
+impl<S: RaftStore> RaftLogStorage<Types> for Store<S> {
+    type LogReader = LogReader<Types, Codec, S>;
 
     async fn get_log_state(&mut self) -> io::Result<LogState<Types>> {
         self.0.log_state().await
@@ -89,12 +90,12 @@ impl RaftLogStorage<Types> for Store {
     }
 }
 
-struct Builder;
+struct Builder<S>(std::marker::PhantomData<S>);
 
-impl StoreBuilder<Types, Store, Machine, TempDir> for Builder {
-    async fn build(&self) -> Result<(TempDir, Store, Machine), StorageError<Types>> {
+impl<S: Backend> StoreBuilder<Types, Store<S>, Machine, TempDir> for Builder<S> {
+    async fn build(&self) -> Result<(TempDir, Store<S>, Machine), StorageError<Types>> {
         let dir = tempfile::tempdir().expect("dir");
-        let raft = open(&dir);
+        let raft = S::open_raft(&dir);
         let machine = Machine::open(dir.path());
         Ok((dir, Store(raft, None), machine))
     }
@@ -103,6 +104,17 @@ impl StoreBuilder<Types, Store, Machine, TempDir> for Builder {
 #[test]
 fn the_log_passes_the_whole_storage_suite() {
     Types::run(async {
-        Suite::test_all(Builder).await.expect("suite");
+        Suite::test_all(Builder::<DiskLog>(std::marker::PhantomData))
+            .await
+            .expect("suite");
+    });
+}
+
+#[test]
+fn the_frame_log_passes_the_whole_storage_suite() {
+    Types::run(async {
+        Suite::test_all(Builder::<FrameStore>(std::marker::PhantomData))
+            .await
+            .expect("suite");
     });
 }

@@ -35,8 +35,8 @@
 (* SplitSources takes the dead letters from the replica furthest ahead on *)
 (* them and replaces the cursors with the one furthest ahead on cursors.  *)
 (*                                                                         *)
-(* FelixShard.tla models the fence, the lease and the records' log in     *)
-(* full. This module takes from it only that a promotion fences a majority *)
+(* FelixRaft.tla models elections and the records' log in full. This      *)
+(* module takes from it only that a promotion fences a majority            *)
 (* and that a replica refuses a leader older than one it accepted.        *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC

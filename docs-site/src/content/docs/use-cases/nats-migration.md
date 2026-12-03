@@ -74,18 +74,18 @@ has a name, and a subscription names exactly one stream.
 
 What to do instead depends on why you used the wildcard:
 
-- **Hierarchy for organisation**, such as `orders.retail.placed` and
+- Hierarchy for organisation, such as `orders.retail.placed` and
   `orders.wholesale.placed`. Use a namespace for the coarse part (`orders`) and
   one stream per kind of event (`retail-placed`). A subscriber that wants both
   opens two subscriptions.
-- **Fanning a family of subjects into one consumer**, such as `orders.>`. Put
+- Fanning a family of subjects into one consumer, such as `orders.>`. Put
   the events in one stream and carry the kind in the payload. The consumer reads
   one stream and filters in code.
-- **Splitting by key**, such as `orders.<customer-id>`. Publish with a routing
+- Splitting by key, such as `orders.<customer-id>`. Publish with a routing
   key on a stream with several shards. A key always lands on the same shard, so
   records for one customer stay in order. Ordering holds per key, not across the
   stream. See [Pub/Sub Streaming](/features/pubsub/#ordering).
-- **Per-entity channels at very large scale**, such as a subject per device or
+- Per-entity channels at very large scale, such as a subject per device or
   per user. A stream per entity is a heavier object than a subject. Keep these
   as routing keys on a shared stream, or keep NATS for that traffic.
 
@@ -126,13 +126,13 @@ stops delivering and raises an advisory. Felix keeps the dead-letter list for
 you to inspect and redrive. A NATS consumer can also be told to give up on a
 message early with a term, and Felix has the matching `dead-letters add`.
 
-Two differences matter for the design:
+Two differences affect your design:
 
-- **A group is bound to one shard.** There is no coordinator that spreads shards
+- A group is bound to one shard. There is no coordinator that spreads shards
   across a group's workers. On a stream with four shards you run at least one
   worker per shard. A NATS consumer, by contrast, hands any message to any
   worker.
-- **Order is not preserved across workers**, in either system. Redeliveries
+- Order is not preserved across workers, in either system. Redeliveries
   reorder. JetStream deduplicates publishes by message id within a window
   and offers double-ack for exactly-once-style consumption. Felix deduplicates
   re-sent batches through idempotent producers, but delivers to consumers at

@@ -35,8 +35,8 @@ The first `add` prints `1`, the second prints `2`, and `get` prints `2`. Each
 
 `counter_add` appends a signed delta and answers with the sum including that
 delta, in one round trip. There is no read-modify-write to race, and no
-`INCR` followed by a separate `EXPIRE` that has to be made atomic with a
-script.
+`INCR` followed by a separate `EXPIRE` that you would have to make atomic with
+a script.
 
 The sum is durable. It survives a restart, compaction and leader failover, and
 on a `Quorum` cache an add is acknowledged once a majority of the shard's
@@ -78,8 +78,7 @@ counter log replicates with its cache shard, and the promoted replica keeps
 counting from the true sum). The cache's `Leader` or `Quorum` level applies
 to counter adds as to puts: on `Quorum` an add is acknowledged once a majority
 of the shard's replicas hold it, and a counter get waits for a majority and
-for the owner to confirm it still leads, by lease or, once `lease_free_reads` is
-finalized, by a round of fences. Counters need a durable broker
+for the owner to confirm it still leads with a round of confirmations. Counters need a durable broker
 (`FELIX_DURABLE_STORAGE_DIR`).
 
 A window is a key. A fixed-window limiter uses one counter per principal per

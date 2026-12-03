@@ -360,8 +360,7 @@ fn only_a_crash_that_keeps_every_ballot_records_the_id_it_rotated() {
 /// names keep every ballot; a wiped directory, a restored one, and a crash
 /// with no record that names the old id do not, now or at a later start.
 /// A restore that went unnoticed would let a forgotten promise count
-/// (`CountsForgotten` in `docs/formal/FelixShardUnified.tla`); a wiped
-/// directory counted as kept is `CountNonKept`.
+/// (`FelixRaftIdentityNoRestoreCheck.cfg` shows it).
 #[test]
 fn only_a_directory_that_never_lost_a_ballot_attests_kept_ballots() {
     let relaxed = felix_storage::log::LogConfig {

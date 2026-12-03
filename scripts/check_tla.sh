@@ -16,9 +16,7 @@
 # configuration takes (`weights` below), so CI can split the set across
 # parallel jobs. `TLA_QUICK=1` checks only the shorter ones (see below).
 # `TLA_COVERAGE=1` prints how often each action fired, to show a configuration
-# reaches the behaviour it was written for. Operator names in place of `1`
-# (`TLA_COVERAGE="TrimSet Promote"`) also print the count for each expression
-# in those FelixShard.tla definitions, which shows a branch was taken.
+# reaches the behaviour it was written for.
 #
 # `scripts/check_tla.sh --plan-heavy` prints which changed configurations a
 # pull request checks in jobs of their own (see `--plan-heavy` below).
@@ -95,8 +93,6 @@ fetch_tools() {
 module_of() {
   case "$1" in
     FelixPlacementPacing*) echo FelixPlacementPacing ;;
-    FelixShardReads*) echo FelixShardReads ;;
-    FelixShardSessions*) echo FelixShardSessions ;;
     FelixAtomicCommit*) echo FelixAtomicCommit ;;
     FelixCrossShardCommit*) echo FelixCrossShardCommit ;;
     FelixHeadTrim*) echo FelixHeadTrim ;;
@@ -107,6 +103,7 @@ module_of() {
     FelixRaftFormedSet*) echo FelixRaftFormedSet ;;
     FelixRaftPlacement*) echo FelixRaftPlacement ;;
     FelixRaftReform*) echo FelixRaftReform ;;
+    FelixRaftReplace*) echo FelixRaftReplace ;;
     FelixRaftRestoreRepeated*) echo FelixRaftRestoreRepeated ;;
     FelixRaftRestore*) echo FelixRaftRestore ;;
     FelixRaftLease*) echo FelixRaftLease ;;
@@ -122,8 +119,8 @@ module_of() {
     FelixRaftSessions*) echo FelixRaftSessions ;;
     FelixRaftStreamPurge*) echo FelixRaftStreamPurge ;;
     FelixRaftElect*) echo FelixRaftElect ;;
+    FelixRaftPipeline*) echo FelixRaftPipeline ;;
     FelixRaft*) echo FelixRaft ;;
-    FelixShardMoveGiveUp*) echo FelixShardMoveGiveUp ;;
     *) echo "no module for configuration $1" >&2; exit 1 ;;
   esac
 }
@@ -167,14 +164,6 @@ tlc() {
 
 # Each configuration and what it must do. `pass`, or `violates <Invariant>`.
 expectations=(
-  "FelixShardReadsRound pass"
-  "FelixShardReadsNoRound violates NoStaleRead"
-  "FelixShardReadsLease violates NoStaleRead"
-  "FelixShardSessionsSubscriber pass"
-  "FelixShardSessionsPastMark violates NoLostDelivery"
-  "FelixShardSessionsGroupRound pass"
-  "FelixShardSessionsGroupNoRound violates NoStaleGroupCommit"
-  "FelixShardSessionsGroupLease violates NoStaleGroupCommit"
   "FelixPlacementPacing pass"
   "FelixPlacementPacingUncountedReplacement violates CopiesWithinLimit"
   "FelixPlacementPacingTwoPlanners pass"
@@ -203,19 +192,6 @@ expectations=(
   "FelixGroupsSplitSources pass"
   "FelixGroupsSplitSourcesLengthOnly violates NoSkip"
   "FelixGroupsShipUnsynced violates NoSkip"
-  "FelixShardMoveGiveUp pass"
-  "FelixShardMoveGiveUpStall violates liveness"
-  "FelixShardMoveGiveUpLeads violates AckedHeldByLeader"
-  "FelixShardMoveGiveUpKeep pass"
-  "FelixShardMoveGiveUpKeepLive pass"
-  "FelixShardMoveGiveUpDrop violates AckedHeldByLeader"
-  "FelixShardMoveGiveUpUnstage violates AckedHeldByLeader"
-  "FelixShardMoveGiveUpTwoDrop violates AckedHeldByLeader"
-  "FelixShardMoveGiveUpTwoKeep violates AckedHeldByLeader"
-  "FelixShardMoveGiveUpFourDrop pass"
-  "FelixShardMoveGiveUpFailoverDrop pass"
-  "FelixShardMoveGiveUpFailoverStall violates liveness"
-  "FelixShardMoveGiveUpFailoverLive pass"
   "FelixRaft pass"
   "FelixRaftCrashes pass"
   "FelixRaftTerms pass"
@@ -299,6 +275,16 @@ expectations=(
   "FelixRaftWrittenReformVouchDeadFive violates NeverLosesCommitted"
   "FelixRaftWrittenReformReplacedByBroker violates BaseAgrees"
   "FelixRaftWrittenReformReplacedHappens violates NoDeposedAppend"
+  "FelixRaftPipelineSmall pass"
+  "FelixRaftPipelineSmallAcceptGap violates LogMatching"
+  "FelixRaftPipelineSmallEveryConflict violates ConflictAboveMatch"
+  "FelixRaftPipelineAcceptGap violates LogMatching"
+  "FelixRaftPipelineEveryConflict violates ConflictAboveMatch"
+  "FelixRaftPipelineReachTwo violates NeverTwoInFlight"
+  "FelixRaftPipelineReachQuiet violates NeverQuietEnd"
+  "FelixRaftPipelineCrashSmall pass"
+  "FelixRaftPipelineCrashSmallAckUnsynced violates AckedSurvive"
+  "FelixRaftPipelineCrashAckUnsynced violates AckedSurvive"
   "FelixRaftBatch pass"
   "FelixRaftBatchKeepsCut pass"
   "FelixRaftBatchEachRecord violates BatchExactlyOnce"
@@ -403,6 +389,18 @@ expectations=(
   "FelixRaftCondBatchReachCut violates NeverCutCommitted"
   "FelixRaftCondBatchReachRead violates NeverReadsBatch"
   "FelixRaftCondBatchReachEarlyCut violates NeverEarlyCut"
+  "FelixRaftCondPrecondition pass"
+  "FelixRaftCondBatchPrecondition pass"
+  "FelixRaftCondPreconditionMerged violates CondKeptAtExpected"
+  "FelixRaftCondPreconditionEarlyAnswer violates MismatchCommitted"
+  "FelixRaftCondPreconditionReachRefused violates NeverRefusalAnswered"
+  "FelixRaftCondPreconditionReachOk violates NeverOk"
+  "FelixRaftCondPreconditionNever violates RefusedOnlyOnMismatch"
+  "FelixRaftCondPreconditionStale violates RefusedOnlyOnMismatch"
+  "FelixRaftCondPreconditionThreeTerms pass"
+  "FelixRaftCondBatchPreconditionThreeTerms pass"
+  "FelixRaftCondPreconditionThreeTermsStale violates RefusedOnlyOnMismatch"
+  "FelixRaftCondBatchPreconditionThreeTermsStale violates RefusedOnlyOnMismatch"
   "FelixRaftReads pass"
   "FelixRaftReadsWritten pass"
   "FelixRaftReadsNoRound violates NoStaleRead"
@@ -460,7 +458,7 @@ expectations=(
   "FelixRaftPlacementReturnWipe pass"
   "FelixRaftPlacementStaleWipe pass"
   "FelixRaftPlacementStaleWipeNoVersion violates AckedOnDisk"
-  "FelixRaftPlacementStaleWipeRewind pass"
+  "FelixRaftPlacementStaleWipeRewindC2 pass"
   "FelixRaftPlacementStaleWipeRewindSameInc violates AckedOnDisk"
   "FelixRaftPlacementDirectTermsNoBarrier violates StateMachineSafety"
   "FelixRaftPlacementTransferMove pass"
@@ -866,6 +864,13 @@ expectations=(
   "FelixRaftCacheFullNotRecorded violates FullFinal"
   "FelixRaftCacheFullSnapshotRawSize violates MembersAgree"
   "FelixRaftCacheFullReachFull violates NeverFull"
+  "FelixRaftReplace pass"
+  "FelixRaftReplaceNoReport violates AtMostOneAdmitting"
+  "FelixRaftReplaceIgnoresLease violates AtMostOneAdmitting"
+  "FelixRaftReplaceNoAnswerCheck violates AtMostOneAdmitting"
+  "FelixRaftReplaceAnswerNoLease violates AtMostOneAdmitting"
+  "FelixRaftReplaceClockStops violates AtMostOneAdmitting"
+  "FelixRaftReplaceReachMove violates NeverMoves"
 )
 
 # The long random walks, for `--simulate`: configurations too big to check
@@ -941,13 +946,25 @@ fi
 # (191M distinct states) in 90 minutes on 16 cores, about ten hours on a CI
 # runner by its siblings' times, past the nightly job's six. Run it on a
 # build box.
-# FelixRaftPlacementFullC1 (52 minutes), the same with one change of term,
-# runs nightly beside FelixRaftPlacementFull (160 minutes on a CI runner) and
-# FelixRaftPlacementRewindSpare (176 minutes) run nightly (tla-walk.yml).
+# FelixRaftPipeline (157M distinct, 3 h 25 min on a CI runner) and
+# FelixRaftPipelineWide (165M, 3 h 37 min) run nightly (tla-walk.yml).
+# FelixRaftPipelineCrash did not finish in five hours at three sends. CI
+# checks FelixRaftPipelineCrashSmall (one term, 7.8M distinct, 10 minutes)
+# and, nightly, FelixRaftPipelineCrashBlank (no write, two terms, 103M, 1 h
+# 12 min; run 47049853484).
+# FelixRaftPlacementFull (160 minutes on a CI runner), its one-change-of-term
+# sibling FelixRaftPlacementFullC1 (52 minutes), FelixRaftPlacementRewindSpare
+# (176 minutes) and FelixRaftPlacementDirectTerms (4 h 49 min) run nightly
+# (tla-walk.yml).
+# FelixRaftPlacementStaleWipeRewind (about eight hours) is run with
+# scripts/tla-long-gcp.sh before each release tag; its last result is in the
+# release-gate row. A hosted runner stopped at 39.9M of about 47M distinct
+# states after six hours (run 46961334861). FelixRaftPlacementStaleWipeRewindC2
+# is its cheaper registered form.
 # FelixRaftPlacementMoveWipeFull did not finish in three hours and
 # FelixRaftPlacementTransferMoveFull, TransferMove with a write, not in six,
 # so nothing checks them yet (issue 2497).
-# FelixRaftPlacement{DirectTerms,MoveWipeTwoMoves,TransferMoveWipe,
+# FelixRaftPlacement{MoveWipeTwoMoves,TransferMoveWipe,
 # StaleWipeRewindNoAck} did not finish in six hours on a CI runner, and
 # FelixRaftPlacement{StaleReturnWipe,StaleReturnWipeAnyVersion} ran past
 # 45 minutes on a build box at their bounds; each is registered once a
@@ -978,6 +995,7 @@ fi
 # A configuration missing here weighs one, so it is never left to
 # `--plan-heavy`: give a new heavy one its weight.
 weights=(
+  "FelixRaftPipelineCrashSmall 10"
   "FelixRaftCacheFullCr0 8"
   "FelixRaftCacheFullSn0 2"
   "FelixRaftReformKeptOldKept 29"
@@ -985,19 +1003,11 @@ weights=(
   "FelixRaftReformKeptCampaign 5"
   "FelixRaftReformKeptPurgeHappens 8"
   "FelixRaftReformKeptPurgeLogOnly 2"
-  "FelixShardMoveGiveUpKeep 22"
-  "FelixShardMoveGiveUpKeepLive 22"
-  "FelixShardMoveGiveUpFailoverLive 13"
-  "FelixShardMoveGiveUpFailoverDrop 3"
-  "FelixShardMoveGiveUpFourDrop 20"
-  "FelixShardReadsRound 35"
-  "FelixShardSessionsGroupRound 30"
   "FelixGroupsSplitSources 17"
   "FelixGroups 24"
   "FelixHeadTrimCrash 240"
   "FelixHeadTrimTwoPromotions 2"
   "FelixHeadTrimCrashTwoPromotions 3"
-  "FelixShardSessionsSubscriber 4"
   "FelixRaft 3"
   "FelixRaftCrashes 2"
   "FelixRaftSnapshot 6"
@@ -1041,11 +1051,11 @@ weights=(
   "FelixRaftPlacementStaleWipeNoVersion 60"
   "FelixRaftPlacementTransferMove 51"
   "FelixRaftPlacementRewindSpareCommitted 57"
-  "FelixRaftPlacementDirectTermsNoBarrier 46"
+  "FelixRaftPlacementDirectTermsNoBarrier 19"
   "FelixRaftPlacementPlacedTargetNoWrite 108"
   "FelixRaftPlacementStaleWipeTwoTerms 150"
-  "FelixRaftPlacementStaleWipeRewind 275"
   "FelixRaftPlacementStaleWipeRewindSameInc 191"
+  "FelixRaftPlacementStaleWipeRewindC2 150"
   "FelixRaftPlacementReturnWipe 2"
   "FelixRaftPlacementStaleFull 39"
   "FelixRaftPlacementSameId 2"
@@ -1108,6 +1118,10 @@ weights=(
   "FelixRaftCondTwoTerms 40"
   "FelixRaftCondLeaderDecidesNoMembers 200"
   "FelixRaftCondBatch 20"
+  "FelixRaftCondPrecondition 165"
+  "FelixRaftCondBatchPrecondition 31"
+  "FelixRaftCondPreconditionThreeTerms 15"
+  "FelixRaftCondBatchPreconditionThreeTerms 20"
   "FelixRaftIdempotent 20"
   "FelixRaftReads 8"
   "FelixRaftReadsWritten 1"
@@ -1159,10 +1173,11 @@ weights=(
   "FelixRaftSleepEnds 2"
   "FelixRaftSleepMidHandshake 87"
   "FelixRaftSleepWake 9"
-  "FelixRaftGroups 10"
-  "FelixRaftGroupsTwoChanges 26"
+  "FelixRaftGroups 7"
+  "FelixRaftGroupsTwoChanges 20"
   "FelixRaftGroupsLeaderClaims 24"
   "FelixRaftGroupsLeaderClaimsTwoChanges 38"
+  "FelixRaftReplace 70"
 )
 
 # Minutes a configuration took on a pull request's runner, from the `Finished
@@ -1205,8 +1220,6 @@ pr_minutes=(
   "FelixRaftSwitchLag 3"
   "FelixRaftSwitchReseal 11"
   "FelixRaftTerms 2"
-  "FelixShardMoveGiveUpFailoverDrop 2"
-  "FelixShardSessionsSubscriber 3"
   "FelixRaftCache 6"
   "FelixRaftCacheClock 13"
   "FelixRaftCacheClockSnapshot 26"
@@ -1560,15 +1573,6 @@ for entry in "${selected[@]}"; do
   # How often each action fired, from the report TLC prints at the end.
   if [ -n "${TLA_COVERAGE:-}" ]; then
     echo "$output" | grep -E '^<[A-Za-z0-9_]+ line' | tail -n 80 || true
-    for op in $TLA_COVERAGE; do
-      [ "$op" = 1 ] && continue
-      # The definition runs from its first line to the next blank one.
-      range="$(awk -v op="$op" '$0 ~ "^" op "(\\(| ==)" { s = NR } s && !e && NR > s && /^$/ { e = NR } END { print s, e }' "$SPEC_DIR/FelixShard.tla")"
-      echo "-- $op (FelixShard.tla lines $range)"
-      echo "$output" | awk -v r="$range" 'BEGIN { split(r, a, " ") }
-        match($0, /line [0-9]+, col [0-9]+ to line [0-9]+, col [0-9]+ of module FelixShard:/) {
-          split(substr($0, RSTART + 5), n, ","); if (n[1] + 0 >= a[1] && n[1] + 0 < a[2]) print }' | head -n 120 || true
-    done
   fi
   # A walk that ran out its budget without a violation is a clean run.
   clean=0

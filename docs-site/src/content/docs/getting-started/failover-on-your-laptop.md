@@ -24,8 +24,7 @@ cd felix/demos/failover
 
 The brokers and control plane are the released images. The checker is built
 from the repository's source on the first run (there is no released image of
-it), which takes a few minutes. Then it
-prints one line a second:
+it), which takes a few minutes. After that it prints one line a second:
 
 ```text
 [  18s] acknowledged   1800  in-flight  1  indeterminate  0  delivered   1800  gaps 0  duplicates 0  producers 4/4
@@ -43,9 +42,9 @@ prints one line a second:
 - A checker with four producers writing 25 records a second each, using the
   client's idempotent producer, and a reader on the same stream.
 
-Two settings are demo tuning. The control plane declares a broker dead after
-3 s instead of the default, so you do not wait about 20 s. And the brokers may
-elect a leader among themselves, which is [off by default](/deployment/failover-without-control-plane/).
+One setting is demo tuning: the control plane declares a broker dead after
+3 s instead of the default, so you do not wait about 20 s. A shard's copies
+elect a leader among themselves, with the control plane [out of that path](/deployment/failover-without-control-plane/).
 
 ## Kill the leader
 
@@ -70,8 +69,8 @@ it `SIGKILL`. The checker's output, from one run of this scenario (the receipt b
 
 Writes stopped for about 6 s, with the four writes in flight at the kill
 unanswered, then resumed on the new leader. The control plane here declares a
-broker dead after 3 s, so most of that is waiting to be sure. With its default
-settings the window is longer.
+broker dead after 3 s, so most of that time is spent waiting to be sure. With
+the default settings the window is longer.
 
 Bring the broker back:
 
@@ -106,7 +105,7 @@ broker again before you try anything else:
 ```
 
 A broker restarted while the control plane is down waits for it before it
-serves; see [Limits](/deployment/failover-without-control-plane/#limits).
+serves; see [Limits](/deployment/failover-without-control-plane/#on-raft).
 
 ## The receipt
 
@@ -138,10 +137,10 @@ write stall          at 85 s: writes blocked 18368 ms, every producer writing ag
 verdict              every acknowledged write is in the stream exactly once; nothing extra
 ```
 
-Zero acknowledged writes lost, zero duplicates, in this run. Read it as
-exactly that: one run, on one laptop, with these three failures.
+This run lost no acknowledged writes and had no duplicates. It is one run, on
+one laptop, with these three failures.
 
-Two things in it are worth reading closely:
+Two lines need a closer look:
 
 - **Indeterminate is 0.** The client retries a publish inside the call while it
   looks for the new leader, and does not report how often, so no publish

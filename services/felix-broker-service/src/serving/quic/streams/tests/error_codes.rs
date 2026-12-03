@@ -8,24 +8,41 @@ fn auth_offering(fixture: &AuthFixture) -> Message {
     felix_wire::baseline_auth(&fixture.tenant_id, &fixture.token)
 }
 
-fn publish(request_id: u64) -> Message {
-    Message::Publish {
-        shard: None,
-        tenant_id: "t1".to_string(),
-        namespace: "default".to_string(),
-        stream: "updates".to_string(),
-        payload: b"payload".to_vec(),
-        request_id: Some(request_id),
-        ack: Some(felix_wire::AckMode::PerMessage),
-        key: None,
-    }
+fn publish(request_id: u64) -> Frame {
+    binary_acked_publish_frame(request_id, "t1", "default", "updates", b"payload")
 }
 
-/// Run the frames and return the publish errors as the writer would send them.
-async fn publish_errors(broker: Arc<Broker>, auth: &AuthFixture) -> Result<Vec<Message>> {
+/// A failed binary ack as the writer would encode it.
+#[derive(Debug)]
+struct Refusal {
+    code: Option<ErrorCode>,
+    retry: Option<RetryClass>,
+    message: String,
+}
+
+fn refusals(outgoing: Vec<Outgoing>) -> Vec<Refusal> {
+    outgoing
+        .into_iter()
+        .filter_map(|outgoing| match outgoing {
+            Outgoing::PublishAck {
+                code,
+                error: Some(message),
+                ..
+            } => Some(Refusal {
+                code: code.as_ref().map(|(code, _)| code.clone()),
+                retry: code.map(|(_, retry)| retry),
+                message,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Run the frames and return the failed acks as the writer would send them.
+async fn publish_errors(broker: Arc<Broker>, auth: &AuthFixture) -> Result<Vec<Refusal>> {
     let frames = vec![
         Ok(Some(frame_from_message(auth_offering(auth)))),
-        Ok(Some(frame_from_message(publish(7)))),
+        Ok(Some(publish(7))),
     ];
     let (_, outgoing) = run_control_loop_with_frames(
         broker,
@@ -34,20 +51,11 @@ async fn publish_errors(broker: Arc<Broker>, auth: &AuthFixture) -> Result<Vec<M
         BrokerConfig::default(),
     )
     .await?;
-    Ok(outgoing
-        .into_iter()
-        .filter_map(|outgoing| match outgoing {
-            Outgoing::Message(message @ Message::PublishError { .. }) => Some(message),
-            _ => None,
-        })
-        .collect())
+    Ok(refusals(outgoing))
 }
 
-fn code_of(message: &Message) -> (Option<ErrorCode>, Option<RetryClass>) {
-    match message {
-        Message::PublishError { code, retry, .. } => (code.clone(), *retry),
-        _ => panic!("expected publish_error"),
-    }
+fn code_of(refusal: &Refusal) -> (Option<ErrorCode>, Option<RetryClass>) {
+    (refusal.code.clone(), refusal.retry)
 }
 
 #[tokio::test]
@@ -73,10 +81,7 @@ async fn a_client_is_told_not_found() -> Result<()> {
         code_of(&errors[0]),
         (Some(ErrorCode::NotFound), Some(RetryClass::RetryAfter))
     );
-    let Message::PublishError { message, .. } = &errors[0] else {
-        unreachable!()
-    };
-    assert!(message.starts_with("stream not found"));
+    assert!(errors[0].message.starts_with("stream not found"));
     Ok(())
 }
 
@@ -96,16 +101,17 @@ async fn a_declared_batch_to_an_unknown_stream_is_not_found() -> Result<()> {
             shards: 4,
             routing: None,
         }))),
-        Ok(Some(frame_from_message(Message::PublishBatch {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "updates".to_string(),
-            payloads: vec![b"payload".to_vec()],
-            key: Some(bytes::Bytes::from_static(b"customer-7")),
-            request_id: Some(1),
-            ack: Some(felix_wire::AckMode::PerBatch),
-        }))),
+        Ok(Some(Frame::decode(
+            felix_wire::binary::encode_acked_publish_batch_bytes_keyed(
+                1,
+                felix_wire::AckMode::PerBatch,
+                Some(b"customer-7"),
+                "t1",
+                "default",
+                "updates",
+                &[b"payload".to_vec()],
+            )?,
+        )?)),
     ];
     let (_, outgoing) = run_control_loop_with_frames(
         broker,
@@ -114,13 +120,7 @@ async fn a_declared_batch_to_an_unknown_stream_is_not_found() -> Result<()> {
         BrokerConfig::default(),
     )
     .await?;
-    let errors: Vec<_> = outgoing
-        .into_iter()
-        .filter_map(|outgoing| match outgoing {
-            Outgoing::Message(message @ Message::PublishError { .. }) => Some(message),
-            _ => None,
-        })
-        .collect();
+    let errors = refusals(outgoing);
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert_eq!(code_of(&errors[0]).0, Some(ErrorCode::NotFound));
     Ok(())

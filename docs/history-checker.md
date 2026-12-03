@@ -91,8 +91,8 @@ least that commit; a commit landing in between can only make the state newer,
 which is allowed. The state's version is an offset, so the read after it must
 hold that commit's event there, whatever landed since.
 
-Rule 21 is `OneLeaderPerGeneration` from the TLA+ shard model
-([`FelixShard.tla`](formal/FelixShard.tla)). No client can see which
+Rule 21 is `OneLeaderPerTerm` from the TLA+ Raft model
+([`FelixRaft.tla`](formal/FelixRaft.tla)). No client can see which
 broker opened a shard, so it is read from the broker logs instead of the
 operations: each broker logs "a majority took the fence; opening the shard
 for writes" with the shard and the generation. That is the lease-free open.

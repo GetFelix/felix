@@ -3,7 +3,7 @@ title: "Use Cases"
 description: "The ways Felix is used, what each one is built from, and how it compares with the systems usually used for it."
 ---
 
-Most of the scenarios below usually take two or three systems: a database or
+Most of the scenarios below usually need two or three systems: a database or
 coordination store for the current value, a broker for the changes, and a
 fanout tier to reach the consumers. Each one has its own failure modes, and the
 gaps between them (the update published before the write committed, the change
@@ -72,7 +72,7 @@ they need.
 Felix is built for fanout, queues, caches and counters on one log. Connector
 ecosystems, stream processing and exactly-once pipelines across topics stay on
 Kafka, and a small strongly consistent store for cluster coordination with no
-fanout stays on etcd. Each page ends with its limits and what to do about them. For the wider picture,
+fanout stays on etcd. Each page ends with its limits and what to do about them.
 [Why Felix?](/getting-started/why-felix/) covers where Felix fits and where another
 system is the better tool, and [What Felix Is For](/getting-started/what-felix-is-for/)
 holds the status of every capability.

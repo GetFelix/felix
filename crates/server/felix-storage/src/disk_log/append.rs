@@ -40,8 +40,8 @@ impl DiskLog {
     /// Roll if needed, then assign offsets and write the batch, if `condition`
     /// holds; `Err` with the log's tail, and nothing written, when it does
     /// not. With `order`, the batch's range is claimed there as soon as its
-    /// offsets are assigned. `writers` names the generations a v9 segment
-    /// stamps the records with.
+    /// offsets are assigned. `writers` names the generations the records are
+    /// stamped with.
     ///
     /// The work runs on the log's append thread, or for a small batch on a
     /// Raft log with nothing queued there, on the caller's thread within its
@@ -93,10 +93,8 @@ impl DiskLog {
         // Digested here rather than where they are observed, which is under
         // the `segments` write lock every other append waits on.
         let digests: Vec<u64> = if records.iter().any(|r| r.mark != RecordMark::None) {
-            // Refused before the roll, which would otherwise move the log
-            // onto v9 ahead of the fleet gate, and refused past the gate too:
-            // replication cannot carry these kinds yet. A Raft log is v9
-            // throughout: its membership entries are these records, its
+            // Refused on a stream log, whose replication cannot carry these
+            // kinds. A Raft log writes them: its membership entries are these records, its
             // producer batches are written as pieces, a conditional batch's
             // records are conditional pieces, and a consumer group's writes
             // are entries of its own.
@@ -342,31 +340,50 @@ type Appended = (Written, bool, Option<Extension>);
 
 #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
 impl DiskLog {
-    /// Append `records` at `generation` into a new v9 segment, the way a
-    /// build past the v9 fleet gate will. Normal appends are refused from
-    /// then on, since nothing else writes v9 yet. Not an API: tests use it to
-    /// put membership and counter records in a log.
+    /// Append `records` stamped with `generation`, whatever log this is. Not
+    /// an API: tests use it to put membership and counter records, and
+    /// records of a known writer, in a log that is not a Raft log.
     #[doc(hidden)]
-    pub async fn append_v9_for_tests(
+    pub async fn append_at_generation_for_tests(
         &self,
         records: &[AppendRecord],
         generation: u64,
+    ) -> Result<AppendResult> {
+        self.append_stamped(records, generation, false).await
+    }
+
+    /// [`Self::append_at_generation_for_tests`] that rolls to a new segment
+    /// first when the batch would not fit, as a real append does.
+    #[doc(hidden)]
+    pub async fn append_at_generation_rolling_for_tests(
+        &self,
+        records: &[AppendRecord],
+        generation: u64,
+    ) -> Result<AppendResult> {
+        self.append_stamped(records, generation, true).await
+    }
+
+    async fn append_stamped(
+        &self,
+        records: &[AppendRecord],
+        generation: u64,
+        roll_when_full: bool,
     ) -> Result<AppendResult> {
         let inner = &self.inner;
         let (result, target) = {
             let _appends = inner.append_lock.lock();
             let mut segments = inner.segments.write();
             inner.sync_pending_seal()?;
-            // Taken right after the roll, as an inline roll does, so it
-            // covers only records already on the device.
-            let mut snapshot = None;
-            if segments.active().version() < crate::segment::format::GENERATION_VERSION {
-                segments.roll_to(crate::segment::format::GENERATION_VERSION)?;
+            if roll_when_full && segments.would_roll_within(records, inner.roll_pending()) {
+                segments.roll()?;
                 inner.note_sealed_before(segments.active().id());
-                snapshot = Some(inner.snapshot(&segments));
+                let snapshot = inner.snapshot(&segments);
+                drop(segments);
+                inner.store_snapshot(snapshot);
+                segments = inner.segments.write();
             }
             let (first_offset, last_offset) =
-                segments.active_mut().append_at(records, Some(generation))?;
+                segments.active_mut().append_at(records, generation)?;
             let digests: Vec<u64> = records
                 .iter()
                 .map(|r| producers::marked_digest(r.mark, &r.payload))
@@ -374,9 +391,6 @@ impl DiskLog {
             inner.observe_marks(first_offset, records, &digests);
             let target = segments.tail_offset();
             drop(segments);
-            if let Some(snapshot) = snapshot {
-                inner.store_snapshot(snapshot);
-            }
             (
                 AppendResult {
                     first_offset,
@@ -456,7 +470,9 @@ pub(super) fn since_start() -> u64 {
 /// writing. Set inside the job, before
 /// its reply, so it is the caller's own and never another job's.
 #[derive(Debug, Default)]
-pub(crate) struct WriteClock {
+// Public through the Raft log's store trait, which only `raft` builds.
+#[cfg_attr(not(feature = "raft"), allow(unreachable_pub))]
+pub struct WriteClock {
     started_after_us: std::sync::atomic::AtomicU64,
     wrote_us: std::sync::atomic::AtomicU64,
 }
@@ -480,7 +496,9 @@ impl WriteClock {
     }
 }
 
-pub(crate) struct Refused {
+// Public through the Raft log's store trait, which only `raft` builds.
+#[cfg_attr(not(feature = "raft"), allow(unreachable_pub))]
+pub struct Refused {
     pub(crate) error: StorageError,
     /// `None` once the records were lost with the append thread's reply.
     #[cfg_attr(not(feature = "raft"), allow(dead_code))]
@@ -581,12 +599,12 @@ impl LogInner {
         writers: &WrittenBy,
     ) -> Result<std::result::Result<Kept, Offset>> {
         if segments.would_roll_within(records, self.roll_pending()) {
-            // A refused record must not leave the log on a newer version.
-            // Without a roll, staging the batch refuses it.
+            // A refused record must not start a segment. Without a roll,
+            // staging the batch refuses it.
             crate::segment::writer::check_sizes(records)?;
             self.before_inline_roll();
             self.sync_pending_seal()?;
-            if let Err(err) = segments.roll_for(records) {
+            if let Err(err) = segments.roll() {
                 self.poison_after_writer_failure(&segments);
                 // The index or the directory, which the writer does not own.
                 return self.poison_on_sync_failure("a segment rollover", Err(err));
@@ -615,7 +633,7 @@ impl LogInner {
             return Ok(Err(segments.tail_offset()));
         }
         segments.check_open()?;
-        let stamps = self.stamps_for(segments.active(), writers, segments.tail_offset())?;
+        let stamps = self.stamps_for(writers, segments.tail_offset())?;
         let staged = segments.active_mut().stage_at(records, stamps)?;
         drop(segments);
 
@@ -668,28 +686,29 @@ impl LogInner {
         }))
     }
 
-    /// The generations a batch appended to `active` at `first` is stamped
-    /// with: none before v9, and otherwise the ones that wrote it. A leader's
-    /// is the generation it leads at ([`DiskLog::lead_at`]), and only while
-    /// that is the one this log accepted and the newest in its history, with
-    /// the batch at or past where the history says it starts. A newer
-    /// accepted generation belongs to another leader; a history that does
-    /// not yet hold the led one, or starts it past the batch, means the
-    /// append was admitted before this leadership's start was recorded.
-    /// Either way the stamp would disagree with the history, so the batch is
-    /// refused. Never raised to the floor; the writer refuses a stamp below
-    /// it. Read under the append lock.
+    /// The generations a batch appended at `first` is stamped with.
+    ///
+    /// A log that is not a Raft log stamps its own appends, and batches whose
+    /// sender named no writer, with [`crate::log::UNKNOWN_WRITER`]: it has one
+    /// writer, and a stamp it cannot vouch for is never compared. Named runs
+    /// are kept as given, as the switch to Raft names its seal record's.
+    ///
+    /// On a Raft log a leader's stamp is the generation it leads at
+    /// ([`DiskLog::lead_at`]), and only while that is the one this log
+    /// accepted and the newest in its history, with the batch at or past
+    /// where the history says it starts. A newer accepted generation belongs
+    /// to another leader; a history that does not yet hold the led one, or
+    /// starts it past the batch, means the append was admitted before this
+    /// leadership's start was recorded. Either way the stamp would disagree
+    /// with the history, so the batch is refused. Never raised to the floor;
+    /// the writer refuses a stamp below it. Read under the append lock.
     #[inline]
-    fn stamps_for<'a>(
-        &self,
-        active: &SegmentWriter,
-        writers: &'a WrittenBy,
-        first: Offset,
-    ) -> Result<Option<Stamps<'a>>> {
-        if !active.holds_generations() {
-            return Ok(None);
-        }
+    fn stamps_for<'a>(&self, writers: &'a WrittenBy, first: Offset) -> Result<Stamps<'a>> {
         match writers {
+            WrittenBy::Writers(runs) => Ok(Stamps::Runs(runs)),
+            WrittenBy::Leader | WrittenBy::Unknown if !self.config.raft_log => {
+                Ok(Stamps::All(crate::log::UNKNOWN_WRITER))
+            }
             WrittenBy::Leader => {
                 let led = self.led_generation.load(Ordering::Acquire).checked_sub(1);
                 let accepted = self.accepted_generation.load(Ordering::Acquire);
@@ -707,9 +726,8 @@ impl LogInner {
                         "this log has not recorded where the generation it leads at starts",
                     ));
                 }
-                Ok(Some(Stamps::All(led)))
+                Ok(Stamps::All(led))
             }
-            WrittenBy::Writers(runs) => Ok(Some(Stamps::Runs(runs))),
             WrittenBy::Unknown => Err(StorageError::WriterUnknown(
                 "the sender did not say which generations wrote the batch",
             )),
@@ -967,9 +985,8 @@ impl LogInner {
     pub(super) fn hold_append_at(&self, _at: HoldAt) {}
 
     /// Whether an append of `records` may be tried on its caller's thread.
-    /// Hybrid logs keep the hand-off, as their flush capture does: running
-    /// inline moves the simulator's schedule, and hybrid is frozen until it
-    /// is removed. A test's held append must hold the append thread, never
+    /// A log that is not a Raft member's keeps the hand-off, as its flush
+    /// capture does: running inline would move the simulator's schedule. A test's held append must hold the append thread, never
     /// a runtime worker.
     fn may_append_inline(&self, records: &[AppendRecord]) -> bool {
         #[cfg(test)]
@@ -1005,7 +1022,7 @@ impl LogInner {
         let Some(retired) = self.pending_seal.lock().clone() else {
             return Ok(());
         };
-        crate::io::sync_data(&retired).map_err(|err| {
+        crate::io::sync_data_at(crate::io::IoSite::Segment, &retired).map_err(|err| {
             let err = StorageError::SyncFailed(err.to_string());
             self.record_roll_failure(&err);
             err

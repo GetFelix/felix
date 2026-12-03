@@ -551,7 +551,7 @@ async fn the_rpc_routes_refuse_callers_without_peer_credentials() {
     assert_eq!(node.app.get("k"), None, "nothing forged was applied");
 
     let peer = peer_security()
-        .client(Duration::from_secs(5))
+        .client_to(node.handle.status().id, Duration::from_secs(5))
         .expect("peer client");
     let accepted = peer
         .post(&propose)
@@ -1026,7 +1026,7 @@ async fn wipe_and_restart(
 async fn withholds_its_vote(node: &TestNode) -> bool {
     let vote = serde_json::json!({"term": 0, "voted_for": 9, "committed": false});
     let response = peer_security()
-        .client(Duration::from_secs(5))
+        .client_to(node.handle.status().id, Duration::from_secs(5))
         .expect("peer client")
         .post(format!(
             "http://{}{}",
@@ -1049,7 +1049,7 @@ async fn withholds_its_vote(node: &TestNode) -> bool {
 /// The members `node` says it recorded as having set out to form the group.
 async fn recorded_by(node: &TestNode) -> Vec<NodeId> {
     let standing: serde_json::Value = peer_security()
-        .client(Duration::from_secs(5))
+        .client_to(node.handle.status().id, Duration::from_secs(5))
         .expect("peer client")
         .get(format!(
             "http://{}{}",
@@ -1299,7 +1299,7 @@ async fn a_wiped_member_is_counted_by_no_leader_until_every_peer_reports_its_ter
         "leader_commit": null,
     });
     let response = peer_security()
-        .client(Duration::from_secs(5))
+        .client_to(wiped.handle.status().id, Duration::from_secs(5))
         .expect("peer client")
         .post(format!(
             "http://{}{}",
@@ -2002,7 +2002,7 @@ async fn a_member_refuses_a_peer_serving_a_revoked_certificate() {
             own = own.with_revoked([fingerprint.clone()].into());
         }
         first.tls = Some(own);
-        let client = first.client(Duration::from_secs(5)).expect("client");
+        let client = first.client_to(2, Duration::from_secs(5)).expect("client");
         let url = url.clone();
         async move { client.get(url).send().await }
     };

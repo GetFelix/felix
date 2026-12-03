@@ -2,7 +2,7 @@
 title: "Troubleshooting Guide"
 ---
 
-The failures people hit, what each one means, and how to confirm it. Log lines
+Each section covers a failure people hit, what it means and how to confirm it. Log lines
 and errors are quoted as the broker prints them. For a running cluster with a
 shard that will not serve, a follower that falls behind, or a client that is
 refused, [Diagnosing a cluster](/deployment/diagnosing/) goes symptom by
@@ -69,9 +69,9 @@ not share a port, and that is refused at startup. Any other conflict is an
 
 A torn record at the end of the newest segment is repaired at startup. Damage
 anywhere else is fatal, and the error names the shard, segment and position:
-refusing to start beats silently losing acknowledged records. A segment
-written by a newer build is refused the same way, which is why a storage format
-upgrade does not roll back. See
+the broker refuses to start rather than silently lose acknowledged records. A
+segment of a version this build does not read, older or newer, is refused the
+same way, which is why a storage format upgrade does not roll back. See
 [Durable Storage](/architecture/durable-storage/) and
 [Upgrades](/deployment/upgrades/#storage-format-the-one-that-does-not-roll-back).
 
@@ -82,7 +82,7 @@ clients see `overloaded` with nothing written. `felix_storage_full_total`
 counts them. Each new log reserves a whole segment up front
 (`FELIX_DURABLE_SEGMENT_BYTES`, 256 MiB by default), and a stream shard with
 consumer groups has three logs, so a disk can fill on the first group poll of
-a new shard. Free space or lower the segment size; nothing needs repairing.
+a new shard. Free space or lower the segment size. Nothing needs repairing.
 
 ## Clients cannot connect
 
@@ -277,7 +277,7 @@ a jump in offsets is a drop. See [Publish/Subscribe](/features/pubsub/), and
 
 ## Memory
 
-Flow-control windows times connections bound in-flight data. To use less:
+In-flight data is bounded by the flow-control windows times the number of connections. To use less memory, lower them:
 
 ```bash
 export FELIX_CACHE_CONN_RECV_WINDOW="134217728"        # 128 MiB
@@ -308,7 +308,7 @@ use `/ready` for readiness and `/live` for liveness.
 
 ### A shard directory was deleted, emptied or restored on its own
 
-Do not do this. Stop the broker and replace or wipe its whole data directory
+Don't. Stop the broker and replace or wipe its whole data directory
 instead, so the broker gets a new storage id and rejoins through the readmission
 rules. The broker keeps its storage id, copy trust and kept ballots at the data
 directory root, so after a single shard directory changes it still reports that
@@ -331,7 +331,7 @@ In Kubernetes, `securityContext.fsGroup: 65532` does the same.
 ### CrashLoopBackOff
 
 The reason is in the previous container's log, and it is usually one of the
-startup refusals above:
+startup refusals above.
 
 ```bash
 kubectl logs felix-broker-0 -n felix --previous

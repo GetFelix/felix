@@ -3,8 +3,8 @@ title: "Observability"
 ---
 
 Three windows into a running Felix: structured logs, Prometheus metrics, and
-optional per-stage telemetry for performance work. This page lists which
-signals answer which questions. Every metric named here is one the code emits.
+optional per-stage telemetry for performance work. Below, signals are grouped
+by the question they answer. Every metric named here is one the code emits.
 
 ## Logging
 
@@ -21,14 +21,14 @@ error), so they grep and parse cleanly. There is no JSON output mode today;
 if your aggregation pipeline needs JSON, wrap the process output.
 
 The broker writes log lines to stdout from a thread of its own. A slow disk
-under a redirected stdout then delays the log, not the broker: a worker that
+under a redirected stdout then delays the log and leaves the broker alone: a worker that
 logs hands the line to a queue and carries on. No line is dropped. If the
 queue fills, logging waits for it to drain. The queue is written out when the
 broker exits cleanly and when it panics. A broker killed outright (`SIGKILL`,
 the kernel's OOM killer) can lose the last lines still queued, usually a few
 milliseconds' worth.
 
-The lines worth knowing on sight:
+Two lines to recognize on sight:
 
 - Startup: the QUIC listen address, and whether control-plane sync is on.
 - Drain lines during shutdown, saying which subsystems finished in time.
@@ -59,8 +59,8 @@ only until the next fold into a summary. The broker folds every five seconds
 whether or not anything scrapes it, so memory stays flat on a broker that
 Prometheus never visits.
 
-The metrics below are grouped by the question they answer. The list is not
-exhaustive; the [Metrics reference](/reference/metrics/) has every metric the
+The list below is not
+exhaustive. The [Metrics reference](/reference/metrics/) has every metric the
 code registers, with its type, labels and meaning.
 
 **Is the publish path healthy?**
@@ -68,7 +68,6 @@ code registers, with its type, labels and meaning.
 ```prometheus
 felix_publish_requests_total                # by result; a batch is one request
 felix_publish_bytes_total                   # payload bytes of ok/accepted requests
-felix_publish_latency_ms                    # histogram (telemetry)
 felix_broker_ingress_queue_depth            # publish jobs waiting; refreshed when the depth moves by 16 or more and when it empties (telemetry)
 felix_broker_ingress_dropped_total          # fire-and-forget publishes dropped: connection byte budget full (telemetry)
 felix_broker_ingress_rejected_total         # (telemetry)
@@ -77,7 +76,6 @@ felix_broker_publish_worker_restarts_total  # publish executors replaced after a
 felix_broker_publish_claim_jobs             # durable publishes claimed as one append; near 1 means lanes are not backing up
 felix_tenant_publish_queue_full_total       # by tenant and action (refused/dropped): no room in the publish queue
 felix_client_publish_forwarded_total        # client: publishes the broker had to relay (telemetry)
-felix_broker_json_publishes_total            # by frame: publishes still on JSON
 felix_client_publish_cancelled_after_enqueue_total  # client: publishes whose caller went away (telemetry)
 ```
 
@@ -88,7 +86,8 @@ a default build does not export them. Everything else here is always on.
 `felix_publish_requests_total` counts requests, not records: a batch of 64 is
 one request. `result` is `accepted` for a fire-and-forget publish that reached
 the ingress queue, `ok` for one that was acknowledged, and `dropped`, `error`,
-`not_owner` or `unroutable` when it went nowhere. `forwarded` is counted on top
+`not_owner` or `unroutable` when it went nowhere. A refused request is counted
+once, under the reason it was refused. `forwarded` is counted on top
 of the eventual outcome, when a broker relays a publish to the shard's owner.
 `felix_publish_bytes_total` adds the payload bytes of every `accepted` and `ok`
 request. It counts payloads only, not frame or routing overhead.
@@ -97,7 +96,7 @@ request. It counts payloads only, not frame or routing overhead.
 non-zero is not an error. Cancelling a publish after it reaches the worker does
 not cancel the publish: the record is sent and very likely lands, and only the
 caller's knowledge of it is lost. A timeout around a publish means *do not
-know*, not *did not happen*, and this counter says how often that happened.
+know*, and does not mean *did not happen*. This counter says how often that happened.
 
 A rising ingress depth means publishers are outrunning the broker; drops and
 rejections say the overflow policy fired, which is deliberate and visible.
@@ -106,14 +105,8 @@ rejections say the overflow policy fired, which is deliberate and visible.
 owner the batch went to. Non-zero means this client is publishing to a broker
 that does not own the shard, and each of those records is decrypted,
 re-encrypted and decrypted again on the way, which costs roughly half the
-throughput per core. It is the client-side half of `felix_broker_forwards_total`, and the one
-that says *which* client is mis-aimed.
-
-`felix_broker_json_publishes_total` should be flat at zero. The data path is
-binary; a client only falls back to JSON against a broker that did not advertise
-the frame it wanted, so a non-zero rate means something in the deployment is
-older than it looks. JSON runs at roughly 70% of the binary path's
-throughput.
+throughput per core. It is the client-side half of `felix_broker_forwards_total`, and it tells you
+*which* client is mis-aimed.
 
 **Are subscribers keeping up?**
 
@@ -133,7 +126,7 @@ felix_subscriber_disconnect_total
 
 `felix_sub_queue_dropped_total` increasing is the signal that a subscriber is
 missing records. When `felix_sub_queue_byte_dropped_total` rises with it, the
-queue filled by bytes rather than by entries: large records, with `bound` saying
+queue filled by bytes, not entries: large records, with `bound` saying
 whether the subscriber's own bound (`subscriber`) or the broker-wide one
 (`broker`) was full. On a durable stream the subscriber can detect this itself
 from offset gaps and resume; on an ephemeral stream this counter is the only
@@ -354,7 +347,7 @@ felix_broker_raft_shards_stopped_on_storage_error   # copies stopped by a storag
 felix_broker_raft_membership_stuck                  # groups this broker leads whose membership step cannot go through
 ```
 
-The count stays a count: a label per shard would be a label per stream per
+It is a count because a label per shard would be a label per stream per
 tenant. The broker reopens a stopped copy under a new copy id once the disk
 takes writes, so a brief non-zero is a recovery. When it stays above zero (the
 `FelixRaftShardStopped` alert waits 15 minutes), ask the broker:
@@ -398,10 +391,6 @@ safe to group by. The token itself is never logged, including a near miss.
 # Publish rate (a relayed publish is also counted as forwarded)
 rate(felix_publish_requests_total{result!="forwarded"}[1m])
 
-# p99 publish latency (telemetry builds). Latencies are exported as summaries,
-# so read the quantile series; there is no _bucket to feed histogram_quantile.
-max by (mode) (felix_publish_latency_ms{quantile="0.99"})
-
 # Records lost to slow consumers
 rate(felix_sub_queue_dropped_total[5m])
 
@@ -438,9 +427,7 @@ offers a broker filter. Sections:
 - **Control plane**: brokers by lifecycle, placement health, shard moves, and
   broker transitions.
 
-The p99 publish latency panel is empty on a default build, because
-`felix_publish_latency_ms` is recorded only with the `telemetry` feature. The
-Quorum wait and append panels are always on. Latencies are exported as
+The Quorum wait and append panels are always on. Latencies are exported as
 summaries, which cannot be averaged across brokers, so those panels show the
 worst broker.
 
@@ -507,7 +494,7 @@ Four signals cover shutdown:
 
 The last one matters most. A drain that finished in time and a drain that was
 cut off both take roughly the deadline to report, so duration alone cannot tell
-them apart, and the log line that says which does not survive the pod.
+them apart, and the log line that does say which does not survive the pod.
 
 Alert on `felix_drain_forced_total` increasing. Everything else here is for
 watching a rolling restart happen.
@@ -515,7 +502,7 @@ watching a rolling restart happen.
 ## Probes
 
 The metrics listener serves `/live` and `/ready`, and they answer different
-questions on purpose. `/live` says "this process can respond at all" and
+questions. `/live` says "this process can respond at all" and
 touches nothing outside the process. A liveness probe drives restarts, and
 restarting every instance because a dependency is down turns one outage into
 a restart loop. `/ready` says "send this instance traffic," and goes false
@@ -525,10 +512,10 @@ stops working. See [Graceful shutdown](/deployment/graceful-shutdown/).
 A broker with durable storage and a control plane starts with `/ready` false.
 It turns true once the catalog is applied, every durable stream is recovered,
 and every listener is bound. A broker that cannot bind a port exits without
-ever reporting ready, so whatever started it sees a failed start, not a crash.
+ever reporting ready, so whatever started it sees a failed start and not a crash.
 
-`/ready` also turns false when a hybrid log is poisoned, which happens when
-a disk flush (an fsync) fails on it. The body has one line per poisoned log, with
+`/ready` also turns false when a log that no Raft group runs is poisoned, which
+happens when a disk flush (an fsync) fails on it. The body has one line per poisoned log, with
 its tenant and what stopped it:
 
 ```text
@@ -550,8 +537,8 @@ restarts on the same boot cuts a poisoned `OnCommit` log back to its last
 synced point and writes its state files again, but the reboot is still the
 safe path.
 
-For now one poisoned hybrid log makes the whole broker not ready, healthy
-shards included.
+For now one poisoned log outside the Raft groups makes the whole broker not
+ready, healthy shards included.
 
 A poisoned Raft shard log stops only that shard's copy, and `/ready` stays
 200. Another copy takes over if this one led, the broker reopens the copy,
@@ -598,7 +585,7 @@ it came from without the broker being told twice:
 For performance investigations, both the broker and client can record
 per-stage timing samples (decode, fanout, write, and so on). It is off by
 default and behind a feature flag because it is a profiling tool. The same flag turns on the hot-path metrics marked
-*(telemetry)* above:
+*(telemetry)* above.
 
 ```toml
 [dependencies]

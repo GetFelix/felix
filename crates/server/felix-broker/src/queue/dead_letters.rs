@@ -116,7 +116,7 @@ impl DeadLetters {
 
     /// Still open one stream's state at `incarnation` after
     /// [`Self::leave_to_engines`], or stop with `None`: an in-memory stream
-    /// runs on the hybrid lifecycle and keeps its state here.
+    /// has no shard engine and keeps its state here.
     pub fn keep_for_hybrid(
         &self,
         tenant_id: &str,
