@@ -532,29 +532,6 @@ pub(crate) fn os_file(file: &File) -> Option<&std::fs::File> {
 }
 
 /// [`os_file`] for a caller that has already handled the in-memory case.
-/// Ask the kernel to start writing `len` bytes at `offset` back to the
-/// device, without waiting and without touching metadata. It promises
-/// nothing about durability; it keeps the dirty bytes of a filling segment
-/// small, so the fsync that seals it has little left to do. Linux only;
-/// elsewhere, and on the simulator's files, it does nothing.
-pub(crate) fn start_writeback(file: &File, offset: u64, len: u64) {
-    #[cfg(target_os = "linux")]
-    if let Some(file) = os_file(file) {
-        use std::os::fd::AsRawFd;
-        // SAFETY: the descriptor is open for as long as `file` is borrowed.
-        let _ = unsafe {
-            libc::sync_file_range(
-                file.as_raw_fd(),
-                offset as libc::off64_t,
-                len as libc::off64_t,
-                libc::SYNC_FILE_RANGE_WRITE,
-            )
-        };
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (file, offset, len);
-}
-
 fn os(file: &File) -> &std::fs::File {
     os_file(file).expect("a file in memory has no descriptor")
 }

@@ -1687,7 +1687,6 @@ impl DiskLog {
             #[cfg(test)]
             hold_extension_apply: Mutex::new(None),
             extending: parking_lot::RwLock::new(()),
-            written_back: Mutex::new((0, 0)),
             #[cfg(test)]
             fail_extensions: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -2696,8 +2695,6 @@ struct LogInner {
     /// closing the segment set, so no extension touches a file once the close
     /// has let go of the directory.
     extending: parking_lot::RwLock<()>,
-    /// The active segment, and how far into it writeback was last started.
-    written_back: Mutex<(crate::log::SegmentId, u64)>,
     /// Makes every reservation extension fail as if the disk were full.
     #[cfg(test)]
     fail_extensions: std::sync::atomic::AtomicBool,

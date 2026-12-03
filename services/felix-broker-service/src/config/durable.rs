@@ -64,6 +64,8 @@ impl DurableStorageConfig {
             // than rolling them inline, because a device-level flush does not
             // overlap with concurrent writes. Exposed anyway, since that is a
             // property of the platform's fsync rather than of the design.
+            // Raft logs roll in the background unless this is set below 100
+            // (`shards::raft::raft_rollover_threshold`).
             rollover_threshold_percent: parse_env("FELIX_DURABLE_ROLLOVER_THRESHOLD_PERCENT")?
                 .unwrap_or(LogConfig::default().rollover_threshold_percent),
             max_overshoot_percent: parse_env("FELIX_DURABLE_MAX_OVERSHOOT_PERCENT")?
