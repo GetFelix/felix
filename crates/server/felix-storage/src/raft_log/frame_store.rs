@@ -115,6 +115,10 @@ struct Inner {
     closed: AtomicBool,
     /// Fails the next sync, for a test.
     fail_next_sync: AtomicBool,
+    /// Fails the first sync that reaches past this index, for a test.
+    fail_sync_past: AtomicU64,
+    /// Leaves out the poison marker, as a failed write of it would.
+    fail_poison_marker: AtomicBool,
     /// A write of the commit id waits for its interval.
     commit_trailing: AtomicBool,
     /// The lock on `dir`, held while the log is open. Taken out by a close,
@@ -132,7 +136,6 @@ struct Inner {
     head_floor: AtomicU64,
     head_pending: AtomicBool,
     /// Syncs that reached the disk.
-    #[cfg(test)]
     syncs: AtomicU64,
     /// Stops fsyncs just before they start, for a test.
     #[cfg(test)]
@@ -200,8 +203,8 @@ impl FrameStore {
         // A peer may have counted entries past what the failed sync left,
         // so the copy must not come back under its id: the copy root
         // rotates it before the log opens.
-        if crate::fs::try_exists(&dir.join(crate::disk_log::RAFT_COPY_FILE))?
-            && crate::fs::try_exists(&dir.join(crate::disk_log::durable_mark::poison_file_name()))?
+        if crate::fs::try_exists(dir.join(crate::disk_log::RAFT_COPY_FILE))?
+            && crate::fs::try_exists(dir.join(crate::disk_log::durable_mark::poison_file_name()))?
         {
             return Err(StorageError::Io(io::Error::other(format!(
                 "{label}: {} holds a Raft copy whose log was poisoned; it opens only \
@@ -245,6 +248,8 @@ impl FrameStore {
             failed: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
             fail_next_sync: AtomicBool::new(false),
+            fail_sync_past: AtomicU64::new(u64::MAX),
+            fail_poison_marker: AtomicBool::new(false),
             commit_trailing: AtomicBool::new(false),
             dir_lock: parking_lot::Mutex::new(Some(lock)),
             progress: OnceLock::new(),
@@ -260,7 +265,6 @@ impl FrameStore {
             head_floor: AtomicU64::new(0),
             // Applied at the first read.
             head_pending: AtomicBool::new(true),
-            #[cfg(test)]
             syncs: AtomicU64::new(0),
             #[cfg(test)]
             fsync_gate: Default::default(),
@@ -289,7 +293,13 @@ impl FrameStore {
         if self.inner.closed.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let synced = RaftStore::sync(self).await;
+        // A failure armed for the next sync lands at close too, whatever is
+        // pending, as a failing disk's would.
+        let synced = if self.inner.fail_next_sync.load(Ordering::Acquire) {
+            self.blocking(|inner| inner.sync_now()).await
+        } else {
+            RaftStore::sync(self).await
+        };
         // Under the log's lock, so no write through a stale handle lands
         // after the lock is given up.
         let (lock, saved) = {
@@ -594,11 +604,40 @@ impl FrameStore {
         RaftStore::committed(self).0
     }
 
+    /// The first index of every segment on disk, oldest first.
+    pub fn segment_firsts(&self) -> Vec<u64> {
+        let _log = self.inner.log.read();
+        super::frame_log::segment_firsts(&self.inner.dir).unwrap_or_default()
+    }
+
+    /// Syncs that reached the disk since the log opened.
+    pub fn flushes(&self) -> u64 {
+        self.inner.syncs.load(Ordering::Relaxed)
+    }
+
     /// Hold every sync of this log until the guard is dropped. Writes still
     /// land. For tests, in this crate and outside.
     #[doc(hidden)]
     pub async fn hold_flushes(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.inner.sync_turn.lock().await
+    }
+
+    /// Fail the first sync that would make the entry at `index` durable, as
+    /// [`Self::fail_next_flush`] does. Syncs of earlier entries pass.
+    pub fn fail_flush_past(&self, index: Offset) {
+        self.inner.fail_sync_past.store(index, Ordering::Release);
+    }
+
+    /// Leave no poison marker when this log is poisoned, as a failed write
+    /// of it would.
+    pub fn fail_poison_marker(&self) {
+        self.inner.fail_poison_marker.store(true, Ordering::Release);
+    }
+
+    /// Cut the log's entries and start again at `base`. Not an API.
+    #[doc(hidden)]
+    pub async fn reset_to_for_tests(&self, base: Offset) -> Result<()> {
+        RaftStore::reset_to(self, base).await
     }
 
     /// Fail this log's next sync, as a failed fsync would: the log is
@@ -714,7 +753,7 @@ impl Inner {
             failed.get_or_insert(reason);
             first
         };
-        if first {
+        if first && !self.fail_poison_marker.load(Ordering::Acquire) {
             tracing::error!(shard = %self.label, %reason_for_log, "log stopped; it will reject further appends");
             crate::disk_log::note_poisoned_frames(&self.label, &reason_for_log);
             // Not synced, as on a record log: a process restart finds it.
@@ -824,15 +863,20 @@ impl Inner {
         };
         #[cfg(test)]
         self.hold_fsync();
-        let injected = self.fail_next_sync.swap(false, Ordering::AcqRel);
+        let injected = self.fail_next_sync.swap(false, Ordering::AcqRel)
+            || self
+                .fail_sync_past
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |past| {
+                    (through > past).then_some(u64::MAX)
+                })
+                .is_ok();
         if let Err(err) = if injected {
-            Err(io::Error::other("injected sync failure"))
+            Err(io::Error::other("injected fsync failure"))
         } else {
             point.sync()
         } {
             return self.poison_on("a sync", Err(StorageError::SyncFailed(err.to_string())));
         }
-        #[cfg(test)]
         self.syncs.fetch_add(1, Ordering::Relaxed);
         {
             let mut log = self.log.write();
@@ -903,17 +947,25 @@ impl Inner {
         let end = log.next_index();
         let mut records = Vec::new();
         let mut bytes = 0;
-        let mut from = range.start;
+        let mut from = first_index_at(&log, range.start)?;
+        let mut seen = range.start;
         // Some at a time, so a read of a long log stops near its budget.
         const STEP: u64 = 64;
         while from < end && records.len() < cap && (records.is_empty() || bytes < range.max_bytes) {
             let until = from.saturating_add(STEP).min(end);
-            let frames = log.read_held(from, until)?;
+            let mut frames = log.read_held(from, until)?;
             if frames.is_empty() {
-                break;
+                // A re-form's gap has no indexes: go on at the first entry
+                // past it, if the log has one.
+                let next = log.read_from_offset(seen, 1)?;
+                match next.into_iter().find(|frame| frame.index >= until) {
+                    Some(frame) => frames.push(frame),
+                    None => break,
+                }
             }
             for frame in frames {
                 from = frame.index + 1;
+                seen = seen.max(frame.end_offset().unwrap_or(Offset::MAX));
                 let record = record_from_frame(frame).map_err(StorageError::Io)?;
                 if skip && record.mark.is_trim() {
                     continue;
@@ -925,7 +977,7 @@ impl Inner {
                 }
             }
         }
-        Ok((records, from.max(range.start)))
+        Ok((records, seen))
     }
 
     /// The time of the entry just below `next`.
@@ -1060,7 +1112,7 @@ impl FrameStore {
     }
 
     pub(crate) fn syncs(&self) -> u64 {
-        self.inner.syncs.load(Ordering::Relaxed)
+        self.flushes()
     }
 
     /// Stop every fsync just before it starts, until [`Self::pass_fsyncs`]
@@ -1578,6 +1630,24 @@ fn tables_of(dir: &Path, log: &FrameLog) -> Result<(FrameProducers, FrameHead)> 
 }
 
 /// The producer table of `log`, read from every record it holds.
+/// The index of the entry holding `offset`, or the first one after it.
+/// Offsets skip over a re-form's gap while indexes do not, so a read at an
+/// offset cannot start at the same number as an index.
+fn first_index_at(log: &FrameLog, offset: Offset) -> Result<u64> {
+    let direct = log.read_held(offset, offset.saturating_add(1))?;
+    if direct
+        .first()
+        .is_some_and(|frame| frame.index == offset && frame.base_offset == offset)
+    {
+        return Ok(offset);
+    }
+    let found = log.read_from_offset(offset, 1)?;
+    Ok(found
+        .iter()
+        .find(|frame| frame.end_offset().is_none_or(|end| end > offset))
+        .map_or_else(|| log.next_index(), |frame| frame.index))
+}
+
 fn producers_of(dir: &Path, log: &FrameLog) -> Result<FrameProducers> {
     let mut from = log.oldest_index();
     FrameProducers::rebuild(dir, log.oldest_index(), log.next_offset(), || {

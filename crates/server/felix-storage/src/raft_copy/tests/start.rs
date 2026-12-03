@@ -1021,6 +1021,46 @@ async fn a_second_re_form_after_a_crash_in_the_first_append_keeps_the_base() {
     raft.frame_store().close().await.expect("close");
 }
 
+/// A read crosses a re-form's gap, however wide, and a read that starts
+/// past it finds the entry by its offset.
+#[tokio::test]
+async fn a_read_crosses_a_wide_re_form_gap() {
+    use crate::log::{AppendOnlyLog, ReadRange};
+
+    let dir = tempfile::tempdir().expect("dir");
+    log_of(dir.path(), 5).await;
+    let mut first = start(Role::Voter);
+    first.epoch.bases[0].first_index = 500;
+    start_copy(dir.path(), &first, &config())
+        .await
+        .expect("first start");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    log.open_gap(500).await.expect("gap");
+    drop(log);
+
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    let mut raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+        log,
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
+    append_flushed(&mut raft, &[normal(2, 500, "next")]).await;
+    let read = |start| {
+        raft.frame_store().read_range(ReadRange {
+            start,
+            max_bytes: usize::MAX,
+        })
+    };
+    let offsets = |page: crate::log::ReadPage| -> Vec<u64> {
+        page.records.iter().map(|record| record.offset).collect()
+    };
+    assert_eq!(offsets(read(0).await.expect("read")), [0, 1, 2, 3, 4, 500]);
+    assert_eq!(offsets(read(500).await.expect("read")), [500]);
+    assert_eq!(offsets(read(3).await.expect("read")), [3, 4, 500]);
+    raft.frame_store().close().await.expect("close");
+}
+
 /// A learner's pulled base goes in when its copy opens: a finished staging
 /// log is adopted, an adoption a crash cut is rolled forward, and an
 /// unfinished staging log is dropped. No open sees a half-adopted copy.
