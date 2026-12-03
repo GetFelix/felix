@@ -357,7 +357,7 @@ once per release for the write-up. They do not gate.
 | Raft history rules | Unit tests of each rule, with a history that must fail it | In every campaign | In every campaign |
 | Crash points of the Raft log, the metadata store and the conversion tool | Yes | Fuzz | Green on the release commit |
 | Storage power-loss suite | Eight seeds per scenario | 110 seeds | Green |
-| TLA+ | The registered configs | Walks, and the nightly exhaustive jobs | Every `FelixRaft` config and twin that the pull requests name, including #2244, #2266 and #2267. `FelixRaftPlacementStaleWipeRewind` (`exhaustive-long` in `tla-walk.yml`) must pass on the release commit |
+| TLA+ | The registered configs | Walks, and the nightly exhaustive jobs | Every `FelixRaft` config and twin that the pull requests name, including #2244, #2266 and #2267. `FelixRaftPlacementStaleWipeRewind` must pass on the release commit. Run it with `scripts/tla-long-gcp.sh` before the tag (about eight hours; a hosted runner stopped at 39.9M of about 47M distinct states after six, run 46961334861). Last result: not yet run on a VM |
 | Perf | The fast subset, advisory. Cells 1 and 2 as an engine A/B on pull requests that touch replication or storage | Cells 1, 2 and 4 as a release A/B, six rounds. A fail opens an issue | Every cell of section 3, both comparisons |
 | Failover | Cluster tests | Scale run with a killed leader | Cells 7 and 8 |
 | Groups per broker | No | 2,000 members | 1,500 and 5,000 members. 10,000 is not run on a hosted runner |

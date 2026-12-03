@@ -925,9 +925,11 @@ fi
 # sibling FelixRaftPlacementFullC1 (52 minutes), FelixRaftPlacementRewindSpare
 # (176 minutes) and FelixRaftPlacementDirectTerms (4 h 49 min) run nightly
 # (tla-walk.yml).
-# FelixRaftPlacementStaleWipeRewind (about eight hours) runs nightly on the
-# self-hosted runner; FelixRaftPlacementStaleWipeRewindC2 is its cheaper
-# registered form.
+# FelixRaftPlacementStaleWipeRewind (about eight hours) is run with
+# scripts/tla-long-gcp.sh before each release tag; its last result is in the
+# release-gate row. A hosted runner stopped at 39.9M of about 47M distinct
+# states after six hours (run 46961334861). FelixRaftPlacementStaleWipeRewindC2
+# is its cheaper registered form.
 # FelixRaftPlacementMoveWipeFull did not finish in three hours and
 # FelixRaftPlacementTransferMoveFull, TransferMove with a write, not in six,
 # so nothing checks them yet (issue 2497).
