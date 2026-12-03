@@ -6,11 +6,11 @@ use super::super::layout;
 use super::*;
 use crate::DiskLog;
 use crate::log::{AppendOnlyLog, AppendRecord, FsyncMode};
-use crate::segment::SEGMENT_HEADER_LEN;
+use crate::segment::{RECORD_HEADER_LEN, SEGMENT_HEADER_LEN};
 
 fn config() -> LogConfig {
     LogConfig {
-        segment_size_bytes: SEGMENT_HEADER_LEN + 80,
+        segment_size_bytes: SEGMENT_HEADER_LEN + 2 * (RECORD_HEADER_LEN + 9) + 6,
         index_spacing_bytes: 32,
         fsync_mode: FsyncMode::None,
         preallocate_segments: false,

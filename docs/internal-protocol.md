@@ -933,9 +933,8 @@ altered in transit is refused as corrupt. A batch with no block anywhere
 travels as before and checksums as before.
 
 **The generation that wrote each record** rides with a batch to a follower
-that offered `WRITER_GENERATIONS`, once the leader's log stamps records (it is
-on storage format v9) or the fleet has finalized `record_generations`. Until
-then the leader sends the kinds it always did, byte for byte, even to a
+that offered `WRITER_GENERATIONS`, once the leader's log stamps records.
+Until then the leader sends the kinds it always did, byte for byte, even to a
 follower that offers the bit. Such a batch travels as
 `ReplicateStampedRecords` (kind 55): the kind 49 body, then `count u32` and
 `count` pairs of `generation u64` and `start_offset u64`. Each pair is a run:
@@ -949,9 +948,9 @@ offsets that do not strictly increase or reach past the last record, and
 generations that do not strictly increase; and on an empty batch, any run. The
 encoder refuses a shape the decoder would. The runs are not covered by the
 checksum. A batch without them travels as before, byte for byte. A run at
-generation 0 covers records whose writer the sender does not know (it holds
-them in a segment older than v9); the follower stores them as such, and the
-generation floor skips them.
+generation 0 covers records whose writer the sender does not know (a log
+that is not a Raft log stamps every record 0); the follower stores them as
+such, and the generation floor skips them.
 
 A follower whose log stamps each record with its writer's generation never
 stamps its own. It refuses a batch without runs with `UnsupportedKind`, storing

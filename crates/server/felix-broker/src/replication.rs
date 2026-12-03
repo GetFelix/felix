@@ -33,7 +33,7 @@
 //! survived a failure it would not have survived — and under
 //! `ConsistencyLevel::Quorum` that belief is the guarantee.
 use bytes::Bytes;
-use felix_storage::log::{Epoch, LogRecord, ProducerBatch, RecordMark, UNKNOWN_WRITER, WrittenBy};
+use felix_storage::log::{Epoch, LogRecord, ProducerBatch, RecordMark, WrittenBy};
 use felix_wire::internal::{GenerationStart, ProducerMark};
 
 use crate::durable::StreamLog;
@@ -300,9 +300,8 @@ async fn apply_at_tail(
 /// The runs of generations that wrote `records`, for the wire, and how many
 /// leading records they cover.
 ///
-/// A record's own stamp is its writer. One without a stamp (an older segment)
-/// goes as [`UNKNOWN_WRITER`], never as the generation the history gives its
-/// offset: histories label records they copied with the generation they were
+/// A record's own stamp is its writer, [`felix_storage::log::UNKNOWN_WRITER`] included, never
+/// the generation the history gives its offset: histories label records they copied with the generation they were
 /// copied under, so two replicas' histories can disagree about the same
 /// record, and a follower stamping either would disagree with the other. Equal
 /// neighbours merge, and the first run starts at the first record.
@@ -315,7 +314,7 @@ pub fn writers_to_wire(records: &[LogRecord]) -> (Vec<GenerationStart>, usize) {
     let mut runs: Vec<GenerationStart> = Vec::new();
     let mut covered = 0;
     for record in records {
-        let generation = record.generation.unwrap_or(UNKNOWN_WRITER);
+        let generation = record.generation;
         match runs.last() {
             Some(last) if generation < last.generation => break,
             Some(last) if generation == last.generation => {}

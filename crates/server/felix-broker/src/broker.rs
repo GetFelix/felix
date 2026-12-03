@@ -300,10 +300,10 @@ impl Broker {
 
     /// Store each durable record's publisher whenever `gate` says so.
     ///
-    /// Asked on every durable publish. A record with a publisher needs
-    /// storage format v6, which an older build refuses to open, so the node
-    /// turns this on only once that is acceptable: in a cluster when the
-    /// fleet has finalized `publisher_principal`. Only the first call counts.
+    /// Asked on every durable publish. A record with a publisher is one
+    /// an older build in the fleet refuses, so the node turns this on only
+    /// once that is acceptable: in a cluster when the fleet has finalized
+    /// `publisher_principal`. Only the first call counts.
     pub fn record_publishers_when(&self, gate: impl Fn() -> bool + Send + Sync + 'static) {
         let _ = self.record_publishers.set(NodeGate(Arc::new(gate)));
     }
@@ -313,23 +313,10 @@ impl Broker {
         self.record_publishers.get().is_some_and(|gate| (gate.0)())
     }
 
-    /// Let durable stream logs start new segments in storage format v9, and
-    /// save committed votes, whenever `gate` says so. A build that predates
-    /// v9 refuses such a log, so a cluster member says yes only once its
-    /// fleet has finalized `record_generations`. Asked only when a log rolls
-    /// onto a new segment. Only the first call counts, and a broker without
-    /// durable storage ignores it.
-    pub fn record_generations_when(&self, gate: impl Fn() -> bool + Send + Sync + 'static) {
-        if let Some(storage) = &self.durable_storage {
-            storage.record_generations_when(gate);
-        }
-    }
-
     /// Accept record headers on publishes whenever `gate` says so.
     ///
     /// Asked on every durable publish. A durable record with headers is
-    /// storage format v8, which an older build refuses to open, so a cluster
-    /// member says yes only when its fleet has finalized `record_headers`.
+    /// one an older build in the fleet refuses, so a cluster member says yes only when its fleet has finalized `record_headers`.
     /// Only the first call counts.
     pub fn record_headers_when(&self, gate: impl Fn() -> bool + Send + Sync + 'static) {
         let _ = self.record_headers.set(NodeGate(Arc::new(gate)));

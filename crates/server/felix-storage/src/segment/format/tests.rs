@@ -33,18 +33,14 @@ fn segment_header_is_a_stable_golden_vector() {
         bytes,
         [
             0x46, 0x4C, 0x53, 0x47, // magic "FLSG"
-            0x00, 0x03, // version
+            0x00, 0x09, // version
             0x00, 0x00, // flags
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // base_offset
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, // created_at_micros
-            0xAD, 0xEB, 0x65, 0xE9, // header crc32
+            0xD0, 0xFE, 0x7E, 0x9D, // header crc32
             0x00, 0x00, 0x00, 0x00, // gap_from
         ]
     );
-    // A segment that holds a generation-start record.
-    let bytes = SegmentHeader::at_version(1, 2, 4).encode();
-    assert_eq!(bytes[4..6], [0x00, 0x04]);
-    assert_eq!(bytes[24..28], [0xE7, 0xD5, 0xEE, 0xA2]);
 }
 
 #[test]
@@ -57,8 +53,9 @@ fn record_is_a_stable_golden_vector() {
             0x00, 0x00, 0x00, 0x02, // payload_len
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, // offset
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, // timestamp
-            0xC6, 0x54, 0xDE, 0x27, // header crc32 (bytes 0..20)
-            0x24, 0x02, 0x15, 0x2C, // checksum (bytes 0..24 + payload)
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // generation: unknown writer
+            0x9C, 0x27, 0x9B, 0xA4, // header crc32 (bytes 0..28)
+            0x68, 0x4A, 0xBC, 0x2F, // checksum (bytes 0..32, tag and body)
             b'h', b'i',
         ]
     );
@@ -162,28 +159,14 @@ fn a_corrupt_length_is_caught_by_the_header_checksum() {
 fn oversized_length_is_rejected_before_allocating() {
     // A header whose length is impossible but whose checksum is valid: the
     // shape that would reach an allocation if the bound were not checked.
-    // The largest length the flag bits leave room for before v8. From v8
-    // bit 26 is a flag, so no length is too large.
+    // Bit 26 is the headers flag, so the largest length the flag bits leave
+    // room for reads as a body one byte short of the limit, with headers.
     let impossible = (1u32 << 27) - 1;
     let mut buf = vec![0u8; RECORD_HEADER_LEN as usize];
     buf[0..4].copy_from_slice(&impossible.to_be_bytes());
-    let header_crc = crc32(&[&buf[0..20]]);
-    buf[20..24].copy_from_slice(&header_crc.to_be_bytes());
-
-    for version in OLDEST_READABLE_VERSION..HEADERS_VERSION {
-        let err = RecordHeader::decode_in(&buf, version).expect_err("oversized");
-        assert!(
-            matches!(
-                err.kind,
-                CorruptionKind::RecordTooLarge {
-                    payload_len,
-                    limit: MAX_PAYLOAD_BYTES,
-                } if payload_len == impossible
-            ),
-            "v{version}: {err}"
-        );
-    }
-    let header = RecordHeader::decode(&buf).expect("v8");
+    let header_crc = crc32(&[&buf[0..28]]);
+    buf[28..32].copy_from_slice(&header_crc.to_be_bytes());
+    let header = RecordHeader::decode(&buf).expect("decode");
     assert_eq!(header.payload_len, MAX_PAYLOAD_BYTES - 1);
     assert!(header.has_headers);
 }
@@ -294,12 +277,15 @@ fn index_header_rejects_bad_magic_and_version() {
         IndexHeader::decode(&bad).expect_err("magic").kind,
         CorruptionKind::IndexMagic { .. }
     ));
-    let mut bad = good;
-    bad[4..6].copy_from_slice(&10u16.to_be_bytes());
-    assert!(matches!(
-        IndexHeader::decode(&bad).expect_err("version").kind,
-        CorruptionKind::IndexVersion { found: 10 }
-    ));
+    assert_eq!(good[4..6], INDEX_VERSION.to_be_bytes());
+    // Only the version written is read. A file of any other version is
+    // rebuilt from its segment.
+    for version in [0, 2, 4, FORMAT_VERSION, 10] {
+        let mut bad = good;
+        bad[4..6].copy_from_slice(&version.to_be_bytes());
+        let found = IndexHeader::decode(&bad).expect_err("version").kind;
+        assert_eq!(found, CorruptionKind::IndexVersion { found: version });
+    }
 }
 
 #[test]
@@ -344,13 +330,25 @@ fn a_producer_mark_round_trips_and_is_covered_by_the_checksum() {
     ));
 }
 
+/// A segment of any version but 9 is refused by its header, with a message
+/// naming the version, however sound the header is otherwise.
 #[test]
-fn a_v2_segment_header_is_still_read() {
-    let mut header = SegmentHeader::new(5, 6);
-    header.version = 2;
-    let decoded = SegmentHeader::decode(&header.encode()).expect("v2 decodes");
-    assert!(!decoded.holds_marks());
-    assert!(SegmentHeader::new(5, 6).holds_marks());
+fn a_segment_of_another_version_is_refused() {
+    for version in 0..FORMAT_VERSION {
+        let bytes = SegmentHeader::new(5, 6).encode_at(version);
+        let err = SegmentHeader::decode(&bytes).expect_err("refused");
+        assert_eq!(err.kind, CorruptionKind::SegmentVersion { found: version });
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!("segment version {version} is older")),
+            "{message}"
+        );
+    }
+    let newer = SegmentHeader::new(5, 6).encode_at(FORMAT_VERSION + 1);
+    let err = SegmentHeader::decode(&newer).expect_err("refused");
+    assert!(err.to_string().contains("newer build"), "{err}");
+    let current = SegmentHeader::new(5, 6);
+    assert_eq!(SegmentHeader::decode(&current.encode()), Ok(current));
 }
 
 #[test]
@@ -372,12 +370,11 @@ fn a_generation_start_round_trips_and_is_one_kind_only() {
         (RecordMark::GenerationStart, &7u64.to_be_bytes()[..], len)
     );
 
-    // Two kinds at once is not a record this build wrote.
-    let mut both = Vec::new();
-    encode_record(&mut both, 4, 1, b"x", None, None, &RecordMark::Continues);
-    both[0] |= 0x20;
-    let crc = crc32(&[&both[0..20]]);
-    both[20..24].copy_from_slice(&crc.to_be_bytes());
+    // Bits 31 and 29 together are no kind.
+    let mut both = buf.clone();
+    both[0] |= 0x80;
+    let crc = crc32(&[&both[0..28]]);
+    both[28..32].copy_from_slice(&crc.to_be_bytes());
     assert!(matches!(
         decode_record(&both).expect_err("two kinds").kind,
         CorruptionKind::RecordFlags { .. }
@@ -395,35 +392,15 @@ fn a_commit_record_round_trips_and_is_one_kind_only() {
         (RecordMark::Commit, &b"commit"[..], len)
     );
 
-    // Bit 29 with bit 28 is the trim code (see the trim tests below), so
-    // pair the commit with bit 30.
+    // Bit 28 with 31 and 29 is no kind.
     let mut both = buf.clone();
-    both[0] |= 0x40;
-    let crc = crc32(&[&both[0..20]]);
-    both[20..24].copy_from_slice(&crc.to_be_bytes());
+    both[0] |= 0xA0;
+    let crc = crc32(&[&both[0..28]]);
+    both[28..32].copy_from_slice(&crc.to_be_bytes());
     assert!(matches!(
         decode_record(&both).expect_err("two kinds").kind,
         CorruptionKind::RecordFlags { .. }
     ));
-}
-
-/// A v4 build refuses a v5 segment outright, rather than reading the commit
-/// flag as part of an impossible length. Only a segment that holds a commit
-/// is written at v5.
-#[test]
-fn only_a_v5_segment_holds_commits() {
-    assert!(SegmentHeader::at_version(5, 6, 5).holds_commits());
-    assert!(!SegmentHeader::at_version(5, 6, 4).holds_commits());
-    assert!(SegmentHeader::decode(&SegmentHeader::at_version(5, 6, 5).encode()).is_ok());
-}
-
-#[test]
-fn only_a_v4_segment_holds_generation_starts() {
-    assert!(SegmentHeader::at_version(5, 6, 4).holds_generation_starts());
-    let header = SegmentHeader::new(5, 6);
-    let decoded = SegmentHeader::decode(&header.encode()).expect("v3 decodes");
-    assert!(decoded.holds_marks());
-    assert!(!decoded.holds_generation_starts());
 }
 
 /// The publisher rides at the end of the body, under the record checksum, and
@@ -454,7 +431,7 @@ fn a_record_carries_its_publisher_with_any_mark() {
     assert_eq!(decoded.publisher.as_deref(), Some(&b""[..]));
 }
 
-/// A record without a publisher is byte for byte what v5 wrote.
+/// A record without a publisher has no publisher bit.
 #[test]
 fn a_record_without_a_publisher_is_unchanged() {
     let mut buf = Vec::new();
@@ -472,19 +449,12 @@ fn a_publisher_longer_than_its_body_is_refused() {
     encode_record(&mut buf, 0, 0, b"", None, Some(b"ab"), &RecordMark::None);
     let last = buf.len() - 1;
     buf[last] = 9;
-    let crc = crc32(&[&buf[0..24], &buf[RECORD_HEADER_LEN as usize..]]);
-    buf[24..28].copy_from_slice(&crc.to_be_bytes());
+    let crc = crc32(&[&buf[0..32], &buf[RECORD_HEADER_LEN as usize..]]);
+    buf[32..36].copy_from_slice(&crc.to_be_bytes());
     assert!(matches!(
         decode_record(&buf).expect_err("misfit").kind,
         CorruptionKind::RecordPublisher { body_len: 3 }
     ));
-}
-
-#[test]
-fn only_a_v6_segment_holds_publishers() {
-    assert!(SegmentHeader::at_version(5, 6, 6).holds_publishers());
-    assert!(!SegmentHeader::at_version(5, 6, 5).holds_publishers());
-    assert!(SegmentHeader::decode(&SegmentHeader::at_version(5, 6, 6).encode()).is_ok());
 }
 
 /// Pinned bytes for a record with a publisher. A change here is a format
@@ -499,18 +469,18 @@ fn a_record_with_a_publisher_is_a_stable_golden_vector() {
             0x08, 0x00, 0x00, 0x05, // body length 5, bit 27
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, // offset
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, // timestamp
-            0x7B, 0x1D, 0x74, 0xDE, // header crc32
-            0x51, 0x5E, 0x81, 0x63, // checksum
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // generation
+            0x5F, 0xD8, 0x8F, 0xE4, // header crc32
+            0x64, 0x9B, 0xE4, 0x2B, // checksum
             0x68, 0x69, // payload "hi"
             0x61, 0x6C, 0x02, // publisher "al", its length
         ]
     );
 }
 
-/// Pinned bytes for every kind an older build writes, from before the trim
-/// record existed. Adding v7 must not change any of them.
+/// Pinned bytes for the producer, generation-start and commit kinds.
 #[test]
-fn every_older_record_kind_is_a_stable_golden_vector() {
+fn every_batch_kind_is_a_stable_golden_vector() {
     let prefix = |kind: u8, len: u8| {
         [
             [kind, 0x00, 0x00, len],
@@ -518,6 +488,8 @@ fn every_older_record_kind_is_a_stable_golden_vector() {
             [0x00, 0x00, 0x00, 0x07],
             [0x00, 0x00, 0x00, 0x00],
             [0x00, 0x00, 0x00, 0x09],
+            [0x00, 0x00, 0x00, 0x00],
+            [0x00, 0x00, 0x00, 0x00],
         ]
         .concat()
     };
@@ -533,7 +505,7 @@ fn every_older_record_kind_is_a_stable_golden_vector() {
             None,
             [
                 prefix(0x80, 0x02),
-                vec![0xAD, 0xA5, 0x9E, 0x0B, 0x8A, 0x63, 0xA6, 0xD3],
+                vec![0x46, 0xD9, 0x15, 0x24, 0xD3, 0x44, 0x93, 0x55],
                 vec![0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 2],
                 b"hi".to_vec(),
             ]
@@ -544,7 +516,7 @@ fn every_older_record_kind_is_a_stable_golden_vector() {
             None,
             [
                 prefix(0x40, 0x02),
-                vec![0xF3, 0xAC, 0x7E, 0x31, 0x99, 0xEB, 0x39, 0x4A],
+                vec![0xF1, 0x58, 0xDC, 0xE4, 0x47, 0x23, 0x5C, 0x7D],
                 b"hi".to_vec(),
             ]
             .concat(),
@@ -554,7 +526,7 @@ fn every_older_record_kind_is_a_stable_golden_vector() {
             None,
             [
                 prefix(0x20, 0x02),
-                vec![0xDC, 0xA8, 0x8E, 0x2C, 0x43, 0x06, 0xD9, 0x7F],
+                vec![0xAA, 0x98, 0x38, 0x04, 0xE5, 0x34, 0x1F, 0x97],
                 b"hi".to_vec(),
             ]
             .concat(),
@@ -564,7 +536,7 @@ fn every_older_record_kind_is_a_stable_golden_vector() {
             None,
             [
                 prefix(0x10, 0x02),
-                vec![0x26, 0x92, 0x75, 0x02, 0x5A, 0xAD, 0x52, 0xA2],
+                vec![0x87, 0x78, 0x4A, 0x74, 0x8D, 0xCF, 0xE4, 0x02],
                 b"hi".to_vec(),
             ]
             .concat(),
@@ -574,7 +546,7 @@ fn every_older_record_kind_is_a_stable_golden_vector() {
             Some(b"al"),
             [
                 prefix(0x18, 0x05),
-                vec![0x9B, 0xDB, 0xDF, 0xFB, 0x43, 0xA4, 0xD0, 0x2C],
+                vec![0x44, 0x87, 0x5E, 0x34, 0xBB, 0xBE, 0x91, 0x8E],
                 b"hial\x02".to_vec(),
             ]
             .concat(),
@@ -589,73 +561,30 @@ fn every_older_record_kind_is_a_stable_golden_vector() {
     }
 }
 
-/// The header's version and CRC for every version this build reads.
+/// Pinned bytes for a record of a known writer: the generation sits between
+/// the timestamp and the header checksum, which covers it.
 #[test]
-fn every_segment_header_version_is_a_stable_golden_vector() {
-    let crcs: [(u16, [u8; 4]); 8] = [
-        (2, [0x7A, 0x09, 0xE5, 0xB1]),
-        (3, [0xAD, 0xEB, 0x65, 0xE9]),
-        (4, [0xE7, 0xD5, 0xEE, 0xA2]),
-        (5, [0x30, 0x37, 0x6E, 0xFA]),
-        (6, [0x93, 0x61, 0xE8, 0x53]),
-        (7, [0x44, 0x83, 0x68, 0x0B]),
-        (8, [0x07, 0x1C, 0xFE, 0xC5]),
-        (9, [0xD0, 0xFE, 0x7E, 0x9D]),
-    ];
-    for (version, crc) in crcs {
-        let bytes = SegmentHeader::at_version(1, 2, version).encode();
-        assert_eq!(bytes[4..6], version.to_be_bytes(), "v{version}");
-        assert_eq!(bytes[24..28], crc, "v{version}");
-        let decoded = SegmentHeader::decode(&bytes).expect("decodes");
-        assert_eq!(decoded.holds_trims(), version >= TRIM_VERSION, "v{version}");
-        assert_eq!(
-            decoded.holds_generations(),
-            version >= GENERATION_VERSION,
-            "v{version}"
-        );
-    }
-    let newer = SegmentHeader::at_version(1, 2, FORMAT_VERSION + 1);
-    assert!(matches!(
-        SegmentHeader::decode(&newer.encode())
-            .expect_err("newer")
-            .kind,
-        CorruptionKind::SegmentVersion { found: 10 }
-    ));
-}
-
-/// Pinned bytes for a v9 record: the generation sits between the timestamp
-/// and the header checksum, which covers it.
-#[test]
-fn a_v9_record_is_a_stable_golden_vector() {
+fn a_stamped_record_is_a_stable_golden_vector() {
     let expected = [
         0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0xEC, 0x4D,
         0x6F, 0x2B, 0x01, 0xBF, 0x2C, 0xE8, 0x68, 0x69,
     ];
     let mut buf = Vec::new();
-    let len = encode_record_at(
-        &mut buf,
-        Some(5),
-        7,
-        9,
-        b"hi",
-        None,
-        None,
-        &RecordMark::None,
-    );
+    let len = encode_record_at(&mut buf, 5, 7, 9, b"hi", None, None, &RecordMark::None);
     assert_eq!(buf, expected);
-    assert_eq!(len, GENERATION_HEADER_LEN + 2);
-    let (decoded, consumed) = decode_record_in(&buf, GENERATION_VERSION).expect("decode");
+    assert_eq!(len, RECORD_HEADER_LEN + 2);
+    let (decoded, consumed) = decode_record(&buf).expect("decode");
     assert_eq!(consumed, len);
-    assert_eq!(decoded.header.generation, Some(5));
+    assert_eq!(decoded.header.generation, 5);
     assert_eq!(decoded.header.offset, 7);
     assert_eq!(decoded.payload, Bytes::from_static(b"hi"));
 }
 
-/// Every kind and body shape round-trips through the v9 layout, and the
+/// Every kind and body shape round-trips, and the
 /// generation comes back with it.
 #[test]
-fn every_record_shape_round_trips_at_v9() {
+fn every_record_shape_round_trips_with_its_generation() {
     let marks = [
         RecordMark::None,
         RecordMark::Opens(ProducerBatch {
@@ -674,7 +603,7 @@ fn every_record_shape_round_trips_at_v9() {
                 let mut buf = Vec::new();
                 let len = encode_record_at(
                     &mut buf,
-                    Some(u64::MAX - 1),
+                    u64::MAX - 1,
                     11,
                     12,
                     b"payload",
@@ -683,13 +612,11 @@ fn every_record_shape_round_trips_at_v9() {
                     &mark,
                 );
                 let body = body_len(7, headers, publisher);
-                assert_eq!(len, record_len_in(body, &mark, GENERATION_VERSION));
-                assert_eq!(len, record_len(body, &mark) + 8);
-                let (decoded, consumed) =
-                    decode_record_in(&buf, GENERATION_VERSION).expect("decode");
+                assert_eq!(len, record_len(body, &mark));
+                let (decoded, consumed) = decode_record(&buf).expect("decode");
                 assert_eq!(consumed, len, "{mark:?}");
                 assert_eq!(decoded.mark, mark);
-                assert_eq!(decoded.header.generation, Some(u64::MAX - 1));
+                assert_eq!(decoded.header.generation, u64::MAX - 1);
                 assert_eq!(decoded.header.encoded_len(), len);
                 assert_eq!(decoded.payload, Bytes::from_static(b"payload"));
                 assert_eq!(decoded.headers.as_deref(), headers);
@@ -699,76 +626,18 @@ fn every_record_shape_round_trips_at_v9() {
     }
 }
 
-/// A v8 record read as v9, or a v9 one read as v8, fails its header
-/// checksum: the two layouts never misparse as each other.
-#[test]
-fn the_v8_and_v9_layouts_do_not_read_as_each_other() {
-    let mut v8 = Vec::new();
-    encode_record(
-        &mut v8,
-        1,
-        2,
-        b"some payload",
-        None,
-        None,
-        &RecordMark::None,
-    );
-    assert!(matches!(
-        decode_record_in(&v8, GENERATION_VERSION)
-            .expect_err("v8 as v9")
-            .kind,
-        CorruptionKind::RecordHeaderChecksum { .. }
-    ));
-    let mut v9 = Vec::new();
-    encode_record_at(
-        &mut v9,
-        Some(3),
-        1,
-        2,
-        b"some payload",
-        None,
-        None,
-        &RecordMark::None,
-    );
-    assert!(matches!(
-        decode_record_in(&v9, HEADERS_VERSION)
-            .expect_err("v9 as v8")
-            .kind,
-        CorruptionKind::RecordHeaderChecksum { .. }
-    ));
-    assert_eq!(
-        decode_record_in(&v8, HEADERS_VERSION)
-            .expect("v8")
-            .0
-            .header
-            .generation,
-        None
-    );
-}
-
 /// The generation is inside the header checksum: a flipped bit there is
 /// caught before any field is used.
 #[test]
 fn a_flipped_generation_bit_fails_the_header_checksum() {
     let mut clean = Vec::new();
-    encode_record_at(
-        &mut clean,
-        Some(9),
-        1,
-        2,
-        b"x",
-        None,
-        None,
-        &RecordMark::None,
-    );
+    encode_record_at(&mut clean, 9, 1, 2, b"x", None, None, &RecordMark::None);
     for bit in 20 * 8..28 * 8 {
         let mut buf = clean.clone();
         buf[bit / 8] ^= 1 << (bit % 8);
         assert!(
             matches!(
-                decode_record_in(&buf, GENERATION_VERSION)
-                    .expect_err("flipped")
-                    .kind,
+                decode_record(&buf).expect_err("flipped").kind,
                 CorruptionKind::RecordHeaderChecksum { .. }
             ),
             "bit {bit}"
@@ -776,46 +645,24 @@ fn a_flipped_generation_bit_fails_the_header_checksum() {
     }
 }
 
-/// A v9 header cut anywhere, the generation field included, asks for the
-/// whole 36 bytes.
+/// A header cut anywhere, the generation field included, asks for the whole
+/// 36 bytes.
 #[test]
-fn a_short_v9_header_is_truncated() {
+fn a_short_header_is_truncated() {
     let mut buf = Vec::new();
-    encode_record_at(&mut buf, Some(9), 1, 2, b"x", None, None, &RecordMark::None);
-    for cut in 0..GENERATION_HEADER_LEN as usize {
+    encode_record_at(&mut buf, 9, 1, 2, b"x", None, None, &RecordMark::None);
+    for cut in 0..RECORD_HEADER_LEN as usize {
         assert!(
             matches!(
-                RecordHeader::decode_in(&buf[..cut], GENERATION_VERSION)
-                    .expect_err("short")
-                    .kind,
+                RecordHeader::decode(&buf[..cut]).expect_err("short").kind,
                 CorruptionKind::Truncated {
-                    needed: GENERATION_HEADER_LEN,
+                    needed: RECORD_HEADER_LEN,
                     ..
                 }
             ),
             "cut at {cut}"
         );
     }
-}
-
-/// A build that reads up to v8 refuses a v9 segment by its header, and says
-/// a newer build wrote it.
-#[test]
-fn a_v8_reader_refuses_a_v9_segment() {
-    let bytes = SegmentHeader::at_version(0, 1, GENERATION_VERSION).encode();
-    // The check a v8 build makes, with its newest version.
-    let v8_reads = OLDEST_READABLE_VERSION..=HEADERS_VERSION;
-    let found = u16::from_be_bytes([bytes[4], bytes[5]]);
-    assert!(!v8_reads.contains(&found));
-    let message = CorruptionKind::SegmentVersion {
-        found: FORMAT_VERSION + 1,
-    }
-    .to_string();
-    assert!(message.contains("newer build"), "{message}");
-    assert_eq!(
-        CorruptionKind::SegmentVersion { found: 1 }.to_string(),
-        "unsupported segment version 1"
-    );
 }
 
 /// Pinned bytes for a trim record: bits 29 and 28, the floor as an 8-byte
@@ -839,8 +686,9 @@ fn a_trim_record_is_a_stable_golden_vector() {
             0x30, 0x00, 0x00, 0x02, // body length 2, bits 29 and 28
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, // offset
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, // timestamp
-            0x3C, 0x6E, 0x25, 0x09, // header crc32
-            0x23, 0xC7, 0x73, 0x0E, // checksum
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // generation
+            0xB1, 0xC7, 0xE9, 0xD4, // header crc32
+            0xDF, 0x5F, 0x17, 0xE2, // checksum
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, // floor
             0x68, 0x69, // headers
         ]
@@ -862,7 +710,6 @@ fn a_trim_record_round_trips_with_and_without_a_publisher() {
         assert!(decoded.mark.is_trim());
         assert_eq!(decoded.payload.as_ref(), b"headers");
         assert_eq!(decoded.publisher.as_deref(), publisher);
-        assert!(decoded.header.check_version(TRIM_VERSION).is_ok());
     }
 }
 
@@ -886,11 +733,10 @@ fn a_damaged_trim_floor_fails_the_checksum() {
     ));
 }
 
-/// Before v7 the trim code was two kinds at once. A segment older than v7
-/// holding it reads as `RecordFlags`, exactly as its own build reported it,
-/// and every other pair or triple of kind bits is still `RecordFlags`.
+/// Bits 29 and 28 are a trim, and every pair or triple of kind bits that is
+/// not a kind is `RecordFlags`.
 #[test]
-fn a_trim_is_record_flags_before_v7_and_other_kind_pairs_always_are() {
+fn a_trim_decodes_and_other_kind_pairs_are_record_flags() {
     let mut buf = Vec::new();
     encode_record(
         &mut buf,
@@ -902,20 +748,14 @@ fn a_trim_is_record_flags_before_v7_and_other_kind_pairs_always_are() {
         &RecordMark::Trim { floor: 2 },
     );
     let header = RecordHeader::decode(&buf).expect("decode");
-    for version in OLDEST_READABLE_VERSION..TRIM_VERSION {
-        assert!(matches!(
-            header.check_version(version).expect_err("older").kind,
-            CorruptionKind::RecordFlags { found } if found == read_u32(&buf, 0)
-        ));
-    }
-    assert!(header.check_version(TRIM_VERSION).is_ok());
+    assert_eq!(header.kind, RecordKind::Trim);
 
-    for kinds in [0xC0u8, 0xA0, 0x90, 0x60, 0x50, 0x70, 0xB0, 0xF0] {
+    for kinds in [0xA0u8, 0xB0, 0xD0, 0xF0] {
         let mut both = Vec::new();
         encode_record(&mut both, 4, 1, b"x", None, None, &RecordMark::None);
         both[0] |= kinds;
-        let crc = crc32(&[&both[0..20]]);
-        both[20..24].copy_from_slice(&crc.to_be_bytes());
+        let crc = crc32(&[&both[0..28]]);
+        both[28..32].copy_from_slice(&crc.to_be_bytes());
         assert!(
             matches!(
                 RecordHeader::decode(&both).expect_err("kinds").kind,
@@ -924,42 +764,6 @@ fn a_trim_is_record_flags_before_v7_and_other_kind_pairs_always_are() {
             "{kinds:#x}"
         );
     }
-}
-
-/// Before v7 a trim's bits are judged before the length, as an older build
-/// judged them: with an impossible length they are still `RecordFlags`,
-/// which recovery never repairs, and not `RecordTooLarge`, which it may.
-#[test]
-fn an_oversized_trim_before_v7_is_record_flags_not_too_large() {
-    let mut buf = Vec::new();
-    encode_record(
-        &mut buf,
-        4,
-        1,
-        b"",
-        None,
-        None,
-        &RecordMark::Trim { floor: 2 },
-    );
-    let oversized = (MAX_PAYLOAD_BYTES + 1) | 0x3000_0000;
-    buf[0..4].copy_from_slice(&oversized.to_be_bytes());
-    let crc = crc32(&[&buf[0..20]]);
-    buf[20..24].copy_from_slice(&crc.to_be_bytes());
-    for version in OLDEST_READABLE_VERSION..TRIM_VERSION {
-        assert!(
-            matches!(
-                RecordHeader::decode_in(&buf, version).expect_err("older").kind,
-                CorruptionKind::RecordFlags { found } if found == oversized
-            ),
-            "v{version}"
-        );
-    }
-    assert!(matches!(
-        RecordHeader::decode_in(&buf, TRIM_VERSION)
-            .expect_err("v7")
-            .kind,
-        CorruptionKind::RecordTooLarge { .. }
-    ));
 }
 
 /// Pinned bytes for records with a key and headers: bit 26, then the block's
@@ -972,6 +776,7 @@ fn a_record_with_headers_is_a_stable_golden_vector() {
             &len_and_flags[..],
             &[0, 0, 0, 0, 0, 0, 0, 7],
             &[0, 0, 0, 0, 0, 0, 0, 9],
+            &[0, 0, 0, 0, 0, 0, 0, 0],
             &crcs,
         ]
         .concat()
@@ -984,7 +789,7 @@ fn a_record_with_headers_is_a_stable_golden_vector() {
             [
                 prefix(
                     [0x04, 0x00, 0x00, 0x07],
-                    [0x7C, 0x17, 0xD9, 0xF2, 0x7B, 0xA6, 0xA5, 0xA2],
+                    [0xC4, 0xC6, 0xB5, 0x25, 0x73, 0x62, 0x52, 0x08],
                 ),
                 b"\0\0\0\x01khi".to_vec(),
             ]
@@ -996,7 +801,7 @@ fn a_record_with_headers_is_a_stable_golden_vector() {
             [
                 prefix(
                     [0x0C, 0x00, 0x00, 0x0A],
-                    [0xF3, 0x72, 0xAC, 0x52, 0x91, 0xA0, 0x06, 0x9F],
+                    [0xBB, 0x54, 0x14, 0x8F, 0x33, 0xE7, 0x38, 0x15],
                 ),
                 b"\0\0\0\x01khial\x02".to_vec(),
             ]
@@ -1008,7 +813,7 @@ fn a_record_with_headers_is_a_stable_golden_vector() {
             [
                 prefix(
                     [0x04, 0x00, 0x00, 0x06],
-                    [0xFB, 0xB1, 0x12, 0xB1, 0xEA, 0xC8, 0xB3, 0x3D],
+                    [0x61, 0x4D, 0x25, 0x2B, 0xF7, 0x96, 0x75, 0xC9],
                 ),
                 b"\0\0\0\0hi".to_vec(),
             ]
@@ -1067,60 +872,23 @@ fn headers_round_trip_with_any_mark() {
     }
 }
 
-/// Bit 26 with no length under it is a 2^26-byte body any older build could
-/// write, in any segment, never an empty record with headers.
+/// Bit 26 with no length under it is a 2^26-byte body, never an empty record
+/// with headers.
 #[test]
 fn a_legacy_max_size_body_is_not_read_as_headers() {
     let payload = vec![0u8; MAX_PAYLOAD_BYTES as usize];
     let mut buf = Vec::new();
     encode_record(&mut buf, 0, 0, &payload, None, None, &RecordMark::None);
     assert_eq!(buf[0..4], [0x04, 0x00, 0x00, 0x00]);
-    for version in [3, 7, 8] {
-        let header = RecordHeader::decode_in(&buf, version).expect("decode");
-        assert!(!header.has_headers, "v{version}");
-        assert_eq!(header.payload_len, MAX_PAYLOAD_BYTES);
-    }
+    let header = RecordHeader::decode(&buf).expect("decode");
+    assert!(!header.has_headers);
+    assert_eq!(header.payload_len, MAX_PAYLOAD_BYTES);
     let (decoded, _) = decode_record(&buf).expect("decode");
     assert_eq!(decoded.headers, None);
     // With headers the body stops a byte short, so the two never meet.
     assert!(body_fits(MAX_PAYLOAD_BYTES as usize, false));
     assert!(!body_fits(MAX_PAYLOAD_BYTES as usize, true));
     assert!(body_fits(MAX_PAYLOAD_BYTES as usize - 1, true));
-}
-
-/// Before v8, bit 26 over a non-zero length is the impossible length an older
-/// build refused as too large, so recovery judges it the same way.
-#[test]
-fn headers_before_v8_are_too_large() {
-    let mut buf = Vec::new();
-    encode_record(&mut buf, 0, 0, b"hi", Some(b"k"), None, &RecordMark::None);
-    for version in [3, 6, 7] {
-        assert!(
-            matches!(
-                RecordHeader::decode_in(&buf, version)
-                    .expect_err("old")
-                    .kind,
-                CorruptionKind::RecordTooLarge {
-                    payload_len: 0x0400_0007,
-                    ..
-                }
-            ),
-            "v{version}"
-        );
-        let header = RecordHeader::decode(&buf).expect("decode");
-        assert!(matches!(
-            header.check_version(version).expect_err("old").kind,
-            CorruptionKind::RecordTooLarge {
-                payload_len: 0x0400_0007,
-                ..
-            }
-        ));
-    }
-    let header = RecordHeader::decode_in(&buf, HEADERS_VERSION).expect("v8");
-    assert!(header.has_headers);
-    header
-        .check_version(HEADERS_VERSION)
-        .expect("v8 holds headers");
 }
 
 /// A block length claiming more than the body holds is corruption, never a
@@ -1140,8 +908,8 @@ fn headers_longer_than_their_body_are_refused() {
         );
         let at = RECORD_HEADER_LEN as usize;
         buf[at..at + 4].copy_from_slice(&4u32.to_be_bytes());
-        let crc = crc32(&[&buf[0..24], &buf[at..]]);
-        buf[24..28].copy_from_slice(&crc.to_be_bytes());
+        let crc = crc32(&[&buf[0..32], &buf[at..]]);
+        buf[32..36].copy_from_slice(&crc.to_be_bytes());
         let body_len = (buf.len() - at) as u32;
         assert!(matches!(
             decode_record(&buf).expect_err("misfit").kind,
@@ -1150,10 +918,11 @@ fn headers_longer_than_their_body_are_refused() {
     }
 }
 
-/// The v9 kinds: bits 30 and 29, 30 and 28, 30, 29 and 28, and 31, 30 and
-/// 29. Each round trips in a v9 segment with no tag and its body intact.
+/// The membership, counter and group kinds: bits 30 and 29, 30 and 28, 30,
+/// 29 and 28, and 31, 30 and 29. Each round trips with no tag and its body
+/// intact.
 #[test]
-fn the_v9_kinds_round_trip_in_a_v9_segment() {
+fn the_log_kinds_round_trip() {
     for (mark, kind, bits) in [
         (RecordMark::Membership, RecordKind::Membership, 0x60u8),
         (RecordMark::CounterDelta, RecordKind::CounterDelta, 0x50),
@@ -1165,86 +934,33 @@ fn the_v9_kinds_round_trip_in_a_v9_segment() {
         (RecordMark::Group, RecordKind::Group, 0xE0),
     ] {
         let mut buf = Vec::new();
-        let len = encode_record_at(
-            &mut buf,
-            Some(3),
-            4,
-            5,
-            b"body",
-            Some(b"h"),
-            Some(b"p"),
-            &mark,
-        );
+        let len = encode_record_at(&mut buf, 3, 4, 5, b"body", Some(b"h"), Some(b"p"), &mark);
         assert_eq!(buf[0] & 0xF0, bits, "{mark:?}");
-        assert_eq!(
-            len,
-            record_len_in(
-                body_len(4, Some(b"h"), Some(b"p")),
-                &mark,
-                GENERATION_VERSION
-            )
-        );
-        let (decoded, used) = decode_record_in(&buf, GENERATION_VERSION).expect("decode");
+        assert_eq!(len, record_len(body_len(4, Some(b"h"), Some(b"p")), &mark));
+        let (decoded, used) = decode_record(&buf).expect("decode");
         assert_eq!(used, len);
         assert_eq!(decoded.header.kind, kind);
         assert_eq!(decoded.header.kind.tag_len(), 0);
-        assert_eq!(decoded.header.generation, Some(3));
+        assert_eq!(decoded.header.generation, 3);
         assert_eq!(decoded.mark, mark);
         assert_eq!(decoded.payload, Bytes::from_static(b"body"));
         assert_eq!(decoded.headers, Some(Bytes::from_static(b"h")));
         assert_eq!(decoded.publisher, Some(Bytes::from_static(b"p")));
-        assert!(decoded.header.check_version(GENERATION_VERSION).is_ok());
     }
 }
 
-/// Before v9 the new kinds' bits are `RecordFlags`, as every older build
-/// reads them, both when decoding and when checking a decoded header against
-/// an older version. The pairs v9 leaves unused stay refused in v9 too.
+/// The kind pairs no record uses are refused.
 #[test]
-fn the_v9_kinds_are_record_flags_before_v9() {
-    for mark in [
-        RecordMark::Membership,
-        RecordMark::CounterDelta,
-        RecordMark::CounterCheckpoint,
-        RecordMark::Group,
-    ] {
-        let mut buf = Vec::new();
-        encode_record(&mut buf, 4, 1, b"x", None, None, &mark);
-        for version in OLDEST_READABLE_VERSION..GENERATION_VERSION {
-            assert!(
-                matches!(
-                    RecordHeader::decode_in(&buf, version)
-                        .expect_err("older")
-                        .kind,
-                    CorruptionKind::RecordFlags { .. }
-                ),
-                "{mark:?} at v{version}"
-            );
-        }
-        let mut v9 = Vec::new();
-        encode_record_at(&mut v9, Some(1), 4, 1, b"x", None, None, &mark);
-        let header = RecordHeader::decode_in(&v9, GENERATION_VERSION).expect("v9");
-        for version in OLDEST_READABLE_VERSION..GENERATION_VERSION {
-            assert!(
-                matches!(
-                    header.check_version(version).expect_err("older").kind,
-                    CorruptionKind::RecordFlags { .. }
-                ),
-                "{mark:?} checked at v{version}"
-            );
-        }
-    }
+fn unused_kind_bits_are_record_flags() {
     for kinds in [0xA0u8, 0xB0, 0xD0, 0xF0] {
         let mut buf = Vec::new();
-        encode_record_at(&mut buf, Some(1), 4, 1, b"x", None, None, &RecordMark::None);
+        encode_record_at(&mut buf, 1, 4, 1, b"x", None, None, &RecordMark::None);
         buf[0] |= kinds;
         let crc = crc32(&[&buf[0..28]]);
         buf[28..32].copy_from_slice(&crc.to_be_bytes());
         assert!(
             matches!(
-                RecordHeader::decode_in(&buf, GENERATION_VERSION)
-                    .expect_err("kinds")
-                    .kind,
+                RecordHeader::decode(&buf).expect_err("kinds").kind,
                 CorruptionKind::RecordFlags { .. }
             ),
             "{kinds:#x}"
@@ -1252,10 +968,9 @@ fn the_v9_kinds_are_record_flags_before_v9() {
     }
 }
 
-/// A batch piece is bits 31 and 30 with a 24-byte tag, in a v9 segment
-/// only: every older build refuses the bits as `RecordFlags`.
+/// A batch piece is bits 31 and 30 with a 24-byte tag.
 #[test]
-fn a_batch_piece_round_trips_in_a_v9_segment_only() {
+fn a_batch_piece_round_trips() {
     let mark = RecordMark::Piece(crate::log::BatchPiece {
         producer_id: 0x0102_0304_0506_0708,
         sequence: 9,
@@ -1263,48 +978,28 @@ fn a_batch_piece_round_trips_in_a_v9_segment_only() {
         len: 5,
     });
     let mut buf = Vec::new();
-    let len = encode_record_at(&mut buf, Some(3), 4, 5, b"body", None, Some(b"p"), &mark);
+    let len = encode_record_at(&mut buf, 3, 4, 5, b"body", None, Some(b"p"), &mark);
     assert_eq!(buf[0] & 0xF0, 0xC0);
-    assert_eq!(
-        len,
-        record_len_in(body_len(4, None, Some(b"p")), &mark, GENERATION_VERSION)
-    );
-    let (decoded, used) = decode_record_in(&buf, GENERATION_VERSION).expect("decode");
+    assert_eq!(len, record_len(body_len(4, None, Some(b"p")), &mark));
+    let (decoded, used) = decode_record(&buf).expect("decode");
     assert_eq!(used, len);
     assert_eq!(decoded.header.kind, RecordKind::Piece);
     assert_eq!(decoded.header.kind.tag_len(), PIECE_TAG_LEN);
     assert_eq!(decoded.mark, mark);
     assert_eq!(decoded.payload, Bytes::from_static(b"body"));
     assert_eq!(decoded.publisher, Some(Bytes::from_static(b"p")));
-    assert!(decoded.header.check_version(GENERATION_VERSION).is_ok());
-
-    let mut old = Vec::new();
-    encode_record(&mut old, 4, 1, b"x", None, None, &mark);
-    for version in OLDEST_READABLE_VERSION..GENERATION_VERSION {
-        assert!(
-            matches!(
-                RecordHeader::decode_in(&old, version)
-                    .expect_err("older")
-                    .kind,
-                CorruptionKind::RecordFlags { .. }
-            ),
-            "at v{version}"
-        );
-        assert!(decoded.header.check_version(version).is_err());
-    }
 }
 
 /// A conditional piece is bits 31 and 28 with an 8-byte tag (length, then
-/// position), in a v9 segment only: every older build refuses the bits as
-/// `RecordFlags`. Pinned bytes, so the layout cannot drift.
+/// position). Pinned bytes, so the layout cannot drift.
 #[test]
-fn a_conditional_piece_is_a_stable_golden_vector_in_a_v9_segment_only() {
+fn a_conditional_piece_is_a_stable_golden_vector() {
     let mark = RecordMark::CondPiece(crate::log::CondPiece {
         position: 2,
         len: 5,
     });
     let mut buf = Vec::new();
-    let len = encode_record_at(&mut buf, Some(5), 7, 9, b"hi", None, None, &mark);
+    let len = encode_record_at(&mut buf, 5, 7, 9, b"hi", None, None, &mark);
     let expected = [
         [0x90, 0x00, 0x00, 0x02].as_slice(),
         &[0, 0, 0, 0, 0, 0, 0, 7],
@@ -1317,41 +1012,20 @@ fn a_conditional_piece_is_a_stable_golden_vector_in_a_v9_segment_only() {
     ]
     .concat();
     assert_eq!(buf, expected);
-    assert_eq!(len, GENERATION_HEADER_LEN + COND_PIECE_TAG_LEN + 2);
-    assert_eq!(
-        len,
-        record_len_in(body_len(2, None, None), &mark, GENERATION_VERSION)
-    );
-    let (decoded, used) = decode_record_in(&buf, GENERATION_VERSION).expect("decode");
+    assert_eq!(len, RECORD_HEADER_LEN + COND_PIECE_TAG_LEN + 2);
+    assert_eq!(len, record_len(body_len(2, None, None), &mark));
+    let (decoded, used) = decode_record(&buf).expect("decode");
     assert_eq!(used, len);
     assert_eq!(decoded.header.kind, RecordKind::CondPiece);
     assert_eq!(decoded.header.kind.tag_len(), COND_PIECE_TAG_LEN);
     assert_eq!(decoded.mark, mark);
     assert_eq!(decoded.payload, Bytes::from_static(b"hi"));
-    assert!(decoded.header.check_version(GENERATION_VERSION).is_ok());
 
     // The tag is under the checksum.
     let mut damaged = buf.clone();
-    damaged[GENERATION_HEADER_LEN as usize + 7] ^= 1;
+    damaged[RECORD_HEADER_LEN as usize + 7] ^= 1;
     assert!(matches!(
-        decode_record_in(&damaged, GENERATION_VERSION)
-            .expect_err("damaged")
-            .kind,
+        decode_record(&damaged).expect_err("damaged").kind,
         CorruptionKind::RecordChecksum { .. }
     ));
-
-    let mut old = Vec::new();
-    encode_record(&mut old, 4, 1, b"x", None, None, &mark);
-    for version in OLDEST_READABLE_VERSION..GENERATION_VERSION {
-        assert!(
-            matches!(
-                RecordHeader::decode_in(&old, version)
-                    .expect_err("older")
-                    .kind,
-                CorruptionKind::RecordFlags { .. }
-            ),
-            "at v{version}"
-        );
-        assert!(decoded.header.check_version(version).is_err());
-    }
 }
