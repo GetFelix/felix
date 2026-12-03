@@ -112,9 +112,9 @@ The leader's budget for appends that carry entries, and the follower's for
 Raft messages on one stream, are three times the usual one, so a busy group's
 window is not shed for its size. A slow follower can still fill them when
 many groups lead toward it. Then an append waits on the leader's broker for
-a free slot, as it would have waited for the answer before it. If the slot
-never comes the append is not sent, which says nothing about the follower:
-it neither counts as an answer nor marks the follower down, so a follower
-that has stopped answering still goes down on its timeouts. A full budget at
+a free slot, as it would have waited for the answer before it. If no slot
+comes free, the append is not sent. That neither counts as an answer nor
+marks the follower down, so a follower that has stopped answering still goes
+down on its timeouts. A full budget at
 the follower's listener counts as an answer. Neither backs the leader off. A follower learns
 a commit carried by a held-back append up to one round trip later.
