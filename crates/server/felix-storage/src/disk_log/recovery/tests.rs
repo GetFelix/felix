@@ -908,3 +908,94 @@ fn a_cut_retired_segment_does_not_delete_a_synced_active_segment() {
     assert_eq!(len_of(active), active_len);
     assert_eq!(len_of(retired), retired_len);
 }
+
+/// Every file in the shard directory and its bytes.
+fn snapshot_dir(dir: &TempDir) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    std::fs::read_dir(dir.path())
+        .expect("list")
+        .map(|entry| {
+            let path = entry.expect("entry").path();
+            let bytes = std::fs::read(&path).expect("read");
+            (path, bytes)
+        })
+        .collect()
+}
+
+fn rewrite_version(dir: &TempDir, id: SegmentId, version: u16) {
+    let path = segment_path(dir.path(), id);
+    let mut bytes = std::fs::read(&path).expect("read");
+    let mut header = crate::segment::SegmentHeader::decode(&bytes).expect("header");
+    header.version = version;
+    bytes[..SEGMENT_HEADER_LEN as usize].copy_from_slice(&header.encode());
+    std::fs::write(&path, bytes).expect("write");
+}
+
+/// **A segment older than this build reads is refused at open, never cut.**
+/// Each shape below has damage recovery would repair in a current segment:
+/// a torn tail on the old segment itself, or a torn retired segment before
+/// an old active one. The open must fail naming the version, and leave every
+/// file as it was, since a repair here would delete records.
+#[test]
+fn an_old_version_segment_is_refused_and_nothing_is_cut() {
+    let torn_tail = |dir: &TempDir, id: SegmentId| {
+        let path = segment_path(dir.path(), id);
+        let mut bytes = std::fs::read(&path).expect("read");
+        bytes.extend_from_slice(&[0xAB; 7]);
+        std::fs::write(&path, bytes).expect("write");
+    };
+    type Damage = fn(&TempDir, &[SegmentId]);
+    let shapes: [(&str, Damage); 4] = [
+        ("the only segment, with a torn tail", |_, ids| {
+            assert_eq!(ids.len(), 1);
+        }),
+        ("the active segment, with a torn tail", |_, _| {}),
+        (
+            "the active segment, after a torn retired one",
+            |dir, ids| {
+                let retired = segment_path(dir.path(), ids[ids.len() - 2]);
+                let len = std::fs::metadata(&retired).expect("stat").len();
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&retired)
+                    .expect("open");
+                file.set_len(len - 3).expect("cut");
+            },
+        ),
+        ("the oldest sealed segment", |_, _| {}),
+    ];
+    for (at, (shape, damage)) in shapes.into_iter().enumerate() {
+        let dir = tempdir().expect("dir");
+        populate(&dir, if at == 0 { 1 } else { 12 });
+        let ids = discover_segment_ids(dir.path()).expect("ids");
+        let old = if at == 3 {
+            ids[0]
+        } else {
+            *ids.last().expect("ids")
+        };
+        rewrite_version(&dir, old, 2);
+        if at < 2 {
+            torn_tail(&dir, old);
+        }
+        damage(&dir, &ids);
+        let before = snapshot_dir(&dir);
+
+        let err = match reopen(&dir) {
+            Err(StorageError::Corruption(err)) => err,
+            other => panic!("{shape}: expected a refusal, got {other:?}"),
+        };
+        assert_eq!(
+            (err.kind.clone(), err.site.segment),
+            (CorruptionKind::SegmentVersion { found: 2 }, Some(old)),
+            "{shape}"
+        );
+        assert!(
+            err.to_string().contains("segment version 2"),
+            "{shape}: {err}"
+        );
+        assert_eq!(
+            snapshot_dir(&dir),
+            before,
+            "{shape}: the open changed files"
+        );
+    }
+}

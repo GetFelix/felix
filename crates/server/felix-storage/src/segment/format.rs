@@ -24,15 +24,10 @@ pub const SEGMENT_MAGIC: u32 = 0x464C_5347;
 pub const INDEX_MAGIC: u32 = 0x464C_5349;
 /// Version of both the segment and index layouts described here.
 ///
-/// v2 added a record header checksum. v1 segments are rejected on open with
-/// `CorruptionKind::SegmentVersion`, naming the version found — the format was
-/// only ever written by unreleased builds, so the migration path is to discard
-/// the data directory rather than to carry a second decoder. Failing loudly is
-/// the point: a v1 record read as v2 would misparse every field.
-///
-/// v3 lets a record carry a producer mark (see [`RecordHeader`]). A v2 segment
-/// reads the same under v3, so both are accepted; a v2 build refuses a v3
-/// segment instead of reading a mark's flag bits as an impossible length.
+/// v3 lets a record carry a producer mark (see [`RecordHeader`]). It is the
+/// oldest version read: an older segment is refused at open with
+/// `CorruptionKind::SegmentVersion`, naming the version found, and never
+/// taken for a torn tail and cut.
 ///
 /// v4 adds the generation-start record, a third flag bit. A v3 build refuses a
 /// v4 segment for the same reason a v2 build refuses a v3 one, so a segment is
@@ -75,17 +70,20 @@ pub const PUBLISHER_VERSION: u16 = 6;
 /// The longest publisher a record carries. Its length is stored in one byte.
 pub const MAX_PUBLISHER_BYTES: usize = u8::MAX as usize;
 
-/// The version a new segment and every index is written at.
+/// The version a new segment is written at.
 ///
 /// A segment is written at v4 only when a generation-start record is about to
 /// go into it, and after that one the log's later segments stay at v4. The
 /// record is written only once the fleet finalized `generation_start`, so
-/// until then a v3 build can still read everything this build wrote. The
-/// index layout has not changed since v2.
+/// until then a v3 build can still read everything this build wrote.
 pub const BASELINE_VERSION: u16 = 3;
 
-/// The oldest segment and index version this build reads.
-pub const OLDEST_READABLE_VERSION: u16 = 2;
+/// The oldest segment version this build reads. Every version from here to
+/// [`FORMAT_VERSION`] is one a current writer may still produce.
+pub const OLDEST_READABLE_VERSION: u16 = BASELINE_VERSION;
+
+/// The version every index file is written at, and the only one read.
+pub const INDEX_VERSION: u16 = 3;
 
 /// Bytes occupied by a segment file header.
 pub const SEGMENT_HEADER_LEN: u64 = 32;
@@ -140,8 +138,7 @@ pub struct SegmentHeader {
     /// With [`FOLLOWS_GAP`], the low 32 bits of the offset the gap starts
     /// at. See [`Self::follows_gap`].
     pub gap_from: u32,
-    /// The layout version the segment was written with. Only a v3 segment
-    /// may hold producer marks.
+    /// The layout version the segment was written with.
     pub version: u16,
 }
 
@@ -181,11 +178,6 @@ impl SegmentHeader {
     pub(crate) fn may_follow(&self, expected: Offset) -> bool {
         self.base_offset == expected
             || (self.base_offset > expected && self.follows_gap() == Some(expected as u32))
-    }
-
-    /// Whether records with producer marks may be written to this segment.
-    pub fn holds_marks(&self) -> bool {
-        self.version >= 3
     }
 
     /// Whether a generation-start record may be written to this segment.
@@ -898,7 +890,7 @@ impl IndexHeader {
     pub fn encode(&self) -> [u8; INDEX_HEADER_LEN as usize] {
         let mut buf = [0u8; INDEX_HEADER_LEN as usize];
         buf[0..4].copy_from_slice(&INDEX_MAGIC.to_be_bytes());
-        buf[4..6].copy_from_slice(&BASELINE_VERSION.to_be_bytes());
+        buf[4..6].copy_from_slice(&INDEX_VERSION.to_be_bytes());
         buf[8..16].copy_from_slice(&self.base_offset.to_be_bytes());
         buf
     }
@@ -911,9 +903,9 @@ impl IndexHeader {
         if magic != INDEX_MAGIC {
             return Err(Corruption::new(CorruptionKind::IndexMagic { found: magic }));
         }
-        // The index layout did not change in v3, so a v2 index stays usable.
+        // An index is derived, so a caller that gets this rebuilds it.
         let version = read_u16(buf, 4);
-        if !(OLDEST_READABLE_VERSION..=FORMAT_VERSION).contains(&version) {
+        if version != INDEX_VERSION {
             return Err(Corruption::new(CorruptionKind::IndexVersion {
                 found: version,
             }));

@@ -496,11 +496,7 @@ impl DiskLog {
                     segments.check_open()?;
                     let log_base = segments.base_offset();
                     let carried = producers::CarriedFrom::new(inner.producers.lock().carried());
-                    (
-                        log_base,
-                        segments.first_markable_offset().max(log_base),
-                        carried,
-                    )
+                    (log_base, log_base, carried)
                 };
                 while next < base {
                     let records = {

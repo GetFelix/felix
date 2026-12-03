@@ -211,7 +211,7 @@ file:
 | Offset | Size | Field | Value |
 | --- | --- | --- | --- |
 | 0 | 4 | `magic` | `0x464C5347` (`"FLSG"`) |
-| 4 | 2 | `version` | `3` when written, `4` for a segment that holds a generation-start record, `5` for one that holds a commit record, `6` for one that holds a record with its publisher, `7` for one that holds a trim record, `8` for one that holds a record with a key and headers, or `9` for one whose records carry a generation (see [Generations](#generations)); `2` is still read |
+| 4 | 2 | `version` | `3` when written, `4` for a segment that holds a generation-start record, `5` for one that holds a commit record, `6` for one that holds a record with its publisher, `7` for one that holds a trim record, `8` for one that holds a record with a key and headers, or `9` for one whose records carry a generation (see [Generations](#generations)). Any version below `3` is refused at open |
 | 6 | 2 | `flags` | `0`, or `1` (`FOLLOWS_GAP`) for a segment past a gap (see [Gap segments](#gap-segments)); any other bit is rejected |
 | 8 | 8 | `base_offset` | logical offset of this segment's first record |
 | 16 | 8 | `created_at_micros` | wall clock at creation, informational |
@@ -431,11 +431,8 @@ Only a v9 segment holds a piece, and only a Raft log writes one: anywhere
 else the append is refused (`Unsupported`), because the hybrid's replication
 does not carry it. The step to the next record is `36 + 24 + payload_len`.
 
-Only a v3 or later segment may hold marks. A v2 build reading a mark's bits would see a
-length past the limit, and recovery could take that for a torn tail and cut it
-off; a v3 header makes the v2 build refuse the segment instead. So a v3 build
-that reopens a v2 active segment rolls it before writing the first marked
-record, and leaves unmarked records in it as before.
+Every segment this build reads may hold marks: it refuses one older than v3
+at open.
 
 ### Generation-start records
 
@@ -808,7 +805,7 @@ command stored as a trim record is refused.
 
 | Kind | Bits | From | Data |
 | --- | --- | --- | --- |
-| plain | none | v2 | yes |
+| plain | none | v3 | yes |
 | opens a producer batch | 31 | v3 | yes |
 | continues a producer batch | 30 | v3 | yes |
 | generation start | 29 | v4 | no |
@@ -894,7 +891,7 @@ its segment. Consequently they carry no checksums.
 | Offset | Size | Field | Value |
 | --- | --- | --- | --- |
 | 0 | 4 | `magic` | `0x464C5349` (`"FLSI"`) |
-| 4 | 2 | `version` | `3` when written; `2` and `4` are still read, the layout is the same |
+| 4 | 2 | `version` | `3`; any other version is not read, and the index is rebuilt from its segment |
 | 6 | 2 | `flags` | `0` |
 | 8 | 8 | `base_offset` | must equal the segment's `base_offset` |
 | 16 | 8 | `reserved` | `0` |
@@ -1279,21 +1276,19 @@ encode_record(offset = 7, timestamp = 9, trim payload = "hi", trim floor = 5):
 
 | Version | Change |
 | --- | --- |
-| 1 | Initial format. Unreleased. |
-| 2 | Added `header_crc` to the record header (24 → 28 bytes), making a corrupted length field detectable without reading the payload. |
-| 3 | Producer marks: two flag bits in `payload_len` and an optional 20-byte tag. A v2 segment is read unchanged; an unmarked record is byte for byte a v2 record. |
-| 4 | Generation-start records: a third flag bit in `payload_len`. Written only to hold that record, once `generation_start` is finalized; v2 and v3 segments are read unchanged. |
+| 3 | The oldest version read. A 28-byte record header with `header_crc`, so a corrupted length field is detectable without reading the payload, and producer marks: two flag bits in `payload_len` and an optional 20-byte tag. |
+| 4 | Generation-start records: a third flag bit in `payload_len`. Written only to hold that record, once `generation_start` is finalized; a v3 segment is read unchanged. |
 | 5 | Commit records: a fourth flag bit. Written only to hold one, once `atomic_commit` is finalized. |
 | 6 | Publishers: bit 27 and a trailer on the body. Written only to hold a record with one, once publishers are enabled; every older segment is read unchanged, and a record without a publisher is byte for byte a v5 record. |
 | 7 | Trim records: bits 29 and 28 together, and an 8-byte floor tag. Written only to hold one; every older segment is read unchanged, and every other record is byte for byte what v6 wrote. |
 | 8 | Keys and headers: bit 26 and a length-prefixed block at the front of the body. Written only to hold a record with one; every older segment is read unchanged, and a record without a key or headers is byte for byte what v7 wrote. |
 | 9 | Generations: an 8-byte generation in every record header (28 → 36 bytes). Membership, counter delta, counter checkpoint and group records. Batch pieces (bits 31 and 30, a 24-byte tag), written only by a Raft log, as are group records. Written by stream logs once the fleet finalizes `record_generations`; membership and counter records are not written yet. Every older segment is read unchanged. Conditional pieces (bits 31 and 28, an 8-byte tag), Raft logs only, not written yet. | Frame segments (flag bit 1): one batch frame per Raft entry, written by nothing yet.
 
-A v1 segment is rejected on open with `CorruptionKind::SegmentVersion`, naming
-the version found. v1 was only ever written by unreleased builds, so the
-migration path is to discard the data directory rather than carry a second
-decoder, and rejecting is the safe failure, because a v1 record read as v2
-would misparse every field after the length.
+A segment older than v3 is refused at open with `CorruptionKind::SegmentVersion`,
+naming the shard, the segment and the version found. 0.8 starts fresh, so the
+way forward is a new data directory, not a second decoder. Refusing is the
+safe failure. The header is checked before any record, so recovery never
+takes an old segment for a torn tail and cuts it.
 
 ## Versioning policy
 
@@ -2324,7 +2319,7 @@ as of the new segment's base offset, once the retired segment is sealed.
 
 ```text
  0   4  magic        u32  "FLPS"
- 4   2  version      u16  4 (1 to 3 are still read; see below)
+ 4   2  version      u16  5
  6   2  reserved     u16
  8   8  as_of        u64  the state covers every record below this offset
 16   4  producers    u32
@@ -2386,19 +2381,10 @@ it from the payloads it holds, on append and when replaying the log, so it is
 the same everywhere a batch is. Changing the function is a snapshot format
 change.
 
-Version 1 has no digest fields. It is still read, and its batches have no
-digest, which a leader treats as matching whatever is re-sent under them: the
-answer a re-send got before digests were kept. They age out as the producers
-write. Versions 1 and 2 have no cut batches. Their open batch is
-`producer_id u64, sequence u64, len u32, first u64, held u32, digest`, and
-their held batches are `first u64, len u32, digest`: every batch they
-describe is one run. Versions 1 to 3 have no `forgotten` count, and versions
-1 to 4 no `evicted` or `carried` counts. All are still read, and the next
-snapshot is written as version 5, except that a Raft log ignores one older
-than version 5 and rebuilds from the log: it cannot say which cut batches
-were evicted, so a later purge would not carry them. A build that predates
-version 5 ignores a version 5 snapshot and rebuilds the state from the log. Any other version is ignored, like a damaged
-snapshot.
+Only version 5 is read. Any other version is ignored, like a damaged
+snapshot, and the state is rebuilt from the log; the open logs a warning
+naming the file and the version it found. The snapshot is derived, so that
+costs a read of the log and loses nothing.
 
 An open reads it and replays only the marks after `as_of`. Those are normally
 all in the active segment, which recovery scans in full anyway, so a current

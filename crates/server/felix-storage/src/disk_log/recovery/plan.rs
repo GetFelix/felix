@@ -119,7 +119,6 @@ pub(crate) struct Resume {
 #[derive(Debug)]
 pub(crate) struct PlannedSealed {
     pub(crate) descriptor: SegmentDescriptor,
-    pub(crate) holds_marks: bool,
     pub(crate) holds_trims: bool,
     /// The generations of the segment's first and last records, `None`
     /// before v9.
@@ -753,7 +752,6 @@ impl<'a> View<'a> {
                     size_bytes: file_len,
                     version: header.version,
                 },
-                holds_marks: header.holds_marks(),
                 holds_trims: header.holds_trims(),
                 first_generation,
                 last_generation,

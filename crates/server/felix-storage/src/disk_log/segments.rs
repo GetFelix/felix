@@ -139,16 +139,6 @@ impl SegmentSet {
         self.active.next_offset()
     }
 
-    /// The first offset a producer mark can be at: the base of the oldest v3
-    /// segment. Everything below it was written by a build without marks.
-    pub(super) fn first_markable_offset(&self) -> Offset {
-        self.sealed
-            .iter()
-            .find(|entry| entry.holds_marks)
-            .map(|entry| entry.descriptor.base_offset)
-            .unwrap_or_else(|| self.active.base_offset())
-    }
-
     /// Oldest offset still readable. Rises only when segments are deleted.
     pub(super) fn base_offset(&self) -> Offset {
         self.sealed

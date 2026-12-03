@@ -294,12 +294,14 @@ fn index_header_rejects_bad_magic_and_version() {
         IndexHeader::decode(&bad).expect_err("magic").kind,
         CorruptionKind::IndexMagic { .. }
     ));
-    let mut bad = good;
-    bad[4..6].copy_from_slice(&10u16.to_be_bytes());
-    assert!(matches!(
-        IndexHeader::decode(&bad).expect_err("version").kind,
-        CorruptionKind::IndexVersion { found: 10 }
-    ));
+    assert_eq!(good[4..6], INDEX_VERSION.to_be_bytes());
+    // Only the version written is read: 2 and 4 were older builds' layouts.
+    for version in [0, 2, 4, FORMAT_VERSION, 10] {
+        let mut bad = good;
+        bad[4..6].copy_from_slice(&version.to_be_bytes());
+        let found = IndexHeader::decode(&bad).expect_err("version").kind;
+        assert_eq!(found, CorruptionKind::IndexVersion { found: version });
+    }
 }
 
 #[test]
@@ -344,13 +346,22 @@ fn a_producer_mark_round_trips_and_is_covered_by_the_checksum() {
     ));
 }
 
+/// A segment older than v3 is refused by its header, with a message naming
+/// the version, however sound the header is otherwise.
 #[test]
-fn a_v2_segment_header_is_still_read() {
-    let mut header = SegmentHeader::new(5, 6);
-    header.version = 2;
-    let decoded = SegmentHeader::decode(&header.encode()).expect("v2 decodes");
-    assert!(!decoded.holds_marks());
-    assert!(SegmentHeader::new(5, 6).holds_marks());
+fn a_segment_older_than_v3_is_refused() {
+    for version in 0..OLDEST_READABLE_VERSION {
+        let bytes = SegmentHeader::at_version(5, 6, version).encode();
+        let err = SegmentHeader::decode(&bytes).expect_err("refused");
+        assert_eq!(err.kind, CorruptionKind::SegmentVersion { found: version });
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!("segment version {version} is older")),
+            "{message}"
+        );
+    }
+    let oldest = SegmentHeader::at_version(5, 6, OLDEST_READABLE_VERSION);
+    assert_eq!(SegmentHeader::decode(&oldest.encode()), Ok(oldest));
 }
 
 #[test]
@@ -422,7 +433,6 @@ fn only_a_v4_segment_holds_generation_starts() {
     assert!(SegmentHeader::at_version(5, 6, 4).holds_generation_starts());
     let header = SegmentHeader::new(5, 6);
     let decoded = SegmentHeader::decode(&header.encode()).expect("v3 decodes");
-    assert!(decoded.holds_marks());
     assert!(!decoded.holds_generation_starts());
 }
 
@@ -592,8 +602,7 @@ fn every_older_record_kind_is_a_stable_golden_vector() {
 /// The header's version and CRC for every version this build reads.
 #[test]
 fn every_segment_header_version_is_a_stable_golden_vector() {
-    let crcs: [(u16, [u8; 4]); 8] = [
-        (2, [0x7A, 0x09, 0xE5, 0xB1]),
+    let crcs: [(u16, [u8; 4]); 7] = [
         (3, [0xAD, 0xEB, 0x65, 0xE9]),
         (4, [0xE7, 0xD5, 0xEE, 0xA2]),
         (5, [0x30, 0x37, 0x6E, 0xFA]),
@@ -812,10 +821,8 @@ fn a_v8_reader_refuses_a_v9_segment() {
     }
     .to_string();
     assert!(message.contains("newer build"), "{message}");
-    assert_eq!(
-        CorruptionKind::SegmentVersion { found: 1 }.to_string(),
-        "unsupported segment version 1"
-    );
+    let message = CorruptionKind::SegmentVersion { found: 1 }.to_string();
+    assert!(message.contains("older than this build reads"), "{message}");
 }
 
 /// Pinned bytes for a trim record: bits 29 and 28, the floor as an 8-byte

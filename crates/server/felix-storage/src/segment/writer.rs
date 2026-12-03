@@ -262,11 +262,6 @@ impl SegmentWriter {
         self.record_count
     }
 
-    /// Whether a record with a producer mark may be appended here.
-    pub fn holds_marks(&self) -> bool {
-        self.version >= 3
-    }
-
     /// Whether a generation-start record may be appended here.
     pub fn holds_generation_starts(&self) -> bool {
         self.version >= 4
@@ -353,7 +348,7 @@ impl SegmentWriter {
         records.iter().all(|record| {
             let mark = match record.mark {
                 RecordMark::None => true,
-                RecordMark::Opens(_) | RecordMark::Continues => self.holds_marks(),
+                RecordMark::Opens(_) | RecordMark::Continues => true,
                 RecordMark::GenerationStart => self.holds_generation_starts(),
                 RecordMark::Commit => self.holds_commits(),
                 RecordMark::Trim { .. } => self.holds_trims(),

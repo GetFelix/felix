@@ -282,7 +282,7 @@ fn resume_active(dir: &Path, label: &str, config: &LogConfig, resume: Resume) ->
         sealed: sealed
             .into_iter()
             .map(|planned| {
-                SealedEntry::new(planned.descriptor, planned.holds_marks, planned.holds_trims)
+                SealedEntry::new(planned.descriptor, planned.holds_trims)
                     .with_last_generation(planned.last_generation)
             })
             .collect(),

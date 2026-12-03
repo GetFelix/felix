@@ -283,7 +283,7 @@ impl SegmentSet {
         descriptor: crate::log::SegmentDescriptor,
         retired: &SegmentWriter,
     ) -> Result<()> {
-        let entry = SealedEntry::new(descriptor, retired.holds_marks(), retired.holds_trims())
+        let entry = SealedEntry::new(descriptor, retired.holds_trims())
             .with_last_generation(retired.last_generation());
         self.files.seed(
             &entry,
