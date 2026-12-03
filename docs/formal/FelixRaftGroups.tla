@@ -194,6 +194,9 @@
 (*   RefuseStaleRedrive = FALSE -- an ack of a redriven record that was    *)
 (*                                 not delivered since its redrive         *)
 (*                                 finishes it.                            *)
+(*   AckRefusesDead = FALSE     -- an ack of a listed dead letter is       *)
+(*                                 answered OK with nothing written, so a  *)
+(*                                 redrive hands it out again.             *)
 (*                                                                         *)
 (* Abstracted: elections and replication (a change of leader is one step), *)
 (* the group marks' place in the stream's offsets (skipping them proposes  *)
@@ -241,7 +244,8 @@ CONSTANTS
     SwitchAttempts,
     RollbackSettle,
     SeedFirstDeliveries,
-    RefuseStaleRedrive
+    RefuseStaleRedrive,
+    AckRefusesDead
 
 ASSUME
     /\ N \in Nat /\ N > 0 /\ MaxChanges \in Nat /\ MaxLog \in Nat
@@ -261,7 +265,7 @@ ASSUME
     /\ DrainBeforeFlush \in BOOLEAN /\ DurableAfterUnfence \in BOOLEAN
     /\ HandOverAttempts \in BOOLEAN /\ SwitchAttempts \in BOOLEAN
     /\ RollbackSettle \in BOOLEAN /\ SeedFirstDeliveries \in BOOLEAN
-    /\ RefuseStaleRedrive \in BOOLEAN
+    /\ RefuseStaleRedrive \in BOOLEAN /\ AckRefusesDead \in BOOLEAN
     \* The setting, refusals, switches and transfers exist only with claims.
     /\ ~Claims => (~ClaimsDurable /\ MaxRefusals = 0 /\ MaxSwitches = 0
                    /\ MaxTransfers = 0)
@@ -630,15 +634,21 @@ AckPlan(o) ==
 \* the redrive with no delivery. Where refusals are modelled, an ack this
 \* tracker already took can come again, as a client retries a refused one;
 \* it settles nothing new and proposes only what the table still lacks.
-\* The code also takes an ack of a record no consumer was given; that only
-\* settles it early, and is left out.
+\* An ack names only the offset, so with redrives an ack of any settled
+\* record below the tracker's position is taken too, as a duplicate: that
+\* is what can name a dead letter, which AckRefusesDead refuses. The code
+\* also takes an ack of an unsettled record no consumer was given; that
+\* only settles it early, and is left out.
 CanAck(o) ==
     LET t == Lead IN
     /\ ~t.none
     /\ Claims => ~Busy
     /\ \/ Unsettled(t, o) /\ (o \in t.out \/ seen[o].d > 0)
        \/ Unsettled(t, o) /\ ~RefuseStaleRedrive /\ Claims /\ o \in t.owed
-       \/ MaxRefusals > 0 /\ ~Unsettled(t, o) /\ t.hyd \in acks[o]
+       \/ /\ ~Unsettled(t, o)
+          /\ \/ MaxRefusals > 0 /\ t.hyd \in acks[o]
+             \/ "redrive" \in UserOps /\ o < t.pos
+          /\ AckRefusesDead => o \notin Fold(Full).dead
 
 \* The acknowledgement is answered once what it proposed has applied (see
 \* Answer), and so has everything the leader decided before it: the code
