@@ -766,6 +766,12 @@ impl ForwardingHandler {
                 });
             }
         };
+        // The write is in the store, but a successor may own the shard by now
+        // without it: the outcome is unknown, as on Raft.
+        if writes && let Err(err) = self.ingress.fence().answer_lease() {
+            metrics::record_served(metrics::OUTCOME_ERROR);
+            return cache_error(correlation_id, ErrorCode::LeadershipLost, err.to_string());
+        }
 
         metrics::record_served(metrics::OUTCOME_OK);
         if let (Some(mint), Some(outcome)) = (mint, outcome) {
@@ -1144,6 +1150,9 @@ impl ForwardingHandler {
                     .await;
                 drop(_fenced);
                 match added {
+                    Ok(_) if let Err(err) = self.ingress.fence().answer_lease() => {
+                        Err((ErrorCode::LeadershipLost, err.to_string()))
+                    }
                     Ok((sum, _)) => Ok(Some(sum)),
                     Err(err) => Err((ErrorCode::Unavailable, err.to_string())),
                 }

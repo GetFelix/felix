@@ -53,6 +53,9 @@ pub struct ShardFence {
     changed: Notify,
     /// Shards [`crate::shards::memory`] serves. Replication never walks them.
     in_memory: RwLock<felix_common::random::HashSet<ShardKey>>,
+    /// Tests only: see [`Self::lapse_lease_at_answer`].
+    #[cfg(test)]
+    lapse_at_answer: std::sync::atomic::AtomicBool,
 }
 
 impl ShardFence {
@@ -216,6 +219,12 @@ impl ShardFence {
     /// the clock. The write may already be in the log, so the refusal
     /// reports its outcome as unknown.
     pub(crate) fn answer_lease(&self) -> Result<(), CommitError> {
+        #[cfg(test)]
+        if self.lapse_at_answer.load(SeqCst)
+            && let Some(lease) = self.lease.get()
+        {
+            lease.surrender();
+        }
         if self.lease_valid() {
             return Ok(());
         }
@@ -224,6 +233,13 @@ impl ShardFence {
             what: "write",
             detail: "this broker's control-plane lease lapsed",
         })
+    }
+
+    /// Surrender the bound lease when the next answer reads it, so a test
+    /// can lapse it after a write is done and before it is answered.
+    #[cfg(test)]
+    pub(crate) fn lapse_lease_at_answer(&self) {
+        self.lapse_at_answer.store(true, SeqCst);
     }
 
     /// Whether `key` is closed with no write in flight, so its log cannot grow
@@ -295,6 +311,13 @@ pub fn answer<T, E: From<Fenced> + From<CommitError>>(
     // replaced, and the new owner's history does not hold this write.
     fence.answer_lease()?;
     result
+}
+
+/// [`ShardFence::answer_lease`] for a write about to be acknowledged, on a
+/// path that has no abandon mark to read. Nothing to check on a single-node
+/// broker.
+pub(crate) fn answer_lease(ingress: Option<&IngressRouter>) -> Result<(), CommitError> {
+    ingress.map_or(Ok(()), |ingress| ingress.fence().answer_lease())
 }
 
 /// [`enter`], for a write that may already hold a guard from admission.

@@ -4,5 +4,7 @@
   placed the shard on a new owner, whose history does not hold it.
   The answer now reads the lease again and reports `leadership_lost` (outcome
   unknown) instead. This covers plain, batched and idempotent publishes,
-  conditional publishes and trims, MQTT and Kafka produces, and forwarded
-  publishes.
+  conditional publishes and trims, MQTT and Kafka produces, forwarded
+  publishes, cache and counter writes (direct and forwarded), and
+  consumer-group polls, acks, nacks, dead-letter changes, seeks, deletes and
+  claim extensions.
