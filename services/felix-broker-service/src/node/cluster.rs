@@ -276,6 +276,7 @@ fn timers(settings: crate::config::RaftSettings) -> replication::raft::RuntimeCo
     }
     if let Some(threads) = settings.group_threads {
         timers.group_threads = threads;
+        timers.cache_threads = threads;
     }
     if let Some(every) = settings.cache_snapshot_every {
         timers.cache_snapshot_every = every;

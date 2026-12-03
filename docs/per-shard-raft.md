@@ -3213,14 +3213,14 @@ runtime each wake can hop threads: a scheduler pass and a kernel wake-up.
 So a broker runs every group's tasks on a few group threads instead
 (`raft/executor.rs`): one per four cores, at most 8, and none under eight
 cores, where the runtime already has a worker per core. Operators have no
-setting for it. Cache groups get as many again (none when there are none),
-so a lease read never queues behind stream groups opening in bulk. A group
-opens and stays on the single-threaded runtime of its kind least busy by
-sampled time share (ties to fewer groups; opens since a sample count).
-openraft spawns its tasks on the runtime it is started from, so starting a
-group's `Raft` on its thread puts all of them there without changing
-openraft. A wake between them is then a push onto that thread's queue, and
-one wake-up of the thread runs every ready task of every group on it.
+setting for it. Cache groups get as many again, and one from four cores up
+where stream groups get none, so a lease read never queues behind stream
+groups opening in bulk. A group opens and stays on the single-threaded
+runtime of its kind least busy by sampled time share (ties to fewer groups;
+opens since a sample count). openraft spawns its tasks on the runtime it is
+started from, so starting a group's `Raft` on its thread puts all of them
+there without changing openraft. A wake between them is then a push onto
+that thread's queue, and one wake-up runs every ready task of every group.
 
 - On the group thread: openraft's tasks, the publish task, the membership
   driver and the group's other tasks.
@@ -8124,7 +8124,7 @@ before `save_vote` returns in every mode.
 |---|---|---|
 | Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:400` `rotates_on_crash`, `run_state.rs:186` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
 | Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:147` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
-| Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:162` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:531` `mark_batched` | the mark never names an unsynced id |
+| Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:167` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:531` `mark_batched` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:13` `store`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |
 | Open the shard's Raft log with the broker's own fsync mode instead of `OnCommit` | `felix-broker-service/src/shards/raft.rs:250` `raft_fsync_mode` | a relaxed broker's shard commits before any fsync |
 | The written report: every leader asks; a strict follower reports at the write, after its marker sync; a relaxed follower's answer at the write is its report, counted by the leader | Built: `Ask` and `Router::call` in `felix-replication/src/raft/network.rs`, `Reports::ask` and `Reports::answered` in `raft/written.rs`, `Group::answer` in `raft/group.rs` | `raft/tests/written.rs`: `a_relaxed_leader_acknowledges_on_relaxed_followers_reports`, `relaxed_followers_answer_with_their_written_position`, `a_relaxed_leader_counts_only_reports_of_its_term`, `a_relaxed_leader_acknowledges_on_strict_followers_reports` |

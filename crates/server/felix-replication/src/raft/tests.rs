@@ -63,15 +63,20 @@ const PATIENCE: Duration = Duration::from_secs(120);
 fn timers() -> RuntimeConfig {
     RuntimeConfig {
         group_threads: test_group_threads(),
+        cache_threads: set_group_threads().unwrap_or_else(runtime::default_cache_threads),
         ..RuntimeConfig::default()
     }
 }
 
 fn test_group_threads() -> usize {
+    set_group_threads().unwrap_or_else(runtime::default_group_threads)
+}
+
+/// `FELIX_TEST_RAFT_GROUP_THREADS`, which sets cache group threads too.
+fn set_group_threads() -> Option<usize> {
     std::env::var("FELIX_TEST_RAFT_GROUP_THREADS")
         .ok()
         .and_then(|threads| threads.parse().ok())
-        .unwrap_or_else(runtime::default_group_threads)
 }
 
 /// Keeps `group`'s thread busy until the returned sender is dropped, so what
@@ -3962,6 +3967,27 @@ fn group_threads_are_one_per_four_cores_and_none_under_eight() {
     assert_eq!(
         RuntimeConfig::default().group_threads,
         runtime::default_group_threads()
+    );
+}
+
+#[test]
+fn cache_threads_match_group_threads_and_one_from_four_cores() {
+    for cores in [1, 3] {
+        assert_eq!(runtime::cache_threads_for(cores), 0, "{cores} cores");
+    }
+    for cores in 4..8 {
+        assert_eq!(runtime::cache_threads_for(cores), 1, "{cores} cores");
+    }
+    for cores in [8, 16, 64] {
+        assert_eq!(
+            runtime::cache_threads_for(cores),
+            runtime::group_threads_for(cores),
+            "{cores} cores"
+        );
+    }
+    assert_eq!(
+        RuntimeConfig::default().cache_threads,
+        runtime::default_cache_threads()
     );
 }
 
