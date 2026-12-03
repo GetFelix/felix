@@ -145,8 +145,8 @@ where
             // kind. Raft sends again later either way.
             Ok(other) => Err(unreachable(format!("it answered {:?}", other.kind()))),
             // Local overload, not a failure of the peer: Raft sends again
-            // without counting the broker down.
-            Err(PeerError::Shed { .. }) => Err(Refused::Slow(Box::new(addressee))),
+            // and the broker is neither counted down nor marked healthy.
+            Err(PeerError::Shed { .. }) => Err(Refused::Shed(Box::new(addressee))),
             Err(err) => Err(unreachable(err.to_string())),
         }
     }
@@ -198,7 +198,7 @@ where
             Ok(other) => all(format!("it answered {:?}", other.kind())),
             Err(PeerError::Shed { .. }) => addressees
                 .into_iter()
-                .map(|to| Err(Refused::Slow(Box::new(to))))
+                .map(|to| Err(Refused::Shed(Box::new(to))))
                 .collect(),
             Err(err) => all(err.to_string()),
         }

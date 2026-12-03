@@ -235,6 +235,11 @@ pub enum Refused {
     /// the time the others had. Its broker is up; the member may be busy.
     #[error("{0} did not answer while the other heartbeats sent with it did")]
     Slow(Box<Addressee>),
+    /// Never sent: this broker already has its limit of requests in flight to
+    /// the member's broker. Raised and consumed on the sending side, so it
+    /// never crosses the wire.
+    #[error("{0} was not sent: too many requests already in flight to its broker")]
+    Shed(Box<Addressee>),
 }
 
 /// The member a message was for. Boxed in [`Refused`] to keep the error
@@ -492,6 +497,9 @@ impl Router {
             }
             // The broker answered for the other groups in the batch.
             Ok(Err(Refused::Slow(_))) => self.reach.answered(&to.broker),
+            // Nothing was sent, so the peer said nothing either way. Its
+            // requests already in flight answer or time out and move `reach`.
+            Ok(Err(Refused::Shed(_))) => {}
             Ok(_) => {
                 self.reach.answered(&to.broker);
                 if self.refusals.answered(&to.broker, self.reach.now()) {
@@ -566,7 +574,7 @@ fn wrong_reply() -> RPCError<ShardTypes> {
 /// past openraft's backoff threshold, `Network` does not).
 pub(crate) fn refusal_error(refused: &Refused) -> RPCError<ShardTypes> {
     match refused {
-        Refused::Slow(_) => NetworkError::new(refused).into(),
+        Refused::Slow(_) | Refused::Shed(_) => NetworkError::new(refused).into(),
         _ => Unreachable::new(refused).into(),
     }
 }

@@ -194,7 +194,7 @@ Broker-to-broker traffic: publishes forwarded to a shard's owner and the peer co
 | `felix_broker_peer_connection_losses_total` | counter | `reason` | Connections that dropped after being established. |
 | `felix_broker_peer_reconnects_total` | counter | - | Redials after a loss. |
 | `felix_broker_peer_lanes_replaced_total` | counter | - | Request streams replaced because the peer stopped answering on them. |
-| `felix_broker_peer_requests_total` | counter | `outcome` | Requests sent to peers. |
+| `felix_broker_peer_requests_total` | counter | `outcome` | Requests sent to peers, by outcome. `shed` is a request refused at the in-flight limit before sending. |
 | `felix_broker_peer_requests_shed_total` | counter | - | Requests refused before sending because the peer was at its in-flight limit. Nothing was attempted. |
 | `felix_broker_peer_request_seconds` | histogram | `outcome` | Round-trip latency of a request to a peer. |
 | `felix_broker_peer_served_total` | counter | `outcome` | Requests this broker served for a peer. |

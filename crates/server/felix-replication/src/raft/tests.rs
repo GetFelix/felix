@@ -1714,6 +1714,102 @@ async fn a_shed_append_is_retried_and_never_counts_the_peer_down() {
     assert!(!reach.down("b"), "shedding marked a reachable peer down");
 }
 
+/// A transport to a hung peer: calls sent while `hang` is set never answer,
+/// and every other call is shed at the in-flight limit.
+struct HungThenShed(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl RaftTransport for HungThenShed {
+    async fn send(&self, request: RaftRequest) -> Result<RaftReply, Refused> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending().await
+        }
+        Err(Refused::Shed(Box::new(super::network::Addressee {
+            group: request.group().clone(),
+            to: request.to().clone(),
+        })))
+    }
+}
+
+/// A peer that hangs with its slots full sheds every new request. The shed
+/// must not reset the failures its timed-out requests build, or the peer
+/// never counts as down.
+#[tokio::test(start_paused = true)]
+async fn sheds_do_not_hide_a_hung_peer_from_the_down_count() {
+    use openraft::network::RPCOption;
+    use openraft::raft::AppendEntriesRequest;
+    use openraft_multi::GroupRouter;
+    let (pace, _) = pace();
+    let hang = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let reach = Arc::new(super::reach::Reach::new(
+        tokio::time::Instant::now(),
+        Duration::from_secs(1),
+    ));
+    let router = Arc::new(super::network::Router::new(
+        Arc::new(HungThenShed(Arc::clone(&hang))),
+        Arc::new(pace),
+        Arc::new(super::lease::Lease::new(Duration::from_secs(1))),
+        Arc::new(super::written::Reports::new()),
+        Arc::clone(&reach),
+        Arc::new(super::reach::Refusals::new(group(0))),
+        0,
+        Arc::new(self::timers().raft(ShardKind::Stream).expect("timers")),
+        Arc::default(),
+    ));
+    let append = |router: Arc<super::network::Router>| {
+        tokio::spawn(async move {
+            let vote = <VoteOf<ShardTypes> as RaftVote>::from_leader_id(
+                LeaderIdOf::<ShardTypes>::new(2, MemberId::new("a", 1)),
+                true,
+            );
+            let append = AppendEntriesRequest {
+                vote,
+                prev_log_id: None,
+                entries: Vec::new(),
+                leader_commit: None,
+            };
+            router
+                .append_entries(
+                    MemberId::new("b", 1),
+                    group(0),
+                    append,
+                    RPCOption::new(Duration::from_secs(1)),
+                )
+                .await
+        })
+    };
+    // One call in flight at the start and one sent later, each hanging until
+    // its deadline, with sheds between them every 100 ms.
+    let first = append(Arc::clone(&router));
+    tokio::task::yield_now().await;
+    hang.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut later = None;
+    for tick in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if tick == 11 {
+            hang.store(true, std::sync::atomic::Ordering::SeqCst);
+            later = Some(append(Arc::clone(&router)));
+            tokio::task::yield_now().await;
+            hang.store(false, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            append(Arc::clone(&router))
+                .await
+                .expect("join")
+                .expect_err("shed");
+        }
+    }
+    first.await.expect("join").expect_err("timed out");
+    later
+        .expect("sent")
+        .await
+        .expect("join")
+        .expect_err("timed out");
+    assert!(
+        reach.down("b"),
+        "sheds kept resetting the failures of a peer that answers nothing"
+    );
+}
+
 /// Sending an entry again, to a member that did not take it or one catching
 /// up, does not make an idle group busy. Only an entry no append has
 /// carried before does (#2567).

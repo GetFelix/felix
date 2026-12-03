@@ -529,7 +529,8 @@ fn put_reply(buf: &mut BytesMut, reply: &Result<RaftReply, Refused>) -> io::Resu
             put_addressee(buf, to)?;
             buf.put_u64(*copy);
         }
-        Err(Refused::Slow(to)) => {
+        // Shed never leaves the sender; `Slow` is what a peer would read.
+        Err(Refused::Slow(to) | Refused::Shed(to)) => {
             buf.put_u8(SLOW);
             put_addressee(buf, to)?;
         }
