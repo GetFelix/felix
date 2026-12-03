@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796325065111,
+  "lastUpdate": 1796334836013,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -100386,6 +100386,72 @@ window.BENCHMARK_DATA = {
             "range": "423.34",
             "unit": "us",
             "extra": "trials: 5\nmedian: 535.00\nmean: 754.20\nstdev: 423.34\ncv: 56.13%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cbe86e48db8a1ed4af396659723b96b638622909",
+          "message": "test(raft): kill the old leader and the destination inside a seat move's voter change (#3590)\n\n* test(raft): kill the old leader and the destination inside a seat move's voter change\n\nA seat move grows the voters by one, and the window between the leader\nwriting that set and a majority holding it is too short to kill into.\nFault::WithholdVoter holds it open: whichever broker leads sends the\nnamed member no membership entry with the named voter among its voters,\nand nothing after one, until the fault is healed. The hook is in\nfelix-replication's raft/withhold.rs, read from FELIX_RAFT_WITHHOLD_FILE,\nand compiled only into debug and fault-injection builds.\n\nraft_shards/window.rs kills the old leader and the destination while\nthe grown set is uncommitted, once with only the destination holding it\nand once with only a survivor holding it, beside a follower missing\nacknowledged records. It checks that the right survivor leads (or that\nnone can), no acknowledged record is lost, the in-window publish is held\nat most once, and both brokers rejoin (#3330).\n\nSpec-Unaffected: test harness and a test-only fault hook; no modelled behaviour changes.\n\n* docs: list the Raft withhold hook metrics on the metrics page\n\nSpec-Unaffected: metrics docs",
+          "timestamp": "2026-12-03T21:46:34Z",
+          "tree_id": "5ac8975aa84c2811b3c04deeaf570a9e2e96304d",
+          "url": "https://github.com/GetFelix/felix/commit/cbe86e48db8a1ed4af396659723b96b638622909"
+        },
+        "date": 1796334819732,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 88,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 88.00\nmean: 87.80\nstdev: 0.84\ncv: 0.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 119,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 119.00\nmean: 118.80\nstdev: 0.45\ncv: 0.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 159,
+            "range": "5.86",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 159.00\nmean: 160.60\nstdev: 5.86\ncv: 3.65%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 120,
+            "range": "1.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 120.00\nmean: 120.00\nstdev: 1.00\ncv: 0.83%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 238,
+            "range": "4.77",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 238.00\nmean: 238.40\nstdev: 4.77\ncv: 2.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 345,
+            "range": "44.73",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 345.00\nmean: 347.00\nstdev: 44.73\ncv: 12.89%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
