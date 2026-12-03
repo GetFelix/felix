@@ -73,8 +73,12 @@ seal drops that extra sync.
 ### The change
 
 1. **Prepare the spare early.** Build the next segment (create the file,
-   sync the header and the directory: `RollPlan::build`) as soon as the
-   previous roll's seal finishes, not when the threshold is crossed. Today
+   sync the header and the directory: `RollPlan::build`) at each
+   `commit_roll`, on the blocking pool and off the core path, so segment
+   N+2 is being built while N is still pending. Waiting for the seal to
+   finish would leave the fallback below without a spare in the usual case.
+   A crash leaves at most one unused spare, which recovery already discards
+   (`discard_abandoned_preparations`). Today
    `commit_roll` (`rollover.rs:120`) still does file I/O under `append_lock`
    and the `segments` write lock: `activate` (`segment/writer.rs:753-765`)
    calls `IndexWriter::create` (`segment/index.rs:206-220`), which opens the
@@ -102,9 +106,18 @@ seal drops that extra sync.
    N. Under OnCommit, N's last records would then be acknowledged without
    being synced, and a power cut would leave N torn behind the mark, which
    recovery refuses to open. So the flush job returns the sequence number it
-   captured, and the tail starts only when that number equals the slot's.
-   Such a flush began after the roll. Writes to N end at the swap under
+   captured, and the tail starts only when that number equals the slot's,
+   the flush's syncs succeeded, and the log is not poisoned. Such a flush
+   began after the roll. Writes to N end at the swap under
    `append_lock`, so that flush's sync of N covers every record N holds.
+
+   A failed flush must not start the tail. Suppose F1 captures this roll's
+   sequence and its `sync_data` of N fails. Linux reports a writeback error
+   once, so the tail's own `sync_data` could then return Ok, and
+   `note_sealed_before(N+1)` would move the mark past an unsynced N. The
+   failed flush already poisons the log (`record_flush_failure` with
+   `had_pending_seal`), so the tail checks both the flush's result and
+   `check_healthy` before it runs, and a poisoned log never finishes a seal.
 
    The guard is the fix, and the tail keeps its `sync_data` after `set_len`
    as well. The sync is off the append path, and dropping it is a separate
@@ -124,12 +137,16 @@ seal drops that extra sync.
       just-filled segment becomes the new pending seal, so no segment is
       sealed inline.
    3. Use a synchronous `RollPlan::build` (header and directory syncs) only
-      if no spare is ready.
+      if the spare started at the previous `commit_roll` is still not
+      built. That happens only when building a segment takes longer than
+      filling one.
 
-   The worst case is one `fdatasync` of the retired segment, at most
+   The usual worst case is one `fdatasync` of the retired segment, at most
    `segment_size_bytes` of dirty data. That is the stall every roll pays
    today (2.0 to 3.3 s on this disk), and here it is paid only when a
-   segment fills faster than two flushes complete. To make that rare, size
+   segment fills faster than two flushes complete. If the spare is also
+   missing, the stall adds the header and directory syncs of a new segment,
+   which is what today's inline roll pays as well. To make that rare, size
    the overshoot from the log's measured flush time: allow
    `write_rate x 2 x flush p99`, capped at `max_overshoot_percent`, and
    count each fallback in a metric.
@@ -216,7 +233,11 @@ because the invariants it depends on still hold:
   holding a newer roll. The tail's `store_snapshot` can also run after a
   fallback roll has stored a newer one. Each snapshot records the active
   segment id it was taken at, and `store_snapshot` skips a snapshot older
-  than the one already stored.
+  than the one already stored. A truncation reopens an older segment, so
+  the active id can go down (`segments/truncation.rs:129, 249`).
+  `discard_snapshots` (`disk_log.rs:2967`) resets the stored id, and a
+  pending seal is finished before any cut (see truncation above), so no
+  tail from before the cut can store a snapshot after it.
 - **Seal failure.** Nothing changes here. A failed sync of the retired file
   goes through `record_flush_failure(had_pending_seal)` and poisons the log
   as a failed roll.
@@ -252,6 +273,16 @@ Each new test must fail with the change reverted.
   The log must open, and every acknowledged record must be intact. With
   the sequence check removed, F0 finishes the seal, F1 syncs only N+1, and
   the open fails on a torn N behind the mark.
+- **A failed flush does not finish the seal.** With sim fs, roll, then make
+  the next flush's sync of N fail after it has captured the roll's
+  sequence, and let a later `sync_data` of N return Ok, as Linux does once
+  it has reported the error. The log must be poisoned with the mark still
+  in N or before it, and a reopen must not find the mark past N. With the
+  success and `check_healthy` checks removed, the tail runs and
+  `note_sealed_before(N+1)` moves the mark past N.
+- **The spare is ready at the fallback.** Fill a segment to the ceiling
+  while its predecessor's seal is parked, and assert that the fallback used
+  the spare built at `commit_roll` with no synchronous `RollPlan::build`.
 - **Guards.** Retention and offload skip the pending segment. A `truncate`
   issued while a seal is pending finishes the seal and then cuts.
 - **Core stall.** Extend `core_stall.rs` so the leader crosses a roll while
