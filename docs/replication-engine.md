@@ -105,7 +105,7 @@ code (`services/felix-broker-service/src/node/sim.rs`).
 The broker's publish path takes offsets before it waits on durability
 (`crates/server/felix-broker/src/broker/publish.rs:269`, `begin_append`), then
 `Completion::commit` makes the batch durable and marks the shard in
-`AppendedShards` (`crates/server/felix-broker/src/broker/publish/completion.rs:338` `mark`,
+`AppendedShards` (`crates/server/felix-broker/src/broker/publish/completion.rs:337` `mark`,
 `crates/server/felix-broker/src/broker/appended.rs:18` `AppendedShards`). That wakes the
 driver, which ships each follower one batch from its cursor (`felix-replication/src/driver.rs`,
 `ship.rs` `ship_once`, `follower.rs` `FollowerCursor`). The follower

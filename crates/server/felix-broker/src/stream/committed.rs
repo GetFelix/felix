@@ -415,6 +415,10 @@ pub(crate) struct HeldBatch {
     /// stays, and the stream moves past the offsets as past
     /// generation-start records.
     pub(crate) blanks: u64,
+    /// Holds no records and no offsets: a batch the engine refused before
+    /// appending any of it. Its release does nothing, so the ring stays and
+    /// the stream's next offset does not move.
+    pub(crate) refused: bool,
 }
 
 impl HeldBatch {
@@ -435,6 +439,7 @@ impl HeldBatch {
             gap: true,
             gap_end: written_end,
             blanks: 0,
+            refused: false,
         }
     }
 
@@ -447,6 +452,17 @@ impl HeldBatch {
             gap: false,
             gap_end: None,
             blanks: count,
+            ..Self::gap(None)
+        }
+    }
+
+    /// Stands in the order for a batch the engine refused before it
+    /// appended any of it. Nothing of it can commit, so unlike a gap it keeps
+    /// the replay ring, and unlike a blank it takes no offset.
+    pub(crate) fn refused() -> Self {
+        Self {
+            gap: false,
+            refused: true,
             ..Self::gap(None)
         }
     }

@@ -1587,7 +1587,7 @@ async fn propose_at(engine: &RaftEngine, at: u64, records: usize) -> Written {
         commit: false,
         records: vec![record; records],
         ack: AckAt::Flushed,
-        term: None,
+        term: engine.open_term(&shard(0)),
         producer: None,
         publisher: None,
     };

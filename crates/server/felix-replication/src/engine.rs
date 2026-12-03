@@ -41,9 +41,10 @@ pub enum CommitError {
         what: &'static str,
         detail: &'static str,
     },
-    /// A conditional publish on a Raft shard did not land at its expected
-    /// offset. Unlike the others this outcome is known: the committed entry
-    /// there is a blank, and `tail` is the shard's next offset after it.
+    /// A conditional write on a Raft shard was refused because the shard's
+    /// next offset was not the expected one. Unlike the others this outcome
+    /// is known: nothing was appended, and `tail` is the shard's next offset,
+    /// committed.
     #[error("the shard's next offset was not the expected one; it is now {tail}")]
     OffsetMismatch { tail: u64 },
     /// A record larger than a Raft shard's appends can carry, refused before

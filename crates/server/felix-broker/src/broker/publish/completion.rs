@@ -228,6 +228,7 @@ impl Completion {
             gap: false,
             gap_end: None,
             blanks: 0,
+            refused: false,
         };
         let start = state.held.push(batch);
         drop(ring);
@@ -700,6 +701,9 @@ async fn release_passes(handle: &StreamHandle, inline: Option<usize>) {
 /// Append and fan out one batch a release took from the hold.
 async fn release_one(handle: &StreamHandle, batch: HeldBatch, log_capacity: usize) {
     let state = &handle.state;
+    if batch.refused {
+        return;
+    }
     if batch.gap {
         state.restart_ring(gap_end(state, batch.gap_end));
         return;
@@ -870,6 +874,7 @@ pub(crate) async fn deliver_from_log(handle: &StreamHandle) -> Result<LogDeliver
                 gap: false,
                 gap_end: None,
                 blanks: 0,
+                refused: false,
             };
             next = first.offset + 1;
             // A batch names one publisher, so a record of another starts

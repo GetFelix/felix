@@ -181,8 +181,10 @@ pub(crate) struct Command {
     /// Set on the records of an idempotent producer's batch.
     pub(crate) producer: Option<ProducerMark>,
     /// Set on a conditional publish: the offset the record must be written
-    /// at. Written at any other index, the leader's log stores a blank entry
-    /// there instead ([`Self::blank_at`]) and followers copy it. Never set
+    /// at. The propose task sends it with a precondition that makes any
+    /// other index unreachable. Written at one all the same, the leader's
+    /// log stores a blank entry there instead ([`Self::blank_at`]) and
+    /// followers copy it. Never set
     /// on a command read back
     /// from the log, which holds only the outcome.
     pub(crate) expected: Option<u64>,

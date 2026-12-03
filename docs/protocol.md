@@ -174,11 +174,13 @@ On a stream shard that runs on Raft (`docs/per-shard-raft.md`, "Conditional
 publishes") two things differ. A batch of several records is taken once
 the cluster finalizes `raft_conditional_batches`, as a new cluster does, and
 refused with `error` (`invalid_request`) until then; it is written whole or
-not at all, and readers never see part of it. And a refused `publish_if`
-consumes one offset per record. The leader's log stores a blank entry in
-each record's place and followers copy them. Readers skip the blank, subscribers are
-never sent them, and the tail in `offset_mismatch` is the offset after them. Either answer comes once the entry
-is committed, whatever the stream's consistency level.
+not at all, and readers never see part of it. And every answer waits for a
+commit, whatever the stream's consistency level: `publish_ok` for the
+record's own entry, `offset_mismatch` for the entry the shard's log ended at
+when the leader refused the publish. A refusal appends nothing and consumes
+no offset, as on a single broker. If the leader loses its term or the
+deadline passes before that entry commits, the answer is `shard_unavailable`,
+and nothing was written.
 
 Not forwarded: a broker that does not lead the shard answers `not_leader` to a
 client that offered `FEATURE_REDIRECT`, as it does for `commit`. Sent on its
@@ -243,10 +245,8 @@ refused like any other trim. Refusals:
   `raft_head_trim`; until then the refusal is the same, `detail.reason`
   = `head_trim`, and the message names `raft_head_trim`.
 - On a shard that runs on Raft, a tail that moved after the broker checked
-  it is found only when the trim's entry is appended. The entry is stored
-  as a blank, which consumes one offset that readers skip, and the answer is
-  `offset_mismatch` with the tail past it. A refusal found by the check
-  itself consumes none.
+  it is found when the trim is appended, which the leader refuses with
+  nothing written. The answer is `offset_mismatch` with the shard's tail.
 - No `stream.trim` (or `stream.manage`) on the stream: `forbidden`. The stream
   stays open.
 - The broker stopped waiting for the trim to commit (30 s): `unacknowledged`
@@ -1037,11 +1037,11 @@ unconditionally. Absent, the frame is the one every client sent before.
 On a stream shard that runs on Raft (`docs/per-shard-raft.md`, "Atomic
 commits") two things differ. A cluster member also refuses a commit until the
 fleet has finalized `raft_atomic_commit`, with `error` (`invalid_request`)
-naming it, since an older member could not read the entry. And a refused
-conditional commit consumes one offset, as a refused `publish_if` does there:
-the log stores a blank entry in its place, readers skip it, and the tail in
-`offset_mismatch` is the offset after it. A commit is answered once its state
-updates are readable, so a `state_get` after `commit_ok` sees them.
+naming it, since an older member could not read the entry. A refused
+conditional commit is decided as a refused `publish_if` is there: nothing is
+appended, no offset is consumed, and the tail in `offset_mismatch` is the
+shard's next offset. A commit is answered once its state updates are
+readable, so a `state_get` after `commit_ok` sees them.
 
 ### CommitOk (server -> client)
 ```

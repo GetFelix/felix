@@ -42,7 +42,8 @@ impl Connection {
     /// whole shard rather than on a key.
     ///
     /// A refusal is an answer, not an error: [`ConditionalWrite::Refused`]
-    /// carries the shard's tail, and nothing was written.
+    /// carries the shard's tail, and nothing was written. Retry at that
+    /// tail, after reading the state again.
     ///
     /// Fails without sending anything when the broker did not advertise
     /// [`felix_wire::FEATURE_PUBLISH_CONDITIONAL`]: an older broker ignores
@@ -162,7 +163,8 @@ impl Connection {
     /// of two writers expecting the same offset, exactly one is written. A
     /// refusal is an answer, not an error: [`ConditionalWrite::Refused`]
     /// carries the shard's tail, which counts every record, including one a
-    /// leader change wrote. Written, the answer is the batch's first offset
+    /// leader change wrote, and is the offset to retry at. Nothing was
+    /// written. Written, the answer is the batch's first offset
     /// once it is durable (on a `Quorum` stream, on a majority).
     ///
     /// Not all or nothing on a `Quorum` stream: after an error whose outcome
@@ -344,8 +346,12 @@ impl Connection {
 pub enum ConditionalWrite {
     /// Written at `offset`, the expected one.
     Written { offset: u64 },
-    /// Not written, because the shard's next offset is `tail`. No offset was
-    /// consumed.
+    /// Not written, because the shard's next offset is `tail`. Nothing was
+    /// appended and no offset was consumed, on every engine. To try again,
+    /// read what the write depends on again and send it expecting `tail`.
+    /// The tail counts entries no client wrote, such as the one a new leader
+    /// writes, so an offset worked out from a read, like `state_get`'s
+    /// `as_of` plus one, can be behind it.
     Refused { tail: u64 },
 }
 

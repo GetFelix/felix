@@ -809,6 +809,57 @@ async fn a_refused_conditional_publish_keeps_the_ring() {
     );
 }
 
+/// **A conditional publish the engine refused before appending it keeps the
+/// replay ring and takes no offset.** Nothing of it can commit, so unlike a
+/// batch given up on it is no reason to send readers to the log, and the
+/// next record follows the last one with nothing skipped. Held as a gap,
+/// every refusal among writers racing for one tail would empty the ring.
+#[tokio::test]
+async fn a_conditional_publish_refused_before_its_append_keeps_the_ring() {
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let (mut receiver, _guard) = subscriber(&broker).await;
+    let engine = Arc::new(Engine::default());
+    let one = |payload: &'static [u8]| {
+        let engine = Arc::clone(&engine);
+        let proposed = broker
+            .propose_publish(
+                &handle,
+                vec![Bytes::from_static(payload)],
+                Duration::MAX,
+                move |_| engine.propose(1),
+            )
+            .expect("handed over");
+        tokio::spawn(proposed.complete())
+    };
+    let first = one(b"a");
+    engine.commit(0, Ok(()));
+    first.await.expect("joined").expect("committed");
+    let refused = broker
+        .propose_publish_at(
+            &handle,
+            vec![Bytes::from_static(b"if")],
+            crate::Attribution::default(),
+            0,
+            Duration::MAX,
+            |_| "blanked",
+            |_| async { Err::<ProposalCommitted, _>(ProposalFailed::refused("offset mismatch")) },
+        )
+        .expect("handed over");
+    assert_eq!(refused.complete().await.err(), Some("offset mismatch"));
+    let last = one(b"b");
+    engine.commit(1, Ok(()));
+    last.await.expect("joined").expect("committed");
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(0));
+    let envelope = next(&mut receiver).await;
+    assert_eq!(envelope.base_offset(), Some(1));
+    assert_eq!(envelope.skipped_before(), 0, "the refusal took no offset");
+    assert_eq!(
+        handle.state.oldest_seq(),
+        0,
+        "the ring still holds offset 0"
+    );
+}
+
 /// **A refused conditional publish of three records releases all three
 /// offsets in its turn.** The engine stores the batch as three blanks, so the
 /// stream's sequence moves past all of them while the ring stays. Moved past
