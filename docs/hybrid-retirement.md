@@ -90,7 +90,7 @@ confirmed when stream shards on Raft (#2233) lands.
 | `run_state/copy_trust.rs` (file `copy-trust`) | 566 | Deleted | Vouching. A copy id per shard directory replaces it |
 | `storage_identity.rs`, `run_state.rs`, `run_state/witness.rs`, `run_state/boot.rs` | | Kept | The storage id, the unclean-stop mark and the run witness feed the restore check in front of Raft |
 | `disk_log/durable_mark.rs` | | Kept | Torn-tail repair after power loss |
-| Segment format 9 and its `record-generations` file | | Kept | The generation field is the Raft term |
+| Segment format 9 | | Kept | The generation field is the Raft term |
 
 `felix-log-tool` stops printing the deleted files.
 
@@ -162,7 +162,6 @@ off, and its name is never used again:
 `generation_start`, `majority_ack`, `lease_free_reads`, `fenced_caches`,
 `joint_fence`, `replica_election`, and the report markers `peer_election`,
 `start_holders`, `fences_every_change` and `non_voting`.
-`record_generations` stays a real feature of the format.
 
 `FELIX_SHARD_ENGINE` goes too, with the cluster identity's
 `shard_engine` field kept and always `raft`, so a control plane and a

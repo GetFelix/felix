@@ -667,9 +667,7 @@ async fn a_committed_vote_survives_a_restart() {
             .expect("accept");
         assert!(!log.accepted_vote_committed());
         assert_eq!(
-            log.commit_vote_for_tests(5, "broker-a")
-                .await
-                .expect("commit"),
+            log.commit_vote(5, "broker-a").await.expect("commit"),
             GenerationCheck::Current
         );
         assert!(log.accepted_vote_committed());
@@ -711,9 +709,7 @@ async fn a_vote_promised_to_another_leader_is_not_committed() {
         .await
         .expect("accept");
     assert_eq!(
-        log.commit_vote_for_tests(5, "broker-b")
-            .await
-            .expect("commit"),
+        log.commit_vote(5, "broker-b").await.expect("commit"),
         GenerationCheck::Promised {
             leader: "broker-a".to_string()
         }
@@ -728,9 +724,7 @@ async fn a_raise_clears_the_committed_mark() {
         let dir = tempdir().expect("tempdir");
         {
             let log = open(&dir, FsyncMode::OnCommit);
-            log.commit_vote_for_tests(5, "broker-a")
-                .await
-                .expect("commit");
+            log.commit_vote(5, "broker-a").await.expect("commit");
             log.accept_generation(6, leader).await.expect("accept");
             assert!(!log.accepted_vote_committed(), "{leader:?}");
         }
@@ -754,7 +748,7 @@ async fn a_committed_vote_for_no_leader_is_refused_and_writes_nothing() {
     log.give_up_generation().await.expect("give up");
     let before = std::fs::read(dir.path().join("ballot")).expect("read");
     for generation in [5, 6] {
-        assert!(log.commit_vote_for_tests(generation, "").await.is_err());
+        assert!(log.commit_vote(generation, "").await.is_err());
     }
     assert!(!log.accepted_vote_committed());
     assert_eq!(log.accepted_generation(), 5);

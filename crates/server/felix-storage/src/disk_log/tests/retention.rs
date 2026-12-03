@@ -251,13 +251,17 @@ async fn zero_retention_bounds_are_rejected_at_open() {
 }
 
 /// A tight bound over eight records, which leaves about one sealed segment.
+/// Four one-byte records to a segment, and a bound of one segment.
+fn tight_bound() -> LogConfig {
+    let four = crate::segment::SEGMENT_HEADER_LEN + 4 * (crate::segment::RECORD_HEADER_LEN + 1);
+    LogConfig {
+        segment_size_bytes: four,
+        ..retention_config(Some(four), None)
+    }
+}
+
 async fn eight_records_over_a_tight_bound(dir: &TempDir) -> DiskLog {
-    let log = DiskLog::open(
-        dir.path(),
-        "t/ns/s/0",
-        retention_config(Some(crate::segment::SEGMENT_HEADER_LEN + 120), None),
-    )
-    .expect("open");
+    let log = DiskLog::open(dir.path(), "t/ns/s/0", tight_bound()).expect("open");
     for payload in ["a", "b", "c", "d", "e", "f", "g", "h"] {
         log.append(&records(&[payload])).await.expect("append");
     }
@@ -316,12 +320,7 @@ async fn a_reopened_log_is_held_before_replication_touches_it() {
     log.shutdown().await.expect("shutdown");
     drop(log);
 
-    let log = DiskLog::open(
-        dir.path(),
-        "t/ns/s/0",
-        retention_config(Some(crate::segment::SEGMENT_HEADER_LEN + 120), None),
-    )
-    .expect("reopen");
+    let log = DiskLog::open(dir.path(), "t/ns/s/0", tight_bound()).expect("reopen");
     assert_eq!(log.commit_offset(), 3);
     log.enforce_retention_now().await.expect("retention");
     assert_eq!(
@@ -335,12 +334,7 @@ async fn a_reopened_log_is_held_before_replication_touches_it() {
     log.hold_retention_at_commit(false).await.expect("lift");
     log.shutdown().await.expect("shutdown");
     drop(log);
-    let log = DiskLog::open(
-        dir.path(),
-        "t/ns/s/0",
-        retention_config(Some(crate::segment::SEGMENT_HEADER_LEN + 120), None),
-    )
-    .expect("reopen");
+    let log = DiskLog::open(dir.path(), "t/ns/s/0", tight_bound()).expect("reopen");
     assert!(!log.retention_held_at_commit());
     log.enforce_retention_now().await.expect("retention");
     assert_eq!(log.base_offset(), 4);
@@ -363,7 +357,7 @@ async fn a_log_opened_lifted_drops_its_saved_hold() {
             "t/ns/s/0",
             LogConfig {
                 retention_hold: crate::log::RetentionHold::Lifted,
-                ..retention_config(Some(crate::segment::SEGMENT_HEADER_LEN + 120), None)
+                ..tight_bound()
             },
         )
         .expect("reopen")

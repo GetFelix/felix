@@ -25,13 +25,11 @@ fn other() -> StorageId {
 }
 
 fn config(fsync_mode: FsyncMode) -> LogConfig {
-    let config = LogConfig {
+    LogConfig {
         fsync_mode,
         preallocate_segments: false,
         ..LogConfig::default()
-    };
-    config.generations.open_when(|| true);
-    config
+    }
 }
 
 fn on_commit() -> LogConfig {
@@ -170,7 +168,7 @@ async fn a_follower_that_holds_the_leaders_records_acknowledges_and_starts_as_a_
     assert!(follower.log.durable_offset() > base.offset);
     let held = follower.record_at(base.offset).await;
     assert_eq!(held.payload, seal.payload);
-    assert_eq!(held.generation, Some(SEAL));
+    assert_eq!(held.generation, SEAL);
     // A retried acknowledgement answers again and writes nothing.
     assert_eq!(follower.ack(&seal, sealer()).await, Ok(()));
     assert_eq!(
@@ -540,7 +538,7 @@ fn a_seal_record_names_the_base() {
         mark: appended.mark,
         publisher: None,
         headers: None,
-        generation: Some(SEAL),
+        generation: SEAL,
     };
     assert_eq!(SwitchBase::from_record(&record), Some(base));
     // Its payload opens with the generation, as every start record's does.
@@ -553,7 +551,7 @@ fn a_seal_record_names_the_base() {
     };
     assert_eq!(SwitchBase::from_record(&plain), None);
     let restamped = LogRecord {
-        generation: Some(SEAL + 1),
+        generation: SEAL + 1,
         ..record
     };
     assert_eq!(SwitchBase::from_record(&restamped), None);

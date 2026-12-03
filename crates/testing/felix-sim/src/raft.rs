@@ -814,7 +814,7 @@ async fn record_in(at: &Member, shard: u32, offset: u64) -> Option<Held> {
     let page = log.read_range(range).await.ok()?;
     let record = page.records.into_iter().find(|r| r.offset == offset)?;
     Some(Held {
-        generation: record.generation,
+        generation: Some(record.generation),
         mark: record.mark,
         payload: record.payload,
     })
@@ -873,7 +873,7 @@ async fn collect_below(
             start = record.offset + 1;
             if record.offset < bound {
                 let held = Held {
-                    generation: record.generation,
+                    generation: Some(record.generation),
                     mark: record.mark,
                     payload: record.payload,
                 };

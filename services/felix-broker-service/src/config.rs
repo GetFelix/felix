@@ -149,8 +149,8 @@ pub struct BrokerConfig {
     /// `felix_common::fleet::PUBLISHER_PRINCIPAL`.
     pub record_publishers: bool,
     /// Accept record headers from clients that offer them, on a broker
-    /// outside a cluster. On by default; off keeps the logs at storage format
-    /// v7. In a cluster the fleet decides: see
+    /// outside a cluster. On by default; off keeps records with headers out of
+    /// the logs. In a cluster the fleet decides: see
     /// `felix_common::fleet::RECORD_HEADERS`.
     pub record_headers: bool,
     /// Max frame size accepted on QUIC streams.

@@ -1,4 +1,4 @@
-//! Records stored with their publisher: only in a v6 segment, and read back
+//! Records stored with their publisher, read back
 //! after a restart.
 
 use super::*;
@@ -14,8 +14,8 @@ fn published(payload: &'static str, publisher: &'static str, mark: RecordMark) -
     }
 }
 
-/// A log moves onto a v6 segment only for the first record with a publisher,
-/// so a build that predates them reads everything before it.
+/// Records with a publisher read back after a restart. The small segment
+/// size forces the roll, which the publisher does not cause.
 #[tokio::test]
 async fn the_first_published_record_rolls_the_log_and_survives_a_restart() {
     let dir = tempdir().expect("dir");
