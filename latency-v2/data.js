@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796276166968,
+  "lastUpdate": 1796277000059,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -99330,6 +99330,72 @@ window.BENCHMARK_DATA = {
             "range": "14.57",
             "unit": "us",
             "extra": "trials: 5\nmedian: 273.00\nmean: 274.60\nstdev: 14.57\ncv: 5.31%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e2159ea2352acc5f955f14d1e8590c4b6650c34e",
+          "message": "storage: every log writes format v9 and reads only v9; drop the v2 to v8 readers and the record_generations gate (#3387) (#3551)\n\n* storage: drop the v2 segment, v2/v4 index and v1-v4 producer snapshot readers (#3387, part)\n\n0.8 starts fresh. Readers now take only layouts a current writer produces:\n\n- Segments: version 2 is refused at open with SegmentVersion, naming the\n  shard, segment and version. The header is checked before any record, so\n  an old segment is never taken for a torn tail and cut. The v2-only\n  branches go: holds_marks and first_markable_offset.\n- Index files: only version 3, the one written, is read. Any other is not\n  trusted and is rebuilt from its segment, like any bad index.\n- Producer snapshot: only version 5 is read. An older one is ignored with a\n  warning naming the file and version, and the state is rebuilt from the log.\n\nSegment versions 3 to 8 stay readable: non-Raft logs (the broker's stream,\ncache and counter logs) still write them, so they are current layouts.\n\nSpec-Unaffected: removes readers for on-disk versions no 0.8 writer produces; no modelled behaviour changes.\n\n* storage: every log writes and reads only segment format v9 (#3387)\n\nDelete the record_generations fleet feature, its broker gate, the\nrecord-generations run_state marker and the join check. Every log writes\nv9 from its first segment; a log that is not a Raft log stamps its appends\nwith UNKNOWN_WRITER (0), which is never compared. Copied runs keep their\ngenerations, so the switch seal is still stamped with its generation.\n\nReaders for segment versions 3 to 8 are gone: any version but 9 is refused\nat open and nothing is cut. A committed vote no longer waits for a gate.\nThe head file and .gen files are written for every log.\n\nSpec-Unaffected: no TLA spec models the record_generations gate or the segment version; FelixRaftCond names it only as kept out by a fleet gate\n\n* storage: v9-only follow-ups: changelog, current comments, record layout drawing, old-index recovery test\n\nSpec-Unaffected: comments, docs and a test only; no behaviour change\n\n* Fix the merge with main and the inspect fixtures for v9 records\n\nThe v9 record header is 8 bytes larger, so the inspect tests' segments held\nthree records, not four. Derive the record size from RECORD_HEADER_LEN and\nsize the segment from it. Frame entries carry a plain generation now.\nRefresh doc line citations.\n\nSpec-Unaffected: test fixtures, doc citations and a type fix; no protocol or spec change\n\n* storage: the generation crash-point test rolls on size again\n\nThe test appended through a helper that never rolls, so the roll the old\nversion step-up forced no longer happened. Add a helper that rolls when the\nbatch does not fit, as a real append does, and use it there.\n\nSpec-Unaffected: test helper only",
+          "timestamp": "2026-12-02T21:20:56-08:00",
+          "tree_id": "0f5ec331acff897eb2eb77fd6136d1f299fc9145",
+          "url": "https://github.com/GetFelix/felix/commit/e2159ea2352acc5f955f14d1e8590c4b6650c34e"
+        },
+        "date": 1796276969792,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 103,
+            "range": "1.67",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 103.00\nmean: 103.40\nstdev: 1.67\ncv: 1.62%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 143,
+            "range": "6.73",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 143.00\nmean: 144.40\nstdev: 6.73\ncv: 4.66%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 187,
+            "range": "16.12",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 187.00\nmean: 190.00\nstdev: 16.12\ncv: 8.49%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 133,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 133.00\nmean: 132.80\nstdev: 0.84\ncv: 0.63%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 288,
+            "range": "7.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 288.00\nmean: 290.20\nstdev: 7.89\ncv: 2.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 487,
+            "range": "847.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 487.00\nmean: 1001.00\nstdev: 847.55\ncv: 84.67%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
