@@ -280,7 +280,7 @@ on clocks. A consumer-group or atomic-commit state read checks the broker's
 control-plane lease instead, and a cache or counter get is also refused once
 that lease lapses ([`docs/per-shard-raft.md`](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md), "Reads").
 `FELIX_QUORUM_READS` picks no read path; it only changes whether the broker
-reports the `lease_free_reads` fleet feature.
+reports the `lease_free_reads` fleet feature, which changes nothing on a Raft shard.
 
 Delivery guarantees:
 

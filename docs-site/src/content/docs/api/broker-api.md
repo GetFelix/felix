@@ -687,7 +687,7 @@ match client.cache_get("acme", "prod", "sessions", session_id).await? {
 On a replicated `Quorum` cache, the broker confirms it still leads the shard
 before answering a get, with a read-index round its replicas answer.
 `FELIX_QUORUM_READS` does not change this; it only decides whether the broker
-reports the `lease_free_reads` fleet feature.
+reports the `lease_free_reads` fleet feature, which changes nothing on a Raft shard.
 
 ### Cache delete
 
@@ -1133,8 +1133,7 @@ the leadership the offsets belong to.
 A shard this broker leads but has no committed answer for is under `skipped`,
 with a `reason`: `settling` (just taken, no quorum mark yet), `refused` (it
 no longer serves the shard, or its lease lapsed on a shard whose readers still
-need it; with `lease_free_reads` finalized a replicated `Quorum` shard does
-not), `moved` (its leadership changed
+need it), `moved` (its leadership changed
 while it was read), `error` (with a `detail`), or `not_durable` (an in-memory
 stream, with nothing on disk to back up). Ask again shortly after any of them except the last. A broker with no cluster leads nothing and answers with empty
 lists.

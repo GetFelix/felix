@@ -315,7 +315,7 @@ Against etcd, a Felix lease is one key with one TTL, renewed by writing it,
 where an etcd lease can own many keys and expire them together. etcd also gives
 a revision across the whole keyspace and multi-key transactions, and its
 reads and writes are linearizable by design. In Felix, reads on a `Quorum`
-cache are linearizable without clocks once `lease_free_reads` is finalized,
+cache are linearizable without clocks,
 and writes still rely on the owner's lease. In return the lease sits next to
 your streams and cache, and a conditional publish fences the data itself. Pick
 etcd when you need multi-key transactions or one lease over many keys.

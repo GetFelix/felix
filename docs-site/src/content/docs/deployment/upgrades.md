@@ -179,9 +179,8 @@ older release has nothing to roll back to, so its first broker registration
 finalizes every feature its brokers report, in order, except
 `publisher_principal`, which stays an opt-in because it grows every record by
 its publisher's id, `record_generations`, the one-way move to a new storage
-format (see [`record_generations`](#record_generations)), and `joint_fence` and `replica_election`, which an operator
-finalizes (see [Failover without the control
-plane](/deployment/failover-without-control-plane/#turning-it-on)). The control plane treats a cluster as new when no shard
+format (see [`record_generations`](#record_generations)). `joint_fence` and `replica_election` belong to the retired 0.7.0 replica election and cannot be finalized (see [Failover without the control
+plane](/deployment/failover-without-control-plane/#fleet-features)). The control plane treats a cluster as new when no shard
 of a stream or cache was ever placed on a broker, the control plane was never
 restored from a backup, and no broker has registered twice. Streams and
 caches created before the first broker registers, as a seed job does, still
@@ -256,135 +255,35 @@ with, and nothing about them moves.
 
 #### `generation_start`
 
-Once finalized, a leader writes a generation-start record whenever it starts
-leading a stream shard (a promotion, either end of a move, a cancelled move
-handing the shard back), and its quorum mark counts only past that record. A
-cache leader writes one on the shard's cache log and one on its counter log,
-and each mark counts only past its own log's record.
-That closes a way a promotion could lose an acknowledged record (Raft's
-Figure 8; see the replication design notes). Until it is finalized, brokers
-count as before and keep that exposure. In-memory streams never write the
-record: their publishes take no log offsets and are not replicated, so there
-is nothing inherited for it to cover, and their shards open on promotion as
-before.
-
-- Finalize it only after every broker runs a version that supports it.**
-  The control plane refuses the finalize otherwise, and the dry run above
-  names the brokers still missing it.
-- It is one-way twice over. Beyond the gate refusing an older broker, the
-  first record rolls each log onto a v4 segment, which an older build cannot
-  open (see [Storage format](#storage-format-the-one-that-does-not-roll-back)).
-  Take a backup before finalizing.
-- Shards already serving are not interrupted. A shard keeps the
-  generation it had when you finalized, and its leader writes no record at
-  that generation, even when it restarts: the records it holds at that
-  generation are its own. Its first record comes with its next leadership
-  change.
-- Subscribers see a gap. The record takes an offset that no reader
-  delivers. A client that negotiated `FLAG_EVENT_BATCH_SKIPPED` (`0x0800`, see
-  [capability negotiation](/architecture/wire-protocol/#capability-negotiation))
-  is told about it as `skipped_before` on the next batch. An older client that
-  treats every offset jump as a drop reports a drop of one at each leadership
-  change.
+A Raft shard marks the start of each leadership with its term, so this feature
+changes nothing about how a shard runs. Brokers still report it, a new cluster
+still finalizes it, and the control plane still requires it before
+`majority_ack`, `record_generations` and the features after them. Finalizing it
+writes nothing to disk and is one-way like any fleet feature: a broker that
+does not report it is refused at registration once it is enabled.
 
 #### `majority_ack`
 
-Once finalized, together with `generation_start`, a `Quorum` stream
-acknowledges a write as soon as a majority of its replicas has answered that
-it holds it at the leader's generation. Neither the control plane's replica
-report nor the leader's lease is on the write's path any more, so a leader
-that loses the control plane keeps acknowledging what its followers hold, and
-a promoted leader always fences a majority before it serves. `Leader`
-streams and reads keep the lease, and so do caches until `fenced_caches` is
-finalized.
-
-- **Finalize `generation_start` first.** `majority_ack` has no effect
-  without it, so the control plane refuses to finalize it until
-  `generation_start` is enabled.
-- Upgrade every control-plane instance first. Don't finalize
-  `majority_ack` while any control plane runs a build that rebuilds a
-  failed-over `Quorum` shard's replica set (see the changelog entry "A
-  `Quorum` failover keeps its replica set"). Such a control plane swaps the
-  dead leader for a spare broker, and the promoted leader's fence can then
-  open without a write the old set acknowledged: when the cluster has more
-  brokers than the replication factor, or when a majority of the set is down.
-- Nothing changes on the wire or on disk. Rolling a broker back to a build
-  that has the feature is safe. Rolling it back to one without it is refused,
-  as for any finalized feature.
-- A publish to a leader that has been replaced but has
-  not heard yet waits and times out as "unknown". It is not refused at once
-  for a lapsed lease. The client retries it against the new leader,
-  and an idempotent producer keeps it from landing twice.
+Changes nothing on a Raft shard. A `Quorum` publish is acknowledged once a
+majority of the shard's copies has committed it, with or without this
+feature. It is still reported and finalized in order, and the control plane
+refuses to finalize it until `generation_start` is enabled. It is a
+prerequisite of `lease_free_reads` and `fenced_caches`.
 
 #### `lease_free_reads`
 
-Once finalized, together with `majority_ack` and `generation_start`, a get or
-counter get on a replicated `Quorum` cache no longer trusts the lease. After
-the read takes its value, the broker sends the promotion fence at its own
-generation to the shard's replicas and answers once a majority, itself
-included, has taken it.
+Changes nothing about how a Raft shard reads. A `Quorum` read is bounded by the
+shard's commit index. A cache get or watch confirms leadership with a read-index
+round, and a group or atomic-commit state read checks the broker's control-plane
+lease (see [Semantics](/architecture/semantics/)).
 
-It also takes readers and consumer groups on replicated `Quorum` shards off the
-lease. Subscriptions, replay, Kafka fetches and cache watches keep going
-through a lapsed lease, because they only see the committed mark. They end when
-a replica refuses the broker for a newer leader, or when no majority has
-confirmed it for a lease duration, and the client finds the shard again as it
-does after a move. A group poll, ack, nack or dead-letter change is confirmed
-by the same round before it is acknowledged.
-
-- **Finalize `generation_start` and `majority_ack` first.**
-  `lease_free_reads` has no effect until all three are finalized, so the
-  control plane refuses it until both are enabled. Placement fails a
-  `Quorum` stream over on its followers' word only once all three are, and
-  only against a leader whose latest replica report says it serves by round.
-  A broker learns of the finalize on its next heartbeat and reports it after,
-  so for a heartbeat or so after the finalize leaders still fail over on the
-  lease. A Raft control plane keeps the report's flag only once every member
-  is at metadata level 11.
-- Change a stream's consistency only with every control-plane member
-  upgraded. A pass that read a stream as `Quorum` must not replace its
-  leader on its followers' word after the stream became `Leader`, so the
-  change fences placement. It takes every member at metadata level 19; until
-  then a change of consistency fences nothing, as before.
-- A second failover in a row needs every control-plane member upgraded.
-  A leader promoted by a failover reports the identity that failover named
-  each follower by until it reaches the follower, so the next failover can
-  count that follower's fence answer. The report keeps it only once every member is at
-  metadata level 20; until then such a follower's answer does not count, as
-  before, and a shard that needs it waits.
-- Finalize with every control-plane member upgraded. The order is checked
-  by the member that serves the `finalize` call. During a rolling
-  control-plane upgrade an older member does not check it, so finish the
-  control-plane upgrade first, or finalize in order yourself.
-- Every broker must read by round. A broker running with
-  `FELIX_QUORUM_READS=lease` does not report the feature. The dry run names it
-  and the finalize is refused until it runs without it.
-- Nothing changes on the wire or on disk. The round is the existing
-  `Fence`, sent at a generation the replica already accepted, which writes
-  nothing.
-- A broker cut off from the control plane keeps its
-  subscribers, watches and group consumers. A group operation on a broker
-  whose replicas no longer answer it fails with `leadership_lost` instead of
-  `shard_unavailable`, and each group write waits for one round.
-- Before the finalize reaches a broker: on 0.7.0 a broker that stood for
-  election confirmed each `Quorum` read with both the lease and the round until
-  it heard the feature was finalized. The election is retired, so a current
-  broker stays on the lease until it hears.
-- A read costs a round trip to the nearest majority
-  (concurrent reads of a shard share rounds). A leader that loses the control
-  plane keeps serving reads its replicas confirm. One cut off from its
-  replicas refuses them as `leadership_lost`, which is retryable, as soon as
-  the round fails instead of at its lease's expiry.
-- `FELIX_QUORUM_READS=lease` keeps a broker's reads on
-  the lease, the faster path that is only as safe as the clocks and the lease
-  margins. It keeps the whole fleet there: the broker does not report
-  `lease_free_reads`, so the feature cannot be finalized while it serves, and
-  once the feature is finalized a broker started with it is refused at
-  registration. The refusal names `FELIX_QUORUM_READS`: unset it (reads then
-  confirm by a round, the default) and restart the broker. Before upgrading a
-  fleet that already finalized `lease_free_reads`, remove
-  `FELIX_QUORUM_READS=lease` from every broker, or each upgraded broker is
-  refused.
+What the feature still does is gate the finalize. A broker reports it unless it
+runs with `FELIX_QUORUM_READS=lease`, so one such broker keeps the fleet from
+finalizing it, and once it is enabled a broker started with that setting is
+refused at registration. The refusal names `FELIX_QUORUM_READS`: unset it and
+restart the broker. A new cluster takes its first broker's setting, so give
+every broker the same value before any of them starts. The control plane
+refuses to finalize it until `generation_start` and `majority_ack` are enabled.
 
 #### `atomic_commit`
 
@@ -437,33 +336,10 @@ skips a record.
 
 #### `fenced_caches`
 
-`majority_ack` for caches. Once finalized, together with `majority_ack` and
-`generation_start`, a replicated `Quorum` cache acknowledges a put, delete or
-counter add as soon as a majority of its replicas has answered that it holds
-it at the leader's generation, without the report or the lease. A promoted
-cache shard never opens on the lease: it fences a majority on its cache log
-and its counter log, and takes the furthest ahead of each, before it serves.
-
-Before the finalize, a broker of this build already fences a promoted cache
-shard whenever every replica offers the `CACHE_FENCE` capability, and opens
-it on the lease otherwise, but cache writes are still acknowledged on the
-report and the lease. A broker of an older build can be promoted to a cache
-shard without fencing it, which is why the lease stays until every broker
-fences caches.
-
-- **Finalize `generation_start` and `majority_ack` first.** `fenced_caches`
-  has no effect until all three are finalized, so the control plane refuses
-  it until both are enabled.
-- Upgrade every control-plane instance first. An older control plane
-  rebuilds a failed-over `Quorum` cache's replica set instead of keeping it,
-  so the promoted leader's fence could open without a write the old set
-  acknowledged, as for `majority_ack` and streams.
-- Nothing changes on the wire or on disk. A cache shard's logs already
-  get their generation-start records once `generation_start` is finalized.
-- A cache write to a leader that has been replaced but
-  has not heard yet times out as "unknown" rather than being refused for a
-  lapsed lease, as a `Quorum` publish does under `majority_ack`. A promoted
-  cache shard waits for a majority of its replicas rather than opening alone.
+Changes nothing on a Raft shard: a `Quorum` cache write is acknowledged on a
+majority commit like a stream's. It is still reported and finalized in order,
+and the control plane refuses to finalize it until `generation_start` and
+`majority_ack` are enabled.
 
 #### `stream_incarnations`
 

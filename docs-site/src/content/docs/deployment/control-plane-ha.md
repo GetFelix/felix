@@ -69,8 +69,8 @@ You do not need to do anything on the Felix side at any point.
 If the group loses its quorum, the survivors fail readiness rather than serve
 writes that cannot commit. Brokers keep serving on their catalogs and leases,
 as during any control-plane outage. A shard whose leader dies during the outage
-is not replaced until the control plane is back, unless the fleet has finalized
-`replica_election`: then its replicas elect a new leader themselves. See
+is replaced by its Raft group, which elects a new leader without the control
+plane. See
 [Failover without the control plane](/deployment/failover-without-control-plane/).
 
 ## Probes

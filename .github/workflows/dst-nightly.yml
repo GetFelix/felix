@@ -1,9 +1,9 @@
 name: Simulation sweep (nightly)
 
 # Runs 2000 simulator seeds (crates/testing/felix-sim, docs/simulation.md) a
-# night. Pull requests run four seeds as part of the workspace tests; that
-# catches a regression that shows on most seeds, not one that needs a rare
-# fault schedule. The sweep is split into shards that each run a range of
+# night. Pull requests run a few pinned seeds and two batches of four seeds
+# (one with skewed timers); that catches a regression that shows on most
+# seeds, not one that needs a rare fault schedule. The sweep is split into shards that each run a range of
 # seeds, two at a time, on a release build with `--cfg tokio_unstable` so a
 # failing seed replays exactly with `task sim:raft-replay`.
 #

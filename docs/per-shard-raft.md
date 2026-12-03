@@ -1456,8 +1456,7 @@ finishes, and a start that cannot keep them fails (#2640):
 `check_started` makes both checks (`crates/server/felix-storage/src/raft_copy/start.rs:596`
 `check_started`), after the steps that save the commit and the reservation,
 and before the `reform-building` marker goes. A start opens a `DiskLog`
-only; the frame log of the batch-entries work is not opened by any start
-yet (#3359).
+only: no start path opens a frame log.
 
 The first index also stays above the shard record's `offset_floor`, the
 highest index any leader of the incarnation reported committed.
