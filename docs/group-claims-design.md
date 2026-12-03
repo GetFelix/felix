@@ -424,7 +424,7 @@ The hybrid engine ignores the setting: its claims are leader memory already.
 It is answered there but has no effect, and `group_describe` says `leader`.
 
 New group ops are refused by a member that does not know them, which stops
-that member. No release has shipped Raft groups, so the new ops join the 0.8
+that member. Raft groups shipped only in 0.8 previews, so the new ops join the 0.8
 baseline feature set (#3362) and get no fleet bit of their own. A cluster
 mixing a 0.8 build with a `main` build from before these ops is not
 supported, as for the rest of the baseline.

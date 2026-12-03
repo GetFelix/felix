@@ -893,17 +893,17 @@ the file is read up to the last whole entry.
 
 ## Batch frames
 
-A Raft log will store one frame per Raft entry instead of one record per
-entry. A frame is a whole batch: its Raft index, its leader's generation,
+A stream or cache shard's Raft log stores one frame per Raft entry instead of
+one record per entry. A frame is a whole batch: its Raft index, its leader's generation,
 the offset of its first record and how many records it holds. A record's
 offset is the frame's base offset plus its position in the frame, so the
 offset and the Raft index are separate numbers. The design is in
 [`raft-batch-entries-design.md`](raft-batch-entries-design.md).
 
-The frame format, its scan, reader, writer and index are built
-([`segment/frame.rs`](../crates/server/felix-storage/src/segment/frame.rs)).
-No log writes frames yet: `raft_log` still stores records as described in
-[Records as Raft entries](#records-as-raft-entries).
+The format, its scan, reader, writer and index are in
+[`segment/frame.rs`](../crates/server/felix-storage/src/segment/frame.rs).
+Only the control plane's metadata log still stores records as Raft entries,
+as described in [Records as Raft entries](#records-as-raft-entries).
 
 ### Frame segment header (36 bytes)
 
@@ -1626,6 +1626,8 @@ Written through a temporary, an fsync, a rename and a directory sync, before
 the purge deletes any segment. A purge that ends inside the log returns once
 the file is on disk and unlinks the sealed segments wholly at or below
 `index` behind it, oldest first, each unlink made durable before the next.
+The segments leave the log's list under its lock and are unlinked after the
+lock is released, so appends and reads never wait on those syncs.
 A crash part way leaves those segments. Their records are not entries,
 the open ignores them, and the next purge removes them. An unlink that
 fails stops the log: the segment is off the log's list by then, and a later
@@ -1717,9 +1719,9 @@ holds an entry from a group it no longer matters.
 
 A build of `main` from after `raft-reserved` (#2609) and before this mark
 carried reservations without it, so a copy it rotated and that holds no
-entry yet reads as never reached. No released build has either file. Wipe
-the data root of such a build, or re-form its Raft shards, before
-upgrading.
+entry yet reads as never reached. Every release that has `raft-reserved`
+has this mark too, so only such an unreleased build is affected. Wipe its
+data root, or re-form its Raft shards, before upgrading.
 
 Written through a temporary, an fsync, a rename and a directory sync. A
 rotation reads the highest reservation of the old directory and every kept
@@ -1777,17 +1779,17 @@ copy raises its own reservation only as its log grows, so until it passes
 the kept one or another rotation carries it, the directory stays on
 disk, and the only sign is its line in the held report, which shows both
 reservations. A copy takes a reservation from its first open
-or append by a build that carries this file, with no fleet gate: no
-released build runs Raft shards (the engine is behind the `raft` build
-feature), so no older build meets the file. Going back to a build
+or append by a build that carries this file, with no fleet gate: every
+release that runs Raft shards carries it (0.8.0-preview.1 behind the `raft`
+build feature, 0.8.0-preview.2 by default), so no older build meets the file. Going back to a build
 without it after any copy reserved is unsafe (#2611).
 
 A build that carries this file but reserves only under `periodic` or
 `none` leaves an `on_commit` copy unreserved. The first open by a build
 that reserves in every mode raises it over the copy's whole log before
-Raft counts anything, so an upgraded copy is covered. No released build
-has the file at all (above), so only an unreleased build can leave such a
-copy.
+Raft counts anything, so an upgraded copy is covered. Every release with
+the file reserves in every mode, so only an unreleased build can leave such
+a copy.
 
 ## `raft-floor`: a Raft stream copy's carried floor
 

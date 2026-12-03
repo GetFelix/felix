@@ -704,8 +704,8 @@ directory as it is would need proof that it was not put back from a copy,
 and it never had marks to give one. So the broker refuses it: a shard
 directory that holds a log and no copy file is not opened, is left
 untouched, and is logged once at error level, and the shard answers "not
-ready". No release ran Raft shards, so only test clusters hold such
-directories. To clear one, delete the stream and create it again, or stop
+ready". Every release with Raft shards writes the copy file first, so only
+test clusters hold such directories. To clear one, delete the stream and create it again, or stop
 every broker that holds the shard and remove the shard's directory on each.
 Removing a copy file by hand is refused the same way; to make a copy start
 over, remove its whole shard directory. A directory from such a build that
@@ -7345,8 +7345,8 @@ sequenceDiagram
    shard, against the ranges the seal recorded (see "The seal on the
    hybrid side" below), and the payload of the record at `N`, which names
    `S` and every digest.
-   `felix_storage::disk_log::switch::start_voter` and
-   `felix_replication::raft::switch::start_voter` do this.
+   `felix_storage::disk_log::switch::start_voter` and `felix_replication::raft::switch::start_voter`
+   do this. No broker calls them yet: a frame log does not read the records up to `N`.
 4. **Start the rest as learners.** Every other copy starts empty as a
    learner: one that lagged, one that was halted, one whose digest
    differed, and one whose copy id changed after it acknowledged. It

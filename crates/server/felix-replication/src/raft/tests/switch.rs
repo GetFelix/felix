@@ -171,8 +171,9 @@ async fn switched_members_elect_above_the_base_and_continue_its_offsets() {
 
     for broker in BROKERS {
         let log = &cluster.logs[&(broker.to_string(), 0)];
-        // A frame log starts at the base: the records below it are the
-        // hybrid's, left in its own segments.
+        // A frame log starts at the base. The hybrid's records below it stay
+        // in record segments, which it does not read, so a switched shard
+        // serves nothing at or below the base. No broker calls the switch.
         let read = payloads(log, base.offset + 1).await;
         assert_eq!(read, [(first, Bytes::from_static(b"first"))], "{broker}");
     }
