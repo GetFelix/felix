@@ -717,6 +717,14 @@ impl MetadataStateMachine {
                 .await
                 .map(|count| MetaResponse::Count { count })
                 .map_err(Into::into),
+            MetaCommand::ClaimJti {
+                issuer,
+                jti,
+                until,
+                now_secs,
+            } => Ok(MetaResponse::JtiClaim {
+                claim: store.apply_claim_jti(&issuer, &jti, until, now_secs).await,
+            }),
             MetaCommand::UpsertIdpIssuer { tenant_id, issuer } => store
                 .upsert_idp_issuer(&tenant_id, issuer)
                 .await

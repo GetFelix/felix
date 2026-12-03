@@ -519,6 +519,14 @@ fn exported() -> ExportedState {
             revoked_at: 1,
             assertions_revoked_at: Some(1),
         }],
+        used_jtis: crate::auth::jti::UsedJtiState {
+            horizon: 1,
+            records: vec![crate::auth::jti::UsedJti {
+                issuer: s("i"),
+                jti: s("j"),
+                until: 1,
+            }],
+        },
         stream_tombstones: vec![crate::model::StreamTombstone {
             tenant_id: s("t"),
             namespace: s("n"),
@@ -925,6 +933,12 @@ fn commands() -> Vec<MetaCommand> {
             now_secs: 1,
             next: refresh_token(),
         },
+        MetaCommand::ClaimJti {
+            issuer: s("i"),
+            jti: s("j"),
+            until: 1,
+            now_secs: 1,
+        },
     ]
 }
 
@@ -996,6 +1010,7 @@ fn op_of(command: &MetaCommand) -> &'static str {
         MetaCommand::RevokePrincipals { .. } => "revoke_principals",
         MetaCommand::ChangeAuthAndRevoke { .. } => "change_auth_and_revoke",
         MetaCommand::RotateRefreshToken { .. } => "rotate_refresh_token",
+        MetaCommand::ClaimJti { .. } => "claim_jti",
     }
 }
 
