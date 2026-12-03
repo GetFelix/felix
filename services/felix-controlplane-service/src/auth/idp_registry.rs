@@ -66,9 +66,9 @@ pub struct IdpIssuerConfig {
     #[schema(value_type = Option<Object>)]
     pub jwks: Option<JwkSet>,
     /// Accept each token's `jti` once, until the token's `exp`. A token with
-    /// no `jti` is refused. Needs `max_token_lifetime_seconds` of at most 600. The record is held in memory by each control plane
-    /// replica, so single use holds per replica, and for tokens issued after
-    /// the replica started.
+    /// no `jti` is refused. Needs `max_token_lifetime_seconds` of at most 600.
+    /// Under Raft the record goes through the metadata log, so single use
+    /// holds across every control plane replica, restarts and leader changes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub single_use_jti: bool,
     /// Refuse a token whose `exp - iat` is larger than this many seconds.

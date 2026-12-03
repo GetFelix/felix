@@ -997,3 +997,31 @@ async fn a_self_reform_reads_the_replication_factor_and_the_dead_from_the_store(
         .await
         .expect("alone and live");
 }
+
+/// Serving alone, the record of used `jti` values dies with the process, so
+/// a token issued before this store existed is refused: it may have been
+/// used against the store that came before. A Raft apply never reads the
+/// start time; its record survives restarts in the log and snapshot.
+#[tokio::test]
+async fn a_lone_store_refuses_a_single_use_token_older_than_itself() {
+    use crate::auth::jti::JtiClaim;
+    let store = store_with_limits(100, 1_000);
+    let now = chrono::Utc::now().timestamp();
+    let claim = |jti: &'static str, issued_at: i64| {
+        let store = &store;
+        async move {
+            store
+                .claim_jti("i", jti, issued_at, now + 60, now)
+                .await
+                .expect("claim")
+        }
+    };
+    assert_eq!(claim("old", store.started_at - 1).await, JtiClaim::Replayed);
+    assert_eq!(claim("new", store.started_at).await, JtiClaim::Claimed);
+    assert_eq!(claim("new", store.started_at).await, JtiClaim::Replayed);
+    // The apply path ignores the start time.
+    assert_eq!(
+        store.apply_claim_jti("i", "old", now + 60, now).await,
+        JtiClaim::Claimed
+    );
+}

@@ -1014,6 +1014,27 @@ pub trait AuthStore: Send + Sync {
     /// worth keeping until it can no longer be presented.
     async fn purge_expired_refresh_tokens(&self, before_secs: i64) -> StoreResult<u64>;
 
+    /// Record that a single-use upstream token from `issuer` was accepted,
+    /// until `until` (its `exp` plus the clock skew), or say why not.
+    ///
+    /// One atomic step, decided where it is applied, for the same reason as
+    /// [`AuthStore::take_refresh_token`]: two concurrent exchanges of one
+    /// token must not both find it unused. `now_secs` is the caller's clock
+    /// and moves the record's horizon (see [`crate::auth::jti`]).
+    /// `issued_at` lets a store that loses its record on restart refuse
+    /// tokens that may have been used before it started.
+    async fn claim_jti(
+        &self,
+        issuer: &str,
+        jti: &str,
+        issued_at: i64,
+        until: i64,
+        now_secs: i64,
+    ) -> StoreResult<crate::auth::jti::JtiClaim>;
+
+    /// The whole record of used `jti` values, so an export carries it.
+    async fn used_jtis(&self) -> StoreResult<crate::auth::jti::UsedJtiState>;
+
     /// Revoke every broker token these principals of `tenant_id` were issued
     /// at or before `revoked_at` (seconds since the epoch). Brokers end the
     /// sessions those tokens opened. A principal already revoked later keeps

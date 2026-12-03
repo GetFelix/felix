@@ -61,6 +61,11 @@
 0 bootstrap_tenant_auth.seed.signing_keys.previous[].private_key
 0 bootstrap_tenant_auth.seed.signing_keys.previous[].public_key
 0 bootstrap_tenant_auth.tenant_id
+58 claim_jti
+58 claim_jti.issuer
+58 claim_jti.jti
+58 claim_jti.now_secs
+58 claim_jti.until
 9 change_auth_and_revoke
 9 change_auth_and_revoke.change
 9 change_auth_and_revoke.change.delete_issuer
@@ -532,6 +537,12 @@
 57 import_state.state.issued_targets[].key.stream
 57 import_state.state.issued_targets[].key.tenant_id
 57 import_state.state.issued_targets[].sets
+58 import_state.state.used_jtis
+58 import_state.state.used_jtis.horizon
+58 import_state.state.used_jtis.records
+58 import_state.state.used_jtis.records[].issuer
+58 import_state.state.used_jtis.records[].jti
+58 import_state.state.used_jtis.records[].until
 0 import_state.state.streams
 0 import_state.state.streams[][].consistency
 0 import_state.state.streams[][].delivery
@@ -1162,6 +1173,12 @@
 57 snapshot.state.issued_targets[].key.stream
 57 snapshot.state.issued_targets[].key.tenant_id
 57 snapshot.state.issued_targets[].sets
+58 snapshot.state.used_jtis
+58 snapshot.state.used_jtis.horizon
+58 snapshot.state.used_jtis.records
+58 snapshot.state.used_jtis.records[].issuer
+58 snapshot.state.used_jtis.records[].jti
+58 snapshot.state.used_jtis.records[].until
 0 snapshot.state.streams
 0 snapshot.state.streams[][].consistency
 0 snapshot.state.streams[][].delivery

@@ -261,8 +261,6 @@ a new tenant before any admin token exists.
   signing key keeps verifying for up to 24 hours after the last successful
   fetch. Monitor `felix_revocation_feed_last_success_seconds` and
   `felix_jwks_oldest_age_seconds`.
-- **Single-use upstream tokens are single-use per control-plane member**, not
-  across the group ([#2844](https://github.com/GetFelix/felix/issues/2844)).
 - **The tenant JWKS route tells an anonymous caller whether a tenant exists**
   ([#2918](https://github.com/GetFelix/felix/issues/2918)).
 - **An open connection outlives its client certificate.** The REST listener
