@@ -151,7 +151,7 @@ CONSTANTS
     CondLen,       \* CondLen[c] is how many records client c's batch holds
     LeaderDecides,
     Hide,
-    Pre,           \* "off", "on", "merged" or "early"
+    Pre,           \* "off", "on", or one of the broken "merged", "early", "never", "stale"
     Backstop
 
 ASSUME
@@ -363,8 +363,8 @@ Refuse(i, c, n) ==
                  ELSE answer
     /\ UNCHANGED log
 
-\* The write `es`, n entries from the head of i's queue, checked against
-\* client c's precondition: appended at once, or refused.
+\* The n entries at the head of i's queue, checked against client c's
+\* precondition: appended at once, or refused.
 AppendChecked(i, c, n) ==
     IF Matches(i, c, Head(queue[i]).term)
     THEN /\ Len(log[i]) + n <= MaxLog
