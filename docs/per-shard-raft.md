@@ -7567,9 +7567,8 @@ four modes (`off`, `clocks`, `placement`, `power-loss`) run against them,
 with the history checkers unchanged. They are turned on as the code they
 need lands: `off` and `clocks` with stream shards, `placement` with
 membership, `power-loss` with copy ids and re-forming. Cluster checkers
-named after
-`FelixShard.tla` invariants are replaced by the same checks named after
-`FelixRaft.tla`: one leader per term, acknowledged records held by the
+named after the hybrid model's invariants are replaced by the same checks
+named after `FelixRaft.tla`: one leader per term, acknowledged records held by the
 leader, election settles.
 
 Acceptance cases carried over from open issues:
@@ -7754,8 +7753,7 @@ well: an empty member forms only when every other member answers empty
 lease that holds while a majority supports the leader's store, and a vote
 refused while support stands. Not needed for the first version.
 
-The hybrid's `FelixShard*` specs stay until the gate passes. How they and the
-rest of the hybrid are removed is in
+The hybrid's specs are deleted with the rest of the hybrid; how is in
 [`hybrid-retirement.md`](hybrid-retirement.md).
 
 ## Performance plan
