@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796335389599,
+  "lastUpdate": 1796337352121,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -79144,6 +79144,58 @@ window.BENCHMARK_DATA = {
             "range": "9338.19",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 837378.09\nmean: 832579.73\nstdev: 9338.19\ncv: 1.12%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3214f1babb8c52f7914d56fca77353e9dc8c6284",
+          "message": "test(broker): hold the paused clock while a log append runs (#3604) (#3606)\n\nThe engine-log tests run on a paused clock, and the log's appends run on\nits own append thread, which tokio cannot see. While a test awaited an\nappend the runtime looked idle, so auto-advance jumped to the next timer:\na reader's 5 s deadline. The reader in\na_subscriber_switching_back_to_the_pass_sees_each_offset_once then failed\nafter about 50 us of real time, having seen offsets 0 to 10 once and in\norder while it waited for 11. No delivery was lost.\n\nAppends in these tests now run under clock_held, which keeps a blocking\ntask in flight and so stops auto-advance until the append returns.\n\nSpec-Unaffected: test-only change",
+          "timestamp": "2026-12-03T22:26:41Z",
+          "tree_id": "0fb4d34a213ad498cb38bd30d46da10921bb5810",
+          "url": "https://github.com/GetFelix/felix/commit/3214f1babb8c52f7914d56fca77353e9dc8c6284"
+        },
+        "date": 1796337351431,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 364581.46,
+            "range": "8018.25",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 364581.46\nmean: 361901.86\nstdev: 8018.25\ncv: 2.22%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 364581.46,
+            "range": "8018.25",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 364581.46\nmean: 361901.86\nstdev: 8018.25\ncv: 2.22%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84489.02,
+            "range": "6946.89",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84489.02\nmean: 81428.21\nstdev: 6946.89\ncv: 8.53%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 844890.23,
+            "range": "69468.94",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 844890.23\nmean: 814282.08\nstdev: 69468.94\ncv: 8.53%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
