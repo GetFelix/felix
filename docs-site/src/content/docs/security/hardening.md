@@ -83,7 +83,7 @@ The broader production checklist (sizing, durability, limits) is
       revoked one survives on a broker cut off from the control plane.
 - [ ] **A refresh lifetime you are comfortable with.**
       `FELIX_REFRESH_TOKEN_TTL_SECONDS` is 30 days by default. Rotation never
-      extends a chain past it. For an issuer of short-lived machine or agent
+      extends a chain an IdP token started past it; node credentials slide. For an issuer of short-lived machine or agent
       tokens, set its `refresh_ttl_seconds` lower, or to `0` for no refresh
       token at all.
 - [ ] **Narrow tokens.** Ask token exchange for the actions and resources the

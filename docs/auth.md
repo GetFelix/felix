@@ -424,12 +424,23 @@ chain immediately.
 
 ### Refresh lifetime
 
-A refresh chain's end is fixed when the exchange starts it. Each refresh hands
-back a replacement that expires when the chain's first token did, so
-`refresh_expires_in` counts down across rotations and a chain that refreshes
-every few minutes still ends on schedule. An access token a refresh mints
-expires by the chain's end too. Once it ends, the holder exchanges a new IdP
-token.
+A chain that `/token/exchange` starts from an IdP token has a fixed end. Each
+refresh hands back a replacement that expires when the chain's first token
+did, so `refresh_expires_in` counts down across rotations and a chain that
+refreshes every few minutes still ends on schedule. An access token a refresh
+mints expires by the chain's end too. Once it ends, the holder exchanges a new
+IdP token.
+
+Every other chain slides: each refresh starts a full
+`FELIX_REFRESH_TOKEN_TTL_SECONDS` again. That covers a broker's node credential
+and anything else minted with no IdP token behind it, such as a development
+token from the bootstrap listener. A broker has no IdP to go back to, so a
+fixed end would drop it out of the cluster once the first token ran out. A
+sliding chain still ends if it goes unused for a whole TTL.
+
+Chains written before every Raft member reached metadata level 59 slide too,
+since an older member would drop the fixed end. So does an exchanged chain
+started while the group was still below 59.
 
 The exchange picks the chain's length as the shortest of:
 
@@ -1381,8 +1392,9 @@ A tenant admin can register a new issuer that no other tenant trusts. Three
 things additionally require `tenant.manage:cluster:*`:
 
 - changing anything that decides which tokens an existing issuer accepts or
-  who they identify: `jwks_url`, `discovery_url`, `jwks`, `single_use_jti`,
-  `max_token_lifetime_seconds`, `audiences`,
+  who they identify, or how long they keep a principal signed in: `jwks_url`,
+  `discovery_url`, `jwks`, `single_use_jti`, `max_token_lifetime_seconds`,
+  `refresh_ttl_seconds`, `audiences`,
   `claim_mappings.subject_claim` or `claim_mappings.groups_claim`. Re-posting
   the same settings needs nothing more;
 - registering an issuer that another tenant already trusts, such as a shared
@@ -1482,9 +1494,9 @@ Notes:
 - `refresh_ttl_seconds` (default unset) caps the refresh chain an exchange of
   this issuer's tokens starts; `0` issues no refresh token. It never raises the
   chain past `FELIX_REFRESH_TOKEN_TTL_SECONDS`. See
-  [Refresh lifetime](#refresh-lifetime). A tenant admin can change it without
-  `tenant.manage:cluster:*`, since it changes how long Felix tokens last, not
-  which IdP tokens are accepted. On the Raft metadata store a write that sets
+  [Refresh lifetime](#refresh-lifetime). Like the other lifetime settings,
+  changing it on an issuer already trusted needs `tenant.manage:cluster:*`,
+  so a tenant admin cannot lift an operator's 0. On the Raft metadata store a write that sets
   it, to 0 included, needs every member at metadata level 59 and is refused
   with `409` until then. Existing chains keep the length they started with.
 - A cluster that runs on the Raft metadata store applies `jwks`,
@@ -1613,8 +1625,9 @@ Response:
 }
 ```
 
-`refresh_expires_in` is the time left on the chain. Rotation never moves the
-chain's end.
+For a chain an exchange started, `refresh_expires_in` is the time left on the
+chain, and rotation never moves its end. Other chains, such as a broker's node
+credential, get a full TTL on every refresh.
 
 **Store the replacement before using the new access token.** The token you
 presented is already spent; losing the replacement means re-exchanging.

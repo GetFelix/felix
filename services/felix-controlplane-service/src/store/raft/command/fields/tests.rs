@@ -375,6 +375,7 @@ fn refresh_token() -> RefreshToken {
             at_secs: 1,
             successor_id: s("n"),
         }),
+        chain_expires_at_secs: Some(2),
     }
 }
 
@@ -1235,6 +1236,7 @@ fn a_command_at_its_defaults_needs_only_its_variant() {
     let mut token = refresh_token();
     token.narrowing = None;
     token.rotated = None;
+    token.chain_expires_at_secs = None;
     assert_eq!(MetaCommand::InsertRefreshToken { token }.version(), 0);
 }
 
@@ -1411,4 +1413,25 @@ fn an_issuer_record_without_a_refresh_ttl_is_unchanged() {
         set.refresh_ttl_seconds = Some(ttl);
         assert_eq!(upsert(set).version(), 59, "refresh_ttl_seconds {ttl}");
     }
+}
+
+/// **A refresh record from before `chain_expires_at_secs` reads back
+/// unchanged** (#3600), as a sliding chain, and a write that leaves it unset
+/// keeps its old level. A fixed end needs level 59.
+#[test]
+fn a_refresh_record_without_a_chain_end_is_unchanged() {
+    let mut token = refresh_token();
+    token.narrowing = None;
+    token.rotated = None;
+    token.chain_expires_at_secs = None;
+    let old = serde_json::to_value(&token).expect("serializes");
+    assert!(old.get("chain_expires_at_secs").is_none(), "{old}");
+    let read: RefreshToken = serde_json::from_value(old.clone()).expect("old record");
+    assert_eq!(read.chain_expires_at_secs, None);
+    assert_eq!(serde_json::to_value(&read).expect("serializes"), old);
+    token.chain_expires_at_secs = Some(5);
+    assert_eq!(
+        MetaCommand::InsertRefreshToken { token }.version(),
+        crate::store::raft::command::CHAIN_END_LEVEL
+    );
 }

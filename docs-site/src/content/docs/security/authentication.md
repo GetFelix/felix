@@ -266,7 +266,9 @@ Response:
 The Felix token never outlives the OIDC token it came from: it expires after
 `FELIX_EXCHANGE_TOKEN_TTL_SECONDS` or at the OIDC token's `exp`, whichever
 comes first. The refresh chain lasts `FELIX_REFRESH_TOKEN_TTL_SECONDS` (30
-days by default) from the exchange, and refreshing never moves that end. An
+days by default) from the exchange, and refreshing never moves that end. (A
+broker's node credential has no IdP token behind it, so its chain slides
+instead: each refresh starts the TTL again.) An
 issuer can shorten it with `refresh_ttl_seconds` in its config, and one token
 can shorten it further with a `felix_refresh_ttl` claim, in seconds. Neither
 can lengthen it. At 0 there is no refresh token and both refresh fields are

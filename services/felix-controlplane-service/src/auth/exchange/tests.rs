@@ -1308,3 +1308,44 @@ async fn a_malformed_refresh_claim_is_refused() {
         );
     }
 }
+
+/// The record behind a refresh token from an exchange answer.
+async fn chain_of(
+    state: &AppState,
+    minted: &TokenExchangeResponse,
+) -> crate::auth::refresh_token::RefreshToken {
+    let presented = minted.refresh_token.as_deref().expect("refresh token");
+    let (token_id, _) = crate::auth::refresh_token::split(presented).expect("token");
+    state
+        .store
+        .peek_refresh_token("t1", token_id)
+        .await
+        .expect("peek")
+        .expect("stored")
+}
+
+/// **Only a chain an IdP token started has a fixed end.** A token minted
+/// for a principal with no IdP token behind it, as the bootstrap listener
+/// does for a node credential, starts a chain that slides as before.
+#[tokio::test]
+async fn only_an_exchanged_chain_has_a_fixed_end() {
+    let (idp, state) = lifetime_idp(None).await;
+    let (token, _) = id_token(&idp, 60, json!({}));
+    let exchanged = exchange_full(&state, &token).await.expect("exchange");
+    let record = chain_of(&state, &exchanged).await;
+    assert_eq!(record.chain_expires_at_secs, Some(record.expires_at_secs));
+
+    let principal = crate::auth::principal::from_claims(SingleUseIdp::ISSUER, "machine", vec![]);
+    let minted = mint_for_principal(
+        &state,
+        "t1",
+        &principal.principal_id,
+        &[],
+        &TokenExchangeRequest::default(),
+        BROKER_AUDIENCE,
+        None,
+    )
+    .await
+    .expect("mint");
+    assert_eq!(chain_of(&state, &minted).await.chain_expires_at_secs, None);
+}

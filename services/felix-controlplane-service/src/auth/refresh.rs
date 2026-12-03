@@ -127,6 +127,7 @@ pub fn issue(
         revoked: false,
         narrowing: None,
         rotated: None,
+        chain_expires_at_secs: None,
     };
     (record, refresh_token::join(&token_id, &secret))
 }
@@ -297,9 +298,13 @@ pub async fn refresh_token_handler(
         refresh_ttl(),
     );
     next.narrowing = found.narrowing.clone();
-    // The chain ends when its first token does. Rotating only swaps the
-    // secret, so a chain that keeps refreshing still ends on schedule.
-    next.expires_at_secs = next.expires_at_secs.min(found.expires_at_secs);
+    // A chain an IdP token started ends on schedule however often it
+    // refreshes; its holder can exchange a new IdP token. Other chains, node
+    // credentials among them, have no IdP to go back to and slide.
+    next.chain_expires_at_secs = found.chain_expires_at_secs;
+    if let Some(end) = found.chain_expires_at_secs {
+        next.expires_at_secs = next.expires_at_secs.min(end);
+    }
 
     // Everything that can fail runs before the spend, so an error here costs
     // the caller nothing. Re-evaluated, never carried over: a grant removed

@@ -431,6 +431,17 @@ impl RaftStore {
         Self::decode(self.handle.write(encode_command(&command)).await)
     }
 
+    /// Below [`command::CHAIN_END_LEVEL`] a refresh chain is written
+    /// without its fixed end, so it slides as every chain did before, rather
+    /// than refusing the exchange or refresh during a rolling upgrade.
+    async fn settle_chain_end(&self, token: &mut RefreshToken) {
+        if token.chain_expires_at_secs.is_some()
+            && self.handle.cluster_version().await < command::CHAIN_END_LEVEL
+        {
+            token.chain_expires_at_secs = None;
+        }
+    }
+
     fn require_level(level: u16, command: &MetaCommand) -> StoreResult<()> {
         let needs = command.version();
         if needs > 0 && level < needs {
@@ -2070,7 +2081,8 @@ impl AuthStore for RaftStore {
         }
     }
 
-    async fn insert_refresh_token(&self, token: RefreshToken) -> StoreResult<()> {
+    async fn insert_refresh_token(&self, mut token: RefreshToken) -> StoreResult<()> {
+        self.settle_chain_end(&mut token).await;
         self.propose(MetaCommand::InsertRefreshToken { token })
             .await
             .map(|_| ())
@@ -2123,8 +2135,9 @@ impl AuthStore for RaftStore {
         tenant_id: &str,
         token_id: &str,
         now_secs: i64,
-        next: RefreshToken,
+        mut next: RefreshToken,
     ) -> StoreResult<RefreshTokenTake> {
+        self.settle_chain_end(&mut next).await;
         let command = MetaCommand::RotateRefreshToken {
             tenant_id: tenant_id.to_string(),
             token_id: token_id.to_string(),

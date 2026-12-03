@@ -114,7 +114,9 @@ The answer has the same shape as the exchange's. A refresh token works once;
 each refresh returns its replacement. The chain lasts
 `FELIX_REFRESH_TOKEN_TTL_SECONDS` (30 days by default) from the exchange, and a
 replacement expires when the chain does, so `refresh_expires_in` counts down.
-The access token a refresh mints expires by then too.
+The access token a refresh mints expires by then too. A chain with no IdP token
+behind it, such as a broker's node credential, slides instead: each refresh
+starts a full TTL.
 The token keeps the audience its exchange chose, and naming a different
 `audience` is a `400`.
 
@@ -189,8 +191,9 @@ Required fields:
 
 IdP issuer admin endpoints require `tenant.manage` on `tenant:{tenant_id}`.
 That is enough to add an issuer no other tenant trusts. Changing an existing
-issuer's keys (`jwks_url`, `discovery_url`, `jwks`), its `single_use_jti` or
-`max_token_lifetime_seconds`, `audiences` or `claim_mappings`,
+issuer's keys (`jwks_url`, `discovery_url`, `jwks`), its `single_use_jti`,
+`max_token_lifetime_seconds` or `refresh_ttl_seconds`, `audiences` or
+`claim_mappings`,
 registering an issuer another tenant already trusts, and deleting an issuer
 also need `tenant.manage:cluster:*`, because those settings decide which
 principals and groups the issuer's tokens become.

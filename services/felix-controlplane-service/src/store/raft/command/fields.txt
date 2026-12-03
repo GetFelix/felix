@@ -395,6 +395,7 @@
 0 import_state.state.rbac_policies[][][].object
 0 import_state.state.rbac_policies[][][].subject
 1 import_state.state.refresh_tokens
+59 import_state.state.refresh_tokens[].chain_expires_at_secs
 1 import_state.state.refresh_tokens[].expires_at_secs
 1 import_state.state.refresh_tokens[].family_id
 1 import_state.state.refresh_tokens[].groups
@@ -595,6 +596,7 @@
 0 import_state.state.v
 0 insert_refresh_token
 0 insert_refresh_token.token
+59 insert_refresh_token.token.chain_expires_at_secs
 0 insert_refresh_token.token.expires_at_secs
 0 insert_refresh_token.token.family_id
 0 insert_refresh_token.token.groups
@@ -830,6 +832,7 @@
 0 revoke_refresh_tokens_for_principal.tenant_id
 9 rotate_refresh_token
 9 rotate_refresh_token.next
+59 rotate_refresh_token.next.chain_expires_at_secs
 9 rotate_refresh_token.next.expires_at_secs
 9 rotate_refresh_token.next.family_id
 9 rotate_refresh_token.next.groups
@@ -1032,6 +1035,7 @@
 0 snapshot.state.rbac_policies[][][].object
 0 snapshot.state.rbac_policies[][][].subject
 1 snapshot.state.refresh_tokens
+59 snapshot.state.refresh_tokens[].chain_expires_at_secs
 1 snapshot.state.refresh_tokens[].expires_at_secs
 1 snapshot.state.refresh_tokens[].family_id
 1 snapshot.state.refresh_tokens[].groups

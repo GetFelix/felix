@@ -61,6 +61,13 @@ pub struct RefreshToken {
     /// apart from a replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotated: Option<Rotation>,
+    /// When the whole rotation chain ends, for a chain an IdP token started
+    /// through `/token/exchange`: a rotation never moves it later, so the
+    /// chain cannot outlast what the IdP allowed. `None` for any other chain,
+    /// such as a node credential, and on records written before metadata
+    /// level 59. Those slide: each rotation starts a full refresh TTL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_expires_at_secs: Option<i64>,
 }
 
 /// How a spent refresh token was replaced.

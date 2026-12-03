@@ -425,6 +425,11 @@ pub(crate) async fn mint_for_assertion(
             refresh_ttl,
         );
         record.narrowing = Some(narrowing);
+        // Only a chain from an IdP token has a fixed end: its holder can
+        // always exchange a fresh one.
+        if assertion.is_some() {
+            record.chain_expires_at_secs = Some(record.expires_at_secs);
+        }
         let family_id = record.family_id.clone();
         state
             .store

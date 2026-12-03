@@ -57,6 +57,11 @@ pub const COMMAND_VERSION: u16 = 1;
 /// Never lower it: members report it, and the group's level is the minimum.
 pub const METADATA_VERSION: u16 = 59;
 
+/// The metadata level whose members keep a refresh chain's fixed end
+/// (`RefreshToken::chain_expires_at_secs`) and an issuer's
+/// `refresh_ttl_seconds`.
+pub(crate) const CHAIN_END_LEVEL: u16 = 59;
+
 /// The metadata level whose members' placement acts on the internal node
 /// role ([`MetaCommand::label_level`]).
 pub(crate) const INTERNAL_ROLE_LEVEL: u16 = 44;

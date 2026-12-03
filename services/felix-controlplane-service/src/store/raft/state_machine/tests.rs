@@ -348,6 +348,7 @@ fn script() -> Vec<MetaCommand> {
                 revoked: false,
                 narrowing: None,
                 rotated: None,
+                chain_expires_at_secs: None,
             },
         });
     }
