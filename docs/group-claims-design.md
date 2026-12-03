@@ -273,8 +273,8 @@ the record out again. Forgetting the tracker, as `propose_held` does on
 tracker holds in `leader` mode and hands them out again in the same term,
 which is what keeping the tracker is for. The rollback only has to undo
 one record's settle, and it runs under the slot lock, so nothing else
-changed the tracker in between. A `may_commit` error is not a refusal:
-the engine closes the term first, so the tracker goes with the term.
+changed the tracker in between. A `may_commit` error is different: the
+engine closes the term before it returns, so the tracker ends with the term.
 `RollbackSettle` in the model; `FelixRaftGroupsAckRefusedSettled` fails
 `AckedStaysSettled` without it.
 
@@ -283,8 +283,8 @@ that this tracker has not handed out since the redrive is refused as
 `group_claim_lapsed` and writes nothing. `main` takes any offset below what
 was handed out, so an ack from a consumer that held the record before it
 was dead-lettered writes `FinishRedrive` and undoes the redrive with no
-delivery. Refusing it costs a consumer whose redelivery the previous
-leader made one more delivery, which at-least-once allows.
+delivery. If the previous leader did redeliver the record, refusing that
+consumer's ack costs one more delivery, which at-least-once allows.
 `RefuseStaleRedrive` in the model; `FelixRaftGroupsStaleAckFinishesRedrive`
 fails `RedriveDelivered` without it.
 
