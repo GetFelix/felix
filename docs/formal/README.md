@@ -952,6 +952,14 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftCacheFullNotRecorded.cfg` | a "full" answer is not kept | violate `FullFinal`: a retry after the delete applies the add its first commit refused |
 | `FelixRaftCacheFullSnapshotRawSize.cfg` | the bound counts an expired record no expiry delete removed yet | violate `MembersAgree`: the member that replayed the log answers "full", the one that restored the snapshot applies the add |
 | `FelixRaftCacheFullReachFull.cfg` | witness: a write is answered "full" | violate `NeverFull` |
+| `FelixRaftReplace.cfg` | `FelixRaftReplace.tla`: one in-memory shard on two brokers, drains, operator moves and undrains (two moves), no drift, lease 2 against an expiry of 2, one registration after a down, one write, two messages in flight, four assignment writes; the release, the report by generation, the lease, and the answer check for both the close and the lease | pass `AtMostOneAdmitting`, `GenerationsRise` (186.7M distinct states, depth 45, 1 h 10 min on a CI runner); runs nightly and when the spec changes |
+| `FelixRaftReplaceDrift.cfg` | `FelixRaftReplace.cfg` with clocks gaining 1 or 2 a tick, lease 2 against an expiry of 4, one suspend | not registered: no violation by the six-hour limit (710M distinct, 264M queued) |
+| `FelixRaftReplaceNoReport.cfg` | the successor is placed in the same write that moves a live owner, as before #3526 | violate `AtMostOneAdmitting`: the drain overlap, at depth 5 |
+| `FelixRaftReplaceIgnoresLease.cfg` | a group ignores the lease | violate `AtMostOneAdmitting`: the partition overlap, at depth 6 |
+| `FelixRaftReplaceNoAnswerCheck.cfg` | no answer check for a close (`ShardFence::abandon`) | violate `AtMostOneAdmitting`: a write admitted before the close is answered after the successor opens |
+| `FelixRaftReplaceAnswerNoLease.cfg` | the answer check reads the close but not the lease, as #3526's `fence::answer` does | violate `AtMostOneAdmitting`: a write admitted under the lease is answered after the silent owner was declared down and the shard placed again |
+| `FelixRaftReplaceClockStops.cfg` | the lease clock stops while the broker is suspended | violate `AtMostOneAdmitting` |
+| `FelixRaftReplaceReachMove.cfg` | witness: the first owner answers a write, the successor is placed on its report and answers one | violate `NeverMoves` |
 | `FelixRaftCacheTrimReachForgotten.cfg` | witness: a late copy below the floor answers "forgotten" | violate `NeverForgotten` |
 | `FelixRaftCacheTrimReachRetryAboveFloor.cfg` | witness: a retry commits after the floor passed the other request and keeps its answer | violate `NeverRetryAboveFloor` |
 | `FelixRaftCacheTrimReachRetryAfterRetire.cfg` | witness: a late copy commits after the retire entry | violate `NeverRetryAfterRetire` |
@@ -4852,6 +4860,50 @@ The single-record configurations set every batch length to one, which is the
 model as it was. Not modelled: a member that predates the rule and would
 deliver a cut prefix. The design keeps such a member out with a fleet gate.
 `LeaderDecides` is checked with one-record publishes only.
+
+### Moving an in-memory shard
+
+`FelixRaftReplace.tla` checks the two fences that keep an in-memory shard
+from being served by two groups at once, as
+[the memory groups design](../memory-groups-design.md) ("The fence" and
+"Moving a live owner's shard") describes them. It follows #3526's fix, which
+builds the release on today's in-memory path. One shard, a group per
+placement, the broker lease from `FelixRaftLease.tla`'s clock model, lossy
+and reordered heartbeats, and a close that can take any number of steps.
+
+A live owner that may not keep the shard is released first: the same leader,
+`Draining`, with a successor. The owner shuts its gate, waits for writes in
+flight or a deadline, abandons any still unanswered, and then reports the
+release's generation in a heartbeat. The control plane places the successor
+only while the assignment is still that release. A silent owner is placed
+again once it is declared down, which happens after its lease has lapsed.
+
+Two invariants hold. `AtMostOneAdmitting`: no two groups can admit or answer
+a write in the same state. `GenerationsRise`: every group admits at a
+generation above every earlier group's. It is taken at admission, because a
+broker whose lease lapsed can still open an older assignment from its feed,
+though it admits nothing there.
+
+Each twin removes one rule and finds the overlap: no report
+(`NoReport`, the drain overlap of #3526), no lease (`IgnoresLease`), no
+answer check for the close (`NoAnswerCheck`), and a lease clock that stops
+in a suspend (`ClockStops`). `AnswerNoLease` is the code as it is: the
+answer check reads only the abandon mark, so a write admitted before the
+lease lapsed can be answered after the shard was placed again. The design
+puts the lease at the answer for memory groups; until then this twin pins
+the gap.
+
+Where the model and the design differ, it follows the code. A closed release
+is reported by its generation, not by a feed checkpoint and a list of shards
+still admitting. A broker reads only the answer to its current heartbeat, so
+an answer older than a refusal is dropped with it; without that, a stale
+answer could confirm a surrendered broker's routes before its shard was
+placed again.
+
+Not modelled: readers and their handoff, process restarts (two processes
+with one node id is #2911), a reply that passed its answer check before the
+close landed, more than one control-plane instance, and which live broker
+placement chooses.
 
 ## How CI checks the models
 

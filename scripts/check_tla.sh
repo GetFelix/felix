@@ -848,7 +848,6 @@ expectations=(
   "FelixRaftCacheFullSnapshotRawSize violates MembersAgree"
   "FelixRaftCacheFullReachFull violates NeverFull"
   "FelixRaftReplace pass"
-  "FelixRaftReplaceDrift pass"
   "FelixRaftReplaceNoReport violates AtMostOneAdmitting"
   "FelixRaftReplaceIgnoresLease violates AtMostOneAdmitting"
   "FelixRaftReplaceNoAnswerCheck violates AtMostOneAdmitting"
@@ -1147,6 +1146,7 @@ weights=(
   "FelixRaftSleepWake 9"
   "FelixRaftGroups 7"
   "FelixRaftGroupsTwoChanges 20"
+  "FelixRaftReplace 70"
 )
 
 # Minutes a configuration took on a pull request's runner, from the `Finished
