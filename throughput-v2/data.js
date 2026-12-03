@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796338139739,
+  "lastUpdate": 1796340483135,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -79300,6 +79300,58 @@ window.BENCHMARK_DATA = {
             "range": "8004.42",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 849675.53\nmean: 846412.74\nstdev: 8004.42\ncv: 0.95%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "762453b51503c6b1eca272c154834c79b3b09912",
+          "message": "fix(auth): an exchanged token and its refresh chain never outlive what the issuer allowed (#3601)\n\n* fix(controlplane): an exchanged token never outlives its IdP token (#3600)\n\nThe access token from /token/exchange now expires by the IdP token's exp.\nAn issuer's refresh_ttl_seconds (metadata level 59) and a token's\nfelix_refresh_ttl claim can shorten the refresh chain or turn it off, never\nlengthen it; a malformed claim refuses the exchange. Rotation keeps the\nchain's first expiry instead of starting a fresh TTL, for every chain.\n\nSpec-Unaffected: token lifetimes are control plane auth state; no TLA model covers token exchange, refresh or the metadata store's auth commands\n\n* docs(auth): exchanged token and refresh chain lifetimes (#3600)\n\nSpec-Unaffected: documentation and a docs check allowlist only\n\n* fix(controlplane): a refreshed access token ends with its chain; clients handle no refresh token (#3600)\n\nA token minted by /token/refresh now expires by the chain's deadline, so the\nchain's end leaves no extra access TTL. The Rust and Python client examples\nread refresh_token as optional and exchange a current IdP token when there\nis none; the Rust example is re-blessed and a Python test covers an issuer\nthat turns refresh off.\n\nSpec-Unaffected: token lifetimes are control plane auth state; no TLA model covers token exchange or refresh\n\n* docs(clients): TypeScript, C# and C examples exchange again without a refresh token (#3600)\n\nAn issuer can turn refresh off, and the exchange then answers with no\nrefresh_token. Each example now reads it as optional and exchanges a current\nIdP token when there is none. The C# prelude and TypeScript doc globals\ndeclare the IdP token source the examples call.\n\nSpec-Unaffected: client documentation examples only\n\n* fix(controlplane): only an exchanged refresh chain has a fixed end (#3600)\n\nA broker's node credential is a refresh chain with no IdP token behind it,\nrenewed for as long as the broker runs. A fixed end would drop every broker\nout of the cluster once its first refresh token ran out. The refresh record\nnow carries chain_expires_at_secs, set only by /token/exchange; rotation\ncaps a replacement at it and leaves every other chain sliding. Below\nmetadata level 59 the field is not written, so exchanged chains slide until\nthe upgrade finishes.\n\nChanging an issuer's refresh_ttl_seconds now needs cluster rights, like\nmax_token_lifetime_seconds.\n\nSpec-Unaffected: refresh chain lifetimes are control plane auth state; no TLA model covers token exchange or refresh\n\n* docs(clients): examples exchange again when a refresh is refused (#3600)\n\nAn issuer can keep refresh chains short, and /token/refresh then answers\n401 or 403 once a chain ends. All five client examples now treat that like\na missing refresh token and exchange a current IdP token. The Rust and\nasync Python examples take an async IdP token source, since fetching one is\na network call. The Rust page is re-blessed and a Python test covers a\nrefused refresh.\n\nSpec-Unaffected: client documentation examples only\n\n* fix(controlplane): settle a chain's fixed end at the gated level (#3600)\n\nThe drop below level 59 read this process's probe cache, which counts a\nmember that has not answered since a restart at 0. A control plane restarted\nwith a peer down then stored every new exchanged chain without its end, and\nstripped the end from every fixed chain it rotated, so those chains slid\nfor good. The insert now reads the group level once and both settles and\nproposes at it, and a rotation never drops a fixed end: its predecessor was\nwritten at 59 or later. A refresh refused for the level now answers 409,\nlike the exchange, instead of 500.\n\nTests cover the fallback below 59 and a peer that has not answered.\n\nSpec-Unaffected: refresh chain lifetimes are control plane auth state; no TLA model covers token exchange or refresh\n\n* test(controlplane): a refresh refused for the level is a 409 and spends nothing (#3600)\n\nSpec-Unaffected: test only",
+          "timestamp": "2026-12-03T23:17:22Z",
+          "tree_id": "f502fabe34f0aef1391f7f613c41cda05dd2d7d2",
+          "url": "https://github.com/GetFelix/felix/commit/762453b51503c6b1eca272c154834c79b3b09912"
+        },
+        "date": 1796340482397,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 434109.88,
+            "range": "19818.45",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 434109.88\nmean: 421914.69\nstdev: 19818.45\ncv: 4.70%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 434109.88,
+            "range": "19818.45",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 434109.88\nmean: 421914.69\nstdev: 19818.45\ncv: 4.70%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 98842.47,
+            "range": "475.45",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 98842.47\nmean: 98772.75\nstdev: 475.45\ncv: 0.48%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 988424.73,
+            "range": "4754.44",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 988424.73\nmean: 987727.50\nstdev: 4754.44\ncv: 0.48%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
