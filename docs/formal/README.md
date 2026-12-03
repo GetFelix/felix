@@ -2725,8 +2725,12 @@ from what was acknowledged. Elections are one step. A follower answers an
 append once its entries are synced, and a crash keeps only the synced prefix
 and the term, so a window's later appends can reach a follower that has lost
 the earlier ones (`FelixRaftPipelineCrash.cfg`). A follower that answers
-before its sync loses an acknowledged entry (`FelixRaftPipelineCrashAckUnsynced.cfg`). The model lets a follower take an append while earlier answers wait on a sync, and delivers in any order. Felix's follower takes a leader's next append only after openraft has answered the one before, which is one of those behaviours, so the checks cover it. `docs/per-shard-raft.md`, "Appends in
-flight to a follower", has the design.
+before its sync loses an acknowledged entry
+(`FelixRaftPipelineCrashAckUnsynced.cfg`). The model's follower may take an
+append while earlier answers wait on a sync, in any delivery order. Felix's
+follower takes a leader's next append only after openraft has answered the
+one before, which is one of the behaviours the model checks.
+`docs/per-shard-raft.md`, "Appends in flight to a follower", has the design.
 
 `MatchTrue` says a leader never counts a follower of its term as holding more
 than it does, which is what keeps a reordered append from forming a false

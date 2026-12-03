@@ -12,16 +12,16 @@ its own append left: about two round trips and two fsyncs to commit.
 
 Felix's client (`raft/network/client.rs`) keeps up to three appends in
 flight to each follower. It sends the next append ahead of an answer only
-once that answer is late: out twice as long as the last round trip to that
-follower, since round trips vary that much under load. While answers come on time it sends one at a time, as openraft
-does, so each append carries every entry that came meanwhile. Sent ahead,
-each would carry one, and under steady load that costs more round trips and
-fsyncs than it saves (batch-1 latency was about 5% worse in a paired RF 3
-run). A follower that slows down, in an fsync stall say, opens the window.
-Answers go back to openraft in the order the appends went out, an early one
-held until the ones before it are in. With all three places taken the
-client stops taking appends, and openraft puts what comes meanwhile into the
-next one.
+once that answer is late, meaning out twice as long as the last round trip
+to that follower; round trips vary that much under load. While answers come
+on time it sends one at a time, as openraft does, so each append carries
+every entry that came meanwhile. Sent ahead, each would carry one, and under
+steady load the extra round trips and fsyncs cost more than they save
+(batch-1 latency was about 5% worse in a paired RF 3 run). A follower that
+slows down, in an fsync stall say, opens the window. Answers go back to
+openraft in the order the appends went out, with an early one held until the
+ones before it are in. With all three places taken the client stops taking
+appends, and openraft puts what comes meanwhile into the next one.
 
 ```mermaid
 sequenceDiagram
@@ -79,9 +79,9 @@ How an answer ends the stream:
 - An answer naming a newer vote always goes to openraft.
 
 `felix_broker_raft_append_ended_behind_ack_total` counts the streams that
-ended this way. Late answers to a stream that has ended are dropped with it. A follower that
-takes an append a second time, or an old one after a newer one, finds its
-entries already there under the same term and keeps them.
+ended this way. Late answers to a stream that has ended are dropped with it.
+A follower that takes an append a second time, or an old one after a newer
+one, finds its entries already there under the same term and keeps them.
 
 [`FelixRaftPipeline.tla`](formal/FelixRaftPipeline.tla) checks this with a
 network that loses, duplicates and reorders every message, and a crash that
@@ -96,16 +96,16 @@ checks: a follower that takes an append it cannot place
 (`FelixRaftPipelineEveryConflict`), and a follower that answers before its
 sync (`FelixRaftPipelineCrashAckUnsynced`).
 
-The window changes when an append is sent, not when it is answered. Each
-append is answered at the point it would be alone: after its fsync under
+The window changes only when an append is sent. Each append is answered at
+the point it would be alone: after its fsync under
 `OnCommit`, or at the write on a written-commit log under `Periodic`, whose
 loss on a power cut that mode already accepts (see per-shard Raft,
 "Proposal: commit on a written majority on relaxed brokers"). So pipelining
 adds no loss under any ack level or fsync mode.
 
-A leader change mid-window ends the stream: the new leader's appends carry a
-newer vote, the follower opens a new openraft stream for it, and the old
-leader's appends still on their way are refused for their older vote.
+A leader change mid-window ends the stream. The new leader's appends carry a
+newer vote, and openraft refuses the old leader's appends still on their way
+for their older vote.
 
 What it costs: each append in flight takes a request slot on the peer link.
 The leader's budget for appends that carry entries, and the follower's for
@@ -113,6 +113,6 @@ Raft messages on one stream, are three times the usual one, so a busy group's
 window is not shed for its size. A slow follower can still fill them when
 many groups lead toward it. Then an append waits on the leader's broker for
 a free slot, as it would have waited for the answer before it, and a full
-budget on either side is answered as a slow member, not a lost broker: it
-neither marks the follower down nor backs its leader off. A follower learns
+budget on either side is answered as a slow member, which neither marks the
+follower down nor backs its leader off. A follower learns
 a commit carried by a held-back append up to one round trip later.

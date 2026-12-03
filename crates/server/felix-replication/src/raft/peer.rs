@@ -130,8 +130,9 @@ where
             correlation_id: 0,
             body,
         });
-        // Busy, on this broker or the peer's listener, is not a lost peer:
-        // marked down, a healthy follower would be backed off from.
+        // A full budget on this broker or at the peer's listener means the
+        // peer is up. Answered as unreachable, it would mark a healthy
+        // follower down and back its leader off.
         let busy = || {
             Refused::Slow(Box::new(super::network::Addressee {
                 group: request.group().clone(),

@@ -39,10 +39,9 @@ type Answer = Result<AppendResult<ShardTypes>, RPCError<ShardTypes>>;
 type LogId = LogIdOf<ShardTypes>;
 
 /// The most appends in flight to one follower. More lets a write that
-/// comes while appends are out go at once instead of a round trip later;
-/// each costs the peer link a request slot, and a follower's broker hands
-/// each to a task of its own, so more in flight also means more that reach
-/// it out of order and end the stream (see [`Lane::answer`]).
+/// comes while a slow append is out go at once instead of a round trip
+/// later. Each costs the peer link a request slot, and each lost one ends
+/// the stream and is sent again (see [`Lane::answer`]).
 const WINDOW: usize = crate::peer::RAFT_APPEND_WINDOW;
 
 /// Streams ended on an answer that came behind an acknowledgement in the same
