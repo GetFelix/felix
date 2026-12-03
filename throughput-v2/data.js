@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796272996663,
+  "lastUpdate": 1796276170357,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -78156,6 +78156,58 @@ window.BENCHMARK_DATA = {
             "range": "25996.97",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1276839.69\nmean: 1269428.52\nstdev: 25996.97\ncv: 2.05%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "210e9f1077ffab03c5252a742eb693f884fb585c",
+          "message": "test(raft): the idle-member memory test is a drift alarm at 96 KB; heap profile mode for the groups gate (#3272) (#3550)\n\n* ci: heap profile of one idle broker at N members under heaptrack (#3272)\n\nSpec-Unaffected: harness only\n\n* ci: longer harness waits under heaptrack (#3272)\n\nSpec-Unaffected: harness only\n\n* ci: heaptrack broker name fits pgrep's 15 characters (#3272)\n\nSpec-Unaffected: harness only\n\n* ci: heap profile script survives set -e on the unprofiled brokers (#3272)\n\nSpec-Unaffected: harness only\n\n* ci: heap profile with quiet logs and longer waits (#3272)\n\nSpec-Unaffected: harness only\n\n* ci: find the heaptrack output without ls and pipefail (#3272)\n\nSpec-Unaffected: harness only\n\n* ci: wait for the whole heaptrack stream; folded leak stacks (#3272)\n\nSpec-Unaffected: harness only\n\n* test: print the idle member cost when raft_memory passes; member_memory dispatch (#3272)\n\nSpec-Unaffected: harness only\n\n* test: raft_memory budget from Linux CI, asserted on Linux only; perf note for heap_profile (#3272)\n\nSpec-Unaffected: harness only\n\n* docs: memory budget is a 96 KB drift alarm; fix MEMBER_BUDGET citation\n\nSpec-Unaffected: doc text and citations only",
+          "timestamp": "2026-12-02T21:20:34-08:00",
+          "tree_id": "4e9e112bc972cac02854298399893357e9a013ae",
+          "url": "https://github.com/GetFelix/felix/commit/210e9f1077ffab03c5252a742eb693f884fb585c"
+        },
+        "date": 1796276169847,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 525872.97,
+            "range": "27256.48",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 525872.97\nmean: 530470.31\nstdev: 27256.48\ncv: 5.14%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 525872.97,
+            "range": "27256.48",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 525872.97\nmean: 530470.31\nstdev: 27256.48\ncv: 5.14%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 130374.61,
+            "range": "1044.76",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 130374.61\nmean: 130153.65\nstdev: 1044.76\ncv: 0.80%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1303746.11,
+            "range": "10447.60",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1303746.11\nmean: 1301536.54\nstdev: 10447.60\ncv: 0.80%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
