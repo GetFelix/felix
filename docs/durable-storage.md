@@ -280,6 +280,15 @@ thread cannot be started, the flush falls back to the blocking pool.
 [storage-performance.md](storage-performance.md#9-each-log-flushes-on-its-own-thread)
 has the measurements.
 
+The small files a Raft log keeps beside its segments (the ballot, the replica
+state, the mark log, the purged id, the snapshot) are synced on the blocking
+pool. The caller awaits that sync, so a vote is still answered only after its
+ballot and vote mark are on disk. A vote, an append and its flush, a commit
+save, a truncation and a purge issue no sync on the thread that polls them
+(`the_raft_write_path_syncs_nothing_on_the_runtime_thread`). In a profile, the
+broker renames runtime workers to `felix-rt-worker` when they first park, so
+syncs on threads still named `tokio-rt-worker` are on the blocking pool.
+
 ### Periodic timers
 
 The `Periodic` flush and the retention pass do not get a task per log. Each
@@ -2040,6 +2049,14 @@ shards' appends wait for the next batch, and votes wait on the same writer,
 so both resume when the disk does. Restoring a single shard
 directory is unsupported for that reason. See `docs/per-shard-raft.md`, "What
 this does not catch".
+
+The file is grown with zeros 64 KiB at a time, in the same write and sync as
+the frame that needs the room, and later frames are written over the zeros.
+Most mark syncs then change neither the size nor the blocks, so they flush
+data without a journal commit, and the segment flushes do not wait behind
+one (`writes_land_on_zeros_ahead_of_the_frames`). Zeros never decode as a
+frame, so an open reads them as the end of the frames and keeps them. A
+torn write over them is cut as before (`a_torn_last_write_is_cut`).
 
 ## Restoring to a backup point
 

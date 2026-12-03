@@ -563,7 +563,9 @@ async fn a_lowered_committed_id_is_written_with_its_own_term() {
     crash_point::watch(dir.path(), None);
     let mut raft = open(&dir);
     let steps = crash_point::unwatch(dir.path());
-    assert!(steps >= 4, "the open wrote nothing: {steps} steps");
+    // The slotted file is written in place: before the read, the write
+    // and the sync.
+    assert!(steps >= 3, "the open wrote nothing: {steps} steps");
     assert_eq!(
         raft.read_committed().await.expect("read"),
         Some(log_id(1, 9))

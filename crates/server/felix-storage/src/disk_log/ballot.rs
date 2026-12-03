@@ -519,8 +519,9 @@ pub(super) fn load(dir: &Path) -> Result<Option<Ballot>> {
     }
 }
 
-/// Write a shard's ballot durably, as `replica_state::store` writes its state:
-/// a crash leaves the old ballot or the new one.
+/// Write a shard's ballot durably, through a synced temporary renamed over
+/// the old file and a directory sync: a crash leaves the old ballot or the
+/// new one.
 pub(super) fn store(dir: &Path, ballot: &Ballot) -> Result<()> {
     use std::io::Write;
 
