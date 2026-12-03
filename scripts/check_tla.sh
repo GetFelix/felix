@@ -932,6 +932,10 @@ fi
 # (191M distinct states) in 90 minutes on 16 cores, about ten hours on a CI
 # runner by its siblings' times, past the nightly job's six. Run it on a
 # build box.
+# FelixRaftPipeline (157M distinct, 3 h 25 min on a CI runner) and
+# FelixRaftPipelineWide (165M, 3 h 37 min) run nightly (tla-walk.yml).
+# FelixRaftPipelineCrash did not finish in five hours at three sends, so CI
+# checks only FelixRaftPipelineCrashSmall.
 # FelixRaftPlacementFullC1 (52 minutes), the same with one change of term,
 # runs nightly beside FelixRaftPlacementFull (160 minutes on a CI runner) and
 # FelixRaftPlacementRewindSpare (176 minutes) run nightly (tla-walk.yml).

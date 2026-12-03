@@ -47,16 +47,9 @@ FelixRaftWrittenReformReplaced  past a pull request's time, never run to the end
 FelixRaftWrittenReformReplacedFull  past a pull request's time, never run to the end; re-form bounds in #2729
 FelixRaftWrittenTerms  measuring in dispatch 44384289786
 FelixRaftCondBatchThreeTerms  measuring by dispatch, run id in the lane's PR
-FelixRaftPipelineWide  past three hours on a CI runner, no violation at 293M distinct (dispatch 46938681057); checked nightly
-FelixRaftPipeline  past three hours on a CI runner, no violation at 379M distinct (dispatch 46938681057); PipelineSmall is its bounded twin; checked nightly
-FelixRaftPipelineCrash  past three hours on a CI runner, no violation at 230M distinct (dispatch 46938681057); PipelineCrashSmall is its bounded twin; checked nightly
+FelixRaftPipelineCrash  did not finish in five hours on a CI runner, no violation at 460M distinct (dispatch 46999748059); PipelineCrashSmall and its twin are what CI checks
 FelixRaftReformBatchKeptTwoReforms  past three hours on a CI runner, no violation at 196M distinct (dispatch 46104122614)
 FelixRaftReformBatchKeptTwoReformsNoEarlier  past three hours on a CI runner, no violation at 123M distinct (dispatch 46104122614)
 FelixRaftReformBatchKeptOldKept  past three hours on a CI runner, no violation at 165M distinct (dispatch 46104122614)
 FelixRaftReformBatchKeptOldKeptNoEarlier  past three hours on a CI runner, no violation at 185M distinct (dispatch 46104122614)
 FelixRaftReformKeptPurge  runs past four hours on a CI runner (172M distinct states to depth 19, no violation, dispatch 46336875614); KeptPurgeSmall is its bounded twin
-FelixRaftPipelineW2S3  measuring candidate for #3450, dispatched from perf/raft-append-pipeline
-FelixRaftPipelineW1S3  measuring candidate for #3450, dispatched from perf/raft-append-pipeline
-FelixRaftPipelineCrashS3  measuring candidate for #3450, dispatched from perf/raft-append-pipeline
-FelixRaftPipelineWideW1S3  measuring candidate for #3450, dispatched from perf/raft-append-pipeline
-FelixRaftPipelineWideW2S3  measuring candidate for #3450, dispatched from perf/raft-append-pipeline
