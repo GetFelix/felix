@@ -78,6 +78,11 @@ struct Inner {
     /// Serializes a flush's rename of a sealed segment's successor with
     /// truncation, purges and resets. Lock order: `sync_turn`, this, `log`.
     seal: parking_lot::Mutex<()>,
+    /// Held shared by a flush from its fsyncs until a failed one has
+    /// poisoned the log, and exclusively by a rename, after `seal`. Linux
+    /// reports a writeback error to one fsync, so another flush's fsync of
+    /// the same file can pass: it must not rename before the poison lands.
+    syncing: parking_lot::RwLock<()>,
     /// The log's settled seal (see [`FrameLog::settled`]), for appends that
     /// wait for one at the ceiling.
     sealed: watch::Sender<u64>,
@@ -98,12 +103,17 @@ struct Inner {
     /// Stops a flush at a step of a seal, for a test.
     #[cfg(test)]
     seal_gate: (parking_lot::Mutex<SealGate>, parking_lot::Condvar),
+    /// The next sync of a sealed segment fails, for a test.
+    #[cfg(test)]
+    fail_seal_sync: AtomicBool,
 }
 
 /// The steps of a flush that finishes a seal, where a test can stop it.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SealStep {
+    /// The sync of the sealed segment failed; the log is not yet poisoned.
+    SealSyncFailed,
     /// The sealed segment was synced.
     SealedSynced,
     /// The active segment was synced; the seal lock is not yet taken.
@@ -214,6 +224,7 @@ impl FrameStore {
             }),
             sync_turn: tokio::sync::Mutex::new(()),
             seal: parking_lot::Mutex::new(()),
+            syncing: parking_lot::RwLock::new(()),
             sealed: watch::Sender::new(0),
             failed: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -233,6 +244,8 @@ impl FrameStore {
             at_fsync: AtomicU64::new(0),
             #[cfg(test)]
             seal_gate: Default::default(),
+            #[cfg(test)]
+            fail_seal_sync: AtomicBool::new(false),
         });
         build_spare(&inner);
         if let FsyncMode::Periodic { interval } = config.fsync_mode {
@@ -416,7 +429,17 @@ impl Inner {
         };
         #[cfg(test)]
         self.hold_fsync();
-        if let Err(err) = point.sync_sealed() {
+        let syncing = self.syncing.read();
+        let sealed = point.sync_sealed();
+        #[cfg(test)]
+        let sealed =
+            match point.seal().is_some() && self.fail_seal_sync.swap(false, Ordering::AcqRel) {
+                true => Err(io::Error::other("injected")),
+                false => sealed,
+            };
+        if let Err(err) = sealed {
+            #[cfg(test)]
+            self.park(SealStep::SealSyncFailed);
             // Linux reports a writeback error once, so a later sync of the
             // same file could pass without its data on disk.
             return self.poison_on("a seal", Err(StorageError::SyncFailed(err.to_string())));
@@ -428,6 +451,7 @@ impl Inner {
         if let Err(err) = point.sync() {
             return self.poison_on("a sync", Err(StorageError::SyncFailed(err.to_string())));
         }
+        drop(syncing);
         #[cfg(test)]
         self.syncs.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
@@ -476,7 +500,8 @@ impl Inner {
             let _seal = self.seal.lock();
             #[cfg(test)]
             self.park(SealStep::InRename);
-            // A poisoned log never renames: see `sync_now`.
+            // A poisoned log never renames: see `sync_now` and `syncing`.
+            let _syncing = self.syncing.write();
             self.check_usable()?;
             let mut log = self.log.write();
             if !self.poison_on("a seal", log.rename_sealed(seal))? {
@@ -644,6 +669,11 @@ impl FrameStore {
     /// The first index of the active segment.
     pub(crate) fn active_first(&self) -> u64 {
         self.inner.log.read().active_first()
+    }
+
+    /// Fail the next sync of a sealed segment.
+    pub(crate) fn fail_next_seal_sync(&self) {
+        self.inner.fail_seal_sync.store(true, Ordering::Release);
     }
 
     pub(crate) fn release_seals(&self) {

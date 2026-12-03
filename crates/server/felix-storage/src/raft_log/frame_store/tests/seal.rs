@@ -239,3 +239,60 @@ fn a_purge_and_a_truncation_do_not_wait_on_the_directory_sync() {
     });
     runtime.shutdown_background();
 }
+
+/// **A rename waits for an overlapping flush's failed sync to poison the
+/// log.** Linux hands a writeback error to one fsync, so a second flush on
+/// the same seal (one whose caller went away keeps running) can see its
+/// sync of the retired segment pass. It must not rename meanwhile.
+#[test]
+fn a_rename_waits_for_a_failed_seal_sync_to_poison_the_log() {
+    let runtime = runtime(8);
+    runtime.block_on(async {
+        let dir = tempdir().expect("dir");
+        let mut raft = open_frames(&dir);
+        let store = raft.frame_store().clone();
+        let _release = Releasing(store.clone());
+        spare_ready(&store).await;
+        roll_to(&mut raft, &history(0..40), Stop::Rolled).await;
+        let before = store.fsyncs_started();
+        let flushes: Vec<_> = (0..2)
+            .map(|_| {
+                let inner = std::sync::Arc::clone(&store.inner);
+                tokio::task::spawn_blocking(move || inner.sync_now())
+            })
+            .collect();
+        until("two flushes at the fsync", || {
+            store.fsyncs_started() >= before + 2
+        })
+        .await;
+        store.fail_next_seal_sync();
+        store.hold_seal(SealStep::SealSyncFailed);
+        store.release_fsyncs();
+        until("the failed sync", || {
+            store.seal_reached(SealStep::SealSyncFailed) == 1
+        })
+        .await;
+        until("a flush at the rename", || {
+            store.seal_reached(SealStep::InRename) > 0
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            store.seal_reached(SealStep::Renamed),
+            0,
+            "renamed before the failed sync poisoned the log"
+        );
+
+        store.release_seal(SealStep::SealSyncFailed);
+        for flush in flushes {
+            let done = tokio::time::timeout(BOUND, flush)
+                .await
+                .expect("the flush finished")
+                .expect("task");
+            assert!(done.is_err(), "a flush passed a poisoned log: {done:?}");
+        }
+        assert_eq!(store.seal_reached(SealStep::Renamed), 0);
+        assert!(store.sealing().is_some(), "the seal finished");
+    });
+    runtime.shutdown_background();
+}

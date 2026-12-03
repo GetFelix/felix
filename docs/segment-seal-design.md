@@ -106,7 +106,9 @@ So the open keeps a provisional N+1 when the evidence says N is whole.
 
 1. Lists the provisional files. It considers keeping one only if exactly
    one `pending-<n>.frames` has a header that decodes with a valid CRC,
-   and deletes blank spares and every other provisional file.
+   and deletes blank spares and every other provisional file. It reads
+   only each file's header, and a read error fails the open: a file it
+   cannot read may be N+1 with written entries.
 2. Takes N, the newest live segment, and runs the newest-segment scan on
    it (`scan_segment`, `follows`, `underived`, as at `:243-245`). The
    pending N+1 is kept only if all of these hold:
@@ -156,7 +158,10 @@ it matches what `remove_segment` already does for live segments
 change, which is rare.
 
 The old "unfinished" check (`frame_log.rs:970`) stays for live segments
-created by `reset_to` and `restart_at`.
+created by `reset_to` and `restart_at`, and runs before step 1. A crash
+inside `restart_at`'s segment create leaves a headerless newest segment,
+and N must be the segment before it, or a pending N+1 is judged against an
+empty file and deleted.
 
 ### The flush sequence
 
@@ -235,9 +240,14 @@ create and a preallocate under the lock, and still skips the sync of N.
 ### The bounded fallback
 
 At most one seal is pending. While one is, the active segment may grow past
-`segment_bytes` up to a ceiling of `segment_bytes x (1 + overshoot)`. The
-overshoot is sized from the log's flush p99 (`write_rate x 2 x flush p99`,
-capped), and each append that reaches the ceiling is counted.
+`segment_bytes` up to a ceiling of `segment_bytes + overshoot`. The
+overshoot is twice the most written to the new segment while one of the
+last 32 seals was pending, kept between a quarter of a segment and a whole
+one. That sample is `write_rate x flush time` measured directly, so the log
+needs no rate estimate or flush-latency histogram, and the largest of 32
+recent seals stands in for a p99. Each append that reaches the ceiling
+counts in `felix_storage_raft_log_seal_ceiling_total`, and each roll that
+finds no spare in `felix_storage_raft_log_roll_fallback_total`.
 
 The wait at the ceiling holds no lock and no blocking worker. The flush
 needs `log` to capture and to rename, and under sim
@@ -438,9 +448,11 @@ The tests are in `raft_log/frame_store/tests/seal.rs`,
 `raft_log/frame_log/tests/crash_points.rs`. Where they differ from the list
 above:
 
-- `Quorum` is `FsyncMode::None` with written commit: at the store, a
-  `Quorum` shard's log counts an entry once written and syncs only when
-  asked or when a roll asks.
+- The seal tests also run `FsyncMode::None` with written commit. No
+  broker's Raft log runs `None`: `raft_fsync_mode` in
+  `services/felix-broker-service/src/shards/raft.rs` gives it `Periodic`
+  instead. These runs repeat the written-commit cases `Periodic` already
+  covers. They are redundant coverage, not a `Quorum` test.
 - The ceiling test runs on a runtime with one blocking thread. The
   simulator's clock is global to the process, so a unit test cannot install
   it; one blocking thread fails the same way when the wait holds a worker.

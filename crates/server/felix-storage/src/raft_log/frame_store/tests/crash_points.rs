@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::raft_log::tests::TestEntry;
+use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, FRAME_SEGMENT_SUFFIX, FrameSegmentHeader};
 use crate::sim_fs;
 
 const SEEDS: u64 = 8;
@@ -114,17 +115,49 @@ fn reboot_short(sim: &Sim, landed: &parking_lot::Mutex<Option<PathBuf>>, at: &st
         path.extension().is_some_and(|ext| ext == "frames"),
         "{at}: the cut tore {path:?}, not a frame segment"
     );
-    // A provisional segment the cut tore may have been renamed by a flush
-    // after it, which the reboot undoes; its length is then unknown here.
-    let written = sim_fs::file_len(&sim.0, &path)
-        .expect("len")
-        .unwrap_or(u64::MAX);
+    let before = frame_lengths(sim, path.parent().expect("a directory"));
     assert!(sim_fs::reboot(&sim.0).expect("reboot"), "{at}: no cut");
-    let kept = sim_fs::file_len(&sim.0, &path).expect("len").unwrap_or(0);
+    let Some(kept) = sim_fs::file_len(&sim.0, &path).expect("len") else {
+        // Its create never reached the disk: everything written went.
+        return;
+    };
+    let written = match before.get(&path) {
+        Some(&written) => written,
+        // A provisional segment a flush renamed after the cut. The reboot
+        // undid the rename, and its header names where it went.
+        None => {
+            let bytes = sim_fs::unobserved(|| crate::fs::read(sim.0.join(&path))).expect("read");
+            let Some(header) = bytes
+                .get(..FRAME_SEGMENT_HEADER_LEN as usize)
+                .and_then(|header| FrameSegmentHeader::decode(header).ok())
+            else {
+                // The process wrote a whole header before any frame.
+                return;
+            };
+            let live =
+                path.with_file_name(format!("{:020}{FRAME_SEGMENT_SUFFIX}", header.first_index));
+            *before
+                .get(&live)
+                .unwrap_or_else(|| panic!("{at}: {path:?} was neither there nor renamed"))
+        }
+    };
     assert!(
         kept < written,
         "{at}: the cut dropped nothing ({kept} of {written} bytes kept)"
     );
+}
+
+/// The length of every frame segment in `dir` below the root, by path.
+fn frame_lengths(sim: &Sim, dir: &std::path::Path) -> std::collections::HashMap<PathBuf, u64> {
+    crate::fs::read_dir(sim.0.join(dir))
+        .expect("list")
+        .map(|entry| dir.join(entry.expect("entry").file_name()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "frames"))
+        .filter_map(|path| {
+            let len = sim_fs::file_len(&sim.0, &path).expect("len")?;
+            Some((path, len))
+        })
+        .collect()
 }
 
 /// The cut tears the first of several appends waiting on one sync. None of
@@ -224,8 +257,8 @@ async fn a_cut_under_written_commit_keeps_everything_flushed_named() {
 
 use super::seal::{Releasing, STOPS, Stop, history, release, roll_to, spare_ready, until};
 
-/// The modes a seal is cut in. `None` stands for a `Quorum` shard's log,
-/// which counts an entry once written and syncs only when asked.
+/// The modes a seal is cut in. A broker never gives a Raft log `None` (it
+/// maps it to `Periodic`), so that run repeats the written-commit cases.
 const MODES: [FsyncMode; 3] = [
     FsyncMode::OnCommit,
     FsyncMode::Periodic {

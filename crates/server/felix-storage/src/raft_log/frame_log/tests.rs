@@ -114,6 +114,39 @@ fn filled(dir: &Path, to: u64) -> FrameLog {
     log
 }
 
+/// Append `entries` as a frame store does, so a roll leaves its seal
+/// pending, one at a time until one does. Returns the new segment's first
+/// index.
+fn roll_pending(log: &mut FrameLog, entries: &[TestEntry]) -> u64 {
+    for entry in entries {
+        let frame =
+            frame_from_entry::<Types, Codec>(&Codec, entry, log.next_offset(), 7).expect("frame");
+        assert_eq!(
+            log.append_until_sealed(std::slice::from_ref(&frame))
+                .expect("append"),
+            Wrote::All
+        );
+        if log.sealing().is_some() {
+            return log.next_index() - 1;
+        }
+    }
+    panic!("no roll in {} entries", entries.len());
+}
+
+fn provisional_files(dir: &std::path::Path) -> Vec<String> {
+    crate::fs::read_dir(dir)
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with("pending-"))
+        .collect()
+}
+
 #[test]
 fn entries_round_trip_and_reopen_the_same() {
     let dir = new_dir();
@@ -628,6 +661,84 @@ fn a_sync_covers_what_was_appended_before_it() {
     assert_eq!(log.synced(), Some(20));
     log.truncate_after(Some(10)).expect("truncate");
     assert_eq!(log.synced(), Some(10));
+}
+
+/// The provisional segment a roll left, as a path.
+fn provisional_segment(dir: &Path) -> std::path::PathBuf {
+    let names: Vec<String> = provisional_files(dir)
+        .into_iter()
+        .filter(|name| parse_provisional_file_name(name).is_some_and(|(_, segment)| segment))
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    dir.join(&names[0])
+}
+
+/// **A process crash keeps a provisional segment that follows the newest.**
+/// The seal never finished, but the page cache holds N whole.
+#[test]
+fn a_crash_with_a_seal_pending_keeps_the_new_segment() {
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    append(&mut log, &history(1, 3)).expect("append");
+    let last = roll_pending(&mut log, &history(4, 40));
+    drop(log);
+
+    let log = open(dir.path(), None).expect("reopen");
+    assert_eq!(log.next_index(), last + 1);
+    assert_eq!(entries(&log, 1, last + 1), history(1, last));
+}
+
+/// **A provisional segment the open cannot read stays, and the open fails.**
+/// Taking it for headerless would remove the entries it holds.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_provisional_segment_fails_the_open_and_stays() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    append(&mut log, &history(1, 3)).expect("append");
+    let last = roll_pending(&mut log, &history(4, 40));
+    drop(log);
+    let pending = provisional_segment(dir.path());
+    let mode = |mode| {
+        std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(mode)).expect("chmod")
+    };
+    mode(0o000);
+    if std::fs::read(&pending).is_ok() {
+        // Root reads it anyway: there is no read error to test.
+        mode(0o644);
+        return;
+    }
+
+    let refused = open(dir.path(), None);
+    assert!(pending.exists(), "the open removed what it could not read");
+    assert!(refused.is_err(), "the open went on without the segment");
+    mode(0o644);
+    let log = open(dir.path(), None).expect("reopen");
+    assert_eq!(log.next_index(), last + 1);
+}
+
+/// **A crash inside a restart's segment create leaves the old log whole.**
+/// The provisional segment is judged against the newest segment that holds
+/// frames, not the headerless one the restart was creating.
+#[test]
+fn a_crash_creating_a_restart_segment_keeps_a_pending_seal() {
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    append(&mut log, &history(1, 3)).expect("append");
+    let last = roll_pending(&mut log, &history(4, 40));
+    drop(log);
+    // `restart_at` crashed in `create_segment`, the header half written.
+    unfinished_segment(
+        dir.path(),
+        last + 100,
+        &segment_header(last + 100, last + 100)[..10],
+    );
+
+    let log = open(dir.path(), None).expect("reopen");
+    assert_eq!(log.next_index(), last + 1, "the pending segment was lost");
+    assert_eq!(entries(&log, 1, last + 1), history(1, last));
 }
 
 #[cfg(feature = "sim")]

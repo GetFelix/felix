@@ -196,39 +196,6 @@ fn a_newest_segment_of_garbage_the_size_of_a_header_is_dropped() {
     }
 }
 
-/// Append `entries` as a frame store does, so a roll leaves its seal
-/// pending, one at a time until one does. Returns the new segment's first
-/// index.
-fn roll_pending(log: &mut FrameLog, entries: &[TestEntry]) -> u64 {
-    for entry in entries {
-        let frame =
-            frame_from_entry::<Types, Codec>(&Codec, entry, log.next_offset(), 7).expect("frame");
-        assert_eq!(
-            log.append_until_sealed(std::slice::from_ref(&frame))
-                .expect("append"),
-            Wrote::All
-        );
-        if log.sealing().is_some() {
-            return log.next_index() - 1;
-        }
-    }
-    panic!("no roll in {} entries", entries.len());
-}
-
-fn provisional_files(dir: &std::path::Path) -> Vec<String> {
-    crate::fs::read_dir(dir)
-        .expect("list")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .filter(|name| name.starts_with("pending-"))
-        .collect()
-}
-
 /// **A truncation below a provisional segment syncs its removal.** The
 /// flush synced the retired segment N and the provisional N+1, then lost
 /// the race to a truncation below N+1. A new term fills N up to where N+1

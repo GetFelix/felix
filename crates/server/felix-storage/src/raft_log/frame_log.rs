@@ -260,9 +260,10 @@ impl FrameLog {
         for epoch in epochs {
             epoch.check().map_err(StorageError::Unsupported)?;
         }
-        let provisional = settle_provisional(dir, label, &config)?;
-        let mut firsts = segment_firsts(dir)?;
-        if let Some(&newest) = firsts.last()
+        // Before the provisional files are settled: one is judged against
+        // the newest segment that holds frames, not one a crash left
+        // without a header, as `restart_at` can.
+        if let Some(&newest) = segment_firsts(dir)?.last()
             && unfinished(dir, newest)?
         {
             tracing::warn!(
@@ -271,8 +272,9 @@ impl FrameLog {
                 "discarding a segment whose creation never finished"
             );
             remove_segment(dir, newest)?;
-            firsts.pop();
         }
+        let provisional = settle_provisional(dir, label, &config)?;
+        let mut firsts = segment_firsts(dir)?;
         // A purged id just before an epoch's first entry is the epoch's
         // start, not a purge: the base below it stays, as the start left it.
         let starts_epoch = |purged: u64| {
@@ -591,6 +593,8 @@ impl FrameLog {
                         continue;
                     } else {
                         self.write(&frames[from..at])?;
+                        metrics::counter!(crate::metrics_names::RAFT_LOG_SEAL_CEILING_TOTAL)
+                            .increment(1);
                         tracing::debug!(
                             log = self.label,
                             seal,
@@ -726,6 +730,7 @@ impl FrameLog {
             Some(blank) => Ok(blank),
             None => {
                 self.provisional += 1;
+                metrics::counter!(crate::metrics_names::RAFT_LOG_ROLL_FALLBACK_TOTAL).increment(1);
                 #[cfg(test)]
                 {
                     self.roll_creates += 1;
@@ -1571,15 +1576,12 @@ fn settle_provisional(dir: &Path, label: &str, config: &FrameLogConfig) -> Resul
     if files.is_empty() {
         return Ok(next);
     }
-    let headed: Vec<(&PathBuf, FrameSegmentHeader)> = files
-        .iter()
-        .filter(|(_, segment)| *segment)
-        .filter_map(|(path, _)| {
-            let bytes = crate::fs::read(path).ok()?;
-            let header = bytes.get(..FRAME_SEGMENT_HEADER_LEN as usize)?;
-            Some((path, FrameSegmentHeader::decode(header).ok()?))
-        })
-        .collect();
+    let mut headed: Vec<(&PathBuf, FrameSegmentHeader)> = Vec::new();
+    for (path, segment) in &files {
+        if *segment && let Some(header) = provisional_header(path)? {
+            headed.push((path, header));
+        }
+    }
     let newest = segment_firsts(dir)?.last().copied();
     let kept = match (headed.as_slice(), newest) {
         ([(path, header)], Some(newest)) if follows_newest(dir, label, config, newest, header)? => {
@@ -1615,6 +1617,19 @@ fn settle_provisional(dir: &Path, label: &str, config: &FrameLogConfig) -> Resul
     }
     sync_dir(dir)?;
     Ok(next)
+}
+
+/// The header of the provisional segment at `path`, or `None` when the file
+/// is too short to hold one or what it holds does not decode. A read error
+/// fails the open: removing a file this run could not read may lose
+/// written entries.
+fn provisional_header(path: &Path) -> Result<Option<FrameSegmentHeader>> {
+    let file = OpenOptions::new().read(true).open(path)?;
+    let mut bytes = [0; FRAME_SEGMENT_HEADER_LEN as usize];
+    if crate::io::read_at(&file, &mut bytes, 0)? < bytes.len() {
+        return Ok(None);
+    }
+    Ok(FrameSegmentHeader::decode(&bytes).ok())
 }
 
 /// Whether segment `newest` holds a frame, has no torn tail, and ends
