@@ -158,7 +158,7 @@ const MEMBER_BUDGET: usize = 160 * 1024;
 const PROCESS_RESERVE: usize = 8 * 1024 * 1024;
 
 /// What an idle memory group may cost, the group and its empty log
-/// together. The design asked for 32 KiB. This measures about 70 KB at the
+/// together. The design asked for 32 KiB. This measures about 72 KB at the
 /// pinned openraft, nearly all of it openraft's own: its four channels'
 /// first blocks and the six tasks every node spawns, none of which its
 /// config turns off. That cost is accepted ("Decisions" in the design), and

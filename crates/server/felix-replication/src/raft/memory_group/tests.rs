@@ -120,9 +120,10 @@ fn vote_from(from: MemberId, to: MemberId) -> RaftRequest {
     }
 }
 
-/// A memory group has one voter for good: the runtime's membership calls
-/// find no Raft member for the shard (its slot holds none), a peer's message is refused before any member sees it, and a
-/// membership naming another member stops the group before it is in the log.
+/// A memory group has one voter for good. The runtime's membership calls
+/// find no Raft member for the shard, because its slot holds none. A peer's
+/// message is refused before any member sees it, and a membership naming
+/// another member stops the group before it is in the log.
 #[tokio::test]
 async fn a_memory_group_refuses_a_second_voter() {
     let (runtime, _lease, member) = open(3).await;

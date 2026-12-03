@@ -1,7 +1,8 @@
 # In-memory stream shards as single-voter Raft groups: design
 
 Status: decided. `MemLog` (step 2 of the pull request sequence) and the
-runtime's memory groups (step 3) are built; the broker opens none yet. The release in "Moving a live owner's shard" runs on
+runtime's memory groups (step 3) are built; the broker opens none yet. The
+release in "Moving a live owner's shard" runs on
 today's in-memory path
 ([#3526](https://github.com/GetFelix/felix/issues/3526)). `FelixRaftReplace`
 is still only planned. Tracks
@@ -241,11 +242,12 @@ because a memory group has exactly one voter and can never get another:
   its only voter. Every membership change is refused before it is proposed,
   and the runtime admits no peer message for a memory group, so no other
   member can ever vote in it. As built, `initialize` and `retarget` find no
-  Raft member for a memory shard, a peer message for one is refused before any member sees it
-  (`runtime/admission.rs`), and the group's log refuses a membership entry
-  that names anyone else, which stops the group before the entry takes
-  effect (`memory_group/alone.rs` `OneVoterLog`). The group also sends
-  nothing: its network reaches no peer. A restarted broker cannot rejoin it either: the
+  Raft member for a memory shard, a peer message for one is refused before
+  any member sees it (`runtime/admission.rs`), and the group's log refuses a
+  membership entry that names anyone else, which stops the group before the
+  entry takes effect (`memory_group/alone.rs` `OneVoterLog`). The group
+  sends nothing either, because its network reaches no peer. A restarted
+  broker cannot rejoin it: the
   group's identity includes a member id drawn at random when it opens
   (`random_copy_id`), so the old group and the new one never share a voter.
 - **A restart is a new group.** The process that held the vote is gone, and
@@ -329,9 +331,10 @@ accepted and then hang. For a memory group both answers read the lease: on a
 lapse dispatch answers unavailable with the lease reason, `serves_reads` is
 false, and a new subscribe gets the same `LeaseLapsed` refusal it gets today.
 Existing subscribers are ended the way the engine ends a leaderless member's
-(`shards/raft.rs:1628` `end_deposed_subscriptions`), naming no owner. As built, the group serves again as soon as the lease holds.
-Checking that the assignment still names this broker at its generation, and
-closing the group if it does not, is the broker's job and is not built yet.
+(`shards/raft.rs:1628` `end_deposed_subscriptions`), naming no owner. As
+built, the group serves again as soon as the lease holds. Checking that the
+assignment still names this broker at its generation, and closing the group
+if it does not, is the broker's job and is not built yet.
 
 This keeps today's argument for a silent owner intact. The broker stops a
 margin before the control plane can declare it down, and the control plane
@@ -347,7 +350,8 @@ the write is in the log but is not acknowledged, and the client is told the
 outcome is unknown
 (`a_memory_group_stops_admitting_when_the_broker_lease_lapses`). Without the
 second read, a write admitted just before the lapse could be acknowledged
-while a successor on another broker already serves the shard. `memory_reads` refuses a new reader with `LeaseLapsed`
+while a successor on another broker already serves the shard.
+`memory_reads` refuses a new reader with `LeaseLapsed`
 (`a_lapsed_memory_group_refuses_a_new_subscribe`).
 
 `LeaseState` stays for its clock and for the head and placement the Raft
@@ -546,8 +550,8 @@ all of it is openraft's floor: each node spawns six tasks (its core, the
 state machine worker, a step-down watcher and three deadline notifiers) and
 allocates the first block of four channels, and no config setting turns
 these off. Smaller channel sizes do not help, because a channel's first
-block has a fixed size. That is the accepted cost: single-voter openraft
-groups ship in 0.8 at about 72 KB each, and
+block has a fixed size. The cost is accepted: single-voter openraft groups
+ship in 0.8 at about 72 KB each, and
 `an_idle_memory_group_stays_within_its_budget` holds them under 80 KiB.
 
 ### The perf gate
