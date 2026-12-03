@@ -97,7 +97,7 @@ async fn a_set_newer_than_a_committed_vote_opens_with_no_mark() {
     let dir = tempdir().expect("tempdir");
     {
         let log = open(&dir, FsyncMode::OnCommit);
-        log.commit_vote_for_tests(3, "a").await.expect("commit");
+        log.commit_vote(3, "a").await.expect("commit");
     }
     // As above, an order the writes rule out: the mark was for generation 3.
     set::store(dir.path(), &set_at(7), None).expect("store");

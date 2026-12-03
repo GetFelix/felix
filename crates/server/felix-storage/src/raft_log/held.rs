@@ -93,7 +93,7 @@ pub(crate) fn generation_at(
         let position = reader
             .position_of(&scanned.index, index, scanned.valid_bytes, label)
             .map_err(io::Error::other)?;
-        return record_generation_at(path, *id, label, scanned.header.version, position)
+        return record_generation_at(path, *id, label, position)
             .map(Some)
             .map_err(io::Error::other);
     }

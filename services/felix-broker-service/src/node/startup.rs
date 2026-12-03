@@ -103,9 +103,8 @@ pub(super) async fn wire_broker(
     let ingress_router = cluster
         .as_ref()
         .map(|(_, ingress, _, _)| Arc::clone(ingress));
-    // A record with its publisher is storage format v6, which an older build
-    // refuses to open, so a cluster waits for its fleet to finalize it and a
-    // lone broker for its operator to ask.
+    // A record with its publisher is one an older build refuses, so a cluster waits
+    // for its fleet to finalize it and a lone broker for its operator to ask.
     if config.membership.is_some() {
         let fleet = Arc::clone(fleet);
         broker.record_publishers_when(move || {
@@ -114,14 +113,13 @@ pub(super) async fn wire_broker(
     } else if config.record_publishers {
         broker.record_publishers_when(|| true);
     }
-    // A record with headers is storage format v8, which an older build refuses
-    // to open, so a cluster member enables them once its fleet has finalized
-    // `record_headers`. A lone broker has no older peer, and a client opts in
+    // A record with headers is one an older build refuses, so a cluster member
+    // enables them once its fleet has finalized `record_headers`. A lone broker has no older peer, and a client opts in
     // by sending them. An operator who must keep the log readable by older
     // builds turns publishing them off, but reads stay on so a log that holds
     // headers still delivers them. The Kafka listener adds its own opt-in
     // (`FELIX_KAFKA_RECORD_HEADERS`), since nearly every Kafka producer sends
-    // keys and this gate alone would move a lone broker to v8 for them.
+    // keys and this gate alone would put headers on a lone broker for them.
     if config.membership.is_some() {
         let fleet = Arc::clone(fleet);
         broker.record_headers_when(move || fleet.supports(felix_common::fleet::RECORD_HEADERS));

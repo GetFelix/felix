@@ -325,7 +325,7 @@ async fn the_fold_steps_over_membership_and_counter_records() {
         headers: None,
     })
     .collect();
-    log.append_v9_for_tests(&records, 1)
+    log.append_at_generation_for_tests(&records, 1)
         .await
         .expect("append behind the fold");
 

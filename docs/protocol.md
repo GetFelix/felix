@@ -2795,9 +2795,8 @@ Where the publisher comes from:
   delivery, a replay from any offset, a follower promoted to leader and a
   consumer group all see the same value. The record stores the principal id,
   at most 255 bytes, never the token. A subject longer than that is not
-  recorded. Storing it needs storage format v6 (see
-  [`storage-format.md`](storage-format.md)), which an older build refuses to
-  open, so it is off until enabled: in a cluster by finalizing the
+  recorded. It is off until enabled (see
+  [`storage-format.md`](storage-format.md)): in a cluster by finalizing the
   `publisher_principal` fleet feature, and on a broker outside a cluster with
   `FELIX_RECORD_PUBLISHERS=true`. Records written before then have no
   publisher, and neither do records from a connection with no principal.

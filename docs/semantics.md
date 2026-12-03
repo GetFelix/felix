@@ -101,7 +101,8 @@ device first. An in-memory stream acknowledges when the publish is queued, and
 has nothing to commit.
 
 **With `FELIX_ACK_ON_COMMIT=0` (or `ack_on_commit: false`), a `Leader` ack is
-sent when the publish is queued, before it is written.** The record is lost if the leader crashes before the
+sent when the publish is queued, before it is written.** A read right after the
+ack may not see the record yet. The record is lost if the leader crashes before the
 write, or if its lease lapses while the record waits in the queue. The worker
 refuses that write, and has to: another broker may lead the shard by then, and
 writing it late is the split brain the lease exists to prevent. To narrow the

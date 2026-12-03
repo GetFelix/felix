@@ -91,17 +91,6 @@ fn this_build_reports_what_it_implements() {
 }
 
 #[test]
-fn record_generations_is_reported_and_waits_for_generation_start() {
-    assert!(IMPLEMENTED.contains(&RECORD_GENERATIONS));
-    assert!(
-        FleetGate::for_this_build()
-            .reported()
-            .contains(RECORD_GENERATIONS.name())
-    );
-    assert_eq!(prerequisites(RECORD_GENERATIONS.name()), [GENERATION_START]);
-}
-
-#[test]
 fn record_headers_is_implemented() {
     assert!(IMPLEMENTED.contains(&RECORD_HEADERS));
     assert!(
@@ -277,8 +266,6 @@ fn every_feature_is_safe_to_read_as_off_before_registration() {
         | "group_cursor_dependencies"
         // Off, a clustered broker refuses records with headers.
         | "record_headers"
-        // Off, a log stays on the format every broker reads.
-        | "record_generations"
         // Off, a Raft log fsyncs before openraft counts an entry.
         | "raft_written_commit"
         // Off, a broker does not stand or re-send kept sets.
