@@ -1003,7 +1003,9 @@ named `<first index, 20 digits>.frames` with the index beside it as
   log for now: they read the commit from the record log's replica state. Indexes are rebuilt at open. A copy to a new directory is
   built in a sibling directory, every file and that directory synced, then
   renamed into place and the parent synced, so a power cut leaves the
-  destination complete or absent. It also carries every other file an open
+  destination complete or absent. The source is closed first, and a close
+  waits out any write still running, a purge's segment removal included,
+  so the source cannot change under the copy. It also carries every other file an open
   reads: the purged id, the re-form epochs, the adopted-base mark, the
   reservation, the vote, the commit id (`raft-committed`), the snapshot,
   the carried floor and the forgotten batches.

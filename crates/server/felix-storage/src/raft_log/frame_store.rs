@@ -76,6 +76,11 @@ struct Inner {
     sync_turn: tokio::sync::Mutex<()>,
     failed: parking_lot::Mutex<Option<String>>,
     closed: AtomicBool,
+    /// Held shared by every write to the directory and alone by a close,
+    /// so a write that found the log open ends before the close returns.
+    /// Without it, a purge's removal behind a close could unlink segments
+    /// of the log a later open or copy took over.
+    writes: parking_lot::RwLock<()>,
     progress: OnceLock<Box<dyn Fn() + Send + Sync>>,
     vote: parking_lot::Mutex<VoteFile>,
     committed: parking_lot::Mutex<Committed>,
@@ -163,6 +168,7 @@ impl FrameStore {
             sync_turn: tokio::sync::Mutex::new(()),
             failed: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
+            writes: parking_lot::RwLock::new(()),
             progress: OnceLock::new(),
             vote: parking_lot::Mutex::new(vote),
             committed: parking_lot::Mutex::new(Committed {
@@ -191,7 +197,11 @@ impl FrameStore {
     /// [`StorageError::Closed`].
     pub async fn close(&self) -> Result<()> {
         let synced = RaftStore::sync(self).await;
-        self.inner.closed.store(true, Ordering::Release);
+        {
+            // Waits out a write already past its check; it is short.
+            let _writes = self.inner.writes.write();
+            self.inner.closed.store(true, Ordering::Release);
+        }
         self.inner.stop();
         synced
     }
@@ -209,6 +219,13 @@ impl Inner {
             }),
             None => Ok(()),
         }
+    }
+
+    /// Checked usable, held until the write ends: see `writes`.
+    fn writing(&self) -> Result<parking_lot::RwLockReadGuard<'_, ()>> {
+        let writes = self.writes.read();
+        self.check_usable()?;
+        Ok(writes)
     }
 
     fn poison(&self, reason: String) {
@@ -249,9 +266,10 @@ impl Inner {
         records: Vec<AppendRecord>,
         writers: WrittenBy,
     ) -> Appended<FramePending> {
-        if let Err(error) = self.check_usable() {
-            return Err(refusal(error, Some(records)));
-        }
+        let _writes = match self.writing() {
+            Ok(writes) => writes,
+            Err(error) => return Err(refusal(error, Some(records))),
+        };
         let mut log = self.log.write();
         if first != log.next_index() {
             return Ok(None);
@@ -487,7 +505,8 @@ impl RaftStore for FrameStore {
     }
 
     fn write_while_open<T>(&self, write: impl FnOnce() -> io::Result<T>) -> Result<T> {
-        // Under the log's lock, so a close cannot slip in between.
+        let _writes = self.inner.writes.read();
+        // Under the log's lock too, so no append or cut runs beside it.
         let _log = self.inner.log.read();
         if self.is_closed() {
             return Err(StorageError::Closed(self.inner.label.clone()));
@@ -599,7 +618,7 @@ impl RaftStore for FrameStore {
 
     fn truncate(&self, offset: Offset) -> impl Future<Output = Result<()>> + Send {
         self.blocking(move |inner| {
-            inner.check_usable()?;
+            let _writes = inner.writing()?;
             let mut log = inner.log.write();
             if offset >= log.next_index() {
                 return Ok(());
@@ -623,7 +642,7 @@ impl RaftStore for FrameStore {
 
     fn reset_to(&self, base: Offset) -> impl Future<Output = Result<()>> + Send {
         self.blocking(move |inner| {
-            inner.check_usable()?;
+            let _writes = inner.writing()?;
             let mut log = inner.log.write();
             if base == log.next_index() && log.last_held().is_none() {
                 return Ok(());
@@ -647,7 +666,7 @@ impl RaftStore for FrameStore {
 
     fn open_gap(&self, first: Offset) -> impl Future<Output = Result<()>> + Send {
         self.blocking(move |inner| {
-            inner.check_usable()?;
+            let _writes = inner.writing()?;
             let epoch = epochs(&inner.dir)?
                 .into_iter()
                 .find(|epoch| epoch.first.index == first)
@@ -672,7 +691,7 @@ impl RaftStore for FrameStore {
 
     fn trim_before(&self, before: Offset) -> impl Future<Output = Result<()>> + Send {
         self.blocking(move |inner| {
-            inner.check_usable()?;
+            let _writes = inner.writing()?;
             let Some(purged) = before.checked_sub(1) else {
                 return Ok(());
             };
@@ -695,7 +714,7 @@ impl RaftStore for FrameStore {
     ) -> impl Future<Output = Result<()>> + Send {
         let leader = leader.to_owned();
         self.blocking(move |inner| {
-            inner.check_usable()?;
+            let _writes = inner.writing()?;
             let mut vote = inner.vote.lock();
             vote.save(&inner.dir, &inner.label, generation, &leader, committed)
         })
@@ -727,7 +746,7 @@ impl RaftStore for FrameStore {
             return Ok(());
         }
         self.blocking(move |inner| {
-            inner.check_usable()?;
+            let _writes = inner.writing()?;
             let (offset, generation) = {
                 let committed = inner.committed.lock();
                 (committed.offset, committed.generation)

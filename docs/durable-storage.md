@@ -2434,7 +2434,11 @@ the purged id, synced, and returns; the segments below it are unlinked
 behind it. A crash part way leaves segments whose records are not
 entries; the open ignores them and the next purge removes them. An unlink
 that fails stops the log, since its segment is already off the log's list
-and a later reset would leave it beside the new base. Two kinds of purge
+and a later reset would leave it beside the new base. A close waits for a
+removal already under way and stops any that has not started. Once the
+close returns, nothing unlinks a segment in that directory, which a
+reopen, a copy or a restore may own by then. The next purge removes what
+a stopped removal left. Two kinds of purge
 still wait for every queued flush first, under the log's flush lock: one
 that empties the log (at or past its last entry, as after a snapshot
 install), since it drops the records those flushes wait on, and any purge
@@ -2446,6 +2450,8 @@ segment is still on disk.
 > `crates/server/felix-storage/src/raft_log/tests/crash_points.rs`,
 > `a_cut_at_each_step_of_a_purges_removal_leaves_the_log_after_its_id`,
 > `a_failed_unlink_behind_a_purge_stops_the_log_before_a_reset`;
+> `crates/server/felix-storage/src/raft_log/frame_store/tests.rs`,
+> `nothing_reaches_the_directory_after_a_close`;
 > `crates/server/felix-storage/src/raft_log/tests/purge.rs`,
 > `a_read_over_a_purge_whose_removal_is_held_returns_nothing_purged`;
 > `crates/server/felix-replication/src/raft/tests/core_stall.rs`,
