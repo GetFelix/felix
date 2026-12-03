@@ -171,7 +171,7 @@ impl SegmentSet {
     pub(super) fn append(&mut self, records: &[AppendRecord]) -> Result<(Offset, Offset)> {
         self.check_open()?;
         if self.would_roll_within(records, false) {
-            self.roll_for(records)?;
+            self.roll()?;
         }
         self.active.append(records)
     }
@@ -216,14 +216,13 @@ impl SegmentSet {
 
     /// Every trim record at or after `from` and below `to`, oldest first.
     ///
-    /// Reads only the segments that can hold one (v7), and in them only
-    /// record headers until a trim turns up. For rebuilding the head floor
-    /// at open, under the lock.
+    /// Reads only record headers until a trim turns up. For rebuilding the
+    /// head floor at open, under the lock.
     pub(super) fn trim_records(&self, from: Offset, to: Offset) -> Result<Vec<LogRecord>> {
         let mut out = Vec::new();
         let mut budget = ReadBudget::unbounded().with_trims(TrimRecords::Only);
         for entry in &self.sealed {
-            if !entry.holds_trims || entry.next_offset() <= from {
+            if entry.next_offset() <= from {
                 continue;
             }
             if entry.descriptor.base_offset >= to {
@@ -240,10 +239,7 @@ impl SegmentSet {
                 &mut out,
             )?;
         }
-        if self.active.holds_trims()
-            && self.active.base_offset() < to
-            && self.active.next_offset() > from
-        {
+        if self.active.base_offset() < to && self.active.next_offset() > from {
             self.active_reader.read_from_position(
                 self.active.index().seek_position(from),
                 from,
@@ -255,28 +251,6 @@ impl SegmentSet {
         }
         out.retain(|record| record.offset < to);
         Ok(out)
-    }
-
-    /// Whether the newest sealed segment may hold trim records, which every
-    /// segment after one that does may too.
-    pub(super) fn newest_sealed_holds_trims(&self) -> bool {
-        self.sealed.last().is_some_and(|entry| entry.holds_trims)
-    }
-
-    /// The first offset a trim record can be at: the base of the oldest v7
-    /// segment, or the tail when there is none.
-    pub(super) fn first_trimmable_offset(&self) -> Offset {
-        self.sealed
-            .iter()
-            .find(|entry| entry.holds_trims)
-            .map(|entry| entry.descriptor.base_offset)
-            .unwrap_or_else(|| {
-                if self.active.holds_trims() {
-                    self.active.base_offset()
-                } else {
-                    self.tail_offset()
-                }
-            })
     }
 
     /// Changes whenever a truncation or reset may have rewritten bytes a
@@ -457,7 +431,7 @@ impl ReadPlan {
     /// made with that offset as its start. `None` when the plan holds no
     /// such record; `Some(None)` when its segment predates v9.
     #[cfg(feature = "raft")]
-    pub(super) fn generation_at(&self, offset: Offset, label: &str) -> Result<Option<Option<u64>>> {
+    pub(super) fn generation_at(&self, offset: Offset, label: &str) -> Result<Option<u64>> {
         // The record is in the first span or nowhere: a plan starts at the
         // segment holding its start.
         match self.spans.first() {

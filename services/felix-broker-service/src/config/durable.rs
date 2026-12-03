@@ -83,8 +83,6 @@ impl DurableStorageConfig {
             offload: None,
             // Set from the broker's cluster configuration when the stores open.
             retention_hold: LogConfig::default().retention_hold,
-            // Each store's provider gives its logs a gate of their own.
-            generations: Default::default(),
             // The broker's own logs are stream, cache and counter logs.
             raft_log: false,
         };

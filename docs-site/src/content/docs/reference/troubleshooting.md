@@ -69,9 +69,9 @@ not share a port, and that is refused at startup. Any other conflict is an
 
 A torn record at the end of the newest segment is repaired at startup. Damage
 anywhere else is fatal, and the error names the shard, segment and position:
-refusing to start beats silently losing acknowledged records. A segment
-written by a newer build is refused the same way, which is why a storage format
-upgrade does not roll back. See
+refusing to start beats silently losing acknowledged records. A segment of a
+version this build does not read, older or newer, is refused the same way,
+which is why a storage format upgrade does not roll back. See
 [Durable Storage](/architecture/durable-storage/) and
 [Upgrades](/deployment/upgrades/#storage-format-the-one-that-does-not-roll-back).
 

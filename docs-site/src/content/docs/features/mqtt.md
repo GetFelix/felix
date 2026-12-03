@@ -112,8 +112,8 @@ one topic goes to one shard, so a topic keeps its order. The header names are in
 
 Storing headers needs the broker to accept record headers, which a single broker
 does by default and a clustered one does once its fleet has finalized
-`record_headers`. The first MQTT publish to a mounted stream is what moves its
-logs to storage format v8, so mounting a stream is the step that opts in. See
+`record_headers`. Every MQTT message carries headers, so mounting a stream is
+the step that opts it in to storing them. See
 [upgrades](/deployment/upgrades/).
 
 A refused publish is always answered or counted. A publish to a topic under no

@@ -350,15 +350,15 @@ A broker reports twenty-two features: `generation_start`, `majority_ack`,
 `publisher_principal`, `fenced_caches`, `stream_incarnations`,
 `group_cursor_dependencies`, `cache_incarnations`, `head_trim`,
 `raft_head_trim`, `record_headers`, `raft_record_headers`,
-`record_generations`, `raft_atomic_commit`, `raft_stream_purge`, `raft_consumer_groups`,
-`raft_follower_read`, `raft_written_commit`, `raft_conditional_batches` and `raft_alone_reform`. Two more, `joint_fence` and `replica_election`, are never reported: an operator finalizes them once the
+`raft_atomic_commit`, `raft_stream_purge`, `raft_consumer_groups`,
+`raft_follower_read`, `raft_written_commit`, `raft_conditional_batches`, `raft_alone_reform` and `raft_abandon`. Two more, `joint_fence` and `replica_election`, are never reported: an operator finalizes them once the
 brokers offer the peer capabilities they need (see
 [Failover without the control plane](/deployment/failover-without-control-plane/#turning-it-on)).
 
 Support turns nothing on. `POST /v1/fleet/features/{feature}/finalize`
 (`node.manage:cluster:*`) enables a feature, and is refused with 409 unless
 every live or draining broker supports it. It is also refused before the
-features it only works alongside: `majority_ack` and `record_generations`
+features it only works alongside: `majority_ack`
 before `generation_start`, `raft_head_trim` before `head_trim`,
 `raft_record_headers` before `record_headers`, `raft_atomic_commit` before
 `atomic_commit`, `raft_stream_purge` before `head_trim` and `raft_head_trim`,

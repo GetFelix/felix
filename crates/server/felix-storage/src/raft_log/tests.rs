@@ -177,7 +177,7 @@ pub(crate) async fn store(raft: &RaftLog<Types, Codec>, entries: &[TestEntry]) -
             generation = stamped;
             records.push(record);
         }
-        log.append_v9_for_tests(&records, generation)
+        log.append_at_generation_for_tests(&records, generation)
             .await
             .map_err(io::Error::other)?;
         // The hook never rolls on size, so each run gets its own segment.
@@ -402,7 +402,7 @@ async fn an_unknown_writer_is_never_a_term_zero_entry() {
     let raft = open(&dir);
     store(&raft, &[blank(0, 0)]).await.expect("store");
     raft.disk_log()
-        .append_v9_for_tests(&[record(RecordMark::None, b"copied")], UNKNOWN_WRITER)
+        .append_at_generation_for_tests(&[record(RecordMark::None, b"copied")], UNKNOWN_WRITER)
         .await
         .expect("append");
     assert_eq!(
@@ -428,10 +428,9 @@ async fn an_unknown_writer_is_never_a_term_zero_entry() {
     );
 }
 
-/// A record in a segment older than v9 has no generation at all, and is no
-/// entry either.
+/// A record of an unknown writer has no term, and is no entry.
 #[tokio::test]
-async fn a_record_without_a_generation_is_no_entry() {
+async fn a_record_of_an_unknown_writer_is_no_entry() {
     let dir = tempdir().expect("dir");
     // Written before the directory became a Raft log's.
     let plain = LogConfig {
@@ -447,7 +446,7 @@ async fn a_record_without_a_generation_is_no_entry() {
     let raft = open(&dir);
     assert_eq!(
         raft.disk_log().writer_at(0).await.expect("writer"),
-        WriterAt::Unstamped
+        WriterAt::Generation(crate::log::UNKNOWN_WRITER)
     );
     assert_eq!(
         raft.log_state().await.expect_err("state").kind(),
@@ -507,7 +506,7 @@ async fn a_blank_entry_must_name_its_own_generation() {
     let dir = tempdir().expect("dir");
     let raft = open(&dir);
     raft.disk_log()
-        .append_v9_for_tests(
+        .append_at_generation_for_tests(
             &[record(RecordMark::GenerationStart, &7u64.to_be_bytes())],
             3,
         )
@@ -540,10 +539,7 @@ async fn the_vote_is_read_from_the_ballot() {
         (0, 7, false)
     );
 
-    raft.disk_log()
-        .commit_vote_for_tests(4, "2")
-        .await
-        .expect("commit");
+    raft.disk_log().commit_vote(4, "2").await.expect("commit");
     let vote = reader.read_vote().await.expect("vote").expect("some");
     assert_eq!(
         (

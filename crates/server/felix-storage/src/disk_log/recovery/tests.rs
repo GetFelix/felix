@@ -5,7 +5,7 @@ use tempfile::{TempDir, tempdir};
 
 use super::*;
 use crate::log::{AppendRecord, FsyncMode};
-use crate::segment::format::SEGMENT_HEADER_LEN;
+use crate::segment::format::{RECORD_HEADER_LEN, SEGMENT_HEADER_LEN};
 
 fn segment_path(dir: &Path, id: SegmentId) -> PathBuf {
     dir.join(segment_file_name(id))
@@ -13,7 +13,7 @@ fn segment_path(dir: &Path, id: SegmentId) -> PathBuf {
 
 fn config() -> LogConfig {
     LogConfig {
-        segment_size_bytes: SEGMENT_HEADER_LEN + 80,
+        segment_size_bytes: SEGMENT_HEADER_LEN + 2 * (RECORD_HEADER_LEN + 9) + 6,
         index_spacing_bytes: 32,
         fsync_mode: FsyncMode::None,
         preallocate_segments: false,
@@ -924,14 +924,14 @@ fn snapshot_dir(dir: &TempDir) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 fn rewrite_version(dir: &TempDir, id: SegmentId, version: u16) {
     let path = segment_path(dir.path(), id);
     let mut bytes = std::fs::read(&path).expect("read");
-    let mut header = crate::segment::SegmentHeader::decode(&bytes).expect("header");
-    header.version = version;
-    bytes[..SEGMENT_HEADER_LEN as usize].copy_from_slice(&header.encode());
+    let header = crate::segment::SegmentHeader::decode(&bytes).expect("header");
+    bytes[..SEGMENT_HEADER_LEN as usize].copy_from_slice(&header.encode_at(version));
     std::fs::write(&path, bytes).expect("write");
 }
 
 /// **A segment older than this build reads is refused at open, never cut.**
-/// Each shape below has damage recovery would repair in a current segment:
+/// Segment versions 2 to 8 are refused. Each shape below has damage
+/// recovery would repair in a current segment:
 /// a torn tail on the old segment itself, or a torn retired segment before
 /// an old active one. The open must fail naming the version, and leave every
 /// file as it was, since a repair here would delete records.
@@ -963,39 +963,42 @@ fn an_old_version_segment_is_refused_and_nothing_is_cut() {
         ),
         ("the oldest sealed segment", |_, _| {}),
     ];
-    for (at, (shape, damage)) in shapes.into_iter().enumerate() {
-        let dir = tempdir().expect("dir");
-        populate(&dir, if at == 0 { 1 } else { 12 });
-        let ids = discover_segment_ids(dir.path()).expect("ids");
-        let old = if at == 3 {
-            ids[0]
-        } else {
-            *ids.last().expect("ids")
-        };
-        rewrite_version(&dir, old, 2);
-        if at < 2 {
-            torn_tail(&dir, old);
-        }
-        damage(&dir, &ids);
-        let before = snapshot_dir(&dir);
+    for version in [2, 3, 4, 5, 6, 7, 8] {
+        for (at, (shape, damage)) in shapes.iter().enumerate() {
+            let dir = tempdir().expect("dir");
+            populate(&dir, if at == 0 { 1 } else { 12 });
+            let ids = discover_segment_ids(dir.path()).expect("ids");
+            let old = if at == 3 {
+                ids[0]
+            } else {
+                *ids.last().expect("ids")
+            };
+            rewrite_version(&dir, old, version);
+            if at < 2 {
+                torn_tail(&dir, old);
+            }
+            damage(&dir, &ids);
+            let before = snapshot_dir(&dir);
 
-        let err = match reopen(&dir) {
-            Err(StorageError::Corruption(err)) => err,
-            other => panic!("{shape}: expected a refusal, got {other:?}"),
-        };
-        assert_eq!(
-            (err.kind.clone(), err.site.segment),
-            (CorruptionKind::SegmentVersion { found: 2 }, Some(old)),
-            "{shape}"
-        );
-        assert!(
-            err.to_string().contains("segment version 2"),
-            "{shape}: {err}"
-        );
-        assert_eq!(
-            snapshot_dir(&dir),
-            before,
-            "{shape}: the open changed files"
-        );
+            let err = match reopen(&dir) {
+                Err(StorageError::Corruption(err)) => err,
+                other => panic!("v{version} {shape}: expected a refusal, got {other:?}"),
+            };
+            assert_eq!(
+                (err.kind.clone(), err.site.segment),
+                (CorruptionKind::SegmentVersion { found: version }, Some(old)),
+                "v{version} {shape}"
+            );
+            assert!(
+                err.to_string()
+                    .contains(&format!("segment version {version}")),
+                "v{version} {shape}: {err}"
+            );
+            assert_eq!(
+                snapshot_dir(&dir),
+                before,
+                "v{version} {shape}: the open changed files"
+            );
+        }
     }
 }

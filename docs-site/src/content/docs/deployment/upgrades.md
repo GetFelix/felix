@@ -180,8 +180,7 @@ was down during the finalize too.
 older release has nothing to roll back to, so its first broker registration
 finalizes every feature its brokers report, in order, except
 `publisher_principal`, which stays an opt-in because it grows every record by
-its publisher's id, `record_generations`, the one-way move to a new storage
-format (see [`record_generations`](#record_generations)), and `joint_fence` and `replica_election`, which an operator
+its publisher's id, and `joint_fence` and `replica_election`, which an operator
 finalizes (see [Failover without the control
 plane](/deployment/failover-without-control-plane/#turning-it-on)). The control plane treats a cluster as new when no shard
 of a stream or cache was ever placed on a broker, the control plane was never
@@ -195,7 +194,7 @@ control-plane member is still starting when the brokers register, the
 control plane retries the finalize in the background until every member
 answers, for up to ten minutes. If it gives up, it logs a warning, and the
 features are finalized as on an upgraded cluster, with the runbook below. Everything below applies to a cluster upgraded from an older
-release, and to `publisher_principal` and `record_generations`.
+release, and to `publisher_principal`.
 
 #### A new cluster: the first broker's configuration wins
 
@@ -273,10 +272,8 @@ before.
 - **Finalize it only after every broker runs a version that supports it.**
   The control plane refuses the finalize otherwise, and the dry run above
   names the brokers still missing it.
-- **It is one-way twice over.** Beyond the gate refusing an older broker, the
-  first record rolls each log onto a v4 segment, which an older build cannot
-  open (see [Storage format](#storage-format-the-one-that-does-not-roll-back)).
-  Take a backup before finalizing.
+- **It is one-way.** Once it is finalized the control plane refuses an older
+  broker. Take a backup before finalizing.
 - **Shards already serving are not interrupted.** A shard keeps the
   generation it had when you finalized, and its leader writes no record at
   that generation, even when it restarts: the records it holds at that
@@ -393,7 +390,7 @@ by the same round before it is acknowledged.
 Once finalized, a cluster member accepts atomic commits: an event and its state
 updates written as one record. Until then a commit over QUIC is refused with
 `invalid_request` ("atomic commits are not enabled for this fleet"). The
-record needs storage format v5 and a replication mark an older build refuses.
+record needs a replication mark an older build refuses.
 
 - **Replication carries it.** A replica that predates the record would refuse
   the batch and stop replicating, so the cluster waits for the whole fleet.
@@ -408,9 +405,8 @@ Once finalized, a durable stream stores the principal that published each
 record, and subscribers and consumer groups that ask are told it (see
 [Who published an event](../../api/broker-api/#who-published-an-event)).
 
-- **It is the one-way step.** A record with its publisher is storage format
-  v6, which an older broker refuses to open, and the feature is what lets a
-  broker write one. Take a backup first.
+- **It is the one-way step.** The feature is what lets a broker write a record
+  with its publisher, and the finalize cannot be undone. Take a backup first.
 - **Replication carries it.** A follower that predates the feature refuses a
   batch with publishers, which is why it waits for the whole fleet.
 - **Cost.** Each record grows by its publisher's length plus one byte: about
@@ -553,8 +549,8 @@ every trim and writes nothing. A `trim_before` over QUIC is refused with
 `feature_not_enabled` and `detail.reason` `head_trim`. The Kafka listener
 has no request that trims.
 
-- **It is the one-way step.** A trim record is storage format v7, which an
-  older broker refuses to open. Take a backup first.
+- **It is the one-way step.** The finalize cannot be undone. Take a backup
+  first.
 - **Replication carries it.** A trim ships with a mark of its own, and a
   follower that predates the feature would refuse the batch and stop
   replicating there. A leader also sends a batch holding a trim only to a
@@ -638,10 +634,8 @@ forwarding carry them. Until then a broker in a cluster does not offer
 `EXT_RECORD_HEADERS`, so a client never sends any. A frame that carries them
 anyway is refused as invalid (`unsupported frame flags`) and nothing is stored.
 
-- **It is the one-way step.** A record with headers is storage format v8,
-  which an older broker refuses to open. A log moves onto v8 only at the first
-  record that has headers, so a cluster whose clients never send any stays
-  readable by older builds. Take a backup first.
+- **It is the one-way step.** The finalize cannot be undone. Take a backup
+  first.
 - **Replication carries it.** A batch holding a block goes only to a follower
   that offered `RECORD_HEADERS` in its handshake. A follower that did not is
   held at the first such record rather than sent it bare. The
@@ -654,7 +648,7 @@ anyway is refused as invalid (`unsupported frame flags`) and nothing is stored.
   is forwarded once the owner is upgraded.
 - **Kafka keys and headers** reach this format only with
   `FELIX_KAFKA_RECORD_HEADERS=true`, which is off by default. Enabling the
-  Kafka listener alone never moves a log to v8, though nearly every Kafka
+  Kafka listener alone never stores keys or headers, though nearly every Kafka
   producer sends keys. Setting it is the one-way step for those producers.
 - **A single broker** accepts headers from the start, unless
   `FELIX_RECORD_HEADERS=false`. A data directory that stored a record with
@@ -731,41 +725,6 @@ start.
 
 - **A new cluster** starts with it finalized.
 
-#### `record_generations`
-
-Groundwork for running each shard on Raft, which needs the term of every
-entry in the log itself. Once it is finalized, each durable stream log starts
-its next segment in storage format v9, with an 8-byte generation in every
-record header: the generation of the leader that wrote the record, carried to
-every follower with it. Clients see nothing: reads, offsets and payloads are
-unchanged. Finalize `generation_start` first; the control plane refuses this
-one until it is.
-
-```sh
-felixctl features finalize record_generations --dry-run
-felixctl features finalize record_generations --yes
-```
-
-- **It is the one-way step.** A broker older than this release refuses to
-  open a v9 segment, so after the finalize no broker can be rolled back to
-  one. Take a backup first. Nothing changes on disk until you finalize: the
-  feature turns nothing on by being supported.
-- **Only new segments move.** The segment a log is writing when the broker
-  hears of the finalize is never rewritten. The log moves at its next roll,
-  so a quiet stream can stay on the older format for a while.
-- **Committed votes.** The same gate lets a shard save a committed vote,
-  which the previous release also refuses. Nothing commits a vote yet.
-- **A data directory that has a v9 segment** joins a cluster only once that
-  cluster has finalized `record_generations`. The broker writes a
-  `record-generations` marker in the data directory before the first v9
-  segment, and a broker holding it that registers with a fleet that has not
-  finalized the feature deregisters and stops with an error saying so.
-- **A new cluster** does not finalize it; it stays the operator's step until
-  replicated clusters are measured with it on. A single broker has no fleet
-  and stays on the older format.
-- **Records written before the finalize** keep no generation. A follower on
-  v9 stores them as written by an unknown generation (0) rather than guess.
-
 A control plane older than fleet features sends none, so brokers keep them
 all off. Under the Raft backend a broker's features are kept, and a feature
 can be finalized, only once every control-plane member is at metadata
@@ -806,9 +765,9 @@ second of it starting on a build at the group's version.
 
 ### Storage format: the one that does not roll back
 
-The format version is in every segment header, and one newer than the build
-knows is a `Corruption`, not a warning. A broker will not open a log written
-by a newer build.
+The format version is in every segment header, and one the build does not
+read, older or newer, is a `Corruption`, not a warning. A broker will not open
+a log written by another format version.
 
 That makes a storage format bump irreversible without restoring from backup: a
 broker that has written one segment at the new version cannot be rolled back to
@@ -832,26 +791,12 @@ accepted.
 **So before an upgrade that changes `FORMAT_VERSION`: take a backup, and treat
 the rollout as one-way.**
 
-The current build reads format 9 but writes 3, which the previous release
-reads, so upgrading to it is still reversible. It moves a log to a newer
-version only to hold a record that needs it, and writes each such record only
-once something enables it: a v4 segment for a generation-start record, once
-`generation_start` is finalized (see [`generation_start`](#generation_start)
-above); v5 for an atomic commit, once `atomic_commit` is; and v6 for a record
-with its publisher, once `publisher_principal` is, or on a single broker with
-`FELIX_RECORD_PUBLISHERS=true` (see
-[`publisher_principal`](#publisher_principal)); and v7 for a head trim, once
-`head_trim` is, or from the start on a single broker (see
-[`head_trim`](#head_trim)); and v8 for a record with a key or headers, once
-`record_headers` is, or from the start on a single broker (see
-[`record_headers`](#record_headers)); and v9 for every new segment of a
-stream log, once `record_generations` is (see
-[`record_generations`](#record_generations)), and never on a single
-broker. Every MQTT message carries headers, so an
-MQTT publish to a mounted stream is what moves that stream's logs to v8;
-mounting the stream is the explicit step that opts in, and a broker that
-refuses headers refuses the MQTT publish too. Each of those is the one-way
-step. Consumer-group cursors are not in the segment format but have a layout
+This build reads and writes storage format 9 only. A segment of any other
+version is refused at open, before any record is read, so a data directory an
+older release wrote does not open on this build and nothing in it is cut. 0.8
+starts fresh: move to it with a new data directory. Generation-start records,
+atomic commits, publishers, trims, and keys and headers all go into the same
+version 9 segment once their feature is enabled. Consumer-group cursors are not in the segment format but have a layout
 of their own: a cluster moves to the newer one once
 [`group_cursor_dependencies`](#group_cursor_dependencies) is finalized, and a
 single broker from the start, after which an older build cannot read that

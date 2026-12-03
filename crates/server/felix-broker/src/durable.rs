@@ -68,11 +68,6 @@ impl DurableStorage {
         self.provider.root()
     }
 
-    /// See `Broker::record_generations_when`.
-    pub(crate) fn record_generations_when(&self, gate: impl Fn() -> bool + Send + Sync + 'static) {
-        self.provider.record_generations_when(gate);
-    }
-
     /// Bound one stream's logs by `retention`, open and future, with the
     /// broker-wide bounds for any it leaves unset.
     pub fn set_stream_retention(
@@ -829,16 +824,16 @@ impl StreamLog {
         Ok(end)
     }
 
-    /// See `DiskLog::append_v9_for_tests`. Not an API.
+    /// See `DiskLog::append_at_generation_for_tests`. Not an API.
     #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
     #[doc(hidden)]
-    pub async fn append_v9_for_tests(
+    pub async fn append_at_generation_for_tests(
         &self,
         records: &[AppendRecord],
         generation: u64,
     ) -> Result<AppendResult> {
         self.log
-            .append_v9_for_tests(records, generation)
+            .append_at_generation_for_tests(records, generation)
             .await
             .map_err(BrokerError::from)
     }

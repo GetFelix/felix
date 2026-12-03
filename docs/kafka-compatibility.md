@@ -367,10 +367,8 @@ them. A record with neither has no block, so its bytes are what they always
 were. The key still picks the partition on the producer's side too, so records
 with the same key land on the same shard in order.
 
-The variable is off by default because the first stored block moves the logs to
-storage format v8, which an older build refuses to open, and nearly every Kafka
-producer sends keys. Turning it on is that one-way step, so it is never a side
-effect of enabling the listener. Off, the key and headers are dropped and
+The variable is off by default because nearly every Kafka producer sends keys,
+so storing them is never a side effect of enabling the listener. Off, the key and headers are dropped and
 counted, as they were before the option existed.
 
 A few rules come from Felix's record model:
@@ -556,7 +554,7 @@ All of these are read by the broker. The listener is off unless
 | `FELIX_KAFKA_DEFAULT_NAMESPACE` | unset | Namespace for topic names without a dot. |
 | `FELIX_KAFKA_MAX_CONNECTIONS` | `1024` | Connections served at once. Extra ones are closed on arrival. |
 | `FELIX_KAFKA_MAX_CONNECTIONS_PER_IP` | `128` | Connections one source IP may hold, checked before the total. `0` is unlimited. |
-| `FELIX_KAFKA_RECORD_HEADERS` | `false` | Store a produced record's key and headers instead of dropping them. The first stored one moves the logs to storage format v8, which an older build refuses to open, so this is the one-way step (see [Upgrades](https://docs.getfelix.dev/deployment/upgrades/#record_headers)). Also needs the broker to accept record headers. |
+| `FELIX_KAFKA_RECORD_HEADERS` | `false` | Store a produced record's key and headers instead of dropping them (see [Upgrades](https://docs.getfelix.dev/deployment/upgrades/#record_headers)). Also needs the broker to accept record headers. |
 | `FELIX_KAFKA_AUTH_TIMEOUT_MS` | `10000` | How long a connection has to finish SASL before it is closed. Until then each request is capped at 64 KiB, which is far more than `ApiVersions` and the SASL exchange need. |
 
 With TLS on, the listener serves the same certificate the QUIC listeners do:

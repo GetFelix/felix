@@ -316,7 +316,7 @@ fn a_frame_segment_and_a_record_segment_refuse_each_other() {
             .kind,
         CorruptionKind::SegmentFlags { found: FRAMES_FLAG }
     ));
-    let records = SegmentHeader::at_version(40, 7, FORMAT_VERSION).encode();
+    let records = SegmentHeader::new(40, 7).encode();
     let mut longer = records.to_vec();
     longer.extend_from_slice(&[0; 4]);
     assert!(matches!(
