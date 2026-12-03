@@ -3186,8 +3186,10 @@ Two things are left for the pull request that puts stream shards on Raft
 Memory per member is measured by a test
 (`crates/server/felix-replication/tests/raft_memory.rs`): 120 idle members
 in one process, a third of them leaders, counting live heap bytes added on
-top of the open logs: 115 KB at the pinned openraft rev, 235 KB on 0.10.1.
-It fails above 160 KB and runs in PR CI with the `raft` tests. Run it with
+top of the open logs: about 87 KB in Linux CI at the pinned openraft rev.
+It is a drift alarm, not the memory bound: it fails above 96 KB, asserts only
+on Linux, and runs in PR CI with the `raft` tests. The release gate's row 10
+(250 MB over v0.7.3 at 1,500 members a broker) is the bound. Run it with
 `cargo test -p felix-replication --features raft --test raft_memory -- --nocapture`.
 `RAFT_MEMORY_TRACE=<bytes>` makes the test print the call sites of the live
 allocations of at least that size.
