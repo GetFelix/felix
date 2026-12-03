@@ -28,7 +28,7 @@ use crate::segment::frame::{
 use crate::segment::scan::TailRepair;
 use crate::{Corruption, CorruptionKind, Result, StorageError};
 
-const SEGMENT_SUFFIX: &str = ".frames";
+use crate::segment::frame::FRAME_SEGMENT_SUFFIX as SEGMENT_SUFFIX;
 const INDEX_SUFFIX: &str = ".fidx";
 
 pub use crate::segment::frame::offset_after;
@@ -1177,10 +1177,7 @@ fn segment_firsts(dir: &Path) -> Result<Vec<u64>> {
     for entry in read_dir(dir)? {
         let name = entry?.file_name();
         let Some(name) = name.to_str() else { continue };
-        if let Some(first) = name
-            .strip_suffix(SEGMENT_SUFFIX)
-            .and_then(|stem| stem.parse::<u64>().ok())
-        {
+        if let Some(first) = crate::segment::frame::parse_frame_segment_file_name(name) {
             firsts.push(first);
         }
     }

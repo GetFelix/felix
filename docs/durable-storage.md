@@ -1001,8 +1001,11 @@ A Raft log will store each entry as one batch frame (`docs/storage-format.md`,
 (`docs/storage-format.md`, "A Raft log of frames") are built, and so is a
 frame store the Raft log can run on, with its own group commit: one sync
 answers every append waiting when it starts, and an append counts as durable
-only once a sync that began after its write has returned. No group opens on
-it yet.
+only once a sync that began after its write has returned. The fsync runs
+without the log's lock, so appends and reads go on during it, and it counts
+only what was written before it began, unless a truncation came in between.
+A frame write the disk refuses is cut back off and tried again, as a record
+write is. No group opens on it yet.
 Recovery treats a frame the way it treats a record above, so the unit it
 keeps or drops is a whole batch. A cut anywhere inside a frame drops that
 frame and everything after it, and the log ends at the previous whole frame.

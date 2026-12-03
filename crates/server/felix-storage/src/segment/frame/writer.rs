@@ -239,6 +239,7 @@ impl FrameWriter {
     /// writer: sync the file, then hand the size back to
     /// [`Self::synced_to`]. Appends may go on meanwhile; the sync covers at
     /// least the bytes written before this.
+    #[cfg(feature = "raft")]
     pub(crate) fn sync_point(&self) -> Result<(std::sync::Arc<File>, u64)> {
         self.check_usable()?;
         Ok((std::sync::Arc::clone(&self.file), self.size))
@@ -277,6 +278,7 @@ impl FrameWriter {
         Ok(())
     }
 
+    #[cfg(feature = "raft")]
     pub(crate) fn is_usable(&self) -> bool {
         self.poisoned.is_none()
     }

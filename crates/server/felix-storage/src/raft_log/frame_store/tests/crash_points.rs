@@ -6,6 +6,7 @@
 //! Built only with the `sim` feature.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::*;
 use crate::raft_log::tests::TestEntry;
@@ -81,14 +82,44 @@ async fn recover(sim: &Sim, kept: usize, written: &[TestEntry], at: &str) -> usi
     found.len()
 }
 
-/// The cut lands while appends wait on one sync. None of their callbacks
-/// fired, so they may go, but nothing synced before does. The cut keeps any
-/// subset of the unsynced pages, so it also tears frames part way. (An
-/// armed cut inside the write is for record segments only: the simulator
-/// does not know frame segments.)
+/// Arm a cut for the next frame append under `sim`. Returns where it
+/// landed once it has: the torn segment and its length just before the
+/// reboot, which is everything the process wrote to it.
+fn arm(sim: &Sim, seed: u64) -> Arc<parking_lot::Mutex<Option<PathBuf>>> {
+    let landed = Arc::new(parking_lot::Mutex::new(None));
+    let on_cut = Arc::clone(&landed);
+    sim_fs::arm_power_cut(&sim.0, seed, move |path, _| {
+        *on_cut.lock() = Some(path.to_path_buf());
+    })
+    .expect("arm");
+    landed
+}
+
+/// Reboot into what the armed cut left, and check it took bytes the
+/// process had written to the torn frame segment.
+fn reboot_short(sim: &Sim, landed: &parking_lot::Mutex<Option<PathBuf>>, at: &str) {
+    let path = landed.lock().clone().expect("the armed cut never went off");
+    assert!(
+        path.extension().is_some_and(|ext| ext == "frames"),
+        "{at}: the cut tore {path:?}, not a frame segment"
+    );
+    let written = sim_fs::file_len(&sim.0, &path)
+        .expect("len")
+        .expect("the segment");
+    assert!(sim_fs::reboot(&sim.0).expect("reboot"), "{at}: no cut");
+    let kept = sim_fs::file_len(&sim.0, &path).expect("len").unwrap_or(0);
+    assert!(
+        kept < written,
+        "{at}: the cut dropped nothing ({kept} of {written} bytes kept)"
+    );
+}
+
+/// The cut tears the first of several appends waiting on one sync. None of
+/// their callbacks fired, so they may go, but nothing synced before does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cut_with_appends_waiting_on_the_sync_keeps_what_was_synced() {
     for seed in 0..SEEDS {
+        let at = format!("seed {seed}");
         let sim = Sim::new("queued", seed);
         let mut raft = sim.open(FsyncMode::OnCommit);
         let written = entries(0..26);
@@ -96,50 +127,59 @@ async fn a_cut_with_appends_waiting_on_the_sync_keeps_what_was_synced() {
 
         let store = raft.frame_store().clone();
         let held = store.hold_syncs().await;
+        let landed = arm(&sim, seed);
         let mut waiting = Vec::new();
         for batch in written[20..].chunks(2) {
             waiting.push(append(&mut raft, batch).await.expect("append"));
         }
-        assert_eq!(all(&raft).await.expect("read"), written);
         for flushed in &mut waiting {
-            assert!(flushed.as_mut().now_or_never().is_none(), "seed {seed}");
+            assert!(flushed.as_mut().now_or_never().is_none(), "{at}");
         }
-        sim_fs::crash(&sim.0, seed).expect("crash");
         store.poison("cut".to_owned());
         drop(held);
         drop((raft, store, waiting));
+        reboot_short(&sim, &landed, &at);
 
-        recover(&sim, 20, &written, &format!("seed {seed}")).await;
+        // The first waiting batch, 20 and 21, was torn: 21 cannot be whole.
+        let kept = recover(&sim, 20, &written, &at).await;
+        assert!(kept <= 21, "{at}: {kept} kept past the torn append");
     }
 }
 
-/// The cut lands after the callback fired: every entry is there.
+/// Entries whose callback fired survive a cut that tears the append after
+/// them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cut_after_the_callback_keeps_the_entries() {
     for seed in 0..SEEDS {
+        let at = format!("seed {seed}");
         let sim = Sim::new("flushed", seed);
         let mut raft = sim.open(FsyncMode::OnCommit);
-        let written = entries(0..26);
+        let written = entries(0..30);
         append_flushed(&mut raft, &written[..20]).await;
-        append(&mut raft, &written[20..])
+        append(&mut raft, &written[20..26])
             .await
             .expect("append")
             .await
             .expect("flush");
-        sim_fs::crash(&sim.0, seed).expect("crash");
-        drop(raft);
+        let landed = arm(&sim, seed);
+        let torn = append(&mut raft, &written[26..]).await.expect("append");
+        let store = raft.frame_store().clone();
+        store.poison("cut".to_owned());
+        drop((raft, store, torn));
+        reboot_short(&sim, &landed, &at);
 
-        let kept = recover(&sim, 26, &written, &format!("seed {seed}")).await;
-        assert_eq!(kept, 26, "seed {seed}");
+        let kept = recover(&sim, 26, &written, &at).await;
+        assert!(kept < 30, "{at}: the torn append came back whole");
     }
 }
 
 /// **Under written commit, `flushed` names only what a sync covered.** The
-/// cut lands after callbacks fired for entries no sync reached: those may
-/// go, and everything `flushed` named stays.
+/// cut tears an append whose callback fired before any sync reached it:
+/// that append may go, and everything `flushed` named stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cut_under_written_commit_keeps_everything_flushed_named() {
     for seed in 0..SEEDS {
+        let at = format!("seed {seed}");
         let sim = Sim::new("written", seed);
         let mut raft = sim.open_written(FsyncMode::None);
         let written = entries(0..26);
@@ -153,17 +193,17 @@ async fn a_cut_under_written_commit_keeps_everything_flushed_named() {
         .await
         .expect("flushed")
         .expect("open");
-        // Counted by Raft, never synced.
+        // Counted by Raft, never synced, and torn by the cut.
+        let landed = arm(&sim, seed);
         append_flushed(&mut raft, &written[20..]).await;
         let flushed = raft.positions().borrow().flushed.map(|at| at.index);
-        assert_eq!(
-            flushed,
-            Some(19),
-            "seed {seed}: flushed ran ahead of the sync"
-        );
-        sim_fs::crash(&sim.0, seed).expect("crash");
-        drop(raft);
+        assert_eq!(flushed, Some(19), "{at}: flushed ran ahead of the sync");
+        let store = raft.frame_store().clone();
+        store.poison("cut".to_owned());
+        drop((raft, store));
+        reboot_short(&sim, &landed, &at);
 
-        recover(&sim, 20, &written, &format!("seed {seed}")).await;
+        let kept = recover(&sim, 20, &written, &at).await;
+        assert!(kept < 26, "{at}: the torn append came back whole");
     }
 }

@@ -8335,7 +8335,7 @@ not a weaker flush.
   first, since under `none` nothing else would.
 - A snapshot, of either shard kind, syncs the log before it is stored.
 - The frame store (`raft_log::frame_store`, no group opens on it yet)
-  keeps these rules: `flushed` rises only after a sync returns.
+  keeps these rules: `flushed` rises only after a sync, to the end it noted before it began.
 - A failed fsync, the periodic tick's included, wakes every flush waiting
   on the log, and `flushed` stays behind.
 - A crash under `periodic` restarted on `on_commit` rotates, and the
