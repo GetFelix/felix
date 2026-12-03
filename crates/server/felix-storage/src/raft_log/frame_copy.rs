@@ -2,10 +2,9 @@
 //!
 //! Every frame segment is copied whole, so each entry keeps its frame bytes,
 //! its base offset and the generation that wrote it, and the destination
-//! opens to exactly what the source would. The files that say where the log
-//! starts and what it promised come with it: the purged id, the re-form
-//! epochs, the vote, the commit id, the snapshot, the carried floor and the
-//! forgotten batches. The copy id, the reservation and any marker stay with
+//! opens to exactly what the source would. The log's other files come with
+//! it: the purged id, the re-form epochs, the vote, the commit id, the
+//! snapshot, the carried floor and the forgotten batches. The copy id, the reservation and any marker stay with
 //! the source: they belong to a copy, not to its log. Sparse indexes are
 //! rebuilt at open, so they are not copied.
 //!

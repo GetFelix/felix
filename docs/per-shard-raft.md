@@ -1422,9 +1422,9 @@ copied in under a temporary name and synced, then renamed into place. So
 are the kept log's forgotten batches (`producers.forgotten`) and carried
 floor (`raft-floor`), which no record holds; the voter's own are removed
 first, since they describe the log being replaced. Without that a re-send
-of a batch the kept log forgot would be taken as new. The
-kept directory is only read, and read whole before the voter's own log is
-touched, so a missing or damaged one fails the start with that log intact. A voter holding records past the base cuts
+of a batch the kept log forgot would be taken as new. A kept frame log is copied the same way, and the
+voter's own frame index and `raft-committed` go with its segments. The kept directory is only read, and
+read whole before the voter's own log is touched, so a missing or damaged one fails the start with that log intact. A voter holding records past the base cuts
 them. When its saved commit covers any of them (for a copy rebuilt from a kept
 directory, the higher of its own and the kept one's), those records were acknowledged, and
 only a re-form that accepts the loss may cut them. Either way the log must
@@ -8418,7 +8418,7 @@ before `save_vote` returns in every mode.
 
 | Change | Where | Test |
 |---|---|---|
-| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:389` `rotates_on_crash`, `run_state.rs:189` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
+| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:394` `rotates_on_crash`, `run_state.rs:189` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
 | Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:147` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
 | Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:162` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:531` `mark_batched` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | new `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:13` `store`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |
