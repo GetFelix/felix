@@ -1003,7 +1003,8 @@ frame store the Raft log can run on, with its own group commit: one sync
 answers every append waiting when it starts, and an append counts as durable
 only once a sync that began after its write has returned. The fsync runs
 without the log's lock, so appends and reads go on during it, and it counts
-only what was written before it began, unless a truncation came in between.
+only what was written before it began, or nothing if a truncation came in
+between.
 A frame write the disk refuses is cut back off and tried again, as a record
 write is. No group opens on it yet.
 Recovery treats a frame the way it treats a record above, so the unit it

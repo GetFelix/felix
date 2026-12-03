@@ -6,7 +6,8 @@
 //! purge and the vote) and [`LogReader`] its `RaftLogReader`.
 //! [`SnapshotStore`] keeps a group's snapshot for the state machine that
 //! runs beside the log. The design is in `docs/replication-engine.md`,
-//! "Raft log on the segment store".
+//! "Raft log on the segment store". [`memory::MemLog`] is the same contract
+//! kept in memory, for groups whose data does not outlive the process.
 //!
 //! These rules hold everywhere in this module:
 //!
@@ -40,6 +41,11 @@ pub mod frame_log;
 mod frame_store;
 pub(crate) mod held;
 mod hide;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "memory groups, not built yet, open it")
+)]
+pub(crate) mod memory;
 pub(crate) mod purged;
 mod reader;
 mod removal;
