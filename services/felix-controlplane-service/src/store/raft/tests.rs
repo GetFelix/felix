@@ -4250,3 +4250,134 @@ fn a_leader_without_the_fence_read_means_no_fence_only_below_57() {
         .is_empty()
     );
 }
+
+/// An app state on `store` where `p:user` of `t1` may read.
+async fn refresh_fixture(store: &Arc<RaftStore>) -> crate::api::AppState {
+    store.ensure_signing_key_current("t1").await.expect("keys");
+    store
+        .add_rbac_policy(
+            "t1",
+            crate::auth::rbac::policy_store::PolicyRule {
+                subject: "p:user".to_string(),
+                object: "stream:t1/ns/feed".to_string(),
+                action: "stream.subscribe".to_string(),
+            },
+        )
+        .await
+        .expect("policy");
+    crate::test_support::app_state_ready(store.clone())
+}
+
+/// Exchanges a stand-in IdP token for `p:user`, with a 100-second refresh
+/// limit, and returns the refresh token.
+async fn exchange_for_chain(state: &crate::api::AppState) -> String {
+    let now = crate::auth::refresh::now_secs();
+    let assertion = crate::auth::exchange::Assertion {
+        issued_at: now - 1,
+        expires_at: now + 3600,
+        refresh_ttl_cap: Some(100),
+    };
+    let minted = crate::auth::exchange::mint_for_assertion(
+        state,
+        "t1",
+        "p:user",
+        &[],
+        &crate::auth::exchange::TokenExchangeRequest::default(),
+        crate::auth::felix_token::BROKER_AUDIENCE,
+        None,
+        Some(&assertion),
+    )
+    .await
+    .expect("exchange");
+    minted.refresh_token.expect("refresh token")
+}
+
+/// Refreshes `presented` and returns the replacement.
+async fn refresh_chain(state: &crate::api::AppState, presented: String) -> String {
+    let axum::Json(refreshed) = crate::auth::refresh::refresh_token_handler(
+        axum::extract::Path("t1".to_string()),
+        axum::extract::State(state.clone()),
+        None,
+        axum::Json(crate::auth::refresh::TokenRefreshRequest {
+            refresh_token: presented,
+            audience: None,
+        }),
+    )
+    .await
+    .expect("refresh");
+    refreshed.refresh_token
+}
+
+async fn chain_record(store: &RaftStore, presented: &str) -> RefreshToken {
+    let (token_id, _) = crate::auth::refresh_token::split(presented).expect("token");
+    store
+        .peek_refresh_token("t1", token_id)
+        .await
+        .expect("peek")
+        .expect("stored")
+}
+
+/// **Below level 59 an exchanged refresh chain is stored without its fixed
+/// end and slides** (#3600). The drop is settled at the level the write is
+/// gated on, so the entry carries no `chain_expires_at_secs` and every
+/// member applies the same record. Once every member reports 59, a new
+/// exchange keeps the end.
+#[tokio::test]
+async fn an_exchanged_chain_slides_until_every_member_keeps_its_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, version) = store_with_member_at(dir.path(), 58).await;
+    let state = refresh_fixture(&store).await;
+
+    let presented = exchange_for_chain(&state).await;
+    let first = chain_record(&store, &presented).await;
+    assert_eq!(first.chain_expires_at_secs, None);
+    let next = chain_record(&store, &refresh_chain(&state, presented).await).await;
+    assert!(
+        next.expires_at_secs > first.expires_at_secs,
+        "the chain slid"
+    );
+    assert_eq!(next.chain_expires_at_secs, None);
+    assert!(store.machine.levels_used() < 59);
+
+    version.store(59, std::sync::atomic::Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store.group_level().await.unwrap_or(0) < 59 {
+        assert!(std::time::Instant::now() < deadline, "level never read");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let fixed = chain_record(&store, &exchange_for_chain(&state).await).await;
+    assert_eq!(fixed.chain_expires_at_secs, Some(fixed.expires_at_secs));
+    assert_eq!(store.machine.levels_used(), 59);
+}
+
+/// **A member that has not answered since this process started does not
+/// cost a chain its fixed end** (#3600). This process's probe cache counts
+/// such a member at 0, but the gate counts it at the join floor, which a
+/// level-59 entry already raised: an exchange still stores the end, and a
+/// rotation of a fixed chain keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_member_does_not_drop_a_fixed_chain_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, version) = store_with_member_at(dir.path(), 59).await;
+    let state = refresh_fixture(&store).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store.group_level().await.unwrap_or(0) < 59 {
+        assert!(std::time::Instant::now() < deadline, "level never read");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let presented = exchange_for_chain(&state).await;
+    let first = chain_record(&store, &presented).await;
+    assert_eq!(first.chain_expires_at_secs, Some(first.expires_at_secs));
+
+    // As after a restart with the peer down: it has never answered.
+    version.store(SILENT, std::sync::atomic::Ordering::SeqCst);
+    store.handle.forget_reported_versions();
+    assert_eq!(store.handle.cluster_version().await, 0);
+    assert_eq!(store.group_level().await.expect("level"), 59);
+
+    let fixed = chain_record(&store, &exchange_for_chain(&state).await).await;
+    assert_eq!(fixed.chain_expires_at_secs, Some(fixed.expires_at_secs));
+    let next = chain_record(&store, &refresh_chain(&state, presented).await).await;
+    assert_eq!(next.chain_expires_at_secs, first.chain_expires_at_secs);
+    assert!(next.expires_at_secs <= first.expires_at_secs);
+}

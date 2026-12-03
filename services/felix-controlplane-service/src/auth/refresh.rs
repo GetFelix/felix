@@ -421,7 +421,12 @@ async fn rotate(
     now: i64,
     next: RefreshToken,
 ) -> Result<RefreshTokenTake, ApiError> {
-    let failed = |err: StoreError| api_internal("failed to rotate refresh token", &err);
+    let failed = |err: StoreError| match err {
+        // Needs every Raft member upgraded first. Nothing was spent, so the
+        // client can retry, as an exchange answering 409 can.
+        StoreError::Conflict(message) => crate::api::error::api_conflict("conflict", &message),
+        err => api_internal("failed to rotate refresh token", &err),
+    };
     let take = state
         .store
         .rotate_refresh_token(tenant_id, token_id, now, next.clone())

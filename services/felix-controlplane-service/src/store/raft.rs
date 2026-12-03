@@ -431,17 +431,6 @@ impl RaftStore {
         Self::decode(self.handle.write(encode_command(&command)).await)
     }
 
-    /// Below [`command::CHAIN_END_LEVEL`] a refresh chain is written
-    /// without its fixed end, so it slides as every chain did before, rather
-    /// than refusing the exchange or refresh during a rolling upgrade.
-    async fn settle_chain_end(&self, token: &mut RefreshToken) {
-        if token.chain_expires_at_secs.is_some()
-            && self.handle.cluster_version().await < command::CHAIN_END_LEVEL
-        {
-            token.chain_expires_at_secs = None;
-        }
-    }
-
     fn require_level(level: u16, command: &MetaCommand) -> StoreResult<()> {
         let needs = command.version();
         if needs > 0 && level < needs {
@@ -2082,8 +2071,14 @@ impl AuthStore for RaftStore {
     }
 
     async fn insert_refresh_token(&self, mut token: RefreshToken) -> StoreResult<()> {
-        self.settle_chain_end(&mut token).await;
-        self.propose(MetaCommand::InsertRefreshToken { token })
+        // Settled at the level the write is gated on, read once: below
+        // `CHAIN_END_LEVEL` a new chain is written without its fixed end and
+        // slides, as every chain did before, rather than being refused.
+        let level = self.group_level().await?;
+        if level < command::CHAIN_END_LEVEL {
+            token.chain_expires_at_secs = None;
+        }
+        self.propose_at(level, MetaCommand::InsertRefreshToken { token })
             .await
             .map(|_| ())
     }
@@ -2135,16 +2130,20 @@ impl AuthStore for RaftStore {
         tenant_id: &str,
         token_id: &str,
         now_secs: i64,
-        mut next: RefreshToken,
+        next: RefreshToken,
     ) -> StoreResult<RefreshTokenTake> {
-        self.settle_chain_end(&mut next).await;
+        // A fixed chain end is never dropped here: the token it replaces was
+        // written at `CHAIN_END_LEVEL` or later, and levels never go down. A
+        // lower reading is refused by the gate below, not settled.
+        let fixed_end = next.chain_expires_at_secs.is_some();
+        let level = self.group_level().await?;
         let command = MetaCommand::RotateRefreshToken {
             tenant_id: tenant_id.to_string(),
             token_id: token_id.to_string(),
             now_secs,
             next,
         };
-        if self.handle.cluster_version().await < command.version() {
+        if level < command.version() && !fixed_end {
             // Some member predates the combined entry: spend, then insert, as
             // that member's build does.
             let MetaCommand::RotateRefreshToken { next, .. } = command else {
@@ -2158,7 +2157,7 @@ impl AuthStore for RaftStore {
             }
             return Ok(take);
         }
-        match self.propose(command).await? {
+        match self.propose_at(level, command).await? {
             MetaResponse::RefreshTokenTake { take } => Ok(take),
             _ => Err(unexpected_shape("refresh token take")),
         }
