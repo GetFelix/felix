@@ -222,7 +222,7 @@ async fn a_cut_under_written_commit_keeps_everything_flushed_named() {
     }
 }
 
-use super::seal::{STOPS, Stop, history, release, roll_to, spare_ready, until};
+use super::seal::{Releasing, STOPS, Stop, history, release, roll_to, spare_ready, until};
 
 /// The modes a seal is cut in. `None` stands for a `Quorum` shard's log,
 /// which counts an entry once written and syncs only when asked.
@@ -287,6 +287,7 @@ async fn a_cut_at_each_step_of_a_seal_keeps_the_durable_prefix() {
                 );
                 let mut raft = sim.open_in(mode);
                 let store = raft.frame_store().clone();
+                let _release = Releasing(store.clone());
                 let written = history(0..60);
                 append_flushed(&mut raft, &written[..2]).await;
                 spare_ready(&store).await;
@@ -316,6 +317,7 @@ async fn a_process_crash_at_each_step_of_a_seal_keeps_every_written_entry() {
             let sim = Sim::new(&format!("died-{stop:?}-{}", mode == &MODES[1]), 0);
             let mut raft = sim.open_written(*mode);
             let store = raft.frame_store().clone();
+            let _release = Releasing(store.clone());
             let written = history(0..60);
             append_flushed(&mut raft, &written[..2]).await;
             let appended = match stop {
@@ -351,7 +353,8 @@ async fn a_process_crash_at_each_step_of_a_seal_keeps_every_written_entry() {
                 .expect("save");
             sim_fs::process_died(&sim.0);
             // The dead process's flush stays where it stopped while the
-            // new one opens.
+            // new one opens, and goes, poisoned, even if a check fails.
+            let dead = Dead(store.clone());
             let reopened = sim.open_written(*mode);
             assert_eq!(
                 all(&reopened).await.expect("read"),
@@ -363,10 +366,19 @@ async fn a_process_crash_at_each_step_of_a_seal_keeps_every_written_entry() {
                 "{at}: the commit id went back to {:?}",
                 reopened.frame_store().committed()
             );
-            store.poison("died".to_owned());
-            release(&store);
-            drop((raft, store, reopened));
+            drop((dead, raft, store, reopened));
         }
+    }
+}
+
+/// A dead process's store: poisoned and let go when dropped, so a stopped
+/// flush can neither touch the new process's files nor hang the runtime.
+struct Dead(FrameStore);
+
+impl Drop for Dead {
+    fn drop(&mut self) {
+        self.0.poison("died".to_owned());
+        release(&self.0);
     }
 }
 
@@ -388,6 +400,7 @@ async fn a_flush_from_before_the_roll_leaves_the_seal_alone() {
         let sim = Sim::new("f0", seed);
         let mut raft = sim.open_written(FsyncMode::None);
         let store = raft.frame_store().clone();
+        let _release = Releasing(store.clone());
         let written = history(0..60);
         append_flushed(&mut raft, &written[..2]).await;
         spare_ready(&store).await;
@@ -428,6 +441,7 @@ async fn a_failed_seal_sync_poisons_the_log_and_renames_nothing() {
         let sim = Sim::new("failed-seal", seed);
         let mut raft = sim.open_written(FsyncMode::None);
         let store = raft.frame_store().clone();
+        let _release = Releasing(store.clone());
         let written = history(0..60);
         append_flushed(&mut raft, &written[..2]).await;
         spare_ready(&store).await;
@@ -466,6 +480,7 @@ async fn a_truncation_against_a_stopped_seal_keeps_exactly_what_it_kept() {
             let sim = Sim::new(&format!("truncate-seal-{below}"), seed);
             let mut raft = sim.open_written(FsyncMode::None);
             let store = raft.frame_store().clone();
+            let _release = Releasing(store.clone());
             let written = history(0..60);
             append_flushed(&mut raft, &written[..2]).await;
             spare_ready(&store).await;
@@ -481,6 +496,8 @@ async fn a_truncation_against_a_stopped_seal_keeps_exactly_what_it_kept() {
             // flushes the stopped seal holds back.
             store.truncate(kept).await.expect("truncate");
             if below {
+                // The truncation gave the seal up; its flush must find it gone.
+                assert_eq!(store.sealing(), None, "{at}");
                 release(&store);
                 RaftStore::sync(&store).await.expect("sync");
                 assert!(
@@ -514,6 +531,7 @@ fn an_append_at_the_ceiling_waits_for_the_seal_off_the_blocking_pool() {
         let sim = Sim::new("ceiling", 0);
         let mut raft = sim.open_written(FsyncMode::None);
         let store = raft.frame_store().clone();
+        let _release = Releasing(store.clone());
         let written = history(0..60);
         append_flushed(&mut raft, &written[..2]).await;
         spare_ready(&store).await;

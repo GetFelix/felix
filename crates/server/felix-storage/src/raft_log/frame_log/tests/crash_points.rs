@@ -243,7 +243,12 @@ fn a_truncated_provisional_segment_stays_gone() {
         let mut log = open(&sim.dir(), None).expect("open");
         append(&mut log, &history(1, 3)).expect("append");
         log.sync().expect("sync");
+        // A spare, as a frame store builds one: its directory entry synced.
+        let (path, reserve) = log.spare_wanted().expect("a spare wanted");
+        let spare = BlankSegment::create(&path, reserve, true).expect("spare");
+        assert!(log.install_spare(Some(spare)).is_none());
         let first = roll_pending(&mut log, &history(4, 40));
+        assert_eq!(log.roll_creates(), 0, "{at}");
         // Steps 1 and 2 of the flush.
         let point = log.sync_point().expect("point");
         point.sync_sealed().expect("sync N");
@@ -273,14 +278,16 @@ fn a_cut_after_a_roll_without_a_spare_opens() {
         let at = format!("seed {seed}");
         let sim = Sim::new("fallback", seed);
         let mut log = open(&sim.dir(), None).expect("open");
-        append(&mut log, &history(1, 3)).expect("append");
+        append(&mut log, &history(1, 1)).expect("append");
         log.sync().expect("sync");
-        let first = roll_pending(&mut log, &history(4, 40));
+        // The retired segment ends with entries no sync covered.
+        let first = roll_pending(&mut log, &history(2, 40));
+        assert!(first > 2, "{at}");
         assert_eq!(log.roll_creates(), 1, "{at}");
         drop(log);
         sim_fs::crash(&sim.0, seed).expect("crash");
 
-        recover(&sim, None, 3, first, &at);
+        recover(&sim, None, 1, first, &at);
         assert!(provisional_files(&sim.dir()).is_empty(), "{at}");
     }
 }

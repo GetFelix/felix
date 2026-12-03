@@ -77,6 +77,16 @@ pub(super) fn release(store: &FrameStore) {
     store.release_seals();
 }
 
+/// Lets every held flush go when dropped, so a failed check unwinds
+/// instead of leaving a blocking thread the runtime waits for.
+pub(super) struct Releasing(pub(super) FrameStore);
+
+impl Drop for Releasing {
+    fn drop(&mut self) {
+        release(&self.0);
+    }
+}
+
 /// Append `entries` one at a time until one rolls the log, with the flush
 /// that seals it stopped at `stop`. Returns how many were appended.
 pub(super) async fn roll_to(raft: &mut Raft, entries: &[TestEntry], stop: Stop) -> usize {
@@ -110,6 +120,7 @@ async fn reads_during_a_pending_seal_find_the_new_segment() {
     let dir = tempdir().expect("dir");
     let mut raft = open_frames(&dir);
     let store = raft.frame_store().clone();
+    let _release = Releasing(store.clone());
     let written = history(0..40);
     spare_ready(&store).await;
     store.hold_seal(SealStep::Renamed);
@@ -172,6 +183,7 @@ fn a_truncation_and_a_rename_take_their_locks_in_one_order() {
         let dir = tempdir().expect("dir");
         let mut raft = open_frames(&dir);
         let store = raft.frame_store().clone();
+        let _release = Releasing(store.clone());
         spare_ready(&store).await;
         let appended = roll_to(&mut raft, &history(0..40), Stop::InRename).await;
         let cut = {
@@ -198,6 +210,7 @@ fn a_purge_and_a_truncation_do_not_wait_on_the_directory_sync() {
         let dir = tempdir().expect("dir");
         let mut raft = open_frames(&dir);
         let store = raft.frame_store().clone();
+        let _release = Releasing(store.clone());
         let written = history(0..40);
         spare_ready(&store).await;
         let appended = roll_to(&mut raft, &written, Stop::Renamed).await;
