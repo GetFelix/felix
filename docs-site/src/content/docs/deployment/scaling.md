@@ -42,7 +42,9 @@ Three things, and an operator (see
   leads fewer of. For the totals it prefers a stream shard and moves a cache
   only when no stream shard can go, because every client of a cache waits
   while it moves. Moves go one at a time by default, until every stream's
-  leaders and the totals are each within one of even. A new
+  leaders and the totals are each within one of even. A broker gives
+  leaders only down to its even share and takes them only up to it, so a
+  leader is not moved away and then back. A new
   broker registering is the usual cause: it starts with nothing and takes
   shards from whoever has the most. Balancing waits while the cluster
   recovers: see [Balancing waits during a failover](#balancing-waits-during-a-failover).

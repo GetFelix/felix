@@ -269,7 +269,6 @@ fn zoned(id: &str, zone: &str) -> Node {
 /// Six brokers in three zones, three copies a shard: balancing the stream's
 /// leaders keeps every shard in three zones.
 #[test]
-#[ignore = "on Raft placement moves a leader to another zone and back (#3434)"]
 fn balancing_across_zones_keeps_each_shard_spread() {
     let ids = ["a-0", "b-0", "c-0", "a-1", "b-1", "c-1"];
     let nodes: Vec<Node> = ids.iter().map(|id| zoned(id, &id[..1])).collect();
@@ -278,11 +277,74 @@ fn balancing_across_zones_keeps_each_shard_spread() {
 
     let moved = converge_on(&nodes, &streams, &[], &mut existing, 2_000);
 
-    assert!(within_one(&spread_on(&ids, &existing, None, Some("s"))));
+    let counts = spread_on(&ids, &existing, None, Some("s"));
+    assert!(within_one(&counts), "{counts:?} after {moved:?}");
     assert_no_move_undone(&moved);
     for a in &existing {
         let zones: BTreeSet<&str> = a.nodes().map(|n| &n[..1]).collect();
         assert_eq!(zones.len(), 3, "{a:?}");
+    }
+}
+
+/// On a cluster nothing happens to, balance moves each leader at most once:
+/// every move is a leader change and so a short outage on the shard. A
+/// broker only gives leaders down to its share and only takes them up to
+/// it, so no broker gives one it later needs back. Settled, further passes
+/// move nothing.
+#[test]
+fn a_stable_cluster_moves_each_leader_at_most_once() {
+    let four = ["broker-0", "broker-1", "broker-2", "broker-3"];
+    let cases: Vec<(&[&str], Vec<Stream>, Vec<ShardAssignment>)> = vec![
+        (
+            &four,
+            vec![quorum("s", 12)],
+            led_on(&four, 3, ShardKind::Stream, "s", &[12, 0, 0, 0]),
+        ),
+        (
+            &four,
+            vec![quorum("s", 10), quorum("t", 6)],
+            [
+                led_on(&four, 3, ShardKind::Stream, "s", &[7, 3, 0, 0]),
+                led_on(&four, 3, ShardKind::Stream, "t", &[0, 0, 6, 0]),
+            ]
+            .concat(),
+        ),
+        (
+            &NODES,
+            vec![quorum("s", 9), quorum("t", 9)],
+            [
+                led(ShardKind::Stream, "s", [9, 0, 0]),
+                led(ShardKind::Stream, "t", [0, 5, 4]),
+            ]
+            .concat(),
+        ),
+    ];
+    for (ids, streams, mut existing) in cases {
+        let nodes = live(ids);
+        let moved = converge_on(&nodes, &streams, &[], &mut existing, 2_000);
+
+        let mut seen = BTreeSet::new();
+        for (key, _, _) in &moved {
+            assert!(
+                seen.insert((key.stream.clone(), key.shard)),
+                "{key:?} moved twice: {moved:?}"
+            );
+        }
+        for stream in &streams {
+            let counts = spread_on(ids, &existing, None, Some(&stream.stream));
+            assert!(within_one(&counts), "{}: {counts:?}", stream.stream);
+        }
+        for _ in 0..20 {
+            let plan = plan_with(
+                &streams,
+                &[],
+                &nodes,
+                &existing,
+                &NothingCaughtUp,
+                MovePolicy::default(),
+            );
+            assert_eq!(plan.moves().count(), 0, "moved once settled: {plan:?}");
+        }
     }
 }
 
@@ -310,7 +372,6 @@ fn three_copies_on_five_brokers_balance() {
 /// A broker joining a balanced cluster takes its share of every stream, and
 /// no shard moves twice.
 #[test]
-#[ignore = "on Raft placement also moves leaders between the old brokers (#3434)"]
 fn a_joining_broker_takes_its_share_without_thrash() {
     let ids = ["broker-0", "broker-1", "broker-2", "broker-3"];
     let streams = vec![quorum("s", 12), quorum("t", 6), quorum("u", 3)];

@@ -14,10 +14,10 @@ use std::collections::BTreeSet;
 
 use felix_common::random::HashMap;
 
-use super::leadership::{Leadership, Owner};
+use super::leadership::{Leadership, Owner, Shares};
 use super::moves::Moves;
 use super::rendezvous::score;
-use super::zones::{domain, unspread};
+use super::zones::{domain, domain_of, unspread};
 use super::{Blocked, Decision, Leaving, MoveStep};
 use crate::model::{Node, ShardAssignment, ShardState};
 
@@ -35,6 +35,55 @@ pub(super) const RAFT_REPLACEMENTS_PER_PASS: usize = 16;
 /// name goes back to the member the group elected, and either way the
 /// group's leader stops treating the name as an operator's (#3234).
 pub(super) const RAFT_OPERATOR_LEADER_MILLIS: u64 = 120_000;
+
+/// Which balance moves a pass looks for. Every [`Tier::Share`] move takes a
+/// leader from a broker above its share's floor to one below its ceiling,
+/// so no broker gives a leader it will need back. [`Tier::Excess`] is for
+/// what that cannot reach, a broker past its ceiling whose only takers are
+/// at their share (capped brokers, a zone with no free seat).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    Share,
+    Excess,
+}
+
+/// The counts a balance move may run between, for one tier and one count:
+/// the shard's stream or the cluster's totals.
+#[derive(Debug, Clone, Copy)]
+struct Bound {
+    floor: u32,
+    ceil: u32,
+    tier: Tier,
+}
+
+impl Bound {
+    fn stream(shares: Shares, tier: Tier) -> Self {
+        Self {
+            floor: shares.floor,
+            ceil: shares.ceil,
+            tier,
+        }
+    }
+
+    fn cluster(shares: Shares, tier: Tier) -> Self {
+        Self {
+            floor: shares.cluster_floor,
+            ceil: shares.cluster,
+            tier,
+        }
+    }
+
+    /// Whether a broker leading `from` may hand one to a broker leading
+    /// `to`. Two or more apart in every tier, so moves converge instead of
+    /// trading leaders.
+    fn allows(self, from: u32, to: u32) -> bool {
+        to.saturating_add(2) <= from
+            && match self.tier {
+                Tier::Share => from > self.floor && to < self.ceil,
+                Tier::Excess => from > self.ceil,
+            }
+    }
+}
 
 /// Whether placement treats `existing` as a shard a Raft group runs: a
 /// durable stream's shard or a cache's shard. A cache counts as durable: a
@@ -84,7 +133,10 @@ pub(super) fn on_raft(existing: &ShardAssignment, durable: bool) -> bool {
 ///   it, the stream's spread first and then the cluster's, while nothing is
 ///   recovering. With no such member, a live broker outside the set takes a
 ///   follower's seat and the lead, or an RF 1 shard starts its move there
-///   ([`balanced_outside`]).
+///   ([`balanced_outside`]). A broker gives only above its share and takes
+///   only below it ([`Tier`]), so no leader moves away and back on a stable
+///   cluster; a taker that only the leader's own seat fits gets it through
+///   a member in another zone ([`relay`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn raft_step<'a>(
     existing: &'a ShardAssignment,
@@ -97,6 +149,7 @@ pub(super) fn raft_step<'a>(
     leaving: &dyn Fn(&str) -> Option<Leaving>,
     eligible: &[&'a Node],
     load: &mut HashMap<&'a str, u32>,
+    shares: Shares,
     now: Option<u64>,
 ) -> Decision {
     if let Some(dropped) = drop_hybrid_move(existing, replication_factor) {
@@ -187,35 +240,49 @@ pub(super) fn raft_step<'a>(
     };
     let leader_live = is_live(leader);
     let to = if leader_live {
-        // Two or more apart, so moves converge instead of trading leaders.
-        let over = |count: &dyn Fn(&str) -> u32| {
-            fewest(count, &|_| true).filter(|to| count(to).saturating_add(2) <= count(leader))
-        };
-        let for_stream = over(&|node| leaders.of(key, node));
-        moves.stream_wanted |= for_stream.is_some();
-        // For the totals only where the stream's own spread does not get
-        // worse, or the next pass's stream rule moves it straight back.
-        let to = for_stream.or_else(|| {
-            moves
-                .cluster_moves
-                .then(|| over(&|node| leaders.total(node)))
-                .flatten()
-                .filter(|to| leaders.of(key, to) < leaders.of(key, leader))
-        });
-        match to {
-            None => {
-                return balanced_outside(
-                    existing,
-                    replication_factor,
-                    is_serving,
-                    counted,
-                    leaders,
-                    moves,
-                    eligible,
-                    load,
-                )
-                .unwrap_or(Decision::Kept);
+        let mut chosen = None;
+        for tier in [Tier::Share, Tier::Excess] {
+            let stream = Bound::stream(shares, tier);
+            let cluster = Bound::cluster(shares, tier);
+            let over = |count: &dyn Fn(&str) -> u32, bound: Bound| {
+                fewest(count, &|to| bound.allows(count(leader), count(to)))
+            };
+            let for_stream = over(&|node| leaders.of(key, node), stream);
+            moves.stream_wanted |= for_stream.is_some();
+            // For the totals only where the stream's own spread does not get
+            // worse, or the next pass's stream rule moves it straight back.
+            chosen = for_stream.or_else(|| {
+                moves
+                    .cluster_moves
+                    .then(|| over(&|node| leaders.total(node), cluster))
+                    .flatten()
+                    .filter(|to| leaders.of(key, to) < leaders.of(key, leader))
+            });
+            if chosen.is_some() {
+                break;
             }
+            // A broker outside the set before an excess move within it, so a
+            // member already at its share is not pushed past it.
+            if let Some(decision) = balanced_outside(
+                existing,
+                replication_factor,
+                is_serving,
+                counted,
+                leaders,
+                moves,
+                eligible,
+                load,
+                shares,
+                tier,
+            ) {
+                return decision;
+            }
+        }
+        if chosen.is_none() {
+            chosen = relay(existing, &members, eligible, leaders, load, shares);
+        }
+        match chosen {
+            None => return Decision::Kept,
             Some(_) if moves.recovering => return Decision::Waiting(Blocked::Recovering),
             Some(to) => to,
         }
@@ -416,6 +483,8 @@ fn balanced_outside<'a>(
     moves: &mut Moves,
     eligible: &[&'a Node],
     load: &mut HashMap<&'a str, u32>,
+    shares: Shares,
+    tier: Tier,
 ) -> Option<Decision> {
     let key = &existing.key;
     let leader = existing.leader.as_str();
@@ -461,11 +530,11 @@ fn balanced_outside<'a>(
                 )
             })
     };
-    let under = |count: &dyn Fn(&str) -> u32, keep: &dyn Fn(&str) -> bool| {
+    let under = |count: &dyn Fn(&str) -> u32, bound: Bound, keep: &dyn Fn(&str) -> bool| {
         let mut candidates: Vec<&'a str> = outside
             .iter()
             .copied()
-            .filter(|to| count(to).saturating_add(2) <= count(leader) && keep(to))
+            .filter(|to| bound.allows(count(leader), count(to)) && keep(to))
             .collect();
         candidates.sort_by_key(|node| (count(node), u64::MAX - score(key, node), *node));
         candidates
@@ -475,18 +544,22 @@ fn balanced_outside<'a>(
     // An RF 1 move copies the whole log, so it serves the stream's spread
     // only where the totals hold too. Otherwise a fresh cluster, placed
     // even on totals, trades one shard each way between two brokers.
-    let for_stream = under(&|node| leaders.of(key, node), &|to| {
-        !single || leaders.total(to) < leaders.total(leader)
-    });
+    let for_stream = under(
+        &|node| leaders.of(key, node),
+        Bound::stream(shares, tier),
+        &|to| !single || leaders.total(to) < leaders.total(leader),
+    );
     moves.stream_wanted |= for_stream.is_some();
     // As for a member: the totals only where the stream's spread holds.
     let (to, from) = for_stream.or_else(|| {
         moves
             .cluster_moves
             .then(|| {
-                under(&|node| leaders.total(node), &|to| {
-                    leaders.of(key, to) < leaders.of(key, leader)
-                })
+                under(
+                    &|node| leaders.total(node),
+                    Bound::cluster(shares, tier),
+                    &|to| leaders.of(key, to) < leaders.of(key, leader),
+                )
             })
             .flatten()
     })?;
@@ -527,6 +600,51 @@ fn balanced_outside<'a>(
         leaders.add(Owner::of(key), to);
     }
     Some(decision)
+}
+
+/// A member to hand the lead to on the way to a broker that cannot take a
+/// seat from this leader. Spread over zones, a set holds one copy a zone,
+/// so a broker below its share in the leader's own zone joins only a set
+/// the leader follows in: its seat is the one that broker would take. A
+/// leader past its stream's ceiling with such a taker hands the lead to the
+/// member in another zone leading fewest, up to its ceiling, and that
+/// member's next balance gives the taker the old leader's seat.
+fn relay<'a>(
+    existing: &'a ShardAssignment,
+    members: &[&'a str],
+    eligible: &[&'a Node],
+    leaders: &Leadership<'a>,
+    load: &HashMap<&'a str, u32>,
+    shares: Shares,
+) -> Option<&'a str> {
+    let key = &existing.key;
+    let leader = existing.leader.as_str();
+    let led = leaders.of(key, leader);
+    if led <= shares.ceil {
+        return None;
+    }
+    let zone = domain(eligible, leader);
+    let share = Bound::stream(shares, Tier::Share);
+    let taker = eligible.iter().any(|node| {
+        let id = node.node_id.as_str();
+        domain_of(node) == zone
+            && !existing.nodes().any(|member| member == id)
+            && node
+                .spec
+                .capacity
+                .max_shards
+                .is_none_or(|max| load.get(id).copied().unwrap_or(0) < max)
+            && share.allows(led, leaders.of(key, id))
+    });
+    if !taker {
+        return None;
+    }
+    members
+        .iter()
+        .copied()
+        .filter(|node| domain(eligible, node) != zone)
+        .filter(|node| leaders.of(key, node) <= shares.ceil.min(led - 1))
+        .min_by_key(|node| (leaders.of(key, node), u64::MAX - score(key, node), *node))
 }
 
 /// Ends the move of an RF 1 shard, which placement grew to its leader and

@@ -1784,7 +1784,7 @@ copy has to move:
 | --- | --- |
 | Balance, drain or operator move to a member | One write that changes only `leader`, to another member |
 | Operator move outside the set | One write that gives the destination the leader's seat and names it leader |
-| Balance with no member to take a leader | One write that swaps a follower for a live broker outside the set, two or more leaders under the leader, and names it leader (#3113). An RF 1 shard grows to that broker, then shrinks to it (#3118) |
+| Balance with no member to take a leader | One write that swaps a follower for a live broker outside the set, two or more leaders under the leader and below its share, and names it leader (#3113). An RF 1 shard grows to that broker, then shrinks to it (#3118) |
 | Leader down | One write that names a live member as leader: the one the group reported electing, else the member leading fewest. The group elects on its own |
 | Follower on a draining broker | Replaced: one write swaps it for a live node outside the set |
 | Follower on an internal node | Replaced, the same way |
@@ -1922,6 +1922,21 @@ the stream's spread is taken only where the destination also leads fewer in
 total than the leader, so it never trades a shard each way between two
 brokers. It is undone or stranded as an operator's RF 1 move is.
 
+Balance on Raft moves each leader once on a cluster nothing happens to
+(#3434). A leader change closes the shard for an election, so a leader
+moved away and back costs two outages for nothing. A broker gives a leader
+for balance only while it leads more than its even share rounded down, to
+one leading fewer than its share rounded up, for the stream and then for
+the totals. A broker that gave leaders never needs one back. The share is
+loosened only for a broker past its share rounded up whose takers are all
+at their share, such as one beside a broker capped by `max_shards`. Zones
+need one more step. A set holds one copy a zone, so a broker in the
+leader's own zone can only take the seat the leader holds. When that
+broker is the one below its share, the leader hands the lead to the member
+in another zone leading fewest, and that member gives the broker the old
+leader's seat. That shard changes leader twice, never back to where it
+was.
+
 A drain whose leader has no live member to hand to moves the shard off
 through the same steps, and the draining broker stays leader and voter
 until it is out of the set: it still serves, which is what a drain is for.
@@ -1985,6 +2000,10 @@ shard".
 > `balancing_outside_raft_sets_takes_the_replacement_budget`,
 > `a_raft_leader_balances_outside_its_set_only_where_the_set_keeps_its_zones`
 > and `a_raft_leader_balances_outside_its_set_by_swapping_within_a_zone`;
+> `services/felix-controlplane-service/src/cluster/placement/tests/balance.rs`,
+> `a_stable_cluster_moves_each_leader_at_most_once`,
+> `a_joining_broker_takes_its_share_without_thrash` and
+> `balancing_across_zones_keeps_each_shard_spread`;
 > `crates/testing/felix-cluster/tests/routing/shutdown_handoff.rs`,
 > `a_broker_drained_out_of_every_set_leads_again_after_a_restart`.
 
