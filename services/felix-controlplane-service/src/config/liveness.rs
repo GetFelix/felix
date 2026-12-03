@@ -42,9 +42,8 @@ impl NodeLivenessConfig {
     /// A broker stops serving a quarter of the timeout before its own lease
     /// ends, and the control plane waits this long past the timeout before a
     /// node is down and its shards move. Between them they have to outlast how
-    /// far the two ends' clocks can disagree over one lease; the TLA+ model
-    /// (`docs/formal/FelixShardRealMargins.cfg`) checks a quarter on each side
-    /// against a drift of a quarter, and finds two leaders with none here.
+    /// far the two ends' clocks can disagree over one lease; a quarter on each
+    /// side covers a drift of a quarter.
     pub fn regrant_margin_ms(&self) -> u64 {
         self.regrant_margin_ms
             .unwrap_or(self.expiry_timeout_ms / MIN_MARGIN_FRACTION)

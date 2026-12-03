@@ -437,7 +437,7 @@ for example when the quorum wait timed out).
 A seed fails when any checker reports a problem, except a warning. History
 checkers look only at what clients saw; cluster checkers look at the brokers.
 Each cluster checker is named after the invariant in the formal model
-(`docs/formal/FelixShard.tla`) that it tests on the real code.
+(`docs/formal/FelixRaft.tla`) that it tests on the real code.
 
 A cluster checker runs at up to three kinds of point:
 

@@ -304,7 +304,10 @@ of memory swing.
 
 `gate-groups.yml` measures it: the v0.7 release and the candidate each start
 three brokers with one RF 3 stream of N shards, one after the other in the
-same job. The job records two times, counted from the start of the cluster and
+same job. To pair a Raft change against another Raft ref such as main, set
+`baseline_engine: raft`: the baseline's brokers then run Raft, a baseline trial
+that fails fails the job, and `rounds` repeats each size with the order
+alternating, so the trial table shows paired values. The job records two times, counted from the start of the cluster and
 the same way on both sides (`felix-cluster up --census`: each broker is asked
 for its own view of every shard). Availability is when every group is served
 by some broker. Balance is when every group is served by the broker its

@@ -362,10 +362,6 @@ within the configured bounds.
 - `FelixRaftReads.tla` and `FelixRaftSessions.tla` check that a read confirmed
   by a majority round never returns a stale value and that a consumer group
   never loses a delivery.
-- `FelixShardReads.tla`, `FelixShardSessions.tla` and `FelixShardMoveGiveUp.tla`
-  are the hybrid engine's remaining models. They are deleted once their Raft
-  twins cover the same properties. `FelixShard.tla` stays only as the module
-  the first two extend.
 - `FelixPlacementPacing.tla` checks that concurrent moves across shards stay
   within the copy limits, including with two control-plane instances.
 

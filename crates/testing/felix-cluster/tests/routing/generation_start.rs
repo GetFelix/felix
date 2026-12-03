@@ -217,7 +217,7 @@ async fn move_shard(cluster: &Cluster) -> String {
 /// the tail it inherited, and its mark reaches past the inherited records
 /// with no client write, because a majority holds the record. The next
 /// publish lands past it, and the subscriber is told the gap is start
-/// records rather than a drop. FelixShardFigure8CutOver.cfg is the model.
+/// records rather than a drop.
 #[serial]
 #[tokio::test]
 async fn a_moved_shard_writes_a_generation_start_record_and_counts_from_it() {
