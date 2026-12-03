@@ -2,8 +2,15 @@
 //! keeps only what openraft asks of every state machine: the last applied
 //! entry and the membership in force. Applying an entry lets the log drop
 //! it once more than its bound are held.
+//!
+//! The last applied entry is kept by the log, because a direct write
+//! applies there without openraft. Every clone is the same machine, so an
+//! openraft started again over the log reads where the group is.
 
 use std::io;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use futures::{Stream, StreamExt};
 use openraft::EntryPayload;
@@ -15,25 +22,24 @@ use felix_storage::raft_log::memory::MemLog;
 
 use super::super::types::{Applied, ShardTypes};
 
+#[derive(Clone)]
 pub(crate) struct MemoryMachine {
     log: MemLog<ShardTypes>,
-    last_applied: Option<LogIdOf<ShardTypes>>,
-    membership: StoredMembershipOf<ShardTypes>,
+    membership: Arc<Mutex<StoredMembershipOf<ShardTypes>>>,
 }
 
 impl MemoryMachine {
     pub(super) fn new(log: MemLog<ShardTypes>) -> Self {
         Self {
             log,
-            last_applied: None,
-            membership: StoredMembershipOf::<ShardTypes>::default(),
+            membership: Arc::default(),
         }
     }
 
     fn meta(&self) -> SnapshotMetaOf<ShardTypes> {
         SnapshotMeta {
-            last_log_id: self.last_applied,
-            last_membership: self.membership.clone(),
+            last_log_id: self.log.last_applied(),
+            last_membership: self.membership.lock().clone(),
         }
     }
 }
@@ -45,7 +51,7 @@ impl RaftStateMachine<ShardTypes> for MemoryMachine {
     async fn applied_state(
         &mut self,
     ) -> io::Result<(Option<LogIdOf<ShardTypes>>, StoredMembershipOf<ShardTypes>)> {
-        Ok((self.last_applied, self.membership.clone()))
+        Ok((self.log.last_applied(), self.membership.lock().clone()))
     }
 
     async fn apply<Strm>(&mut self, mut entries: Strm) -> io::Result<()>
@@ -53,18 +59,19 @@ impl RaftStateMachine<ShardTypes> for MemoryMachine {
         Strm: Stream<Item = io::Result<EntryResponder<ShardTypes>>> + Unpin + OptionalSend,
     {
         let mut answers = Vec::new();
+        let mut last = None;
         while let Some(next) = entries.next().await {
             let (entry, responder) = next?;
             if let EntryPayload::Membership(membership) = entry.payload {
-                self.membership =
+                *self.membership.lock() =
                     StoredMembershipOf::<ShardTypes>::new(Some(entry.log_id), membership);
             }
-            self.last_applied = Some(entry.log_id);
+            last = Some(entry.log_id);
             answers.extend(responder);
         }
         // Applied, so the log may drop what it holds past its bound.
-        if let Some(applied) = &self.last_applied {
-            self.log.applied(applied.index);
+        if let Some(applied) = last {
+            self.log.applied(applied);
         }
         for responder in answers {
             responder.send(Applied);

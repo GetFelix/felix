@@ -260,11 +260,14 @@ impl MemoryShards {
         self.fence
             .record_phase(key, Phase::Active, wanted.generation);
         self.served.lock().insert(key.clone(), wanted);
+        // Named in the log so a perf run can show its shards ran as groups.
+        let memory_group = opened.armed.is_some();
         opened.keep();
         tracing::info!(
             stream = %key.stream,
             shard = key.shard,
             generation = wanted.generation,
+            memory_group,
             "in-memory shard serving",
         );
     }

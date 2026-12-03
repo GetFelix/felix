@@ -3,11 +3,11 @@
 
 use std::num::NonZeroUsize;
 
-use openraft::StorageError;
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, RaftLogReader, RaftLogStorage};
 use openraft::testing::log::{StoreBuilder, Suite};
 use openraft::type_config::TypeConfigExt;
+use openraft::{EntryPayload, StorageError};
 use tempfile::TempDir;
 
 use super::machine::Machine;
@@ -62,24 +62,24 @@ async fn a_memory_log_keeps_only_the_newest_entries_past_applied() {
     assert_eq!(indexes(&mut log).await, (0..10).collect::<Vec<_>>());
 
     // Applied entries go, oldest first, but never one not yet applied.
-    log.applied(5);
+    log.applied(log_id(1, 5));
     assert_eq!(indexes(&mut log).await, vec![6, 7, 8, 9]);
     let state = log.get_log_state().await.expect("state");
     assert_eq!(state.last_purged_log_id, Some(log_id(1, 5)));
     assert_eq!(state.last_log_id, Some(log_id(1, 9)));
 
-    log.applied(9);
+    log.applied(log_id(1, 9));
     assert_eq!(indexes(&mut log).await, vec![7, 8, 9]);
 
     // An append past `keep` pushes out the oldest applied entries.
     append(&mut log, 10, 12).await;
     assert_eq!(indexes(&mut log).await, vec![9, 10, 11]);
-    log.applied(11);
+    log.applied(log_id(1, 11));
     assert_eq!(indexes(&mut log).await, vec![9, 10, 11]);
 
     // An older applied index, or openraft purging below what went, changes
     // nothing.
-    log.applied(2);
+    log.applied(log_id(1, 2));
     log.purge(log_id(1, 4)).await.expect("purge");
     assert_eq!(indexes(&mut log).await, vec![9, 10, 11]);
     let state = log.get_log_state().await.expect("state");
@@ -121,7 +121,7 @@ async fn a_first_append_must_follow_what_was_purged() {
 async fn a_read_into_entries_openraft_was_not_told_went_fails() {
     let mut log = MemLog::<Types>::new(keep(2));
     append(&mut log, 0, 6).await;
-    log.applied(5);
+    log.applied(log_id(1, 5));
     assert_eq!(indexes(&mut log).await, vec![4, 5]);
 
     assert!(read(&mut log, 0, 6).await.is_err());
@@ -139,7 +139,7 @@ async fn a_read_into_entries_openraft_was_not_told_went_fails() {
 
 /// What an empty log costs on a 64-bit build, pinned so a change to it is
 /// seen. A memory group's budget counts it.
-const EMPTY_BYTES: usize = 184;
+const EMPTY_BYTES: usize = 192;
 
 #[tokio::test]
 async fn an_empty_memory_log_holds_no_entry_buffer() {
@@ -154,11 +154,112 @@ async fn an_empty_memory_log_holds_no_entry_buffer() {
     let mut log = MemLog::<Types>::new(keep(4));
     append(&mut log, 0, 10_000).await;
     let peak = log.held_bytes();
-    log.applied(9_999);
+    log.applied(log_id(1, 9_999));
     assert_eq!(indexes(&mut log).await, vec![9_996, 9_997, 9_998, 9_999]);
     let idle = log.held_bytes();
     assert!(
         idle * 100 < peak,
         "{idle} bytes held after a {peak} byte peak"
+    );
+}
+
+/// A log is held for direct writes only once openraft has committed and
+/// applied all it wrote, and then openraft's own appends are refused.
+#[tokio::test]
+async fn a_log_held_for_direct_writes_refuses_openraft() {
+    let mut log = MemLog::<Types>::new(keep(64));
+    log.append([blank(0, 0), blank(1, 1)], IOFlushed::noop())
+        .await
+        .expect("append");
+    assert!(
+        log.append_direct([EntryPayload::Normal("x".into())])
+            .is_err(),
+        "a direct write before the log was held"
+    );
+    assert!(log.hold_for_direct().is_err(), "held with nothing applied");
+    log.save_committed(Some(log_id(1, 1)))
+        .await
+        .expect("commit");
+    log.applied(log_id(1, 1));
+    log.hold_for_direct().expect("held");
+
+    let written = log
+        .append_direct([
+            EntryPayload::Normal("a".into()),
+            EntryPayload::Normal("b".into()),
+        ])
+        .expect("direct");
+    assert_eq!(written, log_id(1, 3));
+    assert_eq!(
+        log.read_committed().await.expect("committed"),
+        Some(written)
+    );
+    assert_eq!(log.last_applied(), Some(written));
+    let entries = log.try_get_log_entries(2..4).await.expect("read");
+    assert_eq!(entries, vec![normal(1, 2, "a"), normal(1, 3, "b")]);
+
+    // A core whose view stopped at 1 would write at 2.
+    let refused = log.append([normal(1, 2, "c")], IOFlushed::noop()).await;
+    assert!(refused.is_err(), "openraft appended over a direct write");
+    assert!(log.truncate_after(Some(log_id(1, 1))).await.is_err());
+    // A stale committed mark is ignored, not taken.
+    log.save_committed(Some(log_id(1, 1))).await.expect("stale");
+    assert_eq!(
+        log.read_committed().await.expect("committed"),
+        Some(written)
+    );
+
+    log.release_to_openraft();
+    assert!(
+        log.append_direct([EntryPayload::Normal("d".into())])
+            .is_err()
+    );
+    append(&mut log, 4, 5).await;
+    assert_eq!(indexes(&mut log).await, vec![0, 1, 2, 3, 4]);
+}
+
+/// Writers on many threads at once each get their own run of indexes, with
+/// no gap and no index taken twice.
+#[test]
+fn concurrent_direct_writes_never_share_an_index() {
+    const WRITERS: usize = 8;
+    const WRITES: usize = 500;
+    let log = MemLog::<Types>::new(keep(usize::MAX));
+    Types::run(async {
+        let mut log = log.clone();
+        log.append([blank(1, 0)], IOFlushed::noop())
+            .await
+            .expect("append");
+        log.save_committed(Some(log_id(1, 0)))
+            .await
+            .expect("commit");
+    });
+    log.applied(log_id(1, 0));
+    log.hold_for_direct().expect("held");
+    let mut lasts: Vec<u64> = std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|_| {
+                let log = log.clone();
+                scope.spawn(move || {
+                    (0..WRITES)
+                        .map(|_| {
+                            let payloads = (0..2).map(|_| EntryPayload::Normal("x".into()));
+                            log.append_direct(payloads).expect("direct").index
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        writers
+            .into_iter()
+            .flat_map(|writer| writer.join().expect("writer"))
+            .collect()
+    });
+    lasts.sort_unstable();
+    let expected: Vec<u64> = (1..=(WRITERS * WRITES) as u64).map(|n| 2 * n).collect();
+    assert_eq!(lasts, expected, "two direct writes shared an index");
+    assert_eq!(
+        log.held(),
+        (0..=(2 * WRITERS * WRITES) as u64).collect::<Vec<_>>()
     );
 }

@@ -6,9 +6,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use felix_storage::raft_log::memory::MemLog;
+use openraft::async_runtime::watch::WatchReceiver;
+use openraft::entry::RaftEntry;
 use openraft::impls::EmptyNode;
 use openraft::raft::VoteRequest;
-use openraft::type_config::alias::{LeaderIdOf, VoteOf};
+use openraft::storage::{RaftLogReader, RaftLogStorage};
+use openraft::type_config::alias::{LeaderIdOf, LogIdOf, VoteOf};
 use openraft::vote::{RaftLeaderId, RaftVote};
 
 use super::{BrokerLease, MemoryRefusal};
@@ -90,6 +94,10 @@ fn records(count: usize) -> Vec<Record> {
 }
 
 async fn open(generation: u64) -> (GroupRuntime, Arc<Lease>, MemberId) {
+    open_keeping(generation, 64).await
+}
+
+async fn open_keeping(generation: u64, keep: usize) -> (GroupRuntime, Arc<Lease>, MemberId) {
     let runtime =
         GroupRuntime::start("a", RuntimeConfig::default(), Arc::new(NoNet)).expect("timers");
     let lease = Lease::holding();
@@ -97,12 +105,23 @@ async fn open(generation: u64) -> (GroupRuntime, Arc<Lease>, MemberId) {
         .open_memory(
             GroupId::new(shard(), 1),
             generation,
-            NonZeroUsize::new(64).expect("nonzero"),
+            NonZeroUsize::new(keep).expect("nonzero"),
             lease.clone(),
         )
         .await
         .expect("open");
     (runtime, lease, member)
+}
+
+/// The indexes a memory log holds.
+async fn held(log: &MemLog<ShardTypes>) -> Vec<u64> {
+    let mut log = log.clone();
+    let state = log.get_log_state().await.expect("state");
+    let from = state
+        .last_purged_log_id
+        .map_or(0, |purged| purged.index + 1);
+    let entries = log.try_get_log_entries(from..).await.expect("read");
+    entries.iter().map(|entry| entry.log_id.index).collect()
 }
 
 /// A vote from `from`, a member of the shard on broker b.
@@ -326,22 +345,242 @@ async fn concurrent_batches_each_land_contiguous() {
     runtime.shutdown().await;
 }
 
-/// openraft refuses a batch whole before appending any of it. A refusal
-/// after one of its entries was applied leaves that entry written, so the
-/// outcome is unknown and the write must not be retried as if nothing landed.
-#[test]
-fn a_refusal_after_an_applied_entry_is_outcome_unknown() {
-    let forward = || {
-        openraft::error::ClientWriteError::<ShardTypes>::ForwardToLeader(
-            openraft::error::ForwardToLeader::new(MemberId::new("a", 1), EmptyNode {}),
+/// Writers on many tasks at once each get their own run of indexes. Together
+/// they fill the log with no gap and no index taken twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_direct_writes_never_share_an_index() {
+    const WRITERS: u64 = 8;
+    const WRITES: u64 = 200;
+    let (runtime, _lease, _) = open_keeping(1, 1 << 16).await;
+    let group = runtime.memory_group(&shard()).expect("open");
+    let before = held(group.log()).await.last().copied().expect("formed");
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let runtime = runtime.clone();
+            tokio::spawn(async move {
+                let mut runs = Vec::new();
+                for write in 0..WRITES {
+                    let count = 1 + (writer + write) % 3;
+                    let last = runtime
+                        .write_memory(&shard(), 0, records(count as usize))
+                        .await
+                        .expect("written");
+                    runs.push((last.index + 1 - count, last.index));
+                }
+                runs
+            })
+        })
+        .collect();
+    let mut runs = Vec::new();
+    for writer in writers {
+        runs.extend(writer.await.expect("writer"));
+    }
+    runs.sort_unstable();
+    let mut next = before + 1;
+    for (first, last) in runs {
+        assert_eq!(
+            first, next,
+            "a write took an index another took, or left a gap"
+        );
+        next = last + 1;
+    }
+    assert_eq!(held(group.log()).await, (0..next).collect::<Vec<_>>());
+    runtime.shutdown().await;
+}
+
+/// openraft started over a log written directly reads the last entry, the
+/// committed mark and the applied mark the direct writes left, and its next
+/// entry lands at the next index. A client write it then makes is stored in
+/// the same bytes a direct write of the same record is.
+#[tokio::test]
+async fn openraft_started_over_direct_writes_carries_on_at_the_next_index() {
+    let (runtime, _lease, _) = open(1).await;
+    let group = runtime.memory_group(&shard()).expect("open");
+    let mut last = None;
+    for count in 1..=4 {
+        last = Some(
+            runtime
+                .write_memory(&shard(), 0, records(count))
+                .await
+                .expect("written"),
+        );
+    }
+    let last = last.expect("written");
+
+    let raft = group.reopen_openraft().await;
+    let started = raft
+        .wait(Some(Duration::from_secs(5)))
+        .log_index(Some(last.index), "openraft read the log")
+        .await
+        .expect("started");
+    let point = |id: Option<LogIdOf<ShardTypes>>| id.map(|id| (id.leader_id.term, id.index));
+    let at = Some((last.term, last.index));
+    assert_eq!(started.last_log_index, Some(last.index));
+    assert_eq!(point(started.local_committed), at, "committed diverged");
+    assert_eq!(point(started.last_applied), at, "applied diverged");
+
+    raft.trigger().elect(false).await.expect("elect");
+    raft.wait(Some(Duration::from_secs(5)))
+        .state(openraft::ServerState::Leader, "leads again")
+        .await
+        .expect("leads");
+    let record = records(1).remove(0);
+    let wrote = raft
+        .client_write(super::command(record.clone()))
+        .await
+        .expect("openraft wrote");
+    // Its blank entry for the new term, then the write.
+    assert_eq!(wrote.log_id.index, last.index + 2);
+    raft.wait(Some(Duration::from_secs(5)))
+        .applied_index(Some(wrote.log_id.index), "applied")
+        .await
+        .expect("applied");
+
+    // Held again, a direct write of the same record is the entry openraft
+    // wrote, one index on.
+    group.log().hold_for_direct().expect("held again");
+    let direct = group
+        .log()
+        .append_direct([super::payload(record)])
+        .expect("direct");
+    assert_eq!(direct.index, wrote.log_id.index + 1);
+    let mut reader = group.log().clone();
+    let entries = reader
+        .try_get_log_entries(wrote.log_id.index..=direct.index)
+        .await
+        .expect("read");
+    let (theirs, ours) = (&entries[0], &entries[1]);
+    assert_eq!(ours.log_id.leader_id, theirs.log_id.leader_id);
+    let mut moved = serde_json::to_value(theirs).expect("encode");
+    moved["log_id"]["index"] = direct.index.into();
+    assert_eq!(
+        serde_json::to_value(ours).expect("encode"),
+        moved,
+        "a direct entry differs from openraft's"
+    );
+    let _ = raft.shutdown().await;
+    runtime.shutdown().await;
+}
+
+/// A group's openraft stops at the open. Were it ever to propose again, its
+/// view would be stale, so the log refuses its append rather than let it
+/// take an index a direct write took, and the group admits nothing more.
+#[tokio::test]
+async fn openraft_cannot_append_to_a_log_held_for_direct_writes() {
+    let (runtime, _lease, _) = open(1).await;
+    let group = runtime.memory_group(&shard()).expect("open");
+    let before = held(group.log()).await;
+    let wrote = group
+        .raft()
+        .client_write(super::command(records(1).remove(0)))
+        .await;
+    assert!(wrote.is_err(), "openraft appended to a held log: {wrote:?}");
+    assert_eq!(held(group.log()).await, before, "openraft's append landed");
+    let written = runtime.write_memory(&shard(), 0, records(1)).await;
+    assert!(
+        matches!(written, Err(CommitError::NotAppended { .. })),
+        "a group whose openraft stopped admitted a write: {written:?}"
+    );
+    runtime.shutdown().await;
+}
+
+/// The log is given back to openraft only when it is started again over the
+/// log; even then a membership naming a second member is refused.
+#[tokio::test]
+async fn a_reopened_memory_group_still_refuses_a_second_voter() {
+    let (runtime, _lease, member) = open(1).await;
+    let group = runtime.memory_group(&shard()).expect("open");
+    runtime
+        .write_memory(&shard(), 0, records(3))
+        .await
+        .expect("written");
+    let raft = group.reopen_openraft().await;
+    raft.trigger().elect(false).await.expect("elect");
+    raft.wait(Some(Duration::from_secs(5)))
+        .state(openraft::ServerState::Leader, "leads again")
+        .await
+        .expect("leads");
+    let other = MemberId::new("b", 1);
+    let added = raft.add_learner(other, EmptyNode {}, false).await;
+    assert!(
+        added.is_err(),
+        "a memory group took a second member: {added:?}"
+    );
+    // The refusal stops openraft before the entry is in the log.
+    let mut log = group.log().clone();
+    let state = log.get_log_state().await.expect("state");
+    let last = log
+        .try_get_log_entries(state.last_log_id.expect("written").index..)
+        .await
+        .expect("read");
+    assert!(
+        last.iter().all(
+            |entry| entry.get_membership().is_none_or(|membership| membership
+                .voter_ids()
+                .chain(membership.learner_ids())
+                .all(|id| id == member))
+        ),
+        "a membership naming a second member is in the log"
+    );
+    assert!(raft.metrics().borrow_watched().running_state.is_err());
+    let _ = raft.shutdown().await;
+    runtime.shutdown().await;
+}
+
+/// A lease that holds, and closes the group the moment the write's answer
+/// reads it: a move that lands while a direct write is in flight.
+struct MovesAtAnswer {
+    reads: AtomicU64,
+    group: std::sync::OnceLock<Arc<super::MemoryGroup>>,
+}
+
+impl BrokerLease for MovesAtAnswer {
+    fn holds(&self) -> bool {
+        // The open reads nothing; a write's admission is read 1, its answer
+        // read 2.
+        if self.reads.fetch_add(1, Ordering::SeqCst) == 1
+            && let Some(group) = self.group.get()
+        {
+            group.stop();
+        }
+        true
+    }
+}
+
+/// A group closed for a move while a write is in flight does not
+/// acknowledge it, though the write is in its log.
+#[tokio::test]
+async fn a_move_during_a_direct_write_is_not_acknowledged() {
+    let runtime =
+        GroupRuntime::start("a", RuntimeConfig::default(), Arc::new(NoNet)).expect("timers");
+    let lease = Arc::new(MovesAtAnswer {
+        reads: AtomicU64::new(0),
+        group: std::sync::OnceLock::new(),
+    });
+    runtime
+        .open_memory(
+            GroupId::new(shard(), 1),
+            1,
+            NonZeroUsize::new(64).expect("nonzero"),
+            lease.clone(),
         )
-    };
-    assert!(matches!(
-        super::refused(&forward(), false),
-        CommitError::NotAppended { .. }
-    ));
-    assert!(matches!(
-        super::refused(&forward(), true),
-        CommitError::LeadershipLost { .. }
-    ));
+        .await
+        .expect("open");
+    let group = runtime.memory_group(&shard()).expect("open");
+    let before = held(group.log()).await.len();
+    assert!(lease.group.set(Arc::clone(&group)).is_ok());
+
+    let written = runtime.write_memory(&shard(), 0, records(1)).await;
+    assert!(
+        matches!(written, Err(CommitError::LeadershipLost { .. })),
+        "a write in flight across a move was acknowledged: {written:?}"
+    );
+    assert_eq!(
+        held(group.log()).await.len(),
+        before + 1,
+        "the write is in the log"
+    );
+    let after = runtime.write_memory(&shard(), 0, records(1)).await;
+    assert!(matches!(after, Err(CommitError::NotAppended { .. })));
+    runtime.shutdown().await;
 }
