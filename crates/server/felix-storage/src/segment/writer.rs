@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::Result;
-use crate::io::{preallocate, sync_data, sync_dir};
+use crate::io::{IoSite, preallocate, sync_data, sync_data_at, sync_dir};
 use crate::log::{AppendRecord, Offset, SegmentDescriptor, SegmentId};
 use crate::segment::format::{
     MAX_PUBLISHER_BYTES, SEGMENT_HEADER_LEN, SegmentHeader, body_fits, body_len, encode_record_at,
@@ -470,10 +470,10 @@ impl SegmentWriter {
         let result = if std::mem::take(&mut self.fail_next_sync) {
             Err(std::io::Error::other("injected"))
         } else {
-            sync_data(&self.file)
+            sync_data_at(IoSite::Segment, &self.file)
         };
         #[cfg(not(test))]
-        let result = sync_data(&self.file);
+        let result = sync_data_at(IoSite::Segment, &self.file);
         if let Err(err) = result {
             // Poisoned rather than merely reported: the pages may be gone, and
             // a later sync would return success having flushed nothing.
@@ -517,7 +517,7 @@ impl SegmentWriter {
         self.index.sync()?;
         self.reservation.close();
         self.file.set_len(self.size_bytes)?;
-        if let Err(err) = sync_data(&self.file) {
+        if let Err(err) = sync_data_at(IoSite::Segment, &self.file) {
             self.poison_after_failed_sync();
             return Err(StorageError::SyncFailed(err.to_string()));
         }
@@ -659,7 +659,7 @@ impl StagedAppend {
     /// Write the batch, in one syscall: syscall count is what scales with
     /// batch size otherwise, and it dominates at small payloads.
     pub(crate) fn write(&self) -> std::io::Result<()> {
-        crate::io::write_all_at(crate::io::WriteSite::Segment, &self.file, &self.bytes)
+        crate::io::write_all_at(crate::io::IoSite::Segment, &self.file, &self.bytes)
     }
 }
 

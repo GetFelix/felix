@@ -121,6 +121,14 @@ code. A peer acts on the code, never the reason text.
 | 6 | A request came before the `Hello` was accepted. |
 | 7 | No `Hello` within 10 seconds. |
 
+A broker keeps no hybrid replica, so it refuses every hybrid replication,
+fence, seal and election request (the `Replicate*` kinds, `Fence`,
+`ReplicateFetch`, `PreVote`, `SealFence`, `SealAck`, and anything inside
+`FromCopy`) with `Unavailable`, whoever sent it, and writes nothing
+(`StreamEngine::handle` in `services/felix-broker-service/src/shards/engine.rs`).
+The sections below on replication, fencing and sealing describe the wire
+layouts, which stay decodable until #2263 removes them.
+
 ### Capabilities
 
 A build that has something to offer beyond the base protocol says so in the
@@ -405,6 +413,15 @@ that is missing, does not verify, or does not allow the action is refused
 `Unauthorized` before anything is written. The owner's decision therefore
 depends on the client's authority, not on the forwarder's honesty, which is
 the property peer authentication alone cannot give.
+
+The owner does not check that the forwarding broker is registered, or in any
+set the control plane names. Every forwarder is a possible sender, since a
+client may reach any broker, and the owner's list of brokers comes from its
+feed of the control plane, which learns of a new broker after that broker has
+started forwarding. A check against it would refuse real brokers. Nothing in a
+forward is taken on the forwarder's word: the write, the publisher it records
+and any lease token it mints come from the credential the owner verified.
+The threat model, abuse case 1, says what this leaves open.
 
 The credential rides two kinds of its own, `AuthorizedForwardPublish` (22) and
 `AuthorizedForwardCacheOp` (23): the legacy layouts are frozen, so the field is
@@ -1513,7 +1530,7 @@ On a Raft shard a record over 32 MiB (payload, key and headers, and
 publisher) is refused before it is proposed, with nothing written. That is
 the most one append carries, and it keeps every entry well inside a frame
 and its deadline near a second. Cache writes take the same bound on key and
-value. The hybrid engine takes records up to the frame limit. A client
+value. A client
 publishing to the shard's leader is told the request is invalid and not to
 retry; an MQTT publish there is refused with `PUBACK` 0x83, reason string
 `record_too_large`. A publish forwarded from another broker is answered as a
@@ -1536,6 +1553,9 @@ Raft calls have in-flight budgets per peer of their own
 take the permits its pings and fences need. Appends that carry entries have
 one budget and every other Raft message another, so appends stalled on a slow
 follower cannot shed other groups' heartbeats and votes.
+A Raft message shed at a budget is not `Unreachable`: the peer was never dialled,
+so the shed neither counts it down nor marks it healthy, and the message is sent
+again later. Its requests already in flight still answer or time out.
 
 An append with entries goes on the replication streams. Every other Raft
 message goes on the control stream, so a heartbeat or a vote never waits

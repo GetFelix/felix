@@ -42,9 +42,9 @@ it), which takes a few minutes. After that it prints one line a second:
 - A checker with four producers writing 25 records a second each, using the
   client's idempotent producer, and a reader on the same stream.
 
-Two settings are demo tuning. The control plane declares a broker dead after
-3 s instead of the default, so you do not wait about 20 s. And the brokers may
-elect a leader among themselves, which is [off by default](/deployment/failover-without-control-plane/).
+One setting is demo tuning: the control plane declares a broker dead after
+3 s instead of the default, so you do not wait about 20 s. A shard's copies
+elect a leader among themselves, with the control plane [out of that path](/deployment/failover-without-control-plane/).
 
 ## Kill the leader
 
@@ -105,7 +105,7 @@ broker again before you try anything else:
 ```
 
 A broker restarted while the control plane is down waits for it before it
-serves; see [Limits](/deployment/failover-without-control-plane/#limits).
+serves; see [Limits](/deployment/failover-without-control-plane/#on-raft).
 
 ## The receipt
 

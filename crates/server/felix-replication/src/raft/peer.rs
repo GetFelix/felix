@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use super::network::{RaftReply, RaftRequest, RaftTransport, Refused, send_each};
 use super::runtime::GroupRuntime;
 use super::wire;
-use crate::peer::{PeerRequester, RaftHandler};
+use crate::peer::{PeerError, PeerRequester, RaftHandler};
 
 /// Where each broker's internal listener is.
 pub trait PeerAddresses: Send + Sync + 'static {
@@ -130,9 +130,24 @@ where
             correlation_id: 0,
             body,
         });
+        // A full listener at the peer means the peer is up. A full budget
+        // here means nothing was sent, so it says nothing about the peer.
+        // Either way, answered as unreachable it would back the leader off.
+        let addressee = || {
+            Box::new(super::network::Addressee {
+                group: request.group().clone(),
+                to: request.to().clone(),
+            })
+        };
         match self.requester.request(&broker, addr, call).await {
             Ok(InternalMessage::RaftAnswer(answer)) => wire::decode_reply(answer.body)
                 .map_err(|err| unreachable(format!("its answer does not read: {err}")))?,
+            Ok(InternalMessage::ReplicateError(refusal))
+                if refusal.code == felix_wire::internal::ErrorCode::Overload =>
+            {
+                Err(Refused::Slow(addressee()))
+            }
+            Err(PeerError::Busy { .. }) => Err(Refused::Shed(addressee())),
             // Overloaded, or a refusal from a build that does not know the
             // kind. Raft sends again later either way.
             Ok(other) => Err(unreachable(format!("it answered {:?}", other.kind()))),
@@ -203,6 +218,29 @@ impl RaftHandler for GroupRuntime {
                 "the connection has not said which broker it is".to_owned(),
             )),
             (Ok(request), Some(from)) => self.handle_from(&from, request).await,
+        };
+        wire::encode_reply(&reply)
+    }
+
+    fn order_key(&self, body: &Bytes) -> Option<u64> {
+        wire::order_key(body)
+    }
+
+    /// An append that carries entries goes to openraft in its turn.
+    async fn answer_in_turn(
+        &self,
+        from: Option<Arc<str>>,
+        body: Bytes,
+        turn: crate::peer::Turn,
+    ) -> Bytes {
+        let reply = match (wire::decode_request(body), from) {
+            (Err(err), _) => Err(Refused::Unreachable(format!(
+                "the message does not read: {err}"
+            ))),
+            (Ok(_), None) => Err(Refused::Unreachable(
+                "the connection has not said which broker it is".to_owned(),
+            )),
+            (Ok(request), Some(from)) => self.handle_in_turn(&from, request, Some(turn)).await,
         };
         wire::encode_reply(&reply)
     }

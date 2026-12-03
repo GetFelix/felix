@@ -360,8 +360,7 @@ The size bound keeps the blocking `write` on a runtime worker to one small
 copy into the page cache. A throttled `write` would still hold the worker, so
 after any append `write` slower than 10 ms the log keeps its appends on the
 thread for a second (`a_slow_write_keeps_appends_on_the_thread`). `block_in_place` is not used: it panics on a
-current-thread runtime and costs more than the write it would wrap. Hybrid
-logs keep the hand-off.
+current-thread runtime and costs more than the write it would wrap.
 
 > `an_append_never_passes_one_queued_before_it` and
 > `a_burst_mixing_inline_and_queued_appends_keeps_their_order` check the
@@ -700,8 +699,7 @@ Four properties:
 
    A per-shard Raft copy is the exception. On a `Quorum` stream under
    `Periodic` or `None`, a leader answers the publisher once a majority has
-   written the record, before it is synced (`await_quorum_ack`), as the
-   hybrid does. So the cut could remove a record that was acknowledged. Such a
+   written the record, before it is synced (`await_quorum_ack`). So the cut could remove a record that was acknowledged. Such a
    record is lost only if a majority of copies each lose their unsynced tail,
    by a power cut or a failed flush. Once the fleet finalizes
    `raft_written_commit`, as a new cluster does, the Raft log itself fsyncs on
@@ -727,7 +725,7 @@ Four properties:
    the old one or the new one, and memory keeps the old value. Stopping the
    log keeps anything from being decided on that difference.
 
-   A broker with a poisoned hybrid log answers `/ready` with 503, so a load
+   A broker with a poisoned log answers `/ready` with 503, so a load
    balancer or an orchestrator takes it out of rotation. The body has one
    line per poisoned log, naming its tenant and what stopped it, for example
    `a log of tenant acme is poisoned: a flush of the replica state failed

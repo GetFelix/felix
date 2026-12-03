@@ -342,7 +342,7 @@ fn a_poisoned_log_makes_the_broker_not_ready() {
 }
 
 /// A poisoned Raft log stops its own copy, not the broker: the probe stays
-/// ready, and a poisoned hybrid log beside it still fails it.
+/// ready, and a poisoned log outside the Raft groups beside it still fails it.
 #[test]
 fn a_poisoned_raft_log_leaves_the_broker_ready() {
     use axum::http::StatusCode;

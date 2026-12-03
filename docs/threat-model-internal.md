@@ -17,14 +17,15 @@ site.
 
 One listener, separate from the client-facing one
 (`crates/server/felix-replication/src/peer/server.rs`), speaking `felix-internal/1` over QUIC.
-It accepts four families of request:
+It accepts these families of request:
 
 | Family | Messages | Effect on the receiver |
 |---|---|---|
 | Handshake | `Hello` | None; names the caller |
 | Forwarded publish | `ForwardPublish` | **Appends to a stream's log** |
-| Forwarded cache op | `ForwardCacheOp` | Writes a cache key |
-| Replication | `ReplicateRecords`, `ReplicateBootstrap`, and their cache, group, dead-letter and counter variants | **Appends to, or replaces the base of, a shard's log** |
+| Forwarded cache op | `ForwardCacheOp`, `LeaseForwardCacheOp` | Writes a cache key |
+| Raft | `Raft` (vote, append, snapshot, transfer, written, read index, base pull) | **Appends to, or truncates, a group member's log** |
+| Hybrid replication | `ReplicateRecords`, `ReplicateBootstrap`, their cache, group, dead-letter and counter variants, `ReplicateRebuild`, `ReplicateFetch`, `Fence`, `PreVote`, `SealFence`, `SealAck`, `FromCopy` | None: refused `Unavailable` from any sender (`StreamEngine::handle`, `services/felix-broker-service/src/shards/engine.rs`) |
 
 ## Trust boundary
 
@@ -97,9 +98,7 @@ group's membership drops it and the leader reports the new voters, not from
 the placement change; after that it is in neither set.
 Both sets come from the broker's feed of the control plane and lapse a minute
 after its last answer: while the feed is down a member hears only from its
-own membership, and a blank copy from no one. On the hybrid path the replica's ballot and routing checks still bound
-replication, fences and seals, and a seal's `sealer` copy id is not yet tied to
-the bound node.
+own membership, and a blank copy from no one.
 
 Without mTLS, `Hello` carries a `node_id` and nothing verifies it. The check
 runs in the other direction only, `HelloOk`'s id against the node dialled,
@@ -146,35 +145,50 @@ or the certificate expires. Closing that needs proof of possession from the
 client, such as a statement the client signs with its certificate key that the
 owner can verify, which needs client changes.
 
-### 2. Write arbitrary bytes into a shard's log, through replication: **partly mitigated**
+**The forwarder's identity is not checked against the cluster (#2920).** A
+broker holding a certificate from the internal CA is served as a forwarder
+whether or not the control plane has registered it, and there is no sound
+check to add. Any broker may forward, so the set to check is every registered
+broker, and the owner's copy of it comes from its feed of the
+control plane, which hears of a new broker after that broker starts forwarding.
+A check against it would refuse real brokers. Asking the control plane on a
+miss would not refuse them, but it would have to admit the forward when the
+control plane does not answer, so it closes nothing while the control plane is
+down. Without mTLS the name it would check is unverified anyway.
 
-The replication path checks more than the forwarding path does:
+Such a check would close little, because a forward carries no authority of
+its own: the write, the publisher recorded and any lease token minted all
+come from the credential the owner verifies. A certificate holder outside the
+cluster can write only what a client token it holds allows, which it could
+also write by connecting to the client port with that token. The forward path adds
+only the replay above: with subject binding on, a stolen token
+and the client's public chain pass the owner's check without the client's
+private key. That is the same residual a compromised member broker has, and
+proof of possession from the client closes it for both.
 
-- **Role.** A broker that is not a replica of the named shard answers
-  `Unauthorized` (`felix-replication`'s `replica.rs`).
-- **Generation.** A sender at an older epoch is fenced; one naming a newer
-  generation than this broker knows is refused rather than believed.
-- **Content.** A batch is compared byte-for-byte against what the follower
-  already holds, and a mismatch is `LogConflict`.
+### 2. Write arbitrary bytes into a shard's log, through replication: **mitigated**
 
-What those do *not* bound is a sender that names a shard this broker genuinely
-replicates, at the generation it genuinely believes, appending records past the
-tail. Those are accepted, because that is replication. A reachable attacker can
-therefore inject records into any shard this broker is a replica of, and they
-will be indistinguishable from the leader's.
+A broker keeps no hybrid replica. Every hybrid replication, fence, seal and
+election request (`ReplicateRecords` and its variants, the bootstraps,
+`ReplicateRebuild`, `ReplicateFetch`, `Fence`, `PreVote`, `SealFence`,
+`SealAck`, and anything inside `FromCopy`) is routed to the replication engine
+(`services/felix-broker-service/src/node/peer_dispatch.rs`), which refuses it
+`Unavailable` from any sender and touches no log (`StreamEngine::handle`,
+`services/felix-broker-service/src/shards/engine.rs`).
+`every_hybrid_request_is_refused_from_any_sender` holds each kind to that. The
+kinds stay decodable until #2263 removes them from the wire.
 
-**Mitigated under mTLS (#125).** Unlike case 1, peer identity is close to
-sufficient here: the role and generation checks already narrow a peer's
-authority to shards it is a replica of, so proving the peer *is* that broker
-closes most of the gap. Without certificates it stands open.
+Replication travels as Raft messages, and a Raft message is refused unless its
+sender is in the group's membership or, for a blank copy or a member that
+missed a change, named by the control plane (case 9, #2909). A member of the
+group can still append whatever a Raft leader of it could.
 
 ### 3. Discard a follower's log, through bootstrap: **mitigated**
 
-`ReplicateBootstrap` says "the surviving log begins here", which if accepted
-blindly would let a peer truncate a replica. A follower holding records of its
-own refuses; only one holding nothing accepts. That refusal is a deliberate
-control (discarding records is an operator's decision, not a peer's), and it
-holds regardless of authentication.
+`ReplicateBootstrap` and `ReplicateRebuild` are refused like every other
+hybrid request (case 2). On Raft, a snapshot replaces a copy's
+base only from a sender the case 9 checks admit, and a member truncates its
+log only for a leader of a term at least its own.
 
 ### 4. Memory exhaustion through declared lengths: **mitigated**
 
@@ -212,8 +226,9 @@ than pulls. There is no amplification vector of note.
 ### 7. Replay: **partly mitigated, by accident**
 
 Nothing in the protocol is nonce-protected. What limits replay is that the
-operations are close to idempotent: a replayed `ReplicateRecords` is compared
-against stored bytes and answered as a retry; a replayed plain
+operations are close to idempotent: a replayed hybrid replication request is
+refused like any other (case 2), and a replayed Raft append is matched against
+the log by term and index; a replayed plain
 `ForwardPublish` **is not**. It appends again.
 
 Idempotent producers (#422) cover forwarding too. A forward that carries a
@@ -239,15 +254,15 @@ the connection. Neither leaves the reader mid-frame.
 
 | # | Abuse case | Status | Owner |
 |---|---|---|---|
-| 1 | Publish to any tenant via forwarding | Mitigated: the owner verifies the client's credential (#503) and, when it binds subjects, the client's certificate chain (#2812); mTLS proves which broker forwarded it (#125). A compromised broker can replay a token and chain it was shown until either expires | None |
-| 2 | Inject records via replication | Peer identity mitigated under mTLS, plus role + generation. Raft messages are refused from a broker outside the group's membership (#2909); hybrid replication relies on the ballot and generation | #2920 |
-| 3 | Truncate a follower via bootstrap | Mitigated | None |
+| 1 | Publish to any tenant via forwarding | Mitigated: the owner verifies the client's credential (#503) and, when it binds subjects, the client's certificate chain (#2812); mTLS proves which broker forwarded it (#125). A forwarder is not checked against the registered brokers (#2920), so any holder of an internal certificate, registered or not, can replay a token and chain it holds until either expires | None |
+| 2 | Inject records via replication | Mitigated: hybrid replication, fence, seal and pre-vote requests are refused from any sender (#2920); Raft messages are refused from a broker outside the group's membership (#2909) | None |
+| 3 | Truncate a follower via bootstrap | Mitigated: hybrid bootstraps and rebuilds are refused; Raft snapshots only from an admitted sender | None |
 | 4 | Memory exhaustion via lengths | Mitigated | None |
 | 5 | Connection exhaustion | Mitigated: accept-side caps, total and per source (#504) | None |
 | 6 | Amplification | Low | None |
 | 7 | Replay of a forwarded publish | Mitigated for idempotent producers (`SequencedForwardPublish`, deduplicated by the owner); **unmitigated** for plain forwards | None |
 | 8 | Malformed frames | Mitigated | None |
-| 9 | A non-member broker acts on a Raft group or replica set under its own name (including the seal `sealer` copy id, which the receiver takes from the request) | Mitigated for Raft; open for hybrid: vote, pre-vote, append, snapshot, transfer, written and read index are refused unless the sender is in the member's effective or committed membership, or, for a blank copy or a member that missed a change, in the group now by the control plane's placement, target or reported voters, as of a feed answer under a minute old (#2909). The hybrid path, retired in 0.8, keeps the ballot bound on seals | #2920, #2921 |
+| 9 | A non-member broker acts on a Raft group or replica set under its own name (including the seal `sealer` copy id, which the receiver takes from the request) | Mitigated: vote, pre-vote, append, snapshot, transfer, written and read index are refused unless the sender is in the member's effective or committed membership, or, for a blank copy or a member that missed a change, in the group now by the control plane's placement, target or reported voters, as of a feed answer under a minute old (#2909) | #2921 |
 
 ## Residual risk and operating assumptions
 

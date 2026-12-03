@@ -26,7 +26,7 @@ into the same `GroupTable` (`queue/table.rs`).
 
 A poll does three things in order. It confirms the term with a read index and
 waits for this member to apply up to it (`services/felix-broker-service/src/shards/raft/groups.rs:49` `OnRaft::fresh`, which runs
-`felix-replication/src/raft/group.rs:3551` `ReadPolicy::ReadIndex`). On a
+`felix-replication/src/raft/group.rs:3567` `ReadPolicy::ReadIndex`). On a
 new incarnation's first hand-out it writes the creation `Advance`
 (`queue/raft.rs:345` `GroupOp::Advance`). Then it writes one `GroupOp::Claim` entry naming every record
 it hands out, with the holder, the attempt counts and the visibility, and
@@ -124,9 +124,6 @@ one; the ack is answered only once the last has applied.
   (`queue/raft/tests.rs`, `a_claim_survives_a_change_of_leader`;
   `felix-cluster/tests/raft_shards.rs`,
   `a_group_claim_survives_its_raft_leader_dying`).
-- `docs/storage-format.md` ("Group records") lists the operations as "a
-  cursor advance, a dead letter, a redrive or its finish, a discard, a seek or
-  a delete", without the claim that its own layout block shows as op 7.
 - Neither the history checker nor `felix-sim` exercises consumer groups. The
   history checker's delivery rules cover subscribers only
   (`felix-cluster/src/history/checker/delivery.rs`).
@@ -164,9 +161,8 @@ Each group has one setting, `claims`, with two values:
   answer, exactly as today.
 
 **Default `leader`.** The decision text makes the durable mode the exception.
-`leader` is what the hybrid engine did, so it is the behaviour 0.7 users had.
-It takes a commit off every poll, and most queue workloads (webhook relays,
-fan-out jobs, short tasks) finish within a visibility and are idempotent. The
+`leader` is the behaviour 0.7 users had. It takes a commit off every poll, and
+most queue workloads (webhook relays, fan-out jobs, short tasks) finish within a visibility and are idempotent. The
 workloads that need `durable` are the ones where two workers on one item is
 expensive, which in practice means long claims kept alive by extension.
 
@@ -342,7 +338,7 @@ term lasts**. Every place on `main` that drops a tracker or forgets it:
 | `seek`, `queue/raft.rs:642` `write` | any write error | Unsafe today, same as `write_held`. On a refusal keep the tracker. On an unsettled write keep it too: the next operation's `ready` waits for the seek's outcome in this term, and `locked` drops the tracker if the seek applied, which voids the claims anyway. That needs the fold change below. |
 | `seek`, `queue/raft.rs:651` `seek` | a delete applied after the seek | Safe: the delete voids the claims. |
 | `delete`, `queue/raft.rs:692` `written` | always, even when the write failed | Unsafe on failure. Forget only once the delete applied; on a refusal or an unsettled write, keep the tracker as for a seek. |
-| `locked`, `queue/raft.rs:932` `locked` | new term, or the registry names another tracker | Safe only with the fold change below: today it compares the registry alone (`queue/raft.rs:451` `tracker`), and an applied seek or delete leaves the registry as it was. |
+| `locked`, `queue/raft.rs:932` `locked` | new term, or the registry names another tracker | Safe only with the fold change below: `locked_with` keeps a tracker whose term is the one served and whose token the registry holds (`queue/raft.rs:451` `tracker`), and an applied seek or delete leaves the registry as it was. |
 | `ShardGroups::apply`, `queue/table.rs:480` `apply` | a dropped entry carried our token | Safe: the fold-dropped case, seen through `locked`. |
 | `ShardGroups::reset`, `raft/machine.rs:141` `reset`, `:1265` `reset` | open, snapshot install | A leader must not reset its live table mid-term. Open precedes leading; a stream member refuses installs today. Assert it. |
 | `ShardGroups::end_term`, `queue/table.rs:509` `end_term` | no caller outside tests | Keep it that way or call it only from `deposed`. |
@@ -350,8 +346,8 @@ term lasts**. Every place on `main` that drops a tracker or forgets it:
 | `saw_term`, `queue/raft.rs:1116` `saw_term` | trackers of an older term | Safe. |
 | `evict_idle`, `queue/raft.rs:1097` `evict_idle` | idle | Safe: keeps any tracker with a standing claim. |
 
-**The fold untracks on seek and delete.** `locked` keeps a tracker while the
-registry holds its token, and the registry is cleared only when the fold
+**The fold untracks on seek and delete.** `locked` keeps a tracker while its
+term is the one served and the registry holds its token, and the registry is cleared only when the fold
 drops an entry carrying that token (`queue/table.rs:480` `apply`). A seek or delete
 that applies after an unsettled answer leaves it alone, so a kept tracker
 would go on serving from the old cursor, and in `leader` mode nothing it
@@ -419,9 +415,6 @@ serves it and there is no feature bit to negotiate. `group_describe` answers
 
 `felixctl group configure --claims durable|leader`, and the call in the Rust
 client. The Python, TypeScript, C# and C clients follow in their own PRs.
-
-The hybrid engine ignores the setting: its claims are leader memory already.
-It is answered there but has no effect, and `group_describe` says `leader`.
 
 New group ops are refused by a member that does not know them, which stops
 that member. Raft groups shipped only in 0.8 previews, so the new ops join the 0.8
@@ -546,7 +539,7 @@ so group entries stop using up stream offsets. Three consequences here:
 ## Risks
 
 - **The in-term drop.** The one way this design can break a guarantee it
-  keeps is a tracker dropped mid-term while it holds claims. The four drop
+  keeps is a tracker dropped mid-term while it holds claims. The drop
   sites above are the whole list on main today; any new one needs the same
   review. `OneHolderPerTerm` and G3 are the checks.
 - **Concurrent processing after a crash.** Users who read "a record is held
@@ -570,8 +563,6 @@ so group entries stop using up stream offsets. Three consequences here:
   clock assumption on the leader. Separate issue; the history checker rules
   above would catch a lease that is too long.
 - **Batching advances.** One entry per advancing ack is unchanged.
-- **The hybrid engine.** Its claims are leader memory already; it is being
-  retired.
 
 ## Decisions
 
