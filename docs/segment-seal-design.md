@@ -166,10 +166,13 @@ empty file and deleted.
 ### The flush sequence
 
 Lock order, everywhere: `sync_turn`, then `syncing`, then the seal lock,
-then `log`. A flush holds `syncing` shared from its fsyncs until a failed
-one has poisoned the log, and the rename takes it exclusively before the
-seal lock, so truncation and purges never wait out another flush's
-fsyncs.
+then `log`. A flush holds `syncing` shared across its sync of N, until a
+failure has poisoned the log, and the rename takes it exclusively before
+the seal lock, so truncation and purges never wait out another flush's
+fsyncs. Only N's sync needs covering: a rename after a lost sync of N+1
+leaves a torn newest segment, which the open repairs. The exceptions finish a seal themselves: a truncation at or past
+N+1's first entry and an epoch start take `syncing` exclusively too,
+before the seal lock, and check the poison under it.
 Nothing takes the seal lock while holding `log`, and nothing takes
 `sync_turn` while holding either.
 

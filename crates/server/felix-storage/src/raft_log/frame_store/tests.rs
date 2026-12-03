@@ -206,7 +206,8 @@ async fn an_append_and_a_read_complete_while_an_fsync_is_held() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_fsync_that_spans_a_cut_raises_nothing() {
     let dir = tempdir().expect("dir");
-    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    // Unrolled: a roll's own flush could sync through 5 before the hold.
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
     put(&store, 0, 3).await;
     store.sync().await.expect("sync");
     put(&store, 3, 2).await;

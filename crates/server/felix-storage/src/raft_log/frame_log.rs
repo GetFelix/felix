@@ -794,7 +794,7 @@ impl FrameLog {
         self.seals
     }
 
-    #[cfg(test)]
+    /// The first index of the active segment.
     pub(crate) fn active_first(&self) -> u64 {
         self.active.header().first_index
     }
@@ -1620,11 +1620,15 @@ fn settle_provisional(dir: &Path, label: &str, config: &FrameLogConfig) -> Resul
 }
 
 /// The header of the provisional segment at `path`, or `None` when the file
-/// is too short to hold one or what it holds does not decode. A read error
-/// fails the open: removing a file this run could not read may lose
-/// written entries.
+/// is gone, too short to hold one, or holds one that does not decode. Any
+/// other read error fails the open: removing a file this run could not read
+/// may lose written entries.
 fn provisional_header(path: &Path) -> Result<Option<FrameSegmentHeader>> {
-    let file = OpenOptions::new().read(true).open(path)?;
+    // A closed store's spare build may remove its file after the listing.
+    let file = match OpenOptions::new().read(true).open(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        file => file?,
+    };
     let mut bytes = [0; FRAME_SEGMENT_HEADER_LEN as usize];
     if crate::io::read_at(&file, &mut bytes, 0)? < bytes.len() {
         return Ok(None);

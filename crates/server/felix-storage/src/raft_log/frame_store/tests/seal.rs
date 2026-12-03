@@ -305,3 +305,63 @@ fn a_rename_waits_for_a_failed_seal_sync_to_poison_the_log() {
     });
     runtime.shutdown_background();
 }
+
+/// **A truncation that finishes a seal itself waits for an overlapping
+/// flush's failed sync to poison the log.** Its own sync of the retired
+/// segment can pass once the other flush took the error, so it must not
+/// rename meanwhile.
+#[test]
+fn an_inline_seal_waits_for_a_failed_seal_sync_to_poison_the_log() {
+    let runtime = runtime(8);
+    runtime.block_on(async {
+        let dir = tempdir().expect("dir");
+        let mut raft = open_frames(&dir);
+        let store = raft.frame_store().clone();
+        let _release = Releasing(store.clone());
+        let written = history(0..40);
+        spare_ready(&store).await;
+        let appended = roll_to(&mut raft, &written, Stop::Rolled).await;
+        drop(
+            append(&mut raft, &written[appended..appended + 1])
+                .await
+                .expect("append"),
+        );
+        let first = store.active_first();
+        let before = store.fsyncs_started();
+        let flush = {
+            let inner = std::sync::Arc::clone(&store.inner);
+            tokio::task::spawn_blocking(move || inner.sync_now())
+        };
+        until("a flush at the fsync", || store.fsyncs_started() > before).await;
+        store.fail_next_seal_sync();
+        store.hold_seal(SealStep::SealSyncFailed);
+        store.release_fsyncs();
+        until("the failed sync", || {
+            store.seal_reached(SealStep::SealSyncFailed) == 1
+        })
+        .await;
+        let cut = {
+            let store = store.clone();
+            tokio::spawn(async move { store.truncate(first + 1).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !cut.is_finished(),
+            "the truncation sealed before the poison"
+        );
+
+        store.release_seal(SealStep::SealSyncFailed);
+        let cut = tokio::time::timeout(BOUND, cut)
+            .await
+            .expect("the truncation finished")
+            .expect("task");
+        assert!(cut.is_err(), "a truncation passed a poisoned log");
+        let flush = tokio::time::timeout(BOUND, flush)
+            .await
+            .expect("the flush finished")
+            .expect("task");
+        assert!(flush.is_err(), "a flush passed a poisoned log: {flush:?}");
+        assert!(store.sealing().is_some(), "the seal finished");
+    });
+    runtime.shutdown_background();
+}

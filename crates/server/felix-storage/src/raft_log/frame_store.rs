@@ -62,6 +62,13 @@ pub struct FramePending {
     holds_trim: bool,
 }
 
+/// What [`Inner::lock_for_cut`] holds, in the order it took them.
+type CutLocks<'a> = (
+    Option<parking_lot::RwLockWriteGuard<'a, ()>>,
+    parking_lot::MutexGuard<'a, ()>,
+    parking_lot::RwLockWriteGuard<'a, FrameLog>,
+);
+
 struct Inner {
     label: String,
     dir: PathBuf,
@@ -79,10 +86,11 @@ struct Inner {
     /// truncation, purges and resets. Lock order: `sync_turn`, `syncing`,
     /// this, `log`.
     seal: parking_lot::Mutex<()>,
-    /// Held shared by a flush from its fsyncs until a failed one has
-    /// poisoned the log, and exclusively by a rename, before `seal`. Linux
-    /// reports a writeback error to one fsync, so another flush's fsync of
-    /// the same file can pass: it must not rename before the poison lands.
+    /// Held shared by a flush across its sync of a retired segment, until a
+    /// failure has poisoned the log, and exclusively by a rename, before
+    /// `seal`. Linux reports a writeback error to one fsync, so another
+    /// flush's fsync of the same file can pass: it must not rename before
+    /// the poison lands.
     syncing: parking_lot::RwLock<()>,
     /// The log's settled seal (see [`FrameLog::settled`]), for appends that
     /// wait for one at the ceiling.
@@ -292,6 +300,26 @@ impl Inner {
         }
     }
 
+    /// The seal lock and `log`, for a call that may change the segments.
+    /// When `seals_inline` says it will finish a pending seal itself,
+    /// `syncing` is taken exclusively first, as a flush's rename takes it,
+    /// and the poison is checked under it. Other calls never wait on a
+    /// flush's fsyncs.
+    fn lock_for_cut(&self, seals_inline: impl Fn(&FrameLog) -> bool) -> Result<CutLocks<'_>> {
+        loop {
+            let seals = seals_inline(&self.log.read());
+            let syncing = seals.then(|| self.syncing.write());
+            let seal = self.seal.lock();
+            let log = self.log.write();
+            // A roll since the look: take `syncing` after all.
+            if syncing.is_none() && seals_inline(&log) {
+                continue;
+            }
+            self.check_usable()?;
+            return Ok((syncing, seal, log));
+        }
+    }
+
     fn poison(&self, reason: String) {
         self.failed.lock().get_or_insert(reason);
         self.stop();
@@ -445,6 +473,10 @@ impl Inner {
             // same file could pass without its data on disk.
             return self.poison_on("a seal", Err(StorageError::SyncFailed(err.to_string())));
         }
+        // Only the retired segment's sync needs covering: a rename after a
+        // lost sync of the new one leaves a torn newest segment, which the
+        // open repairs.
+        drop(syncing);
         #[cfg(test)]
         if point.seal().is_some() {
             self.park(SealStep::SealedSynced);
@@ -452,7 +484,6 @@ impl Inner {
         if let Err(err) = point.sync() {
             return self.poison_on("a sync", Err(StorageError::SyncFailed(err.to_string())));
         }
-        drop(syncing);
         #[cfg(test)]
         self.syncs.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
@@ -934,8 +965,11 @@ impl RaftStore for FrameStore {
     fn truncate(&self, offset: Offset) -> impl Future<Output = Result<()>> + Send {
         self.blocking(move |inner| {
             inner.check_usable()?;
-            let _seal = inner.seal.lock();
-            let mut log = inner.log.write();
+            // At or past the active segment's first entry, a pending seal
+            // is finished here.
+            let (_syncing, _seal, mut log) = inner.lock_for_cut(|log| {
+                log.sealing().is_some() && offset >= log.active_first() && offset < log.next_index()
+            })?;
             if offset >= log.next_index() {
                 return Ok(());
             }
@@ -996,8 +1030,8 @@ impl RaftStore for FrameStore {
                         ),
                     ))
                 })?;
-            let _seal = inner.seal.lock();
-            let mut log = inner.log.write();
+            // Starting an epoch finishes a pending seal first.
+            let (_syncing, _seal, mut log) = inner.lock_for_cut(|log| log.sealing().is_some())?;
             let purged = first.checked_sub(1).ok_or(StorageError::Unsupported(
                 "an epoch cannot start at index 0",
             ))?;

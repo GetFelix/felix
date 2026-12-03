@@ -719,6 +719,16 @@ fn an_unreadable_provisional_segment_fails_the_open_and_stays() {
     assert_eq!(log.next_index(), last + 1);
 }
 
+/// **A provisional file removed after the listing is no error.** A closed
+/// store's spare build removes its file once it finishes, which can be
+/// while the next open settles the directory.
+#[test]
+fn a_provisional_file_gone_before_its_read_is_skipped() {
+    let dir = new_dir();
+    let gone = dir.path().join(provisional_file_name(7));
+    assert!(matches!(provisional_header(&gone), Ok(None)));
+}
+
 /// **A crash inside a restart's segment create leaves the old log whole.**
 /// The provisional segment is judged against the newest segment that holds
 /// frames, not the headerless one the restart was creating.
