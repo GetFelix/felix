@@ -38,7 +38,7 @@ disk means every one before it is whole" (`frame_log.rs:562-563`, and
 only the newest segment for a torn tail, and a sealed segment with one fails
 the open (`frame_log.rs:224-262`).
 
-For the record, the `DiskLog` roll in v0.7.3 and on main is the same: an
+The `DiskLog` roll in v0.7.3 and on main is the same: an
 inline seal on the `felix-append` thread under `append_lock`
 (v0.7.3 `disk_log/append.rs:236-258`, main `disk_log/append.rs:597-614`),
 and no commit moved it. The stall stops the whole group because openraft's
@@ -54,62 +54,127 @@ page-cache write.
 
 The retired segment's sync moves into the path `FrameStore::sync_now`
 already runs off the write lock, which the `cuts` counter guards
-(`frame_store.rs:300-330`). Recovery keeps the current invariant (option
-(b) in the brief): the new segment does not count as a segment until its
-predecessor is synced.
+(`frame_store.rs:300-330`). The new segment N+1 lives under a provisional
+name until its predecessor N is synced, so a live name still means "every
+segment before me is whole".
 
 ### On disk
 
-- **A spare under a provisional name.** The next segment file is created
-  ahead of time as `next.frames.pending`, with `next.fidx.pending` beside
-  it. It is preallocated, its directory entry is synced, and its header is
-  left blank. Its real name depends on its first index, which is known only
-  at the roll.
+- **Provisional files.** A provisional segment is
+  `pending-<n>.frames`, with `pending-<n>.fidx` beside it. `<n>` comes from
+  a counter in the open `FrameLog`, so a spare build and a fallback create
+  never pick the same name. `segment_firsts` (`frame_log.rs:1175`) does
+  not parse these names, so they never count as segments.
+- **The spare.** The next segment is created ahead of time under a
+  provisional name: preallocated, directory entry synced, header blank.
+  Its real name depends on its first index, which is known only at the
+  roll.
 - **The roll writes the header in place.** At the roll, the 36-byte header
   (first index, base offset, CRC) is `pwrite`n into the spare's open
   descriptor. The spare becomes the active segment, still under its
-  provisional name, and the retired segment N goes into a pending slot.
-  Nothing is synced.
-- **The rename makes N+1 live.** N+1 gets its real name (`<first>.frames`)
-  only after N has been synced whole, so a live name is the on-disk proof
-  that N was complete.
+  provisional name, and N goes into the pending slot. Nothing is synced.
+- **The rename makes N+1 live.** N+1 gets `<first>.frames` only after N is
+  synced whole.
+
+### Reads while a seal is pending
+
+`segments()` (`frame_log.rs:872-890`) builds the active segment's path from
+its first index, and `read_from` (`:769-790`) opens that path. Under a
+provisional name that is ENOENT, a fatal storage error, on the leader
+reading fresh entries to replicate. So `FrameLog` keeps the active
+segment's current path in a field, and `segments()` uses it. The roll sets
+it to the provisional path. The rename and the field update both happen
+under `log.write()`, and readers hold `log.read()`, so a reader sees one
+name or the other, always the one on disk. Every other place that names
+the active segment with `segment_path` (`truncate_after`, `:626-650`) uses
+the field too.
 
 ### Recovery rule
 
-`FrameLog::open` (`frame_log.rs:171`) first deletes every `*.pending` file
-and syncs the directory, then runs as today:
+A process crash (OOM, `kill -9`) keeps everything that was written: the
+kernel has it. In Periodic and Quorum modes `written_commit()`
+(`frame_store.rs:350`, `:569-586`) acknowledges an entry once it is
+written, and openraft commits on a written majority. Every member rolls at
+the same index, so deleting a pending N+1 at open would, after a majority
+process crash, delete committed entries from all of them. Nothing would
+report it: the gate (`raft_copy/gate.rs:1-13`) rotates a copy only on a
+root that went back, not on a process crash, and `load_committed`
+(`frame_store.rs:836-870`) silently lowers the commit id to the log's end.
+So the open keeps a provisional N+1 when the evidence says N is whole.
 
-- **A pending N+1.** Recovery deletes it. N becomes the newest live segment,
-  its torn tail is cut by the existing newest-segment rule, and the reopen
-  syncs it (`writer.rs:99-104`).
-- **A renamed N+1.** N was synced whole before the rename, so the invariant
-  holds and N+1 is scanned as the newest segment, as today.
-- **An unused spare.** It is deleted the same way.
+`FrameLog::open` (`frame_log.rs:171`), before it lists segments:
 
-`segment_firsts` (`:1175`) already skips names it cannot parse, so the
-delete has to be an explicit step, or a provisional file would stay in the
-directory forever. The on-disk bound is the directory entry itself. No mark
-file and no format change are needed, and nothing ever cuts a non-last live
-segment.
+1. Lists the provisional files. It considers keeping one only if exactly
+   one `pending-<n>.frames` has a header that decodes with a valid CRC,
+   and deletes blank spares and every other provisional file.
+2. Takes N, the newest live segment, and runs the newest-segment scan on
+   it (`scan_segment`, `follows`, `underived`, as at `:243-245`). The
+   pending N+1 is kept only if all of these hold:
+   - the scan found no torn tail (`torn_tail` is `None`): every frame's
+     CRC checks out, the frames run contiguously from N's header, and the
+     last one ends at EOF;
+   - N holds at least one frame (a roll never retires an empty segment,
+     `:471-473`);
+   - N's last index + 1 equals N+1's header `first_index`;
+   - `derived` of N's last frame header equals N+1's header
+     `base_offset`.
+3. If N+1 is kept: `sync_data(N)`, sync N+1, rename `pending-<n>.frames`
+   to `<first>.frames`, delete `pending-<n>.fidx` (indexes are derived and
+   the newest-segment scan rebuilds it), `sync_dir`. Only then
+   does the open go on as today, with N+1 as the newest segment and any
+   torn tail in N+1 cut by the existing rule.
+4. Otherwise N+1 is deleted and the directory synced. N is the newest
+   segment and is opened as today; its reopen syncs it
+   (`writer.rs:99-104`).
+
+A crash in the middle of step 3 is safe: N was synced before the rename,
+so a renamed N+1 meets the live-name rule, and an unrenamed one is checked
+again on the next open.
+
+Why each case keeps what it promised:
+
+- **Process crash.** The page cache holds N whole and N+1's header, so the
+  check passes and every written entry survives. This is what
+  `FelixRaftWritten.tla` assumes (`:27-28`, and `Crash` at `:444-448`
+  leaves `log` unchanged).
+- **Power cut, N torn.** The flush syncs N+1 only after N (steps 1 and 2
+  below), so N+1 was never synced. It is deleted, and N's torn tail is cut. Nothing above
+  `durable` was promised on disk: under OnCommit no callback fired for it,
+  and under Periodic and Quorum the power-loss contract already allows
+  losing an unsynced suffix, and the copy rotates as it does today.
+- **Power cut, N whole on disk.** N+1 is kept with whatever prefix of it
+  reached the disk; the newest-segment scan cuts the rest. The result is a
+  prefix no shorter than `durable`.
+
+The old "unfinished" check (`frame_log.rs:970`) stays for live segments
+created by `reset_to` and `restart_at`.
 
 ### The flush sequence
 
-`sync_now` captures the active `SyncPoint` and the pending slot (N's file
-handle and a roll sequence number) under one read lock. Then, off the lock:
+Lock order, everywhere: `sync_turn`, then the seal lock, then `log`.
+Nothing takes the seal lock while holding `log`, and nothing takes
+`sync_turn` while holding either.
+
+`sync_now` captures the active `SyncPoint`, the pending slot (N's file
+handle and a roll sequence number) and `cuts` under one `log.read()`
+(`frame_store.rs:302-306`). Then, with no lock held:
 
 1. `sync_data(N)`.
-2. Sync the active N+1 up to the captured point. This sync covers N+1's
-   header, and it must run before the rename so that a live N+1 never has
-   an unwritten header.
-3. Under a seal lock, check that the slot still holds the captured
+2. Sync the active N+1 up to the captured point. This covers N+1's header,
+   so a live N+1 never has an unwritten header.
+3. Take the seal lock. Check that the slot still holds the captured
    sequence, that both syncs succeeded, and that the log is not poisoned.
-   Then rename `.frames.pending` and `.fidx.pending` to their real names
-   and `sync_dir`.
-4. Under the write lock, check `cuts` as today, clear the slot, call
-   `synced_by`, and raise `durable`.
+   Under `log.write()`, rename `pending-<n>.frames` and `.fidx` to their
+   real names and update the active path field. Release `log`.
+4. Still under the seal lock, `sync_dir`. It is a journal commit on ext4,
+   so it stays off `log`.
+5. Under `log.write()`, check `cuts` as today, clear the slot, call
+   `synced_by`, raise `durable`, and publish the seal's sequence on a
+   `sealed` watch. Release both locks, call the progress hook, and start
+   building the next spare.
 
-Without a pending slot the flush is today's flush. The guards carry over
-from the reviews of the `DiskLog` version:
+Without a pending slot the flush is today's flush and takes no seal lock.
+The guards carry over from the reviews of the `DiskLog` version:
 
 - **Only a flush that captured the slot may finish the seal.** A flush F0
   that captured no slot started before the roll, and its sync of N can race
@@ -119,47 +184,44 @@ from the reviews of the `DiskLog` version:
   writeback error once. After `sync_data(N)` fails, the log is poisoned
   (`poison_on`), and a later `sync_data(N)` could return Ok without the data
   reaching the disk. A poisoned log never renames.
-- **`durable` rises only after step 3.** Until then no entry in N+1 is
-  reported durable, so deleting a pending N+1 at open loses nothing that
-  was reported.
+- **`durable` rises only after step 4.** Until then no entry in N+1 is
+  reported durable.
 
 When it sets the pending slot, the roll requests a flush on the blocking
 pool instead of waiting for the next periodic tick (`sync_every`, `:810`).
 A seal then finishes about one flush after its roll.
 
-### Why no acknowledged entry is lost
-
-- **OnCommit.** The callback fires once `durable` covers the entry
-  (`sync_through`, `:370`). For an entry in N+1, that means step 3 is done:
-  N is synced, and N+1 is live and synced up to the point. For an entry in
-  N, step 1 synced N, and the pending N+1 holds nothing that was reported.
-- **Periodic.** Unsynced entries may be lost, as the contract already says.
-  The cut lands at the last flush, where it would land with no roll.
-- **Quorum on a written majority.** The callback fires at the write, but
-  `flushed` and the `raft-marks` log mark rise only from `durable`, through
-  the progress hook (`:325-328`). A power cut keeps a prefix no shorter than
-  `durable`: a deleted pending N+1 held nothing above it, and a torn N is
-  cut at or above it. An unsynced suffix lost on one member is handled as
-  it is today: the copy rotates.
-
 ### Building the spare off the core path
 
-Each roll starts building the next spare on the blocking pool: create,
-preallocate and `sync_dir`, with no header, since the roll writes it. This
-takes `create_segment` off the roll path. A crash leaves at most one unused
-spare, which the open deletes. If a roll finds no spare ready, it falls back
-to today's `create_segment` on the roll path, which costs the header and
-directory syncs but still skips the sync of N. That happens only when
-building a spare takes longer than filling a segment.
+Step 5 starts building the next spare on the blocking pool: create
+`pending-<n>.frames`, preallocate, `sync_dir`, no header. The builder
+installs it under `log.write()` if no spare is there, and deletes it
+otherwise. If a roll finds no spare, it creates one itself under a fresh
+provisional name and writes the header, with no syncs at all: step 2
+syncs the header and step 4 syncs the directory entry. It never calls
+`create_segment` (`frame_log.rs:1143`), which would give N+1 a live name
+before N is synced, so a power cut could leave N torn behind a live N+1
+and the open would refuse the log (`:224-262`). The fallback costs a
+create and a preallocate under the lock, and still skips the sync of N.
 
 ### The bounded fallback
 
 At most one seal is pending. While one is, the active segment may grow past
 `segment_bytes` up to a ceiling of `segment_bytes x (1 + overshoot)`. The
 overshoot is sized from the log's flush p99 (`write_rate x 2 x flush p99`,
-capped), and each append that reaches the ceiling is counted. At the
-ceiling, the append waits for the pending seal's flush, which the roll has
-already started. It never syncs or seals anything itself.
+capped), and each append that reaches the ceiling is counted.
+
+The wait at the ceiling happens with no lock held, since the flush needs
+`log` to capture and to rename. `FrameLog::append` writes frames until the
+next one would need a second roll while a seal is pending, and returns the
+frames it did not write with the pending sequence. `Inner::append`
+(`frame_store.rs:246-290`) calls `moved`, drops `log.write()`, waits on the
+`sealed` watch for that sequence (or for the log to be poisoned or
+stopped), then takes `log.write()` again and appends the rest. The append
+issues no sync and seals nothing itself. openraft does not run another
+append or a truncate on the same log while this one is outstanding, so
+the split is invisible to it. A failure in the second half is handled as a
+partial append today: the log is poisoned.
 
 The worst-case wait is the rest of that flush: N's remaining dirty data
 plus N+1's dirty data up to its point, at most about
@@ -169,31 +231,60 @@ replaces is paid on every roll.
 
 ### Truncate, purge, reset, epochs
 
-All of these take the seal lock before they touch a pending segment.
+All of these take the seal lock before `log.write()`
+(`frame_store.rs:603`, `:627`, `:663`, `:679` today take `log` first).
 
 - **Truncate** (Raft's cut of an uncommitted suffix, `frame_store.rs:600`,
   `truncate_after` at `frame_log.rs:588`).
   - A cut below N+1's first index deletes the pending N+1, cuts and syncs
-    N as today, and clears the slot. The seal is then moot.
-  - A cut at or past N+1's first index finishes the seal first (steps 1 to
-    3), then cuts N+1 as today. Otherwise `truncate_after`'s
-    `synced = last` (`:658`) would claim entries in N+1 that are not
-    durable.
+    N as today, and clears the slot. A flush that captured the slot then
+    fails its sequence check at step 3.
+  - A cut at or past N+1's first index finishes the seal first, holding
+    the seal lock and `log.write()` (steps 1 to 5 inline), then cuts N+1
+    as today. Otherwise `truncate_after`'s `synced = last` (`:658`) would
+    claim entries in N+1 that are not durable.
 
   The core waits on this, but only on a leader change in the window of
   about one flush after a roll.
-- **Purge** (`trim_before`, `:673`, and `purge_through`,
-  `frame_log.rs:690`). Purge stops before a pending segment and removes it
-  on a later purge, after its seal. openraft's purge is lazy, so this costs
-  only disk space, and the seal's file handle never points at a removed
+- **Purge** (`trim_before`, `frame_store.rs:673`, and `purge_through`,
+  `frame_log.rs:690`). Purge stops before N while its seal is pending and
+  removes it on a later purge. openraft's purge is lazy, so this costs only
+  disk space, and the seal's file handle never points at a removed
   segment.
 - **`reset_to` and `restart_at`** (`frame_store.rs:624`,
-  `frame_log.rs:716`). They empty the slot and delete the pending file with
-  the rest. The new segment is created and synced before the old ones go,
-  as today.
+  `frame_log.rs:716`). They empty the slot and delete the provisional files
+  with the rest. The new segment is created and synced before the old ones
+  go, as today.
 - **`start_epoch`** (`frame_log.rs:506`). It finishes any pending seal and
   keeps its inline roll; re-forms are rare.
-- **Close.** The final sync finishes the seal.
+- **Close.** The final sync finishes the seal. `copy_frame_log` runs on a
+  closed log, so it never sees a provisional file.
+
+### Why no acknowledged entry is lost
+
+- **OnCommit.** The callback fires once `durable` covers the entry
+  (`sync_through`, `frame_store.rs:370`). For an entry in N+1 that means
+  step 4 is done. For an entry in N, step 1 synced N.
+- **Periodic and Quorum, process crash.** These acknowledge at the write
+  (`written_commit`, `frame_store.rs:350`). The recovery rule keeps N+1,
+  so every written entry survives.
+- **Periodic and Quorum, power cut.** `flushed` and the `raft-marks` log
+  mark rise only from `durable`, through the progress hook (`:325-328`). A
+  power cut keeps a prefix no shorter than `durable`, as shown above. An
+  unsynced suffix lost on one member is handled as today: the copy
+  rotates.
+
+### The TLA model
+
+The model needs no change, since no spec models frame segments. `FelixRaftWritten.tla`
+treats each log as one sequence with two promises: a process crash keeps
+all of `log` (`:27-28`, `Crash` at `:444-448`), and a power cut keeps a
+prefix no shorter than `synced` (`:29-30`). The implementation's `durable`
+is `synced`. The recovery rule keeps both promises, as argued under
+"Recovery rule": under a process crash the check always passes, so `log`
+is kept whole, and under a power cut what is kept is a prefix no shorter
+than `durable`. The segment split, the provisional name and the rename are
+below the model's level of detail.
 
 ## What changes
 
@@ -202,60 +293,87 @@ The change stacks on part (iii):
 - `segment/frame/writer.rs`: split `FrameWriter::create` into a blank
   create (no header, directory entry synced) and an `activate` that
   `pwrite`s the header.
-- `segment/frame.rs`: names and parsing for `.pending` files.
+- `segment/frame.rs`: names and parsing for provisional files.
 - `raft_log/frame_log.rs`:
-  - `FrameLog` gains `spare` and `pending: Option<PendingSeal>`.
-  - `append` checks the ceiling, and `roll` uses the spare and syncs
-    nothing.
+  - `FrameLog` gains `spare`, `pending: Option<PendingSeal>`, the active
+    path field and the provisional-name counter.
+  - `segments()` and `truncate_after` use the active path field.
+  - `append` writes up to the ceiling and returns the rest; `roll` uses
+    the spare (or a provisional fallback) and syncs nothing.
   - `sync_point` also captures the slot, `synced_by` takes the sequence,
     and a new `finish_seal` does the rename.
-  - `open` deletes `*.pending`.
+  - `open` runs the recovery rule.
   - `truncate_after`, `purge_through`, `restart_at` and `start_epoch`
     follow the rules above.
 - `raft_log/frame_store.rs`:
-  - `Inner::sync_now` runs the four-step sequence.
-  - `Inner::append` starts the spare build and requests a flush after a
-    roll.
-  - `truncate`, `reset_to` and `trim_before` take the seal lock.
+  - `Inner::sync_now` runs the five-step sequence.
+  - `Inner::append` waits at the ceiling with no lock held, starts the
+    spare build and requests a flush after a roll.
+  - `truncate`, `reset_to`, `trim_before` and the epoch path take the seal
+    lock before `log`.
 - Docs: in `docs/storage-format.md`, "A Raft log of frames", the "a segment
   is synced before the next is created" bullet becomes the provisional-name
-  rule. The frame rollover text in `docs/durable-storage.md` changes to
-  match.
+  rule, with the open's keep check. The frame rollover text in
+  `docs/durable-storage.md` changes to match.
 
 ## Tests
 
 Each test must fail with its guard reverted. They extend the sim-fs
-power-cut suites in `raft_log/frame_store/tests/crash_points.rs` and
+suites in `raft_log/frame_store/tests/crash_points.rs` and
 `raft_log/frame_log/tests/crash_points.rs`.
 
-- **A power cut at each step.** Under OnCommit and Periodic, with
+- **A power cut at each step.** Under OnCommit, Periodic and Quorum, with
   any-subset writeback, cut the power:
   1. after the roll;
   2. after step 1;
   3. after step 2;
   4. after the rename, before `sync_dir`;
-  5. after step 4.
+  5. after step 5.
 
-  The open must succeed, every entry whose callback fired or that `flushed`
-  named must survive, and what is kept must be a prefix. Two reverts must
-  make it fail:
-  - Remove the open's `*.pending` delete. A never-renamed N+1 is then left
-    behind.
+  The open must succeed, every entry whose callback fired under OnCommit
+  or that `flushed` named must survive, what is kept must be a prefix, and
+  the directory must hold no provisional file after the open (checked
+  with `read_dir`, since `segment_firsts` would skip a leftover). Reverts
+  that must make it fail:
+  - Remove the open's delete of a provisional file that fails the check.
+    The directory assertion fails.
+  - Keep a pending N+1 without the torn-tail or boundary check. With N
+    torn, the open then refuses the log.
   - Move the rename before step 2. A live N+1 can then have an unwritten
     header.
+- **A process crash at each step.** Under Periodic and Quorum, at the same
+  five points, plus during a spare build: drop the `FrameStore` without
+  `close`, keep every written byte, and reopen. Every entry that
+  `commit_now` acknowledged through `written_commit` must be present, and
+  the reloaded commit id must not be lower than the one saved. Replacing
+  the keep rule with an unconditional delete must fail both the Periodic
+  and the Quorum test.
+- **Reads during a pending seal.** With the seal parked between steps 2
+  and 3, `read_held` and `read_from_offset` across N+1 must return its
+  entries, and must keep doing so while the rename runs. With `segments()`
+  building the path from the first index, they get ENOENT.
 - **A flush from before the roll.** Park F0 after its capture and before
   its sync. Append, roll, append again, release F0, and cut the power. With
   the sequence check removed, F0 renames N+1 over a torn N and the open
   fails.
 - **A failed sync.** Make `sync_data(N)` fail once and then return Ok, as
-  Linux does. The log must be poisoned with N+1 still pending. With the
+  Linux does. The log must be poisoned with N+1 still provisional. With the
   success or poison check removed, N+1 is renamed, and a power cut leaves a
   torn N behind it.
 - **Truncate against a parked seal.** With the seal parked between steps 1
   and 3, truncate below N+1 and at or past it, then cut the power. Without
   the seal lock, either the rename brings back a segment the truncate
   removed, or `synced` claims entries that are not durable, and the prefix
-  check fails.
+  check fails. The same test with the flush parked inside step 3 checks
+  the lock order: it must finish within a timeout, and taking `log` before
+  the seal lock in truncate makes it hang.
+- **The ceiling.** Fill a segment to the ceiling with the seal parked
+  before step 3. The append must wait, issue no sync of its own, and finish
+  once the seal is released. With the wait moved back under `log.write()`,
+  the flush cannot capture or rename and the test times out.
+- **The fallback without a spare.** Roll with no spare ready, then cut the
+  power before step 2. The open must succeed. With the fallback using
+  `create_segment`, N is torn behind a live N+1 and the open fails.
 - **No sync on the roll path.** Have sim fs delay `sync_data` of segment
   files by 3 s, and append across a roll. The rolling append must return
   within the inline-append budget while the delay holds. With the inline
@@ -263,17 +381,7 @@ power-cut suites in `raft_log/frame_store/tests/crash_points.rs` and
   of `core_stall.rs` checks that the leader's core keeps answering across
   the roll.
 - **A prebuilt spare.** Count file creates under the write lock during a
-  roll. There must be none when a spare is ready, and building the spare at
-  the roll fails the test.
-- **The fallback.** Fill a segment to the ceiling with the seal parked. The
-  append must wait, issue no sync of its own, and finish once the seal is
-  released.
-- **TLA.** No spec models frame segments or their recovery. The mentions of
-  frames in `FelixRaftReform.tla` and `FelixRaftRestoreRepeated.tla` are
-  about entry stamping and backup points. `FelixRaftWritten.tla:29-30`
-  treats the log as one sequence where "a power cut keeps a prefix no
-  shorter than `synced`". This design keeps that property, so no model
-  change is needed.
+  roll. There must be none when a spare is ready.
 
 ## Expected effect and how to measure it
 
