@@ -1669,6 +1669,136 @@ async fn a_slow_answer_does_not_make_openraft_back_off() {
     );
 }
 
+/// A requester to a broker that answers nothing: a call sent while `hang` is
+/// set never returns, and every other call finds this broker's in-flight
+/// budget full.
+struct HungThenBusy(Arc<std::sync::atomic::AtomicBool>);
+
+impl crate::peer::PeerRequester for HungThenBusy {
+    async fn request(
+        &self,
+        node_id: &str,
+        _addr: std::net::SocketAddr,
+        _message: felix_wire::internal::InternalMessage,
+    ) -> Result<felix_wire::internal::InternalMessage, crate::peer::PeerError> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Err(crate::peer::PeerError::Busy {
+            node_id: node_id.into(),
+            detail: "full".into(),
+        })
+    }
+
+    async fn capabilities(
+        &self,
+        _node_id: &str,
+        _addr: std::net::SocketAddr,
+    ) -> Result<felix_wire::internal::PeerCapabilities, crate::peer::PeerError> {
+        Ok(felix_wire::internal::PeerCapabilities::RAFT)
+    }
+
+    async fn raft_offer(
+        &self,
+        _node_id: &str,
+        _addr: std::net::SocketAddr,
+    ) -> Result<crate::peer::RaftOffer, crate::peer::PeerError> {
+        Ok(crate::peer::RaftOffer {
+            capabilities: felix_wire::internal::PeerCapabilities::RAFT,
+            layouts: Some(super::wire::LAYOUTS),
+        })
+    }
+}
+
+/// A black-holed broker fills this broker's budget, so later appends are
+/// never sent. Those must not count as answers, or the timeouts of the
+/// appends stuck in flight never add up to the broker being down.
+#[tokio::test(start_paused = true)]
+async fn a_full_local_budget_does_not_hide_a_hung_peer_from_the_down_count() {
+    use openraft::errors::RPCError;
+    use openraft::network::RPCOption;
+    use openraft::raft::AppendEntriesRequest;
+    use openraft_multi::GroupRouter;
+    let (pace, _) = pace();
+    let hang = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let reach = Arc::new(super::reach::Reach::new(
+        tokio::time::Instant::now(),
+        Duration::from_secs(1),
+    ));
+    let addresses: Arc<dyn super::peer::PeerAddresses> =
+        Arc::new(|_: &str| Some("127.0.0.1:1".parse().expect("addr")));
+    let router = Arc::new(super::network::Router::new(
+        Arc::new(super::peer::PeerTransport::new(
+            HungThenBusy(Arc::clone(&hang)),
+            addresses,
+        )),
+        Arc::new(pace),
+        Arc::new(super::lease::Lease::new(Duration::from_secs(1))),
+        Arc::new(super::written::Reports::new()),
+        Arc::clone(&reach),
+        Arc::new(super::reach::Refusals::new(group(0))),
+        0,
+        Arc::new(self::timers().raft(ShardKind::Stream).expect("timers")),
+        Arc::default(),
+    ));
+    let append = |router: Arc<super::network::Router>| {
+        tokio::spawn(async move {
+            let vote = <VoteOf<ShardTypes> as RaftVote>::from_leader_id(
+                LeaderIdOf::<ShardTypes>::new(2, MemberId::new("a", 1)),
+                true,
+            );
+            let append = AppendEntriesRequest {
+                vote,
+                prev_log_id: None,
+                entries: Vec::new(),
+                leader_commit: None,
+            };
+            router
+                .append_entries(
+                    MemberId::new("b", 1),
+                    group(0),
+                    append,
+                    RPCOption::new(Duration::from_secs(1)),
+                )
+                .await
+        })
+    };
+    // One append in flight at the start and one sent later, each hanging
+    // until its deadline, with unsent appends between them every 100 ms.
+    let first = append(Arc::clone(&router));
+    tokio::task::yield_now().await;
+    hang.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut later = None;
+    for tick in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if tick == 11 {
+            hang.store(true, std::sync::atomic::Ordering::SeqCst);
+            later = Some(append(Arc::clone(&router)));
+            tokio::task::yield_now().await;
+            hang.store(false, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            let error = append(Arc::clone(&router))
+                .await
+                .expect("join")
+                .expect_err("not sent");
+            assert!(
+                matches!(error, RPCError::Network(_)),
+                "an unsent append must not back openraft off, got {error:?}"
+            );
+        }
+    }
+    first.await.expect("join").expect_err("timed out");
+    later
+        .expect("sent")
+        .await
+        .expect("join")
+        .expect_err("timed out");
+    assert!(
+        reach.down("b"),
+        "unsent appends kept resetting the failures of a peer that answers nothing"
+    );
+}
+
 /// Sending an entry again, to a member that did not take it or one catching
 /// up, does not make an idle group busy. Only an entry no append has
 /// carried before does (#2567).

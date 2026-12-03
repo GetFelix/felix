@@ -130,14 +130,14 @@ where
             correlation_id: 0,
             body,
         });
-        // A full budget on this broker or at the peer's listener means the
-        // peer is up. Answered as unreachable, it would mark a healthy
-        // follower down and back its leader off.
-        let busy = || {
-            Refused::Slow(Box::new(super::network::Addressee {
+        // A full listener at the peer means the peer is up. A full budget
+        // here means nothing was sent, so it says nothing about the peer.
+        // Either way, answered as unreachable it would back the leader off.
+        let addressee = || {
+            Box::new(super::network::Addressee {
                 group: request.group().clone(),
                 to: request.to().clone(),
-            }))
+            })
         };
         match self.requester.request(&broker, addr, call).await {
             Ok(InternalMessage::RaftAnswer(answer)) => wire::decode_reply(answer.body)
@@ -145,9 +145,9 @@ where
             Ok(InternalMessage::ReplicateError(refusal))
                 if refusal.code == felix_wire::internal::ErrorCode::Overload =>
             {
-                Err(busy())
+                Err(Refused::Slow(addressee()))
             }
-            Err(PeerError::Busy { .. }) => Err(busy()),
+            Err(PeerError::Busy { .. }) => Err(Refused::Shed(addressee())),
             // Overloaded, or a refusal from a build that does not know the
             // kind. Raft sends again later either way.
             Ok(other) => Err(unreachable(format!("it answered {:?}", other.kind()))),

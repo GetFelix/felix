@@ -307,37 +307,47 @@ impl crate::peer::PeerRequester for Answering {
 /// the peer is busy, not gone. Refused as unreachable, it would mark a
 /// healthy follower down and back its leader off from it.
 #[tokio::test]
-async fn a_full_budget_is_slow_not_unreachable() {
+async fn a_full_budget_is_shed_and_a_full_listener_slow() {
     let book = Book::default();
     book.lock()
         .insert("b".into(), "127.0.0.1:1".parse().expect("addr"));
-    let busy: [Answer; 2] = [
-        |node_id| {
-            Err(PeerError::Busy {
-                node_id: node_id.into(),
-                detail: "full".into(),
-            })
-        },
-        |_| {
-            Ok(InternalMessage::ReplicateError(
-                felix_wire::internal::ReplicateError {
-                    correlation_id: 0,
-                    code: felix_wire::internal::ErrorCode::Overload,
-                    expected_offset: 0,
+    let busy: [(Answer, bool); 2] = [
+        (
+            |node_id| {
+                Err(PeerError::Busy {
+                    node_id: node_id.into(),
                     detail: "full".into(),
-                    reason: None,
-                },
-            ))
-        },
+                })
+            },
+            true,
+        ),
+        (
+            |_| {
+                Ok(InternalMessage::ReplicateError(
+                    felix_wire::internal::ReplicateError {
+                        correlation_id: 0,
+                        code: felix_wire::internal::ErrorCode::Overload,
+                        expected_offset: 0,
+                        detail: "full".into(),
+                        reason: None,
+                    },
+                ))
+            },
+            false,
+        ),
     ];
-    for answer in busy {
+    for (answer, shed) in busy {
         let transport = PeerTransport::new(Arc::new(Answering(answer)), self::book(&book));
         let refused = transport
             .send(vote_for(GroupId::new(shard(), 0), MemberId::new("b", 1)))
             .await
             .err()
             .expect("refused");
-        assert!(matches!(refused, Refused::Slow(_)), "{refused}");
+        if shed {
+            assert!(matches!(refused, Refused::Shed(_)), "{refused}");
+        } else {
+            assert!(matches!(refused, Refused::Slow(_)), "{refused}");
+        }
     }
 }
 
