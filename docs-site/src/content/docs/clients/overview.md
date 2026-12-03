@@ -277,7 +277,10 @@ See [Development tokens](/security/authentication/#development-tokens).
 unless the control plane sets `FELIX_EXCHANGE_TOKEN_TTL_SECONDS`. The
 `refresh_token` lasts `refresh_expires_in` seconds, 30 days by default
 (`FELIX_REFRESH_TOKEN_TTL_SECONDS`), and buys a new access token without going
-back to the identity provider:
+back to the identity provider. Both are shorter when the identity provider's
+token is: the access token never outlives it, and an issuer can shorten the
+refresh chain or turn it off, in which case the answer has no `refresh_token`
+and the client exchanges again:
 
 ```bash
 curl -s -X POST "https://controlplane:8443/v1/tenants/t1/token/refresh" \

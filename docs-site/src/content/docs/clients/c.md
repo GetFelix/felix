@@ -266,9 +266,11 @@ behaviour. `token_release` frees what `token_user_data` points to:
 The example below calls the control plane with libcurl. It needs
 `curl_global_init` to have run in `main` before any thread starts. The refresh
 token works once: every refresh returns a replacement, so the fetch function
-stores it before it answers. A 403 means the refresh token expired or was
-revoked: run the exchange again (fresh OIDC login) and connect a new client; the
-client keeps the last token until it expires.
+stores it before it answers. A 401 or 403 means the chain ended or was
+revoked, so the fetch function exchanges a current IdP token from `oidc_token`
+instead. It does the same when the last answer carried no refresh token, which
+happens when the issuer turned refresh off for its tokens. If that exchange
+fails too, the client keeps the last token until it expires.
 
 ```c
 #include <curl/curl.h>
@@ -280,12 +282,20 @@ client keeps the last token until it expires.
 
 #include "felix.h"
 
-#define REFRESH_URL "https://controlplane:8443/v1/tenants/t1/token/refresh"
+#define CONTROLPLANE "https://controlplane:8443/v1/tenants/t1"
+#define EXCHANGE_BODY \
+    "{\"requested\":[\"stream.publish\"],\"resources\":[\"stream:t1/default/*\"]}"
+
+/* Writes a current IdP token to out, or returns false. */
+typedef bool (*OidcTokenFn)(void *data, char *out, size_t cap);
 
 /* No lock: the library runs one fetch at a time, so the refresh token is
    never read and rotated at once. */
 struct session {
+    /* Empty when the last answer carried none: the next fetch exchanges. */
     char refresh_token[512];
+    OidcTokenFn oidc_token;
+    void *oidc_data;
 };
 
 struct body {
@@ -318,45 +328,84 @@ static bool json_string(const char *json, const char *key, char *out, size_t cap
     return true;
 }
 
-/* Spends the refresh token for an access token and stores the replacement. */
-static bool refresh(struct session *s, char *token, size_t cap, char *error,
-                    size_t error_cap) {
-    char request[sizeof s->refresh_token + 32];
-    snprintf(request, sizeof request, "{\"refresh_token\":\"%s\"}", s->refresh_token);
-
-    struct body body = {.len = 0};
+/* POSTs request to url, with bearer as the Authorization header unless it is
+   NULL, and collects the answer into body. False only when no answer came;
+   the caller checks *status. */
+static bool post_json(const char *url, const char *request, const char *bearer,
+                      struct body *body, long *status, char *error, size_t error_cap) {
+    char authorization[2100];
     CURL *curl = curl_easy_init();
     struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
-    if (!curl || !headers) {
+    struct curl_slist *all = headers;
+    if (headers && bearer) {
+        snprintf(authorization, sizeof authorization, "Authorization: Bearer %s", bearer);
+        all = curl_slist_append(headers, authorization);
+    }
+    if (!curl || !all) {
         curl_slist_free_all(headers);
         curl_easy_cleanup(curl);
         snprintf(error, error_cap, "could not start curl");
         return false;
     }
-    curl_easy_setopt(curl, CURLOPT_URL, REFRESH_URL);
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    body->len = 0;
+    body->data[0] = '\0';
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, all);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, request);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, body);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L); /* under the library's 30 s */
     CURLcode rc = curl_easy_perform(curl);
-    long status = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    curl_slist_free_all(headers);
+    *status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, status);
+    curl_slist_free_all(all);
     curl_easy_cleanup(curl);
 
     if (rc != CURLE_OK) {
         snprintf(error, error_cap, "control plane unreachable: %s", curl_easy_strerror(rc));
         return false;
     }
+    return true;
+}
+
+/* Gets an access token: spends the refresh token for one, or exchanges a
+   current IdP token when there is none or the chain has ended. Stores the
+   next refresh token. */
+static bool mint(struct session *s, char *token, size_t cap, char *error,
+                 size_t error_cap) {
+    struct body body;
+    long status = 0;
+    const char *url = CONTROLPLANE "/token/refresh";
+    if (s->refresh_token[0]) {
+        char request[sizeof s->refresh_token + 32];
+        snprintf(request, sizeof request, "{\"refresh_token\":\"%s\"}", s->refresh_token);
+        if (!post_json(url, request, NULL, &body, &status, error, error_cap)) return false;
+        /* 401 or 403: the chain ended or was revoked, so exchange again. */
+        if (status == 401 || status == 403) s->refresh_token[0] = '\0';
+    }
+    if (!s->refresh_token[0]) {
+        char oidc[2048];
+        if (!s->oidc_token(s->oidc_data, oidc, sizeof oidc)) {
+            snprintf(error, error_cap, "no IdP token to exchange");
+            return false;
+        }
+        url = CONTROLPLANE "/token/exchange";
+        if (!post_json(url, EXCHANGE_BODY, oidc, &body, &status, error, error_cap)) {
+            return false;
+        }
+    }
     if (status != 200) {
-        snprintf(error, error_cap, "token refresh answered %ld", status); /* 403: sign in again */
+        snprintf(error, error_cap, "%s answered %ld", url, status);
         return false;
     }
-    char next[sizeof s->refresh_token];
+
+    char next[sizeof s->refresh_token] = "";
+    /* An answer without a refresh token is fine: the issuer turned refresh
+       off. One that has the field but no usable value is not. */
+    bool has_refresh = strstr(body.data, "\"refresh_token\"") != NULL;
     if (!json_string(body.data, "felix_token", token, cap) ||
-        !json_string(body.data, "refresh_token", next, sizeof next)) {
-        snprintf(error, error_cap, "token refresh answered something unexpected");
+        (has_refresh && !json_string(body.data, "refresh_token", next, sizeof next))) {
+        snprintf(error, error_cap, "the control plane answered something unexpected");
         return false;
     }
     memcpy(s->refresh_token, next, sizeof next);
@@ -373,7 +422,7 @@ struct fetch_job {
 static void *answer(void *arg) {
     struct fetch_job *job = arg;
     char token[2048], error[160];
-    bool fetched = refresh(job->session, token, sizeof token, error, sizeof error);
+    bool fetched = mint(job->session, token, sizeof token, error, sizeof error);
     /* A refused token leaves the reply open, so fail it instead. */
     if (!fetched || felix_token_reply_ok(job->reply, token) != FELIX_STATUS_OK) {
         felix_token_reply_err(job->reply, fetched ? "the control plane sent an unusable token" : error);
@@ -404,17 +453,25 @@ static void release_session(void *user_data) {
     free(user_data);
 }
 
-/* Connects with no token in hand, so the first connect calls fetch_token. */
+/* Connects with no token in hand, so the first connect calls fetch_token.
+   refresh_token may be NULL or empty, and then that first fetch exchanges
+   the token oidc_token returns. oidc_data must outlive the client. */
 static FelixStatus connect_with_refresh(const char *addrs, const char *ca_file,
                                         const char *refresh_token,
+                                        OidcTokenFn oidc_token, void *oidc_data,
                                         FelixConnectCallback on_connect,
                                         void *connect_data) {
+    if (!oidc_token) return FELIX_STATUS_INVALID_ARGUMENT;
     struct session *s = calloc(1, sizeof *s);
     if (!s) return FELIX_STATUS_ERROR;
-    int len = snprintf(s->refresh_token, sizeof s->refresh_token, "%s", refresh_token);
-    if (len <= 0 || (size_t)len >= sizeof s->refresh_token) {
-        free(s);
-        return FELIX_STATUS_INVALID_ARGUMENT;
+    s->oidc_token = oidc_token;
+    s->oidc_data = oidc_data;
+    if (refresh_token) {
+        int len = snprintf(s->refresh_token, sizeof s->refresh_token, "%s", refresh_token);
+        if (len < 0 || (size_t)len >= sizeof s->refresh_token) {
+            free(s);
+            return FELIX_STATUS_INVALID_ARGUMENT;
+        }
     }
 
     FelixConnectOptions options = {.size = sizeof options,

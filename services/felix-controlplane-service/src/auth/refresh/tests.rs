@@ -193,3 +193,114 @@ fn a_refresh_honours_only_groups_from_trusted_issuers() {
         vec!["https://corp.example#ops".to_string()]
     );
 }
+
+/// A state where `p:user` may read, holding one 100-second refresh chain
+/// for it, with a fixed end or not. Returns the token to present.
+async fn chain(fixed_end: bool) -> (AppState, String, i64) {
+    use crate::store::AuthStore;
+    let (store, _keys) = crate::test_support::one_shard_cluster().await;
+    store
+        .add_rbac_policy(
+            "t1",
+            crate::auth::rbac::policy_store::PolicyRule {
+                subject: "p:user".to_string(),
+                object: "stream:t1/ns/feed".to_string(),
+                action: "stream.subscribe".to_string(),
+            },
+        )
+        .await
+        .expect("policy");
+    let state = crate::test_support::app_state_ready(store);
+    let (mut first, presented) = issue(
+        "t1",
+        "p:user",
+        vec![],
+        None,
+        now_secs(),
+        Duration::from_secs(100),
+    );
+    let first_expiry = first.expires_at_secs;
+    if fixed_end {
+        first.chain_expires_at_secs = Some(first_expiry);
+    }
+    state
+        .store
+        .insert_refresh_token(first)
+        .await
+        .expect("insert");
+    (state, presented, first_expiry)
+}
+
+async fn refresh_once(state: &AppState, presented: String) -> (TokenRefreshResponse, RefreshToken) {
+    let Json(refreshed) = refresh_token_handler(
+        Path("t1".to_string()),
+        State(state.clone()),
+        None,
+        Json(TokenRefreshRequest {
+            refresh_token: presented,
+            audience: None,
+        }),
+    )
+    .await
+    .expect("refresh");
+    let (token_id, _) = refresh_token::split(&refreshed.refresh_token).expect("token");
+    let next = state
+        .store
+        .peek_refresh_token("t1", token_id)
+        .await
+        .expect("peek")
+        .expect("stored");
+    (refreshed, next)
+}
+
+/// **Rotation never moves the end of a chain an IdP token started**
+/// (#3600). Each refresh used to start the replacement with a full TTL, so a
+/// chain that kept refreshing never ended. The access tokens it mints end
+/// with it too.
+#[tokio::test]
+async fn rotation_never_extends_an_exchanged_chain() {
+    let (state, mut presented, deadline) = chain(true).await;
+    for _ in 0..3 {
+        let (refreshed, next) = refresh_once(&state, presented).await;
+        assert!(
+            refreshed.refresh_expires_in <= 100,
+            "{}",
+            refreshed.refresh_expires_in
+        );
+        assert!(refreshed.expires_in <= 100, "{}", refreshed.expires_in);
+        assert!(felix_exp(&refreshed.felix_token) <= deadline);
+        assert_eq!(next.expires_at_secs, deadline);
+        assert_eq!(next.chain_expires_at_secs, Some(deadline));
+        presented = refreshed.refresh_token;
+    }
+}
+
+/// **A chain with no IdP token behind it still slides**, so a node
+/// credential renews for as long as the broker keeps refreshing: each
+/// replacement gets a full refresh TTL.
+#[tokio::test]
+async fn a_node_chain_slides_past_its_first_expiry() {
+    let (state, mut presented, first_expiry) = chain(false).await;
+    for _ in 0..2 {
+        let (refreshed, next) = refresh_once(&state, presented).await;
+        assert!(next.expires_at_secs > first_expiry);
+        assert_eq!(next.chain_expires_at_secs, None);
+        assert_eq!(refreshed.refresh_expires_in, refresh_ttl().as_secs());
+        assert_eq!(
+            refreshed.expires_in,
+            crate::auth::exchange::access_token_ttl().as_secs()
+        );
+        presented = refreshed.refresh_token;
+    }
+}
+
+/// The `exp` of a minted Felix token, read without checking its signature.
+fn felix_exp(token: &str) -> i64 {
+    use base64::Engine;
+    let payload = token.split('.').nth(1).expect("payload");
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .expect("base64");
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).expect("claims");
+    claims["exp"].as_i64().expect("exp")
+}

@@ -29,6 +29,7 @@ fn token(token_id: &str, family_id: &str) -> RefreshToken {
         revoked: false,
         narrowing: Some(narrowing()),
         rotated: None,
+        chain_expires_at_secs: None,
     }
 }
 
