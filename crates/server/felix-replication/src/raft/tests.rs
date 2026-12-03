@@ -189,6 +189,8 @@ struct Net {
     flaky_calls: std::sync::atomic::AtomicU32,
     flaky_beats: std::sync::atomic::AtomicU32,
     flaky_rest: std::sync::atomic::AtomicU32,
+    /// While set, every call to the flaky broker is answered too late.
+    flaky_all: std::sync::atomic::AtomicBool,
     /// Appends carrying entries that were handed to a broker.
     appends: std::sync::atomic::AtomicU64,
     /// Appends with no entries that were handed to a broker.
@@ -415,7 +417,7 @@ impl RaftTransport for Net {
                 true => &self.flaky_beats,
                 false => &self.flaky_rest,
             };
-            if kind.fetch_add(1, Relaxed) % 2 == 0 {
+            if kind.fetch_add(1, Relaxed) % 2 == 0 || self.flaky_all.load(Relaxed) {
                 tokio::time::sleep(request.deadline + Duration::from_millis(10)).await;
                 return Err(Refused::Unreachable("too late".into()));
             }
@@ -3837,15 +3839,37 @@ async fn calls_to_a_flaky_peer() -> (u32, usize, Duration) {
         .iter()
         .find(|broker| **broker != &*leader.broker)
         .expect("a follower");
+    // Alternating answers never leave the peer down for a streak, so
+    // whether it goes down is up to how the calls interleave. Cut it off
+    // until it is marked down, then let it answer every other call, and do
+    // that again and again: it comes back many times per `CEILING`.
     *cluster.net.flaky.lock() = Some(flaky.into());
+    let reach = runtime.reach();
     let started = tokio::time::Instant::now();
     let until = started + Duration::from_secs(4);
+    let mut returns = 0;
     while tokio::time::Instant::now() < until {
-        cluster.write(0, b"steady").await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        cluster.net.flaky_all.store(true, Relaxed);
+        let cut = tokio::time::Instant::now();
+        while !reach.down(flaky) {
+            assert!(
+                cut.elapsed() < PATIENCE,
+                "the peer was never marked down, so it cannot come back"
+            );
+            cluster.write(0, b"steady").await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cluster.net.flaky_all.store(false, Relaxed);
+        while reach.down(flaky) {
+            assert!(cut.elapsed() < PATIENCE, "the peer never came back");
+            cluster.write(0, b"steady").await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        returns += 1;
     }
+    eprintln!("the peer came back {returns} times");
     *cluster.net.flaky.lock() = None;
-    let walks = runtime.reach().walks.load(Relaxed);
+    let walks = reach.walks.load(Relaxed);
     let took = started.elapsed();
     let calls = cluster.net.flaky_calls.load(Relaxed);
     assert_eq!(leader, cluster.elected(0).await, "the leader changed");
