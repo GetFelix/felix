@@ -977,7 +977,13 @@ impl Inner {
             }
             for frame in frames {
                 from = frame.index + 1;
-                seen = seen.max(frame.end_offset().unwrap_or(Offset::MAX));
+                // Every entry takes max(count, 1) offsets, so one that holds
+                // no record (a trim, a blank) still moves the read past it.
+                seen = seen.max(
+                    frame
+                        .base_offset
+                        .saturating_add(u64::from(frame.count().max(1))),
+                );
                 let record = record_from_frame(frame).map_err(StorageError::Io)?;
                 if skip && record.mark.is_trim() {
                     continue;
