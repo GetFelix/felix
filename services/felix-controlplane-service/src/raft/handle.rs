@@ -47,6 +47,9 @@ pub struct RaftHandle {
     /// While the vote is withheld: the lowest term a leader must be in for
     /// this member to answer it ([`RaftHandle::serves_leader`]).
     pub(super) floor: Arc<AtomicU64>,
+    /// While the vote is withheld: a leader has committed the membership
+    /// that records this directory's incarnation ([`RaftHandle::claim_slot`]).
+    pub(super) claimed: Arc<AtomicBool>,
     /// Blocks the floor past the group's failure tolerance ([`super::floor`]).
     pub(super) floor_gate: Arc<super::floor::FloorGate>,
     pub(super) floor_report_after: Duration,
@@ -182,6 +185,7 @@ impl RaftHandle {
                 settings.peer_addrs.clone(),
                 settings.heartbeat_interval,
                 Arc::clone(&hold),
+                format!("{}:{}", settings.node_id, member.incarnation),
             )?,
             log_store,
             state_machine,
@@ -243,6 +247,7 @@ impl RaftHandle {
             may_vote: Arc::new(AtomicBool::new(may_vote)),
             blank_applied: Arc::new(AtomicU64::new(0)),
             floor: Arc::new(AtomicU64::new(super::join::NO_FLOOR)),
+            claimed: Arc::default(),
             floor_gate: Arc::default(),
             floor_report_after: settings.floor_report_after,
             leader_service: Arc::new(std::sync::OnceLock::new()),
@@ -300,9 +305,9 @@ impl RaftHandle {
     /// how split brain is manufactured, so this fails on a node that
     /// already has state.
     pub async fn initialize(&self, members: BTreeMap<NodeId, String>) -> Result<()> {
-        let nodes: BTreeMap<NodeId, openraft::impls::BasicNode> = members
+        let nodes: BTreeMap<NodeId, crate::raft::types::MemberNode> = members
             .into_iter()
-            .map(|(id, addr)| (id, openraft::impls::BasicNode { addr }))
+            .map(|(id, addr)| (id, crate::raft::types::MemberNode::at(addr)))
             .collect();
         self.raft
             .initialize(nodes)
@@ -360,7 +365,7 @@ impl RaftHandle {
     pub async fn add_learner(&self, id: NodeId, addr: String) -> Result<()> {
         self.admit(id, &addr).await?;
         self.raft
-            .add_learner(id, openraft::impls::BasicNode { addr }, true)
+            .add_learner(id, crate::raft::types::MemberNode::at(addr), true)
             .await
             .context("add learner")?;
         Ok(())
@@ -372,7 +377,7 @@ impl RaftHandle {
     pub(crate) async fn add_learner_without_waiting(&self, id: NodeId, addr: String) -> Result<()> {
         self.admit(id, &addr).await?;
         self.raft
-            .add_learner(id, openraft::impls::BasicNode { addr }, false)
+            .add_learner(id, crate::raft::types::MemberNode::at(addr), false)
             .await
             .context("add learner")?;
         Ok(())

@@ -32,6 +32,8 @@ use super::{NodeId, PeerSecurity, wire};
 
 pub(super) struct HttpNetworkFactory {
     clients: PeerClients,
+    /// `<member id>:<incarnation>`, which every RPC carries.
+    sender: Arc<str>,
     scheme: &'static str,
     peer_addrs: BTreeMap<NodeId, String>,
     heartbeat: Duration,
@@ -44,6 +46,7 @@ impl HttpNetworkFactory {
         peer_addrs: BTreeMap<NodeId, String>,
         heartbeat: Duration,
         hold: Arc<Hold>,
+        sender: String,
     ) -> anyhow::Result<Self> {
         // One client per member, each with its own pool, so a connection
         // checked against one member never carries another's RPCs. The
@@ -53,6 +56,7 @@ impl HttpNetworkFactory {
         let clients = PeerClients::new(security, std::time::Duration::from_secs(10))?;
         Ok(Self {
             clients,
+            sender: sender.into(),
             scheme: security.scheme(),
             peer_addrs,
             heartbeat,
@@ -64,11 +68,7 @@ impl HttpNetworkFactory {
 impl RaftNetworkFactory<TypeConfig> for HttpNetworkFactory {
     type Network = HttpNetwork;
 
-    async fn new_client(
-        &mut self,
-        target: u64,
-        node: &openraft::impls::BasicNode,
-    ) -> Self::Network {
+    async fn new_client(&mut self, target: u64, node: &super::types::MemberNode) -> Self::Network {
         // The configured address wins over the one the membership recorded
         // when the group formed, so a moved peer port needs no membership
         // change.
@@ -76,6 +76,8 @@ impl RaftNetworkFactory<TypeConfig> for HttpNetworkFactory {
         HttpNetwork {
             client: self.clients.to(target).map_err(|err| format!("{err:#}")),
             target,
+            target_incarnation: node.incarnation.clone(),
+            sender: Arc::clone(&self.sender),
             base: format!("{}://{addr}", self.scheme),
             heartbeat: self.heartbeat,
             hold: Arc::clone(&self.hold),
@@ -89,6 +91,10 @@ pub(super) struct HttpNetwork {
     /// be built, and every RPC then reads as unreachable.
     client: Result<reqwest::Client, String>,
     target: u64,
+    /// The incarnation the membership records for `target`, if any: only
+    /// that process may answer ([`super::incarnation`]).
+    target_incarnation: Option<String>,
+    sender: Arc<str>,
     base: String,
     heartbeat: Duration,
     hold: Arc<Hold>,
@@ -165,6 +171,8 @@ impl HttpNetwork {
                 .build()
                 .expect("client")),
             target,
+            target_incarnation: None,
+            sender: "1:test".into(),
             base: format!("http://{addr}"),
             heartbeat: Duration::from_millis(150),
             hold,
@@ -201,7 +209,12 @@ impl HttpNetwork {
         Resp: serde::de::DeserializeOwned,
     {
         // Whoever is at the address answers only if it is this member.
-        let request = request.header(super::TARGET_HEADER, self.target.to_string());
+        let mut request = request
+            .header(super::TARGET_HEADER, self.target.to_string())
+            .header(super::INCARNATION_HEADER, &*self.sender);
+        if let Some(incarnation) = &self.target_incarnation {
+            request = request.header(super::TARGET_INCARNATION_HEADER, incarnation);
+        }
         let response = request.send().await.map_err(|err| {
             if err.is_connect() || err.is_timeout() {
                 RPCError::Unreachable(Unreachable::new(&err))

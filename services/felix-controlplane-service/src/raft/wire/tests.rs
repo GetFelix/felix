@@ -67,6 +67,7 @@ fn the_peer_and_stored_forms_are_pinned() {
             1,
             Node {
                 addr: "10.0.0.1:7000".into(),
+                ..Node::default()
             },
         )]
         .into(),
@@ -150,4 +151,28 @@ fn the_peer_and_stored_forms_are_pinned() {
         let pinned: serde_json::Value = serde_json::from_str(pinned).expect("pinned json");
         assert_eq!(value, pinned);
     }
+}
+
+/// A node without an incarnation is the bytes it was before incarnations,
+/// and those bytes read back as unrecorded. A recorded one round-trips.
+#[test]
+fn a_node_without_an_incarnation_keeps_its_old_form() {
+    let old = Node {
+        addr: "10.0.0.1:7000".into(),
+        ..Node::default()
+    };
+    let bytes = serde_json::to_string(&old).expect("encode");
+    assert_eq!(bytes, r#"{"addr":"10.0.0.1:7000"}"#);
+    assert_eq!(serde_json::from_str::<Node>(&bytes).expect("decode"), old);
+
+    let recorded = Node {
+        addr: "10.0.0.1:7000".into(),
+        incarnation: Some("b".repeat(32)),
+        retired: vec!["a".repeat(32)],
+    };
+    let bytes = serde_json::to_vec(&recorded).expect("encode");
+    assert_eq!(
+        serde_json::from_slice::<Node>(&bytes).expect("decode"),
+        recorded
+    );
 }

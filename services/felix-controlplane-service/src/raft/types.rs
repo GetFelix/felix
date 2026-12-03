@@ -19,6 +19,28 @@ impl std::fmt::Display for Command {
     }
 }
 
+/// A member as the membership records it: where it is reached, and which
+/// incarnation of its data directory speaks for it (`super::incarnation`).
+/// `incarnation` is `None` until the member records it, and in entries
+/// written before incarnations existed. `retired` lists the incarnations it
+/// replaced, which no member answers again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MemberNode {
+    pub(crate) addr: String,
+    pub(crate) incarnation: Option<String>,
+    pub(crate) retired: Vec<String>,
+}
+
+impl MemberNode {
+    /// A member at `addr` whose incarnation is not recorded yet.
+    pub(crate) fn at(addr: String) -> Self {
+        Self {
+            addr,
+            ..Self::default()
+        }
+    }
+}
+
 // A log id is a term and an index, so the leader id is the standard one:
 // one leader per term.
 openraft::declare_raft_types!(
@@ -26,7 +48,7 @@ openraft::declare_raft_types!(
         D = Command,
         R = Vec<u8>,
         NodeId = u64,
-        Node = openraft::impls::BasicNode,
+        Node = MemberNode,
         LeaderId = openraft::impls::leader_id_std::LeaderId<u64, u64>,
 );
 
@@ -40,7 +62,7 @@ pub(crate) type LeaderId = openraft::type_config::alias::LeaderIdOf<TypeConfig>;
 pub(crate) type CommittedLeaderId = openraft::type_config::alias::CommittedLeaderIdOf<TypeConfig>;
 pub(crate) type LogId = openraft::LogId<CommittedLeaderId>;
 pub(crate) type Vote = openraft::impls::Vote<LeaderId>;
-pub(crate) type Membership = openraft::impls::Membership<u64, openraft::impls::BasicNode>;
+pub(crate) type Membership = openraft::impls::Membership<u64, MemberNode>;
 pub(crate) type Entry = openraft::impls::Entry<CommittedLeaderId, EntryPayload>;
 pub(crate) type EntryPayload = openraft::impls::EntryPayload<Command, Membership>;
 pub(crate) type StoredMembership = openraft::StoredMembership<CommittedLeaderId, Membership>;

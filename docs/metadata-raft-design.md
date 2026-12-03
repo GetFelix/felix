@@ -686,9 +686,83 @@ The model checks the rule (`FelixRaftPlacementSameId.cfg`,
 
 The withheld vote is written to the member's store before any of this, so a
 crash half-way through catching up restarts still withholding it, not as a
-voter with half a log. Membership never changes: a demote-and-promote would
+voter with half a log. The voters never change: a demote-and-promote would
 need every remaining voter for the joint configuration, so one other member
-being down would stall writes until it came back.
+being down would stall writes until it came back. The one membership entry a
+rejoin writes keeps the voters and records the member's new incarnation
+([below](#member-incarnations)).
+
+#### Member incarnations
+
+The rules above assume the wiped member's old process is gone. If it is
+still running somewhere with its old volume and a valid certificate, a
+member id alone cannot tell it from its successor. Both vote and acknowledge
+appends as that member, each from its own history: a leader that reaches the
+old process can commit a write on it, and a later leader elected on the new
+process's vote, without that write, cuts it. The two halves can also elect
+two leaders in one term.
+
+So each data directory has an incarnation: 16 random bytes in
+`<data dir>/raft-incarnation`, written and synced on its first start and
+kept from then on. A wiped directory gets a new one. The membership records,
+for each member, the incarnation that speaks for it and the ones it replaced
+(`MemberNode`, `raft/types.rs`):
+
+- Every Raft RPC names the incarnation it is meant for
+  (`x-felix-raft-target-incarnation`), from the sender's membership, and a
+  process of another incarnation answers 503. A leader or candidate never
+  counts the old process's vote or acknowledgement once its membership names
+  the new one.
+- Every Raft RPC names its sender (`x-felix-raft-incarnation`,
+  `<member id>:<incarnation>`), and a member refuses a sender its membership
+  retired. Only retired ones: a member that is behind may not know the new
+  incarnation yet, and it must still take appends from it as a leader.
+- A wiped member claims its slot (`POST /internal/raft/v2/claim`) once it has
+  learned its floor, from a leader at or above the floor. The leader writes
+  one membership entry with the same voters and the slot's incarnation
+  replaced (openraft's `ChangeMembers::SetNodes`), retiring the old one, and
+  answers once it is committed. It refuses a retired incarnation, and a claim
+  to replace its own.
+- Until a leader has answered its claim, the member answers no leader, even
+  one at or above its floor. If it answered sooner, the claim's entry could
+  commit on the claimant alone with the leader, while a member that missed
+  the entry still counts the old process
+  (`FelixRaftPlacementSameIdGhostClaimCounts.cfg`). So the entry commits on
+  the members that kept their volumes.
+- A leader deposed before the entry commits may have it cut. The claimant
+  asks again, of whoever leads, until a committed membership records it. It
+  catches up only after that, so the catch-up target is past the claim and
+  it votes again with the new incarnation recorded.
+
+A member whose slot records no incarnation, in a group formed before
+incarnations, a group just formed, or a learner just added, records its own
+the same way while it votes. A voting member whose slot records another
+incarnation does not claim: it is either the old process, which must not
+take the slot back, or a directory that lost its `raft-incarnation` file,
+which must be wiped and rejoin. It logs an error, and every other member
+refuses it.
+
+Who may claim: a member with no Raft state, or one still withholding its
+vote after a wipe, and only for an incarnation the slot never had. That
+stops a stale process, which holds state and votes. It does not stop a
+compromised process that holds the member's certificate: it can make up a
+fresh incarnation and claim it. Revoking that certificate
+(`FELIX_RAFT_TLS_REVOKED`) is the control for a stolen key. A group without
+peer mTLS has no per-member identity at all, so anyone with the peer token
+can claim any slot.
+
+Mixed versions: a member on an older build sends neither header and is
+served as before, and a membership entry without incarnations is the bytes
+it always was. A wiped member claims from a leader on this build; if every
+other member answers that it does not know the claim route, it rejoins by
+id alone, as before. If the leader is on an older build and some follower
+is not, the wiped member waits for the leader to be upgraded.
+
+The model has a stale process beside its successor
+(`docs/formal/FelixRaftPlacement.tla`, `Ghosts`): with incarnations off it
+loses a committed write (`FelixRaftPlacementSameIdGhostUnchecked.cfg`), and
+with them on it does not (`FelixRaftPlacementSameIdGhost.cfg`). The
+`FelixRaftPlacementSameId*` floor configurations run with incarnations on.
 
 Losing a majority's volumes at once is quorum loss, and the snapshot
 restore path is the answer. What the member must not do is paper over it:
@@ -801,9 +875,10 @@ snapshot, forming record or standing `from` that speaks for another member is
 refused with 403. A member refuses to start under a certificate naming another
 member, and `FELIX_RAFT_TLS_REVOKED` lists SHA-256 fingerprints of certificates
 refused on inbound requests and, on the client side, on the server a member
-connects to. The list is read at startup only. The voter record holds no
-member incarnation, so one certificate per incarnation plus revocation
-approximates it. The client checks that the server certificate names the
+connects to. The list is read at startup only. A wiped member's old process
+is refused by its incarnation ([Member incarnations](#member-incarnations)),
+so revocation is no longer needed for that, but it stays the control for a
+key that was stolen. The client checks that the server certificate names the
 member it meant to reach: every outbound peer client is built for one member
 id, its verifier refuses a certificate naming any other, and its connection
 pool is its own, so a connection checked against one member is never reused
@@ -823,7 +898,9 @@ id answers 503, which the sender reads as an unreachable member, so its
 vote or its acknowledgement is never counted as the other member's.
 `felix_meta_raft_peer_rejected_total{reason="target"}` counts these. A
 request without the header is served: a sender on a build without it can
-only mean the configured id, which is the only id a member has today.
+only mean the configured id, which is the only id a member has today. A
+request meant for another incarnation of the right id, or sent by a retired
+one, is refused the same way and counted under `reason="incarnation"`.
 
 #### The peer listener starts before the Raft node
 

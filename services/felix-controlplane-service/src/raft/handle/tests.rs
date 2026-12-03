@@ -53,10 +53,10 @@ async fn counting_peer(asked: Arc<AtomicUsize>) -> String {
 
 /// A store whose vote says member 1 led term 5 of a three-member group.
 async fn store_of_a_former_leader(dir: &std::path::Path, peer: &str, vote_withheld: bool) {
-    let nodes: BTreeMap<NodeId, openraft::impls::BasicNode> = (1..=3)
+    let nodes: BTreeMap<NodeId, crate::raft::types::MemberNode> = (1..=3)
         .map(|id| {
             let addr = peer.to_string();
-            (id, openraft::impls::BasicNode { addr })
+            (id, crate::raft::types::MemberNode::at(addr))
         })
         .collect();
     let membership = Membership::new(vec![BTreeSet::from([1, 2, 3])], nodes).expect("membership");
@@ -125,9 +125,9 @@ async fn a_lease_expired_refusal_is_not_forwarded() {
 
     let mut named = ForwardToLeader::empty();
     named.leader_id = Some(2);
-    named.leader_node = Some(openraft::impls::BasicNode {
-        addr: "10.0.0.2:7001".to_string(),
-    });
+    named.leader_node = Some(crate::raft::types::MemberNode::at(
+        "10.0.0.2:7001".to_string(),
+    ));
     let err = RaftError::APIError(ClientWriteError::ForwardToLeader(named));
     assert_eq!(
         handle.forward_target(&err),
@@ -244,11 +244,11 @@ async fn a_member_that_may_vote_has_the_reached_flag_from_its_start() {
 /// as committed, as a crash inside the committed index's save interval
 /// leaves it.
 async fn store_with_an_unsaved_tail(dir: &std::path::Path, voters: &[NodeId]) {
-    let nodes: BTreeMap<NodeId, openraft::impls::BasicNode> = voters
+    let nodes: BTreeMap<NodeId, crate::raft::types::MemberNode> = voters
         .iter()
         .map(|id| {
             let addr = "127.0.0.1:1".to_string();
-            (*id, openraft::impls::BasicNode { addr })
+            (*id, crate::raft::types::MemberNode::at(addr))
         })
         .collect();
     let membership =

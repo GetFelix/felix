@@ -644,6 +644,8 @@ async fn the_floor_waits_for_every_member_and_takes_the_highest_term() {
     let member = Served::start(member_settings(1, dir.path()), None).await;
     let handle = member.handle.clone();
     handle.may_vote.store(false, Ordering::SeqCst);
+    // Claimed already: these check the floor alone.
+    handle.claimed.store(true, Ordering::SeqCst);
     let unknown = [(2, Some(second.clone())), (3, Some(withheld))];
     let learned = tokio::time::timeout(
         Duration::from_secs(1),
@@ -700,6 +702,8 @@ async fn a_member_that_says_it_is_withheld_answers_with_no_term() {
     let member = Served::start(member_settings(1, dir.path()), None).await;
     let handle = member.handle.clone();
     handle.may_vote.store(false, Ordering::SeqCst);
+    // Claimed already: these check the floor alone.
+    handle.claimed.store(true, Ordering::SeqCst);
     let standing = handle.standing().await.expect("standing");
     assert!(
         standing.withheld && standing.term.is_none() && standing.withheld_term == Some(0),
@@ -794,6 +798,8 @@ async fn past_the_failure_tolerance_the_floor_blocks_until_waived() {
     let member = Served::start(settings, None).await;
     let handle = member.handle.clone();
     handle.may_vote.store(false, Ordering::SeqCst);
+    // Claimed already: these check the floor alone.
+    handle.claimed.store(true, Ordering::SeqCst);
     let _ = handle.configured.set(BTreeSet::from([1, 2, 3]));
     let waive_url = format!(
         "http://{}{}",
@@ -876,6 +882,8 @@ async fn the_block_lifts_once_a_withheld_member_reports_a_term() {
     let member = Served::start(settings, None).await;
     let handle = member.handle.clone();
     handle.may_vote.store(false, Ordering::SeqCst);
+    // Claimed already: these check the floor alone.
+    handle.claimed.store(true, Ordering::SeqCst);
     let learning = tokio::spawn({
         let handle = handle.clone();
         let client = client.clone();
@@ -919,6 +927,8 @@ async fn a_resumed_catch_up_does_not_block_past_the_tolerance() {
     let member = Served::start(member_settings(1, dir.path()), None).await;
     let handle = member.handle.clone();
     handle.may_vote.store(false, Ordering::SeqCst);
+    // Claimed already: these check the floor alone.
+    handle.claimed.store(true, Ordering::SeqCst);
     tokio::time::timeout(
         Duration::from_secs(5),
         handle.learn_floor(&client, &[(2, Some(second)), (3, Some(withheld))], true),
@@ -941,6 +951,8 @@ async fn a_withheld_member_reports_the_term_of_the_leader_it_served() {
     let member = Served::start(member_settings(1, dir.path()), None).await;
     let handle = member.handle.clone();
     handle.may_vote.store(false, Ordering::SeqCst);
+    // Claimed already: these check the floor alone.
+    handle.claimed.store(true, Ordering::SeqCst);
     let before = handle.standing().await.expect("standing");
     assert_eq!(before.withheld_term, Some(0), "{before:?}");
     let rpc = openraft::raft::AppendEntriesRequest {
@@ -993,6 +1005,8 @@ async fn a_waived_floor_takes_the_term_a_withheld_member_follows() {
     let member = Served::start(settings, None).await;
     let handle = member.handle.clone();
     handle.may_vote.store(false, Ordering::SeqCst);
+    // Claimed already: these check the floor alone.
+    handle.claimed.store(true, Ordering::SeqCst);
     let _ = handle.configured.set(BTreeSet::from([1, 2, 3]));
     let learning = tokio::spawn({
         let handle = handle.clone();
@@ -1040,6 +1054,8 @@ async fn a_withheld_members_term_raises_a_proven_floor() {
     let member = Served::start(member_settings(1, dir.path()), None).await;
     let handle = member.handle.clone();
     handle.may_vote.store(false, Ordering::SeqCst);
+    // Claimed already: these check the floor alone.
+    handle.claimed.store(true, Ordering::SeqCst);
     let others = [
         (2, Some(second)),
         (3, Some(third)),
@@ -1076,6 +1092,8 @@ async fn past_the_tolerance_a_withheld_member_must_give_its_term() {
     let member = Served::start(settings, None).await;
     let handle = member.handle.clone();
     handle.may_vote.store(false, Ordering::SeqCst);
+    // Claimed already: these check the floor alone.
+    handle.claimed.store(true, Ordering::SeqCst);
     let _ = handle.configured.set(BTreeSet::from([1, 2, 3]));
     let learning = tokio::spawn({
         let handle = handle.clone();

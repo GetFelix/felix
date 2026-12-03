@@ -207,10 +207,11 @@ allowed) and restart them. The list is read only at startup, and the restart
 also closes any connection the revoked certificate already had. A member then
 refuses a request carrying that certificate
 (`felix_meta_raft_peer_rejected_total{reason="revoked"}`) and refuses to
-connect to a server presenting it (`reason="revoked_server"`). After you
-wipe a member, issue a new certificate for the new incarnation and revoke the
-old one, so the old machine's key can neither call nor answer for the new
-member.
+connect to a server presenting it (`reason="revoked_server"`). A wiped
+member does not need a new certificate: its new data directory has a new
+incarnation, and once it rejoins every member refuses the old process
+(`reason="incarnation"`). Revoke a certificate when its key may be stolen, since
+a process holding the key can claim a fresh incarnation.
 
 A member's client also checks which member answered. A connection to member
 `N` completes only if the server's certificate names member `N` of this
@@ -273,8 +274,9 @@ the chart projects them all into the init container. A compromised member
 process sees only its own key, but a compromised node, or anyone who can
 attach a debug container to the pod, can read them all.
 
-The member does not record an incarnation in its vote record, so one
-certificate per incarnation plus revocation stands in for it.
+The membership records each member's incarnation, so after a wipe the old
+process is refused by the group itself. See "Member incarnations" in
+`docs/metadata-raft-design.md`.
 
 ## Rotating the Raft peer token
 

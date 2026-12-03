@@ -70,6 +70,8 @@ struct Gate {
     votes: std::sync::atomic::AtomicBool,
     /// Requests to record a forming member.
     forming: std::sync::atomic::AtomicBool,
+    /// Appends that carry entries. Heartbeats still go through.
+    entries: std::sync::atomic::AtomicBool,
 }
 
 impl Gate {
@@ -87,11 +89,26 @@ impl Gate {
         use axum::response::IntoResponse;
         use std::sync::atomic::Ordering::SeqCst;
 
-        let path = request.uri().path();
+        let path = request.uri().path().to_string();
         let held = (path.ends_with("/vote") && gate.votes.load(SeqCst))
             || (path.ends_with("/forming") && gate.forming.load(SeqCst));
         if held {
             return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        if path.ends_with("/append-entries") && gate.entries.load(SeqCst) {
+            let (parts, body) = request.into_parts();
+            let bytes = axum::body::to_bytes(body, usize::MAX)
+                .await
+                .expect("append body");
+            let append: serde_json::Value = serde_json::from_slice(&bytes).expect("append");
+            if append["entries"]
+                .as_array()
+                .is_some_and(|entries| !entries.is_empty())
+            {
+                return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            let request = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+            return next.run(request).await;
         }
         next.run(request).await
     }
@@ -958,6 +975,19 @@ async fn formed_and_leaderless(
     BTreeMap<NodeId, String>,
     tokio_util::sync::CancellationToken,
 ) {
+    formed_and_leaderless_with(dirs, settings).await
+}
+
+/// [`formed_and_leaderless`] with each member's settings from `make`.
+async fn formed_and_leaderless_with(
+    dirs: &[tempfile::TempDir],
+    make: fn(NodeId, PathBuf) -> RaftSettings,
+) -> (
+    Vec<TestNode>,
+    Vec<Arc<Gate>>,
+    BTreeMap<NodeId, String>,
+    tokio_util::sync::CancellationToken,
+) {
     use felix_controlplane_service::raft::InitialClusterState;
 
     let mut nodes = Vec::new();
@@ -965,7 +995,7 @@ async fn formed_and_leaderless(
     for (i, dir) in dirs.iter().enumerate() {
         let dir: PathBuf = dir.path().into();
         let gate = Gate::holding_votes();
-        let settings = settings((i + 1) as NodeId, dir.clone());
+        let settings = make((i + 1) as NodeId, dir.clone());
         nodes.push(start_gated(dir, settings, None, Arc::clone(&gate)).await);
         gates.push(gate);
     }
@@ -1245,6 +1275,214 @@ async fn a_wiped_member_catches_up_once_a_leader_exists() {
     shutdown.cancel();
     wiped.stop().await;
     kept[0].stop().await;
+}
+
+/// A formed group of three with a leader, every member's incarnation
+/// recorded. Returns the leader's index.
+async fn led_and_recorded(
+    dirs: &[tempfile::TempDir],
+    make: fn(NodeId, PathBuf) -> RaftSettings,
+) -> (
+    Vec<TestNode>,
+    Vec<Arc<Gate>>,
+    BTreeMap<NodeId, String>,
+    tokio_util::sync::CancellationToken,
+    usize,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (nodes, gates, members, shutdown) = formed_and_leaderless_with(dirs, make).await;
+    for gate in &gates {
+        gate.votes.store(false, SeqCst);
+    }
+    let leader_id = leader_of(&nodes.iter().collect::<Vec<_>>())
+        .await
+        .status()
+        .id;
+    let leader = nodes
+        .iter()
+        .position(|node| node.handle.status().id == leader_id)
+        .expect("leader");
+    wait_until(
+        "every member's incarnation to be recorded",
+        Duration::from_secs(15),
+        || {
+            nodes.iter().all(|node| {
+                nodes[leader]
+                    .handle
+                    .recorded_incarnation(node.handle.status().id)
+                    .and_then(|recorded| recorded.current)
+                    .as_deref()
+                    == Some(node.handle.incarnation())
+            })
+        },
+    )
+    .await;
+    // A write after them commits the memberships that record them.
+    nodes[leader]
+        .handle
+        .write(set("recorded", "yes"))
+        .await
+        .expect("write");
+    (nodes, gates, members, shutdown, leader)
+}
+
+/// [`settings`] with elections slow enough that a loaded machine does not
+/// move the lead in the middle of a test.
+fn steady(id: NodeId, dir: PathBuf) -> RaftSettings {
+    let mut settings = settings(id, dir);
+    settings.election_timeout = (Duration::from_millis(1500), Duration::from_millis(3000));
+    settings
+}
+
+/// Until `node` votes.
+async fn votes_again(node: &TestNode, within: Duration) {
+    let deadline = Instant::now() + within;
+    while withholds_its_vote(node).await {
+        assert!(
+            Instant::now() < deadline,
+            "the wiped member never voted again"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A member wiped and restarted gets a new incarnation, claims its slot,
+/// and votes again. The membership then names the new incarnation and
+/// retires the old one, so the old process could not be counted again.
+#[tokio::test]
+async fn a_wiped_member_claims_a_new_incarnation_and_votes_again() {
+    let dirs: Vec<tempfile::TempDir> = (0..3)
+        .map(|_| tempfile::tempdir().expect("tempdir"))
+        .collect();
+    let (mut nodes, _gates, members, shutdown, leader) = led_and_recorded(&dirs, settings).await;
+    let wiped_at = (0..3).find(|i| *i != leader).expect("a follower");
+    let old_node = nodes.remove(wiped_at);
+    let id = old_node.handle.status().id;
+    let old = old_node.handle.incarnation().to_string();
+    let empty = tempfile::tempdir().expect("tempdir");
+    let wiped = wipe_and_restart(old_node, &empty, &members, &shutdown).await;
+    assert_ne!(
+        wiped.handle.incarnation(),
+        old,
+        "a wiped directory kept its incarnation"
+    );
+
+    votes_again(&wiped, Duration::from_secs(20)).await;
+    for node in nodes.iter().chain([&wiped]) {
+        let recorded = node
+            .handle
+            .recorded_incarnation(id)
+            .expect("still a member");
+        assert_eq!(
+            recorded.current.as_deref(),
+            Some(wiped.handle.incarnation())
+        );
+        assert_eq!(recorded.retired, vec![old.clone()]);
+    }
+    shutdown.cancel();
+    wiped.stop().await;
+    for node in &nodes {
+        node.stop().await;
+    }
+}
+
+/// The leader that took a claim is deposed before the entry commits: the
+/// only member that could take the entry refuses it, and the leader stops.
+/// The claimant asks again and is recorded once a later term commits the
+/// entry, and it voted at no point in between.
+#[tokio::test]
+async fn a_claim_cut_by_a_deposed_leader_is_claimed_again() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let dirs: Vec<tempfile::TempDir> = (0..3)
+        .map(|_| tempfile::tempdir().expect("tempdir"))
+        .collect();
+    // Elections slow enough that a loaded machine does not move the lead
+    // while the claim is pending.
+    let (mut nodes, gates, members, shutdown, leader) = led_and_recorded(&dirs, steady).await;
+    let mut followers = (0..3).filter(|i| *i != leader);
+    let (held, wiped_at) = (
+        followers.next().expect("follower"),
+        followers.next().expect("follower"),
+    );
+    // The only other member that could take the claim's entry. Heartbeats
+    // still reach it. The leader refuses votes, so a slow heartbeat cannot
+    // hand the lead to the held member, which would take the claim itself.
+    gates[held].entries.store(true, SeqCst);
+    gates[leader].votes.store(true, SeqCst);
+
+    let old_node = nodes.remove(wiped_at);
+    let leader = if leader > wiped_at {
+        leader - 1
+    } else {
+        leader
+    };
+    let id = old_node.handle.status().id;
+    let empty = tempfile::tempdir().expect("tempdir");
+    let wiped = wipe_and_restart(old_node, &empty, &members, &shutdown).await;
+    let new = wiped.handle.incarnation().to_string();
+
+    // The leader appends the claim and cannot commit it.
+    wait_until(
+        "the leader to append the claim",
+        Duration::from_secs(20),
+        || {
+            nodes[leader].handle.is_leader()
+                && nodes[leader]
+                    .handle
+                    .recorded_incarnation(id)
+                    .and_then(|recorded| recorded.current)
+                    .as_deref()
+                    == Some(new.as_str())
+        },
+    )
+    .await;
+    let appended_in = nodes[leader].handle.current_term();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        withholds_its_vote(&wiped).await,
+        "the claimant voted before its claim committed"
+    );
+    assert!(
+        nodes[held]
+            .handle
+            .recorded_incarnation(id)
+            .and_then(|r| r.current)
+            != Some(new.clone()),
+        "the held member took the claim's entry"
+    );
+
+    // The leader stops before the entry commits, and comes back.
+    let (leader_dir, leader_addr) = (nodes[leader].dir.clone(), nodes[leader].addr);
+    let leader_id = nodes[leader].handle.status().id;
+    nodes[leader].stop().await;
+    gates[held].entries.store(false, SeqCst);
+    let restarted = start_entering(
+        leader_dir.clone(),
+        settings(leader_id, leader_dir),
+        Some(leader_addr),
+        &members,
+        &shutdown,
+    )
+    .await;
+    nodes[leader] = restarted;
+
+    votes_again(&wiped, Duration::from_secs(30)).await;
+    let refs: Vec<&TestNode> = nodes.iter().chain([&wiped]).collect();
+    let now = leader_of(&refs).await;
+    assert!(
+        now.current_term() > appended_in,
+        "the claim committed in its own term"
+    );
+    let recorded = now.recorded_incarnation(id).expect("still a member");
+    assert_eq!(recorded.current, Some(new));
+    assert_eq!(recorded.retired.len(), 1);
+    shutdown.cancel();
+    wiped.stop().await;
+    for node in &nodes {
+        node.stop().await;
+    }
 }
 
 /// #2365. A wiped member forgot the terms it promised, so it answers no
