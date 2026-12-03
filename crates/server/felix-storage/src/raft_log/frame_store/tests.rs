@@ -6,6 +6,7 @@
 mod crash_points;
 mod head;
 mod producers;
+mod reads;
 
 use std::path::Path;
 use std::time::Duration;

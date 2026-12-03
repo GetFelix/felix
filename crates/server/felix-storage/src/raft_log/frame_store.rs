@@ -38,10 +38,14 @@ use crate::disk_log::{
     ProducerSequence, Refused, UnfinishedBatch, VoteFile, WriteClock, WriterAt,
 };
 use crate::log::{
-    AppendRecord, FsyncMode, LogRecord, Offset, ReadRange, RecordMark, Retention, UNKNOWN_WRITER,
-    WrittenBy,
+    AppendRecord, AppendResult, BoxFuture, FsyncMode, LogRecord, Offset, ReadPage, ReadRange,
+    RecordMark, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
 };
+use crate::segment::TrimRecords;
 use crate::{Result, StorageError};
+
+/// The most records one client read returns: a record log's default.
+const MAX_RECORDS_PER_READ: usize = 10_000;
 
 /// The file the commit id is kept in.
 pub(crate) const COMMITTED_FILE: &str = "raft-committed";
@@ -549,6 +553,64 @@ impl Inner {
         self.check_usable().err().map(Err)
     }
 
+    /// Records from `range.start`, about `range.max_bytes` of them, and the
+    /// end the read ran to. Skipping trims, a start below the readable base
+    /// is refused as a record log refuses it; with them nothing is.
+    fn read_records(
+        &self,
+        range: ReadRange,
+        trims: TrimRecords,
+    ) -> Result<(Vec<LogRecord>, Offset)> {
+        let skip = matches!(trims, TrimRecords::Skip);
+        // A client read is capped as a record log's is; the Raft log reads
+        // by its own budget.
+        let cap = if skip {
+            MAX_RECORDS_PER_READ
+        } else {
+            usize::MAX
+        };
+        let log = self.log.read();
+        if skip {
+            let base = log.oldest_index();
+            let mut head = self.head.lock();
+            self.apply_head(&mut head);
+            let oldest = base.max(head.floor());
+            if range.start < oldest {
+                return Err(StorageError::Trimmed {
+                    requested: range.start,
+                    oldest,
+                    trim_headers: head.trim().map(|trim| trim.headers),
+                });
+            }
+        }
+        let end = log.next_index();
+        let mut records = Vec::new();
+        let mut bytes = 0;
+        let mut from = range.start;
+        // Some at a time, so a read of a long log stops near its budget.
+        const STEP: u64 = 64;
+        while from < end && records.len() < cap && (records.is_empty() || bytes < range.max_bytes) {
+            let until = from.saturating_add(STEP).min(end);
+            let frames = log.read_held(from, until)?;
+            if frames.is_empty() {
+                break;
+            }
+            for frame in frames {
+                from = frame.index + 1;
+                let record = record_from_frame(frame).map_err(StorageError::Io)?;
+                if skip && record.mark.is_trim() {
+                    continue;
+                }
+                bytes += record.payload.len();
+                records.push(record);
+                if bytes >= range.max_bytes || records.len() >= cap {
+                    break;
+                }
+            }
+        }
+        Ok((records, from.max(range.start)))
+    }
+
     /// The time of the entry just below `next`.
     fn newest_timestamp(&self, next: Offset) -> Result<Option<u64>> {
         let Some(last) = next.checked_sub(1) else {
@@ -771,30 +833,9 @@ impl RaftStore for FrameStore {
     ) -> impl Future<Output = Result<Vec<LogRecord>>> + Send {
         self.blocking(move |inner| {
             inner.check_usable()?;
-            let log = inner.log.read();
-            let end = log.next_index();
-            let mut records = Vec::new();
-            let mut bytes = 0;
-            let mut from = range.start;
-            // Some at a time, so a read of a long log stops near its budget.
-            const STEP: u64 = 64;
-            while from < end && (records.is_empty() || bytes < range.max_bytes) {
-                let until = from.saturating_add(STEP).min(end);
-                let frames = log.read_held(from, until)?;
-                if frames.is_empty() {
-                    break;
-                }
-                for frame in frames {
-                    from = frame.index + 1;
-                    let record = record_from_frame(frame).map_err(StorageError::Io)?;
-                    bytes += record.payload.len();
-                    records.push(record);
-                    if bytes >= range.max_bytes {
-                        break;
-                    }
-                }
-            }
-            Ok(records)
+            inner
+                .read_records(range, TrimRecords::Include)
+                .map(|(records, _)| records)
         })
     }
 
@@ -1000,6 +1041,54 @@ impl RaftStore for FrameStore {
         })
         .await
     }
+}
+
+/// A frame log read as a stream's log, with a record log's read rules.
+/// Entries are written and cut only through the Raft log, so the calls
+/// that would write or cut one are refused.
+// Named in full, so a caller with `RaftStore` in scope is not left with
+// two `truncate`s.
+impl crate::log::AppendOnlyLog for FrameStore {
+    fn append(&self, _records: &[AppendRecord]) -> BoxFuture<'_, Result<AppendResult>> {
+        Box::pin(async { Err(written_through_raft()) })
+    }
+
+    fn read_range(&self, range: ReadRange) -> BoxFuture<'_, Result<ReadPage>> {
+        let start = range.start;
+        let read = self.blocking(move |inner| {
+            inner.check_usable()?;
+            inner.read_records(range, TrimRecords::Skip)
+        });
+        Box::pin(async move {
+            let (records, end) = read.await?;
+            // An empty page skipped nothing but trims, so the next read
+            // starts past them.
+            let next = records
+                .last()
+                .map_or(end.max(start), |record| record.offset + 1);
+            Ok(ReadPage { records, next })
+        })
+    }
+
+    fn read_range_with_trims(&self, range: ReadRange) -> BoxFuture<'_, Result<Vec<LogRecord>>> {
+        Box::pin(RaftStore::read_range_with_trims(self, range))
+    }
+
+    fn tail_offset(&self) -> BoxFuture<'_, Result<Offset>> {
+        Box::pin(RaftStore::tail_offset(self))
+    }
+
+    fn truncate(&self, _offset: Offset) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Err(written_through_raft()) })
+    }
+
+    fn seal(&self) -> BoxFuture<'_, Result<SealedSegment>> {
+        Box::pin(async { Err(written_through_raft()) })
+    }
+}
+
+fn written_through_raft() -> StorageError {
+    StorageError::Unsupported("a frame log is written and cut only through its Raft log")
 }
 
 /// The frames that hold `records` from index `first`, each at the base
