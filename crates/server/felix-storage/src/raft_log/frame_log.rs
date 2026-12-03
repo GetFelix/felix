@@ -793,6 +793,17 @@ impl FrameLog {
         self.read_from(self.oldest_index(), from, until)
     }
 
+    /// The first index at or after `index` that some segment holds, below
+    /// the purged id too. Only a re-form's gap lies between two segments'
+    /// indexes, so this is how a read steps over one.
+    pub(crate) fn next_held_index(&self, index: u64) -> Option<u64> {
+        self.segments()
+            .iter()
+            .filter(|s| s.next_index > s.header.first_index && s.next_index > index)
+            .map(|s| s.header.first_index.max(index))
+            .min()
+    }
+
     fn read_from(&self, first: u64, from: u64, until: u64) -> Result<Vec<Frame>> {
         self.check_usable()?;
         if from < first {

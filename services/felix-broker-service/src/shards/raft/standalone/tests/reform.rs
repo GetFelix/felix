@@ -71,7 +71,7 @@ pub(in crate::shards::raft) async fn write(root: &Path, fsync: FsyncMode) -> Wri
     })
     .await;
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    let saved = std::fs::read(dir.join("replica")).ok();
+    let saved = std::fs::read(dir.join("raft-committed")).ok();
     let second = publish(&broker, &engine, &[b"four", b"five"]).await;
     until("the second batch commits", || {
         engine.committed_bound(&orders) == felix_broker::ReadBound::Committed(second + 2)
@@ -80,7 +80,7 @@ pub(in crate::shards::raft) async fn write(root: &Path, fsync: FsyncMode) -> Wri
     stop.cancel();
     assert!(EngineShards::shutdown(&*shards).await);
     if let Some(saved) = saved {
-        std::fs::write(dir.join("replica"), saved).expect("restore the older commit");
+        std::fs::write(dir.join("raft-committed"), saved).expect("restore the older commit");
     }
     Written {
         reserved: highest_reserved(&dir).expect("reserved"),
@@ -250,7 +250,6 @@ async fn a_crash_after_an_operator_rotation_does_not_re_form() {
 /// first plan, and the second plan must clear it, not only the records it
 /// holds. Every synced record of both epochs reads back.
 #[tokio::test]
-#[ignore = "a second relaxed re-form on a frame log drops the first epoch's synced records; see the handoff of #3359 step 3b part iii"]
 async fn a_second_periodic_crash_re_forms_above_the_first_epochs_reservation() {
     let root = tempfile::tempdir().expect("tempdir");
     begin(root.path(), true, 1);

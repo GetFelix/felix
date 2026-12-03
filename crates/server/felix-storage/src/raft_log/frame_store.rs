@@ -956,11 +956,18 @@ impl Inner {
             let mut frames = log.read_held(from, until)?;
             if frames.is_empty() {
                 // A re-form's gap has no indexes: go on at the first entry
-                // past it, if the log has one.
-                let next = log.read_from_offset(seen, 1)?;
-                match next.into_iter().find(|frame| frame.index >= until) {
-                    Some(frame) => frames.push(frame),
+                // past it, if the log has one. Held, not read by offset:
+                // a later re-form's purged id hides an earlier epoch's
+                // entries from offset reads, and they are still the
+                // stream's records.
+                match log.next_held_index(until) {
+                    Some(next) => {
+                        frames = log.read_held(next, next.saturating_add(STEP).min(end))?
+                    }
                     None => break,
+                }
+                if frames.is_empty() {
+                    break;
                 }
             }
             for frame in frames {
@@ -1645,7 +1652,11 @@ fn first_index_at(log: &FrameLog, offset: Offset) -> Result<u64> {
     Ok(found
         .iter()
         .find(|frame| frame.end_offset().is_none_or(|end| end > offset))
-        .map_or_else(|| log.next_index(), |frame| frame.index))
+        .map(|frame| frame.index)
+        // Below a later re-form's purged id an offset read sees nothing,
+        // though the segments still hold the entries.
+        .or_else(|| log.next_held_index(offset))
+        .unwrap_or_else(|| log.next_index()))
 }
 
 fn producers_of(dir: &Path, log: &FrameLog) -> Result<FrameProducers> {

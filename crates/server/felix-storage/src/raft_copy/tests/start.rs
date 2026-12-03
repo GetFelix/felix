@@ -1061,6 +1061,63 @@ async fn a_read_crosses_a_wide_re_form_gap() {
     raft.frame_store().close().await.expect("close");
 }
 
+/// After a second re-form, whose purged id sits past the first epoch's
+/// entries, a read still crosses the first gap to them: they are the
+/// stream's records, held below the purged id.
+#[tokio::test]
+async fn a_read_crosses_an_earlier_gap_below_a_later_purged_id() {
+    use crate::log::{AppendOnlyLog, ReadRange};
+    use crate::raft_copy::epoch_file::EpochLogId;
+
+    let dir = tempfile::tempdir().expect("dir");
+    log_of(dir.path(), 5).await;
+    let first = start(Role::Voter);
+    start_copy(dir.path(), &first, &config())
+        .await
+        .expect("first start");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    log.open_gap(8).await.expect("gap");
+    drop(log);
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    let mut raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+        log,
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
+    append_flushed(&mut raft, &[normal(2, 8, "six"), normal(2, 9, "seven")]).await;
+    raft.frame_store().close().await.expect("close");
+    drop(raft);
+
+    let mut second = first.clone();
+    second.epoch.incarnation = 2;
+    second.epoch.bases.push(EpochBase {
+        base_last: Some(EpochLogId {
+            index: 9,
+            epoch: 1,
+            term: 2,
+        }),
+        first_index: 16,
+    });
+    start_copy(dir.path(), &second, &config())
+        .await
+        .expect("second start");
+
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    let read = |start| {
+        log.read_range(ReadRange {
+            start,
+            max_bytes: usize::MAX,
+        })
+    };
+    let offsets = |page: crate::log::ReadPage| -> Vec<u64> {
+        page.records.iter().map(|record| record.offset).collect()
+    };
+    assert_eq!(offsets(read(0).await.expect("read")), [0, 1, 2, 3, 4, 8, 9]);
+    assert_eq!(offsets(read(6).await.expect("read")), [8, 9]);
+    log.close().await.expect("close");
+}
+
 /// A learner's pulled base goes in when its copy opens: a finished staging
 /// log is adopted, an adoption a crash cut is rolled forward, and an
 /// unfinished staging log is dropped. No open sees a half-adopted copy.
