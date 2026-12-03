@@ -84,11 +84,10 @@ exactly-once: a consumer can still see a record twice on redelivery, and
 end-to-end exactly-once would also need transactional coordination across the
 log and the consumer's own state, and deduplication on receive. Deduplication
 has to live in the application regardless, because only the application knows
-what makes two records the same. Deduplicate there, keyed on
-something the record carries.
+what makes two records the same. Key it on something the record carries.
 
 :::caution[Two fields on a stream are declared and not enforced]
-`kind` is the one most likely to mislead: creating a stream with `kind: Queue`
+`kind` is the one most likely to mislead. Creating a stream with `kind: Queue`
 does not make it a queue, and does not stop it being subscribed to normally.
 Consumer groups work over any durable stream. `retention` does apply: a bound
 the stream sets wins, and the broker-wide `FELIX_DURABLE_RETENTION_*` settings
@@ -146,9 +145,9 @@ counts as a member that has not answered. It can delay an acknowledgement, or
 hold every one back until the node list loads when a majority is missing, but
 it never makes one easier to reach.
 
-`Quorum` does *not* change how the record is stored. The record is written the same way, to the
-same log, with the same fsync policy. What changes is what the acknowledgement
-**means**:
+`Quorum` does not change how the record is stored. It is written the same way, to the
+same log, with the same fsync policy. Only what the acknowledgement
+**means** changes:
 
 > A `Quorum` acknowledgement survives losing the leader. A `Leader`
 > acknowledgement is a promise only that one broker can keep.
@@ -164,8 +163,8 @@ moves only after that report has landed. The leader also re-checks its lease
 before it answers. The ordering closes the one interleaving a model check of
 the promotion protocol (`task tla:check`) finds and no injected fault reaches:
 a leader that acknowledges a write and dies before the control plane learns
-who holds it. The hybrid engine's model of this design (`FelixShard.tla`, deleted with
-the engine and kept in the v0.7.0 tag) explored 5.38M distinct states
+who holds it. The hybrid engine's model of this design (deleted with the engine and
+kept in the v0.7.0 tag) explored 5.38M distinct states
 without a violation. With the ordering removed it loses an acknowledged record
 in a second.
 
@@ -220,7 +219,7 @@ acknowledged after that report may be lost: the promoted follower keeps
 whatever had reached it by then, and the shard opens without the rest. With no follower reported caught up, the shard stays unavailable until
 the old leader returns with its disk.
 
-So the trade is more than timing. `Quorum` never loses an acknowledged record
+`Quorum` never loses an acknowledged record
 to a failover, and it tells you about a problem at publish time, while you
 still hold the record. `Leader` can lose records acknowledged since the
 last report, and it tells you at failover time, when the only copy may be on a
@@ -330,11 +329,7 @@ graph TB
     style S3 fill:#c8e6c9,stroke:#334155,color:#111827
 ```
 
-**Isolation mechanism**:
-
 Each subscription has its own bounded queue and its own QUIC stream.
-
-**Buffer behavior**:
 
 - Each subscriber has `subscriber_queue_capacity` buffer slots (default: 512)
   and holds at most `subscriber_queue_max_bytes` of payload in them (default:
@@ -605,7 +600,7 @@ watch the key (`watch_cache`); see [Cache](/features/cache/).
 
 ### Existence Enforcement
 
-**Wire protocol requirement**: All data-plane operations must specify tenant and namespace.
+Every data-plane operation must specify a tenant and namespace.
 
 ```json
 {
@@ -617,9 +612,7 @@ watch the key (`watch_cache`); see [Cache](/features/cache/).
 }
 ```
 
-**Broker validation**:
-
-The broker enforces tenant/namespace existence:
+The broker checks that the tenant and namespace exist:
 
 1. Broker syncs metadata from control plane
 2. Broker maintains local registry of valid tenant/namespace pairs
@@ -655,8 +648,8 @@ not launder the credential it arrived with.
 - Cache operations
 - Control plane operations
 
-Per-tenant quotas are a separate thing, and only the publish rate is
-enforced; see below.
+Per-tenant quotas are separate, and only the publish rate is enforced; see
+below.
 
 ### Quota Enforcement
 
@@ -685,28 +678,28 @@ quotas:
 
 Within a single broker:
 
-- **Publish-fanout ordering**: On a durable stream, fanout happens after the
-  commit settles the order, so messages fan out in that order. On an
-  in-memory stream fanout is not ordered against concurrent publishes:
-  two publishers racing can append in one order and fan out in the other, so
-  two subscribers of the same in-memory stream can see that pair differently
-- **Cache consistency**: Single-writer per key (no torn writes)
-- **Subscription isolation**: Independent queues prevent crosstalk
+- On a durable stream, fanout happens after the commit settles the order, so
+  messages fan out in that order. On an in-memory stream fanout is not ordered
+  against concurrent publishes: two publishers racing can append in one order
+  and fan out in the other, so two subscribers of the same in-memory stream can
+  see that pair differently
+- A cache key has a single writer, so there are no torn writes
+- Subscriptions have independent queues, so they do not affect each other
 
 ### Multi-Broker Consistency
 
 In a clustered deployment:
 
-- **Shard leadership**: Only one leader per shard. A leader acknowledges and
+- Each shard has only one leader. A leader acknowledges and
   serves reads only while it holds a lease, so a superseded broker stops
-  rather than discovering the fact later. Two exceptions: a `Quorum` stream
+  instead of finding out later. Two exceptions: a `Quorum` stream
   under `majority_ack` acknowledges on its followers' answers instead, and a
   `Quorum` cache read under `lease_free_reads` confirms with a round (see
   [How `Quorum` is enforced](#how-quorum-is-enforced))
-- **Metadata consistency**: strongly consistent, because it lives in an embedded Raft group. A Raft member that comes back with a wiped volume withholds its vote until it has caught up, so it cannot help elect a leader missing an acknowledged write (see [Raft metadata](/architecture/metadata-raft/))
-- **Cross-shard ordering**: Not guaranteed. Ordering is per key, because a key
+- Metadata is strongly consistent, because it lives in an embedded Raft group. A Raft member that comes back with a wiped volume withholds its vote until it has caught up, so it cannot help elect a leader missing an acknowledged write (see [Raft metadata](/architecture/metadata-raft/))
+- Ordering across shards is not guaranteed. Ordering is per key, because a key
   always resolves to the same shard and a shard is one log on one leader
-- **Cache consistency**: One owner per key, with `Leader` or `Quorum`
+- A cache key has one owner, with `Leader` or `Quorum`
   acknowledgement per cache. See [Cache Semantics](#consistency-model)
 
 ## Failure Scenarios and Behavior
@@ -896,6 +889,6 @@ something the record carries.
 
 :::tip[Design for Semantics]
 Design your application for the semantics Felix provides. Where a guarantee is
-missing, build it in the application or choose a different tool; do not assume
+missing, build it in the application or choose a different tool. Do not assume
 it will arrive.
 :::

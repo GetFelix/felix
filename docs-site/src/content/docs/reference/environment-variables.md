@@ -430,7 +430,9 @@ it is queued.
   commit
 - `0`, `false`, `no`, `off`: ack on accept for every stream. This
   is faster, but an acknowledged record can be lost if the broker crashes, or
-  its cluster lease lapses, before the record is written
+  its cluster lease lapses, before the record is written. The ack can also
+  arrive before the record is readable, so a read or a subscription from an
+  offset right after the ack may not find it yet
 - any other value: logged as a warning, and the default is kept
 
 A shard on Raft ignores this setting: its publishes
@@ -472,8 +474,6 @@ that ask can be told it. In a cluster this has no effect: finalizing the
 export FELIX_RECORD_PUBLISHERS="true"
 ```
 
-A record with its publisher is storage format v6, which an older broker
-refuses to open, so turning this on is a one-way step for the data directory.
 Each record grows by the principal's length plus one byte.
 
 ### `FELIX_RECORD_HEADERS`
@@ -481,7 +481,7 @@ Each record grows by the principal's length plus one byte.
 **Description**: On a broker outside a cluster, accept record headers (a key
 and named headers) from clients that send them. Set it to `false` to refuse
 every publish that carries headers (`feature_not_enabled`, reason
-`record_headers`), so the logs stay at storage format v7. Subscribers still
+`record_headers`). Subscribers still
 read headers a log already holds, so turning it off later does not hide them.
 In a cluster this has no effect: headers are a fleet feature, and a cluster
 member does not enable them until its fleet has finalized `record_headers`.
@@ -497,10 +497,6 @@ member does not enable them until its fleet has finalized `record_headers`.
 ```bash
 export FELIX_RECORD_HEADERS="false"
 ```
-
-A record with headers is storage format v8, which an older broker refuses to
-open, so the first such publish is a one-way step for the data directory. Turn
-this off first if you may need to run an older broker on the same data.
 
 ### `FELIX_MAX_FRAME_BYTES`
 
@@ -1508,7 +1504,7 @@ Raising it above 6,550 on Linux will stall delivery. Linux UDP GSO packs a whole
 
 The default is `4096` rather than 6,550 because quinn's batch size is private to it, and 6,550 breaks the moment it rises. 4,096 also measured fastest on Linux. macOS has no GSO and no such limit.
 
-**Type**: Positive integer (bytes, clamped to 1200–65527)
+**Type**: Positive integer (bytes, clamped to 1200 to 65527)
 
 **Default**: `4096` (`16384` on macOS)
 
@@ -1525,7 +1521,7 @@ The guaranteed size is 16,336 bytes on macOS and 4,096 elsewhere (both capped by
 
 The loopback path also requires the socket's granted UDP buffers to reach ~1 MiB. That threshold is a proxy for "this host has been tuned", not a burst-headroom calculation. Hosts where Linux silently clamps `SO_RCVBUF` to a stock `net.core.rmem_max` (~208 KB) keep the RFC-safe default. Raise `rmem_max`/`wmem_max` to enable it. Setting `FELIX_INITIAL_MTU` explicitly disables the loopback special case and applies to every path.
 
-**Type**: Positive integer (bytes, clamped to 1200–65527)
+**Type**: Positive integer (bytes, clamped to 1200 to 65527)
 
 **Default**: `1200` (loopback peers: `16336` on macOS, `4096` elsewhere)
 
@@ -1574,7 +1570,7 @@ export FELIX_UDP_RECV_BUFFER="8388608"
 
 **Description**: Largest UDP datagram the endpoint accepts (receive side). Must be at least the peer's discovered MTU or large datagrams are rejected.
 
-**Type**: Positive integer (bytes, clamped to 1200–65527)
+**Type**: Positive integer (bytes, clamped to 1200 to 65527)
 
 **Default**: `65527`
 
@@ -1584,7 +1580,7 @@ export FELIX_MAX_UDP_PAYLOAD="65527"
 
 ### `FELIX_IO_RUNTIME_THREADS`
 
-**Description**: Size of the dedicated QUIC I/O runtime pool. Quinn's driver tasks (endpoint receive loop, per-connection transmit/ACK loops) do a bounded slice of work per poll and reschedule themselves, so their scheduler re-poll latency is the transport's throughput ceiling. Felix therefore runs them on a pool of single-threaded runtimes isolated from application tasks, assigned by role: server endpoints spread across every runtime but the last, client endpoints share the last. `0` disables the isolation and runs drivers on the application runtime. A larger pool cannot make a single endpoint faster (an endpoint's driver is one task on one runtime), and it splits endpoints that talk to each other onto separate threads, which measured 5–6× slower.
+**Description**: Size of the dedicated QUIC I/O runtime pool. Quinn's driver tasks (endpoint receive loop, per-connection transmit/ACK loops) do a bounded slice of work per poll and reschedule themselves, so their scheduler re-poll latency is the transport's throughput ceiling. Felix therefore runs them on a pool of single-threaded runtimes isolated from application tasks, assigned by role: server endpoints spread across every runtime but the last, client endpoints share the last. `0` disables the isolation and runs drivers on the application runtime. A larger pool cannot make a single endpoint faster (an endpoint's driver is one task on one runtime), and it splits endpoints that talk to each other onto separate threads, which measured 5 to 6× slower.
 
 :::caution[A macOS optimization, off by default elsewhere]
 The ceiling this pool removes is specific to macOS. On Linux the same
@@ -2386,7 +2382,7 @@ absent. They are listed in that script rather than here.
 | `FELIX_CONTROLPLANE_ACCEPT_BROKER_AUDIENCE` | unset | Retired with the 0.8 API baseline: a set value is reported at start and changes nothing. The API takes only `felix-controlplane` tokens, so a broker cannot replay a client's token against it. |
 | `FELIX_CONTROLPLANE_LEGACY_UNSCOPED_GROUPS` | unset | Retired with the 0.8 API baseline: a set value is reported at start and changes nothing. IdP groups are linked only under their issuer-scoped name (`group:{issuer}#{name}`). |
 | `FELIX_CONTROLPLANE_DELEGATE_UNBOUND_TOKENS` | unset | Retired with the 0.8 API baseline: a set value is reported at start and changes nothing. `/token/delegate` refuses a subject token with no `may_act` claim. |
-| `FELIX_EXCHANGE_TOKEN_TTL_SECONDS` | `900` | Lifetime of a Felix access token minted by the token exchange. The default is short to limit blast radius if a token leaks. Prefer refresh over raising it: a long-running process should refresh rather than hold one long-lived bearer token. |
+| `FELIX_EXCHANGE_TOKEN_TTL_SECONDS` | `900` | Lifetime of a Felix access token minted by the token exchange. The default is short to limit the damage if a token leaks. Raise refresh frequency, not the TTL: a long-running process should refresh its token instead of holding a long-lived one. |
 | `FELIX_REFRESH_REUSE_GRACE_SECONDS` | `30` | How long after a refresh token is spent a retry with it, with the right secret, still gets a working token while its replacement is unused, instead of revoking the chain. Covers a refresh whose answer was lost and two concurrent refreshes. Replay detection is blind for this long. `0` turns it off. |
 | `FELIX_REFRESH_TOKEN_TTL_SECONDS` | `2592000` | Lifetime of a refresh token (30 days). This is how a long-running process stays authenticated without standing IdP credentials. Refresh tokens are single-use and rotate on every refresh, so this bounds a stolen and never used token. One that is used produces a replay, which revokes its whole chain immediately. |
 | `FELIX_RAFT_NODE_ID` | unset | This instance's id in the metadata Raft group (see [Metadata Raft](/architecture/metadata-raft/)). `FELIX_RAFT_NODE_ID`, `FELIX_RAFT_DATA_DIR` and `FELIX_RAFT_PEERS` together select the raft backend, or startup fails on a partial set. |
@@ -2463,7 +2459,7 @@ absent. They are listed in that script rather than here.
 | `FELIX_KAFKA_DEFAULT_NAMESPACE` | unset | Namespace a topic name without a dot is looked up in. Unset means such a topic names nothing. |
 | `FELIX_KAFKA_MAX_CONNECTIONS` | `1024` | Kafka connections served at once. The next one is closed on arrival and counted in `felix_kafka_refused_total{reason="connection_limit"}`. |
 | `FELIX_KAFKA_MAX_CONNECTIONS_PER_IP` | `128` | Kafka connections one source IP may hold, checked before the total, so one host cannot take every slot. Refusals are counted in `felix_kafka_refused_total{reason="per_ip_limit"}`. `0` is unlimited. |
-| `FELIX_KAFKA_RECORD_HEADERS` | `false` | Store a produced record's key and headers instead of dropping them (counted in `felix_kafka_produce_dropped_total`). `true` or `false` (`1` and `0` also work); anything else fails startup. The first stored one moves the logs to storage format v8, which an older build refuses to open, so this is the one-way step. Needs the broker to accept record headers too: see `FELIX_RECORD_HEADERS` and the `record_headers` fleet feature. |
+| `FELIX_KAFKA_RECORD_HEADERS` | `false` | Store a produced record's key and headers instead of dropping them (counted in `felix_kafka_produce_dropped_total`). `true` or `false` (`1` and `0` also work); anything else fails startup. Needs the broker to accept record headers too: see `FELIX_RECORD_HEADERS` and the `record_headers` fleet feature. |
 | `FELIX_KAFKA_AUTH_TIMEOUT_MS` | `10000` | How long a Kafka connection has to finish SASL. Until it does, each request is capped at 64 KiB. A connection past the deadline is closed and counted under `reason="auth_timeout"`, an oversized unauthenticated request under `reason="unauthenticated_frame_size"`. Does not apply with `FELIX_KAFKA_ANONYMOUS_TENANT`, where every connection starts authenticated. |
 | `FELIX_REGION_BRIDGES` | unset | The same allowlist as the control plane's. A broker forwards a request to a shard's leader only in its own `FELIX_REGION_ID` or a region it has a bridge to, and refuses the rest as `shard_unavailable` with reason `region_not_routable`. Unset forwards within the broker's own region only. A malformed pair fails startup. |
 | `FELIX_NODE_TOKEN` / `FELIX_NODE_TOKEN_FILE` | unset | Access credential this broker presents to the control plane, on every call including the metadata feeds it seeds from (which require `node.view:cluster:*`). Required with `FELIX_NODE_ID`. A standalone broker may omit it, but then its sync is refused and it says so at startup. The file form is re-read every 30s, on a standalone broker as on a cluster member, so whatever mints the credential (a Vault agent, SPIRE, a sidecar) can rotate it without a restart. A replacement that is already expired is declined rather than adopted. A broker joining a cluster refuses to start with an expiring token supplied by value and no refresh file, because nothing could then renew it. |

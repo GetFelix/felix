@@ -22,6 +22,7 @@ use crate::auth::bearer::{Refusal, extract_bearer, refused};
 use crate::auth::cert_binding::ExchangeBinding;
 use crate::auth::delegate::{JWT_TOKEN_TYPE, holds_token_delegate, verified_actor};
 use crate::auth::felix_token::{BROKER_AUDIENCE, CONTROLPLANE_AUDIENCE, mint_token_may_act};
+use crate::auth::jti::{JtiClaim, SingleUse};
 use crate::auth::oidc::OidcError;
 use crate::auth::principal;
 use crate::auth::rbac::authorize::{
@@ -113,8 +114,9 @@ impl std::fmt::Debug for TokenExchangeResponse {
 /// `400` for a malformed narrowing, `401` for a missing or invalid bearer
 /// token, `403` when the issuer is not allowed or no permissions remain, `403`
 /// with code `actor_refused` for an `actor_token` that is refused, `409` for
-/// `permissions` before every Raft member supports it, `500` for store
-/// failures.
+/// `permissions`, or a single-use issuer's token, before every Raft member
+/// supports it, `500` for store failures, including a single-use token whose
+/// record did not commit.
 #[utoipa::path(
     post,
     path = "/v1/tenants/{tenant_id}/token/exchange",
@@ -126,7 +128,7 @@ impl std::fmt::Debug for TokenExchangeResponse {
         (status = 400, description = "Invalid narrowing"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden; code `actor_refused` when the actor_token is refused"),
-        (status = 409, description = "Pair narrowing needs every control-plane member upgraded")
+        (status = 409, description = "Pair narrowing, or a token from a single-use issuer, needs every control-plane member upgraded")
     )
 )]
 pub async fn exchange_token(
@@ -174,6 +176,9 @@ pub async fn exchange_token(
         }
         Err(_) => return Err(refused(Refusal::InvalidToken, "invalid token")),
     };
+    if let Some(single_use) = &validated.single_use {
+        claim_single_use(&state, &validated.issuer, validated.issued_at, single_use).await?;
+    }
 
     // Scoped by issuer before anything else sees them: a tenant can trust
     // several IdPs, and a group name is only as trustworthy as the IdP that
@@ -197,6 +202,35 @@ pub async fn exchange_token(
     )
     .await
     .map(Json)
+}
+
+/// Record a single-use token's `jti`, or refuse the exchange. Nothing is
+/// answered until the record has committed: a claim that fails or times out
+/// refuses, even if it commits later, which only uses the token up.
+async fn claim_single_use(
+    state: &AppState,
+    issuer: &str,
+    issued_at: i64,
+    single_use: &SingleUse,
+) -> Result<(), ApiError> {
+    let claim = state
+        .store
+        .claim_jti(
+            issuer,
+            &single_use.jti,
+            issued_at,
+            single_use.until,
+            chrono::Utc::now().timestamp(),
+        )
+        .await;
+    match claim {
+        Ok(JtiClaim::Claimed) => Ok(()),
+        Ok(JtiClaim::Replayed | JtiClaim::Expired | JtiClaim::Full) => {
+            Err(refused(Refusal::InvalidToken, "invalid token"))
+        }
+        Err(StoreError::Conflict(message)) => Err(api_conflict("conflict", &message)),
+        Err(err) => Err(api_internal("failed to record the token's jti", &err)),
+    }
 }
 
 /// The Felix token and refresh token for `principal_id` in `tenant_id`, with

@@ -209,8 +209,8 @@ still be present, so check before you retry if a duplicate matters.
 ### Replication factor and zones
 
 Quorum is a majority of the replication factor (RF). RF 3 tolerates one broker
-down and keeps writing; RF 5 tolerates two. RF 2 gains availability from
-nothing on `Quorum`, since its majority is both copies. RF 1 is a single copy
+down and keeps writing; RF 5 tolerates two. RF 2 adds no availability
+on `Quorum`, since its majority is both copies. RF 1 is a single copy
 whose disk is the only one: a lost volume loses the shard.
 
 Set `FELIX_NODE_ZONE` on every broker (the chart does this per StatefulSet with
@@ -238,9 +238,9 @@ write and can lose an acknowledged record on a crash; leave it unset.
 
 ## Hardening checklist
 
-Work through this before exposing a cluster. Each line names the setting and
-points at where it is explained. The security items are covered in more depth,
-with rotation and monitoring, in [Hardening a deployment](/security/hardening/).
+Work through this before exposing a cluster. The security items are covered in
+more depth, with rotation and monitoring, in
+[Hardening a deployment](/security/hardening/).
 
 **Transport**
 

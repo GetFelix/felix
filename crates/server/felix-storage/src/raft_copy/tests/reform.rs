@@ -186,7 +186,9 @@ async fn a_kept_commit_saved_with_no_generation_vouches_for_nothing() {
             headers: None,
         })
         .collect();
-    log.append_v9_for_tests(&records, 0).await.expect("append");
+    log.append_at_generation_for_tests(&records, 0)
+        .await
+        .expect("append");
     log.save_committed(2, 0).await.expect("save");
     log.close().await.expect("close");
 

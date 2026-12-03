@@ -4,16 +4,16 @@ title: "Demo: Local State Divergence"
 
 ## What this shows
 
-This demo does not showcase a feature. It shows what an at-most-once
-configuration costs, deliberately.
+This demo does not showcase a feature. It shows, on purpose, what an
+at-most-once configuration costs.
 
-Consumers maintain a local copy of a config keyspace built from a change stream
+Consumers keep a local copy of a config keyspace, built from a change stream
 on an ephemeral stream that drops on overflow. One consumer stalls briefly,
 recovers, and everything goes quiet. It is still holding wrong values for most
-of the keyspace, permanently, with nothing in the API that would tell it so.
+of the keyspace, permanently, and nothing in the API tells it so.
 
-Run it alongside [Slow-consumer Isolation](/demos/slow-consumer-isolation/). That one
-shows Felix's shipped strength; this one shows what that strength costs.
+Run it alongside [Slow-consumer Isolation](/demos/slow-consumer-isolation/). That
+demo shows one of Felix's strengths; this one shows what it costs.
 
 ## Why this exists
 
@@ -21,7 +21,7 @@ For an event feed, a dropped message means a consumer missed one update. For a
 consumer maintaining a local copy of state, a dropped message means its local copy
 is **permanently wrong**, with no signal that would let it recover on its own.
 
-Felix has ways out of this, and the demo uses none of them on purpose. A durable
+Felix has ways out of this, and the demo deliberately uses none of them. A durable
 stream gives every event an offset, so a consumer sees a drop as a jump and can
 resubscribe from the last offset it handled
 ([resumable subscriptions](/getting-started/what-felix-is-for/) are
@@ -40,7 +40,7 @@ configuration converges.
 - Starts an in-process broker and QUIC server on a random local port, with one
   ephemeral stream.
 - Default workload is a **control-plane change feed**: 2,000 keys at 400 changes/sec,
-  not a firehose. This matters; see *Why the rate is low* below.
+  not a firehose. The low rate matters; see *Why the rate is low* below.
 - Key churn is Zipf-skewed. A handful of keys change constantly; most rarely do.
 - Publishing **stops** when the stall ends, then consumers are given time to drain
   before anything is measured. What is still wrong afterwards is permanently wrong.
@@ -107,9 +107,9 @@ cargo run --release --manifest-path demos/state-divergence/Cargo.toml
     consumer-3    applied    11831   state CORRECT  <- stalled
 ```
 
-The stalled consumer is not *behind*. It has caught up, drained everything still
-queued for it, and settled, and 73% of its keyspace is wrong. It received no error,
-no gap notification, and no indication that anything happened.
+The stalled consumer has caught up, drained everything still queued for it, and
+settled, and 73% of its keyspace is wrong. It got no error and no gap
+notification, so nothing tells it anything happened.
 
 ## Why the rate is low
 
@@ -118,15 +118,15 @@ dropping 120,000 events. At that ratio every key is rewritten thousands of times
 a second, so any missed update is overwritten by a correct one almost
 immediately.
 
-Churn heals divergence. That is a real property, but it comes from an
-unrealistic workload. A control-plane config feed is thousands of
-keys changing a few hundred times a second, where most keys are touched rarely and
-a missed update can stand indefinitely. The defaults reflect that.
+Churn heals divergence, but only under an unrealistic workload. A control-plane
+config feed is thousands of keys changing a few hundred times a second, where
+most keys are touched rarely and a missed update can stand indefinitely. The
+defaults reflect that.
 
-It also explains where the damage concentrates: hot keys self-repair, so what
-survives is disproportionately the cold keys: authorization policy, certificate
-rotation, residency rules. Those are the ones you would least want to be silently
-wrong about.
+It also shows where the damage concentrates. Hot keys repair themselves, so what
+survives is mostly cold keys: authorization policy, certificate rotation,
+residency rules. Those are the ones you would least want to be silently wrong
+about.
 
 ## The lossless column is not the answer
 
@@ -136,7 +136,7 @@ throttle the publisher and therefore every other consumer. That is exactly the
 trade-off [Slow-consumer Isolation](/demos/slow-consumer-isolation/) measures. Neither
 column is free.
 
-The way out is not blocking but a stream a consumer can resume. Publish the
+To get out of the trade-off, use a stream a consumer can resume. Publish the
 changes to a durable stream and resubscribe from the last offset handled, or
 keep the keyspace in a log-backed cache and use a retained `cache_watch`, which
 delivers current values first and names the offset to re-watch from when it

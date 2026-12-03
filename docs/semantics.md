@@ -84,8 +84,8 @@ The suite's faults do not reach one interleaving: a leader that acknowledges and
 dies before its next report, leaving a fresh report that names a replica without
 the record. The leader closes it by ordering: it waits for the report naming who
 holds a record to land before moving the quorum mark that releases the
-acknowledgement (#268). The model check (`FelixShard.cfg`) verifies that design,
-and `FelixShardNoReportOrder.cfg` shows the loss without the ordering. See
+acknowledgement (#268). The hybrid's model check verified that design and showed the loss without the
+ordering (deleted with the engine; the v0.7.0 tag holds it). See
 `docs/replication-design.md` under "Who may be promoted". The guarantee rests on
 "landed" meaning the control plane recorded the report; it now answers each
 shard's report on its own merits rather than success for the whole batch, so a
@@ -101,7 +101,8 @@ device first. An in-memory stream acknowledges when the publish is queued, and
 has nothing to commit.
 
 **With `FELIX_ACK_ON_COMMIT=0` (or `ack_on_commit: false`), a `Leader` ack is
-sent when the publish is queued, before it is written.** The record is lost if the leader crashes before the
+sent when the publish is queued, before it is written.** A read right after the
+ack may not see the record yet. The record is lost if the leader crashes before the
 write, or if its lease lapses while the record waits in the queue. The worker
 refuses that write, and has to: another broker may lead the shard by then, and
 writing it late is the split brain the lease exists to prevent. To narrow the

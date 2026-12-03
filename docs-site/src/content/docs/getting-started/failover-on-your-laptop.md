@@ -24,8 +24,7 @@ cd felix/demos/failover
 
 The brokers and control plane are the released images. The checker is built
 from the repository's source on the first run (there is no released image of
-it), which takes a few minutes. Then it
-prints one line a second:
+it), which takes a few minutes. After that it prints one line a second:
 
 ```text
 [  18s] acknowledged   1800  in-flight  1  indeterminate  0  delivered   1800  gaps 0  duplicates 0  producers 4/4
@@ -70,8 +69,8 @@ it `SIGKILL`. The checker's output, from one run of this scenario (the receipt b
 
 Writes stopped for about 6 s, with the four writes in flight at the kill
 unanswered, then resumed on the new leader. The control plane here declares a
-broker dead after 3 s, so most of that is waiting to be sure. With its default
-settings the window is longer.
+broker dead after 3 s, so most of that time is spent waiting to be sure. With
+the default settings the window is longer.
 
 Bring the broker back:
 
@@ -138,10 +137,10 @@ write stall          at 85 s: writes blocked 18368 ms, every producer writing ag
 verdict              every acknowledged write is in the stream exactly once; nothing extra
 ```
 
-Zero acknowledged writes lost, zero duplicates, in this run. Read it as
-exactly that: one run, on one laptop, with these three failures.
+This run lost no acknowledged writes and had no duplicates. It is one run, on
+one laptop, with these three failures.
 
-Two things in it are worth reading closely:
+Two lines need a closer look:
 
 - **Indeterminate is 0.** The client retries a publish inside the call while it
   looks for the new leader, and does not report how often, so no publish

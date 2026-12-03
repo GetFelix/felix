@@ -11,8 +11,8 @@ title: "Demo: Multi-tenant Real-time Notifications"
 
 ## Notes
 
-- This demo starts an in-process broker and QUIC server on a random local port.
-- You do not need to run the broker separately.
+- The demo starts an in-process broker and QUIC server on a random local port,
+  so you do not need to run a broker yourself.
 
 ## Architecture
 
@@ -72,10 +72,9 @@ Demo complete.
 ## Failure injection
 
 - `--drop-subscriber`: drops one subscriber mid-run and restarts it.
-- This demonstrates that other subscribers continue receiving events and that
-  the restarted subscriber resumes from new events only. That is a property of
-  *this* demo's streams, which are not durable. A durable stream can be resumed
-  from a checkpointed offset instead. See
+- The other subscribers keep receiving events, and the restarted subscriber
+  picks up new events only. That is because this demo's streams are not
+  durable. A durable stream can resume from a checkpointed offset instead. See
   [durable storage](/architecture/durable-storage/).
 
 ## How to extend

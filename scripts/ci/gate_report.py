@@ -68,14 +68,9 @@ def size_section(repo):
         p for p in src.rglob("*.rs")
         if "tests" not in p.relative_to(src).parts and p.name != "tests.rs"
     ]
-    formal = repo / "docs/formal"
-    specs = sorted(formal.glob("FelixShard*.tla"))
-    configs = sorted(formal.glob("FelixShard*.cfg"))
     return (
         "### 7. Size (reported only)\n\n"
         f"- `felix-replication/src`, non-test Rust: {count_lines(rust):,} lines in {len(rust)} files\n"
-        f"- `docs/formal/FelixShard*.tla`: {count_lines(specs):,} lines in {len(specs)} specs, "
-        f"{len(configs)} configs ({count_lines(configs):,} lines)\n"
     )
 
 

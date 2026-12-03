@@ -2,16 +2,16 @@
 title: "Felix in Ten Minutes"
 ---
 
-This page is the whole system on one screen of attention. It names the pieces,
-follows one publish through them, and says what each guarantee rests on. Each
-section ends with the page that holds the detail and the reasoning. If a claim
-here and a deep page disagree, the deep page is right and this one is stale.
+This page covers the whole system briefly. It names the pieces, follows one
+publish through them, and says what each guarantee rests on. Each section ends
+with the page that holds the detail. If this page and a deeper page disagree,
+the deeper page is right and this one is stale.
 
 ## The idea
 
 Felix keeps one append-only log per shard. A stream, a cache and a queue are
-three ways of reading that log, so there is one storage engine, one replication
-protocol and one set of failure behaviours to understand. A stream reads the
+three ways of reading that log, so you only have to learn one storage engine, one replication
+protocol and one set of failure behaviours. A stream reads the
 log forward by offset. A cache reads it through a key index. A queue reads it
 through a cursor that a consumer group shares. See
 [`projections.md`](https://github.com/GetFelix/felix/blob/main/docs/projections.md).
@@ -48,8 +48,8 @@ flowchart LR
   CP -.-> B3
 ```
 
-The dotted lines carry metadata, not records. Records never pass through the
-control plane.
+The dotted lines carry metadata only. Records never pass through the control
+plane.
 
 ## A shard is a Raft group
 
@@ -62,14 +62,14 @@ groups stay affordable. See [`per-shard-raft.md`](https://github.com/GetFelix/fe
 
 The control plane decides **placement**: which brokers hold a shard's copies and
 which of them should lead. It does not decide who actually leads. Raft elects
-the leader, and leaders are identified by the Raft term. Placement only influences the
-outcome by moving copies and by asking a group to hand leadership to a
+the leader, and the Raft term identifies it. Placement can only nudge the
+outcome, by moving copies or by asking a group to hand leadership to a
 preferred member.
 
 A cache shard and a counter shard are groups of the same kind. Their log holds
 puts, deletes and counter deltas. The cache index and the counter sums are
 rebuilt from a snapshot plus that log. A stream shard's consumer groups, which queues
-use, are entries in that shard's own Raft log. The state machine folds them as
+use, are entries in that shard's own Raft log. The state machine folds them in as
 it applies them, and only the shard's leader serves them. See [`cache-on-log.md`](https://github.com/GetFelix/felix/blob/main/docs/cache-on-log.md).
 
 ## How a publish travels
@@ -102,8 +102,8 @@ sequenceDiagram
    encoded frame is shared by all of them, so a publish is encoded once however
    many subscribers there are.
 
-Reordering these steps is almost always a bug. Reading history before
-registering a subscriber, for example, loses any publish that lands in between.
+Reordering these steps is almost always a bug. If you read history before
+registering a subscriber, you lose any publish that lands in between.
 See [`durable-storage.md`](https://github.com/GetFelix/felix/blob/main/docs/durable-storage.md) for the publish path and what
 each durability policy waits for.
 
@@ -114,13 +114,13 @@ Each subscriber has a bounded queue. When it is full, the default policy
 publisher never waits for a subscriber.
 
 A drop is never silent on a durable stream. Delivered events carry their log
-offsets, so a jump in offsets is a drop. Every subscription also ends with `subscription_lagged` at its first
-dropped batch, naming the offset to resume from, and the client resumes by reading the
-log. See the subscribe section of [`protocol.md`](https://github.com/GetFelix/felix/blob/main/docs/protocol.md).
+offsets, so a jump in offsets means a drop. The subscription also ends with
+`subscription_lagged` at its first dropped batch, naming the offset to resume
+from, and the client resumes by reading the log. See the subscribe section of [`protocol.md`](https://github.com/GetFelix/felix/blob/main/docs/protocol.md).
 
-The 0.8 feature set is mandatory: a client or broker that lacks it is refused
-during authentication. Features added after 0.8 are negotiated with flag bits
-during authentication, not with version numbers.
+The 0.8 feature set is mandatory: authentication refuses a client or broker
+that lacks it. Features added after 0.8 are negotiated with flag bits during
+authentication instead of version numbers.
 
 ## Storage
 
@@ -132,8 +132,8 @@ they are missing or stale.
 At startup, a torn tail from a crash is repaired. Corruption anywhere before
 the tail is fatal: the broker refuses to start rather than quietly lose records
 it acknowledged. Group commit lets one flush serve many waiting publishers,
-which is the biggest lever on throughput when every acknowledgement waits for
-an fsync. See [`durable-storage.md`](https://github.com/GetFelix/felix/blob/main/docs/durable-storage.md) and
+which matters most for throughput when every acknowledgement waits for an
+fsync. See [`durable-storage.md`](https://github.com/GetFelix/felix/blob/main/docs/durable-storage.md) and
 [`storage-format.md`](https://github.com/GetFelix/felix/blob/main/docs/storage-format.md).
 
 ## A shard's life and failover
@@ -147,8 +147,8 @@ If the leader dies, the followers stop hearing its heartbeats, hold an election
 and choose a new leader from the members with the most complete logs. The new
 leader opens for writes once it has committed an entry of its own term, and a
 leader serves only while a majority has recently acknowledged it. That
-lease is what stops an old leader that was cut off from answering reads while
-a new one is accepting writes.
+lease stops an old leader that was cut off from answering reads while a new
+one is accepting writes.
 
 If a broker is gone for good, a placement change puts a new copy elsewhere and
 the group adds it as a member.
@@ -156,7 +156,7 @@ the group adds it as a member.
 ## What needs the control plane
 
 Raft elects without it. If the control plane is down, brokers that stayed up
-keep serving, and a failed leader is still replaced. What waits is narrower. A
+keep serving, and a failed leader is still replaced. Less waits than you might expect. A
 broker that was restarted while the control plane is down has to check its
 data directory against the control plane's record before it votes, so it
 stays out of elections until the control plane answers. No new streams or

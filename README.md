@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/GetFelix/felix/main/docs/assets/logo.PNG" alt="Felix logo" width="360" />
+  <img src="https://raw.githubusercontent.com/GetFelix/felix/main/docs/assets/felix-yarn.svg" alt="Felix logo" width="360" />
 </p>
 
 Felix is a replicated log over QUIC that serves streams, caches and queues from one system.

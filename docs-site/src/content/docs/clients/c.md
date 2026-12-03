@@ -188,7 +188,7 @@ handle may be used from several threads, but never freed while another thread is
 using it, a callback included.
 
 A subscription, sharded group, watch, producer or event keeps the client's runtime alive, so
-the runtime stops when the last of them is freed, not when the client is.
+the runtime stops when the last of them is freed, even if the client went first.
 Callbacks for calls cancelled by a free may run after the free returns, so
 `user_data` must stay valid until they do. Freeing the last handle on a client's
 runtime waits up to a few seconds for them. From inside a callback, or from
@@ -216,19 +216,19 @@ it as `token_fetch` in the `FelixConnectOptions` passed to
 `token_release`. The `token` argument is then optional: pass `NULL` to have the
 first connect call the fetch function. An empty string counts as none.
 
-**When it is called.** When a stream is about to authenticate and the client
+The client calls it when a stream is about to authenticate and the client
 holds no token, the held one is due for replacement, or a broker just refused
 it. An idle client makes no calls, and there is no timer. The client never runs
 two calls at once: streams that open together wait on one and share its token.
 That is also what makes it safe to rotate a refresh token inside the fetch
 function.
 
-**Threading.** The function is called on a library thread and must not block:
+The function runs on a library thread and must not block:
 start the work and return. Complete the reply exactly once, from any thread, now
 or later, with `felix_token_reply_ok(reply, token)` (the string is copied) or
 `felix_token_reply_err(reply, message)`.
 
-**Failure.** The fetch fails when it answers with `felix_token_reply_err`, or
+The fetch fails when it answers with `felix_token_reply_err`, or
 does not answer within 30 seconds. A null, empty or non-UTF-8 token is not an
 answer: `felix_token_reply_ok` returns `FELIX_STATUS_INVALID_ARGUMENT` and the
 reply stays open. A blank (whitespace-only) token is accepted as the answer and
@@ -241,12 +241,11 @@ again. The 30 second timeout fails the operations waiting on the call, but the
 call itself keeps running: the client never starts a second one while it is
 outstanding, the next refresh joins it, and a late answer is used.
 
-**Cancellation.** A fetch cannot be cancelled: nothing tells the function to
-stop. Answer every reply, even late and even after the client is freed. Once the
+You cannot cancel a fetch: nothing tells the function to stop. Answer every reply, even late and even after the client is freed. Once the
 client and every handle made from it are freed, operations no longer wait on the
 fetch, and the token it returns is discarded.
 
-**Async variant.** There is none, because the reply already makes every fetch
+There is no async variant, because the reply already makes every fetch
 asynchronous. An app that has the token at hand answers inside the function.
 
 The first `felix_token_reply_ok` or `felix_token_reply_err` call that is not
@@ -882,8 +881,8 @@ static FelixStatus read_page(const FelixClient *client, uint64_t from, uint64_t 
 }
 ```
 
-The records are valid only while the callback runs. This is not `felix_subscription_next`, which waits
-for the next live event.
+The records are valid only while the callback runs. Unlike `felix_subscription_next`, this call does
+not wait for the next live event.
 
 `felix_subscription_live_offset` is the stream's tail when the subscription was registered: an event
 below it was already in the stream, and one at or past it was written after. A reader that reaches it has
@@ -1519,27 +1518,27 @@ them, and it keeps your seeds whatever the answer, so a stale one cannot leave
 it worse off. List more than one so the first connection survives a seed being
 down.
 
-- **A broker fails.** A call waiting on it fails once the connection has been
+- When a broker fails, a call waiting on it fails once the connection has been
   silent for the idle timeout (6 s by default), with the connection already
   rebuilt from the brokers that remain. It completes with
   `FELIX_STATUS_CONNECTION` (or `FELIX_STATUS_OUTCOME_UNKNOWN` for a write that
   may have landed); the next call goes to a live broker.
   `FELIX_DELIVERY_AT_LEAST_ONCE` resends instead, and may duplicate.
-- **A shard moves.** Publishes go to the broker that now leads it, and a
+- When a shard moves, publishes go to the broker that now leads it, and a
   subscription follows it ([Subscribing](#subscribing)).
-- **A subscription's broker fails.** On a durable stream it resubscribes from
-  the offset after the last one it delivered, and where it cannot the read
+- When a subscription's broker fails, a durable stream resubscribes from
+  the offset after the last one it delivered. Where it cannot, the read
   completes with an error rather than `FELIX_STATUS_CLOSED`.
-- **Knobs.** [Reconnecting](#reconnecting) sets the attempt count, a deadline and the backoff.
+- [Reconnecting](#reconnecting) sets the attempt count, a deadline and the backoff.
 
 ### Reconnecting
 
 Publishes, opening and following subscriptions, commits, `publish_if`, state reads, cache calls and consumer-group calls retry under these options. A read, and a group describe or dead-letter listing, retries on any error that is not terminal. A write, including a group poll, which claims records, retries only on a broker's retryable refusal, which says nothing was applied, so a write that may have applied is never sent twice. The deadline covers re-routes and, for a call over every shard of a stream, all its shards together. Four options tune the retrying, and all default to the Rust client's own policy, so a client that sets none of them behaves as it always did.
 
-- **Attempts** is how many times a call tries to reach a broker before it gives up. Each attempt tries every broker the client knows. The default is 5, and the minimum is 1.
-- **Deadline** is a ceiling on one call across every attempt and every wait between them. It is off by default, and it is checked between attempts, before each backoff sleep, so a call can last the deadline plus one attempt's own timeout. Attempt counts alone do not bound time: five attempts against a broker that takes its full publish timeout to answer is minutes.
-- **Backoff** is the ceiling of the first wait between attempts. It doubles each attempt up to the max backoff, and each wait is a random fraction of its ceiling, so every client of a cluster does not retry in step. The default is 200 ms.
-- **Max backoff** is the longest any one wait can be. The default is 2 s. Every wait is capped at it, even when the backoff is larger. A wait the broker asks for that is longer than this is returned to the caller instead of slept on.
+- Attempts is how many times a call tries to reach a broker before it gives up. Each attempt tries every broker the client knows. The default is 5, and the minimum is 1.
+- Deadline is a ceiling on one call across every attempt and every wait between them. It is off by default, and it is checked between attempts, before each backoff sleep, so a call can last the deadline plus one attempt's own timeout. Attempt counts alone do not bound time: five attempts against a broker that takes its full publish timeout to answer is minutes.
+- Backoff is the ceiling of the first wait between attempts. It doubles each attempt up to the max backoff, and each wait is a random fraction of its ceiling, so the clients of a cluster do not all retry in step. The default is 200 ms.
+- Max backoff is the longest any one wait can be. The default is 2 s. Every wait is capped at it, even when the backoff is larger. A wait the broker asks for that is longer than this is returned to the caller instead of slept on.
 
 Set them as `reconnect_attempts` (zero is the default), `reconnect_deadline_ms` (zero is no deadline; a larger value than a year counts as a year), `reconnect_backoff_ms` and `reconnect_max_backoff_ms` (zero is the default for each; a larger value than a year counts as a year) in `FelixConnectOptions`. They follow `token_release` in the struct, so a caller built against an older header gets the defaults. 
 
@@ -1668,7 +1667,7 @@ to ask.
 
 The structured answers (shard owners, topology, an inspection, a page of subscriptions) arrive as one
 NUL-terminated JSON string with the wire's field names, valid only while the callback runs, so parse what you need
-and copy it. The field names are the wire's. A newer library or broker may add fields, so a parser must ignore the
+and copy it. A newer library or broker may add fields, so a parser must ignore the
 ones it does not know, and a field a broker leaves out is absent from the JSON. The scalar answers are plain
 arguments.
 
@@ -1890,7 +1889,7 @@ These rules hold for any managed binding, C# included.
 
 The [Rust client](/clients/rust/) has one thing this binding leaves out on purpose:
 
-- **A custom `quinn` transport** (`connect_with_policy`, `connect_any_with_transport`). It is Rust-only by
+- A custom `quinn` transport (`connect_with_policy`, `connect_any_with_transport`). It is Rust-only by
   design: it takes a Rust transport object a C program cannot build. TLS, the server name and client
   certificates are options on `felix_client_connect_with`.
 

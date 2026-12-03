@@ -158,11 +158,11 @@ fn reader_past_the_tail_returns_nothing() {
     assert!(read_all(&path, &outcome, 99).is_empty());
 }
 
-/// A v7 segment: offsets 0 and 1 plain, 2 a trim with floor 1, 3 plain.
-fn write_with_trim(path: &std::path::Path, version: u16) -> crate::segment::ScanOutcome {
+/// Offsets 0 and 1 plain, 2 a trim with floor 1, 3 plain.
+fn write_with_trim(path: &std::path::Path) -> crate::segment::ScanOutcome {
     use crate::log::RecordMark;
     use crate::segment::format::{SegmentHeader, encode_record};
-    let mut bytes = SegmentHeader::at_version(0, 1, version).encode().to_vec();
+    let mut bytes = SegmentHeader::new(0, 1).encode().to_vec();
     encode_record(&mut bytes, 0, 100, b"a", None, None, &RecordMark::None);
     encode_record(&mut bytes, 1, 101, b"b", None, None, &RecordMark::None);
     encode_record(
@@ -176,13 +176,7 @@ fn write_with_trim(path: &std::path::Path, version: u16) -> crate::segment::Scan
     );
     encode_record(&mut bytes, 3, 103, b"d", None, None, &RecordMark::None);
     std::fs::write(path, &bytes).expect("write");
-    // The scan would refuse a trim in an older segment, so take the
-    // outcome from a v7 copy: the reader is what is under test.
-    let checked = path.with_extension("v7");
-    let mut v7 = bytes.clone();
-    v7[..SEGMENT_HEADER_LEN as usize].copy_from_slice(&SegmentHeader::at_version(0, 1, 7).encode());
-    std::fs::write(&checked, &v7).expect("write");
-    scan_segment(&checked, 0, "t/ns/s/0", 4096, ScanStart::Full, false).expect("scan")
+    scan_segment(path, 0, "t/ns/s/0", 4096, ScanStart::Full, false).expect("scan")
 }
 
 fn read(
@@ -213,7 +207,7 @@ fn a_trim_is_skipped_by_default_and_returned_on_request() {
     use crate::log::RecordMark;
     let dir = tempdir().expect("dir");
     let path = dir.path().join("a.log");
-    let outcome = write_with_trim(&path, 7);
+    let outcome = write_with_trim(&path);
 
     let offsets = |records: Vec<crate::log::LogRecord>| {
         records
@@ -240,7 +234,7 @@ fn a_trim_is_skipped_by_default_and_returned_on_request() {
 fn a_trims_only_read_returns_just_the_trims() {
     let dir = tempdir().expect("dir");
     let path = dir.path().join("a.log");
-    let outcome = write_with_trim(&path, 7);
+    let outcome = write_with_trim(&path);
     let only = read(&path, &outcome, 0, 1, TrimRecords::Only).expect("read");
     assert_eq!(only.len(), 1);
     assert_eq!(only[0].offset, 2);
@@ -252,57 +246,48 @@ fn a_trims_only_read_returns_just_the_trims() {
     );
 }
 
-/// Recovery scans only the active segment, so the reader itself refuses a
-/// trim found in a sealed segment older than v7, whether it would return
-/// the record or skip it.
+/// A sealed segment is not scanned on open, so the reader itself refuses one
+/// of another version, whatever it would read, rather than misread it.
 #[test]
-fn a_trim_in_an_older_segment_is_refused_by_the_reader() {
+fn a_segment_of_another_version_is_refused_by_the_reader() {
     let dir = tempdir().expect("dir");
     let path = dir.path().join("a.log");
-    let outcome = write_with_trim(&path, 6);
+    let outcome = write_with_trim(&path);
+    let mut bytes = std::fs::read(&path).expect("read");
+    let header = crate::segment::format::SegmentHeader::new(0, 1).encode_at(8);
+    bytes[..SEGMENT_HEADER_LEN as usize].copy_from_slice(&header);
+    std::fs::write(&path, &bytes).expect("write");
     for trims in [TrimRecords::Skip, TrimRecords::Include, TrimRecords::Only] {
-        let err = read(&path, &outcome, 0, usize::MAX, trims).expect_err("v6");
+        let err = read(&path, &outcome, 0, usize::MAX, trims).expect_err("v8");
         let crate::StorageError::Corruption(corruption) = err else {
             panic!("expected corruption, got {err:?}");
         };
-        assert!(matches!(
+        assert_eq!(
             corruption.kind,
-            crate::CorruptionKind::RecordFlags { .. }
-        ));
+            crate::CorruptionKind::SegmentVersion { found: 8 }
+        );
     }
-    // Records before the trim still read.
-    assert_eq!(
-        read(&path, &outcome, 0, 2, TrimRecords::Skip)
-            .expect("read")
-            .len(),
-        2
-    );
 }
 
-/// The same holds for headers in a sealed segment older than v8: the reader
-/// judges them as an older build did, as an impossible length, and reads
-/// them back from a v8 segment.
+/// A record's headers are read back with it.
 #[test]
-fn headers_in_an_older_segment_are_refused_by_the_reader() {
+fn headers_are_read_back() {
     use crate::log::RecordMark;
-    use crate::segment::format::{HEADERS_VERSION, SegmentHeader, encode_record};
+    use crate::segment::format::{SegmentHeader, encode_record};
     let dir = tempdir().expect("dir");
-    let write = |path: &std::path::Path, version: u16| {
-        let mut bytes = SegmentHeader::at_version(0, 1, version).encode().to_vec();
-        encode_record(&mut bytes, 0, 100, b"a", None, None, &RecordMark::None);
-        encode_record(
-            &mut bytes,
-            1,
-            101,
-            b"b",
-            Some(b"k"),
-            None,
-            &RecordMark::None,
-        );
-        std::fs::write(path, &bytes).expect("write");
-    };
     let path = dir.path().join("a.log");
-    write(&path, HEADERS_VERSION);
+    let mut bytes = SegmentHeader::new(0, 1).encode().to_vec();
+    encode_record(&mut bytes, 0, 100, b"a", None, None, &RecordMark::None);
+    encode_record(
+        &mut bytes,
+        1,
+        101,
+        b"b",
+        Some(b"k"),
+        None,
+        &RecordMark::None,
+    );
+    std::fs::write(&path, &bytes).expect("write");
     let outcome = scan_segment(&path, 0, "t/ns/s/0", 4096, ScanStart::Full, false).expect("scan");
     let records = read(&path, &outcome, 0, usize::MAX, TrimRecords::Skip).expect("read");
     let headers: Vec<_> = records
@@ -310,29 +295,6 @@ fn headers_in_an_older_segment_are_refused_by_the_reader() {
         .map(|record| record.headers.as_deref().cloned())
         .collect();
     assert_eq!(headers, vec![None, Some(Bytes::from_static(b"k"))]);
-
-    write(&path, 7);
-    let reader = SegmentReader::open(&path, 0, 0).expect("open");
-    for start in [0, 1] {
-        let mut out = Vec::new();
-        let err = reader
-            .read_from(
-                &outcome.index,
-                start,
-                outcome.valid_bytes,
-                &mut ReadBudget::unbounded(),
-                "t/ns/s/0",
-                &mut out,
-            )
-            .expect_err("v7");
-        let crate::StorageError::Corruption(corruption) = err else {
-            panic!("expected corruption, got {err:?}");
-        };
-        assert!(matches!(
-            corruption.kind,
-            crate::CorruptionKind::RecordTooLarge { .. }
-        ));
-    }
 }
 
 /// A headers block is returned with the payload, so it spends the read's
@@ -340,13 +302,11 @@ fn headers_in_an_older_segment_are_refused_by_the_reader() {
 #[test]
 fn a_headers_block_counts_against_the_byte_budget() {
     use crate::log::RecordMark;
-    use crate::segment::format::{HEADERS_VERSION, SegmentHeader, encode_record};
+    use crate::segment::format::{SegmentHeader, encode_record};
     let dir = tempdir().expect("dir");
     let path = dir.path().join("a.log");
     let block = vec![b'k'; 100];
-    let mut bytes = SegmentHeader::at_version(0, 1, HEADERS_VERSION)
-        .encode()
-        .to_vec();
+    let mut bytes = SegmentHeader::new(0, 1).encode().to_vec();
     for offset in 0..3 {
         encode_record(
             &mut bytes,

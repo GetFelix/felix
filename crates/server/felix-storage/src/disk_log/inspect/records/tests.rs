@@ -9,7 +9,7 @@ use super::*;
 use crate::DiskLog;
 use crate::log::{AppendOnlyLog, AppendRecord, FsyncMode, LogConfig};
 use crate::segment::format::encode_record;
-use crate::segment::{BASELINE_VERSION, IndexEntry, RECORD_HEADER_LEN};
+use crate::segment::{IndexEntry, RECORD_HEADER_LEN};
 
 /// Bytes a record with a nine-byte payload takes.
 const RECORD_BYTES: u64 = RECORD_HEADER_LEN + 9;
@@ -37,7 +37,7 @@ fn indexed_segments() -> LogConfig {
 /// Two records to a segment.
 fn small_segments() -> LogConfig {
     LogConfig {
-        segment_size_bytes: SEGMENT_HEADER_LEN + 80,
+        segment_size_bytes: SEGMENT_HEADER_LEN + 2 * RECORD_BYTES + 6,
         ..one_segment()
     }
 }
@@ -528,7 +528,7 @@ async fn a_headerless_trailing_segment_is_a_leftover_not_data() {
 async fn a_stale_header_only_segment_does_not_move_the_log_end() {
     let (_data, dir) = write_log(small_segments(), 12).await;
     // Prepared for offset 15 by a rollover that the log then rewound below.
-    let header = SegmentHeader::at_version(15, 1, BASELINE_VERSION).encode();
+    let header = SegmentHeader::new(15, 1).encode();
     add_segment(&dir, &header);
 
     let report = look(&dir, &query(60, 2)).expect("read");
@@ -539,7 +539,7 @@ async fn a_stale_header_only_segment_does_not_move_the_log_end() {
 }
 
 #[tokio::test]
-async fn a_cut_short_record_in_an_older_segment_is_not_a_torn_tail() {
+async fn a_cut_short_record_in_a_sealed_segment_is_not_a_torn_tail() {
     let (_data, dir) = write_log(small_segments(), 12).await;
     let oldest = dir.join(segment_file_name(segment_ids(&dir)[0]));
     let len = std::fs::metadata(&oldest).expect("meta").len();
@@ -685,7 +685,7 @@ async fn payloads_shrink_the_window_cap() {
 async fn an_empty_segment_in_the_middle_with_the_wrong_base_is_a_gap() {
     let (_data, dir) = write_log(small_segments(), 10).await;
     // An empty segment based at 15, then a real one at 15: the log skips 10..15.
-    let header = SegmentHeader::at_version(15, 1, BASELINE_VERSION).encode();
+    let header = SegmentHeader::new(15, 1).encode();
     let empty = add_segment(&dir, &header);
     let mut next = header.to_vec();
     encode_record(

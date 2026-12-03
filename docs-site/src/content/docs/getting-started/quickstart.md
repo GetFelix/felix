@@ -9,8 +9,8 @@ the stable docs at <https://docs.getfelix.dev/>.
 
 A broker on its own is not a working system: it authenticates every connection
 against a control plane, so it needs one to talk to and a credential to present.
-Both ways of starting Felix below set all of that up for you, which is why they
-come first here rather than last.
+Both ways of starting Felix below set all of that up for you, so they come
+first.
 
 ## Try it in one command
 
@@ -79,7 +79,7 @@ cd felix
 cargo build --release
 ```
 
-Use the release profile for anything you intend to measure. A debug build is
+Use the release profile for anything you want to measure. A debug build is
 several times slower and will mislead you.
 
 ## A cluster, in one command
@@ -151,9 +151,9 @@ The subscriber prints it with its log offset:
 That line is the whole model in miniature. The stream's shard is owned by
 `broker-2`, you published through `broker-0`, and `broker-0` forwarded the
 record to the owner and waited for it to be written before acknowledging. Which
-broker you connect to is a routing detail, not a correctness one. The
-acknowledgement says when forwarding happened, so a client can see that it is
-paying for a relay on every record.
+broker you connect to affects routing, not correctness. The acknowledgement
+says when forwarding happened, so a client can see that it is paying for a
+relay on every record.
 
 ### The rest of the cluster commands
 
@@ -165,7 +165,7 @@ cargo run --release -p felix-cluster -- consistency  # what Quorum keeps and Lea
 cargo run --release -p felix-cluster -- status       # membership and shard ownership, then exit
 ```
 
-`up` first for `subscribe` and `publish`; the others start their own cluster.
+Run `up` first for `subscribe` and `publish`; the others start their own cluster.
 
 ### With felixctl
 
@@ -177,8 +177,8 @@ That page shows how to turn the session file into a `felixctl` context.
 
 ## One process, no cluster
 
-If you would rather see the data path than the cluster, the demos embed a
-broker in-process and need nothing running:
+To see the data path without a cluster, run a demo. The demos embed a broker
+in-process and need nothing else running:
 
 ```bash
 cargo run --release -p felix-broker-service --features demo --bin pubsub-demo-simple
@@ -237,7 +237,7 @@ at it, and giving each one a node credential:
 ## Using the Rust client
 
 A client connects with a tenant and a Felix token, and it verifies the
-broker's certificate. Where each comes from:
+broker's certificate. Here is where each comes from:
 
 - **The tenant and token.** A client token is a Felix token issued by the
   control plane's token exchange (`POST /v1/tenants/{tenant}/token/exchange`)

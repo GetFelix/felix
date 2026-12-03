@@ -116,6 +116,29 @@ fn every_kind_of_frame_round_trips() {
         kind: FrameKind::Cache,
         ..data(4, 19, 2)
     });
+    for (producer_id, sequence, flags) in [(77, 1 << 40, 0), (0, 0, super::PIECE_CONDITIONAL)] {
+        round_trip(&Frame {
+            kind: FrameKind::Piece(super::PieceTag {
+                producer_id,
+                sequence,
+                position: 2,
+                len: 3,
+                flags,
+            }),
+            ..data(4, 19, 1)
+        });
+    }
+    let two = Frame {
+        kind: FrameKind::Piece(super::PieceTag {
+            producer_id: 77,
+            sequence: 1,
+            position: 0,
+            len: 2,
+            flags: 0,
+        }),
+        ..data(4, 19, 2)
+    };
+    assert!(two.check().is_err(), "a piece frame holds one record");
     round_trip(&blank(5, 21));
     for kind in [
         FrameKind::Membership,
@@ -316,7 +339,7 @@ fn a_frame_segment_and_a_record_segment_refuse_each_other() {
             .kind,
         CorruptionKind::SegmentFlags { found: FRAMES_FLAG }
     ));
-    let records = SegmentHeader::at_version(40, 7, FORMAT_VERSION).encode();
+    let records = SegmentHeader::new(40, 7).encode();
     let mut longer = records.to_vec();
     longer.extend_from_slice(&[0; 4]);
     assert!(matches!(
@@ -331,4 +354,67 @@ fn a_frame_segment_and_a_record_segment_refuse_each_other() {
         FrameSegmentHeader::decode(&bad).expect_err("crc").kind,
         CorruptionKind::SegmentHeaderChecksum { .. }
     ));
+}
+
+#[test]
+fn a_piece_tag_that_is_not_a_place_in_a_batch_is_refused() {
+    let tag = |producer_id, sequence, position, len, flags| super::PieceTag {
+        producer_id,
+        sequence,
+        position,
+        len,
+        flags,
+    };
+    let conditional = super::PIECE_CONDITIONAL;
+    for bad in [
+        // Flags this build does not know.
+        tag(9, 1, 0, 2, 2),
+        tag(9, 1, 0, 2, 1 << 31),
+        tag(0, 0, 0, 2, conditional | 4),
+        // A conditional batch has no producer or sequence.
+        tag(9, 0, 0, 2, conditional),
+        tag(0, 1, 0, 2, conditional),
+        // A place outside the batch.
+        tag(9, 1, 2, 2, 0),
+        tag(0, 0, 3, 3, conditional),
+        // A producer's batch of one record is a data frame.
+        tag(9, 1, 0, 1, 0),
+    ] {
+        let frame = Frame {
+            kind: FrameKind::Piece(bad),
+            ..data(4, 19, 1)
+        };
+        assert!(frame.check().is_err(), "{bad:?} written");
+        // Written by another build: the read refuses it.
+        let good = Frame {
+            kind: FrameKind::Piece(tag(9, 1, 0, 2, 0)),
+            ..frame
+        };
+        let mut bytes = Vec::new();
+        encode_frame(&mut bytes, &good);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&bad.producer_id.to_be_bytes());
+        raw.extend_from_slice(&bad.sequence.to_be_bytes());
+        raw.extend_from_slice(&bad.position.to_be_bytes());
+        raw.extend_from_slice(&bad.len.to_be_bytes());
+        raw.extend_from_slice(&bad.flags.to_be_bytes());
+        bytes[36..64].copy_from_slice(&raw);
+        reseal(&mut bytes);
+        let err = super::decode_frame(&bytes).expect_err("read");
+        assert!(
+            matches!(err.kind, CorruptionKind::FrameShape { .. }),
+            "{bad:?}: {err:?}"
+        );
+    }
+    for good in [
+        tag(9, 1, 1, 2, 0),
+        tag(0, 0, 2, 3, conditional),
+        tag(0, 0, 0, 1, conditional),
+    ] {
+        let frame = Frame {
+            kind: FrameKind::Piece(good),
+            ..data(4, 19, 1)
+        };
+        round_trip(&frame);
+    }
 }

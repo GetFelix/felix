@@ -3908,7 +3908,7 @@ fn a_group_write_round_trips_through_its_record() {
             mark: record.mark,
             publisher: None,
             headers: None,
-            generation: Some(3),
+            generation: 3,
         })
         .expect("decode");
     assert_eq!(read, group());
@@ -3921,7 +3921,7 @@ fn a_group_write_round_trips_through_its_record() {
         mark: felix_storage::log::RecordMark::Group,
         publisher: Some(Bytes::from_static(b"alice")),
         headers: None,
-        generation: Some(3),
+        generation: 3,
     };
     ShardCodec.decode_data(forged).expect_err("refused");
     let producer = types::ProducerMark {
@@ -4019,7 +4019,7 @@ fn a_conditional_piece_round_trips_through_its_record() {
             mark: record.mark,
             publisher: None,
             headers: None,
-            generation: Some(3),
+            generation: 3,
         })
         .expect("decode");
     assert_eq!(read, piece(None));

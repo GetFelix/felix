@@ -17,8 +17,8 @@ tells you when one changes. See [Cache](/features/cache/) for the full model.
 ## Prerequisites
 
 A running broker, the env file and the client for your language, all set up as
-the [tutorials overview](/tutorials/overview/#set-up-once) describes. The steps show Rust, Python, TypeScript and C#, and the C version is
-one program at the end.
+the [tutorials overview](/tutorials/overview/#set-up-once) describes. The steps show Rust, Python, TypeScript and C#, and the C version
+is one program at the end.
 
 The lease step has tabs for Rust, C# and C, and the Python and TypeScript
 programs have no `lease` mode. Both bindings have the same conditional writes;
@@ -280,7 +280,7 @@ A watch pushes each change to a set of keys: one key, or every key that starts
 with a prefix. A change is a new value or, when the value is absent, a
 delete. This watch follows keys that start with `status:` and starts from now.
 
-Two things to handle are in the loop. A watch that falls behind is ended by the
+The loop handles two cases. A watch that falls behind is ended by the
 broker, and it says where to watch again from so that no change is missed.
 A shard that moves to another broker is followed for you, and the watch tells
 you it happened.
@@ -457,8 +457,8 @@ does not wait out the TTL. If the release itself fails the lease still expires
 on its own. A worker that does not hold the lease watches the key, opened before its first
 claim so a release in between is not missed, and tries again when the lease is
 released or expires, or after one TTL, whichever comes first.
-The expired entry is deleted by the broker, so the watch hears about it, up to
-about a second after the TTL.
+The broker deletes the expired entry, so the watch hears about it, up to about
+a second after the TTL.
 
 <Tabs syncKey="lang">
 <TabItem label="Rust">
@@ -882,8 +882,9 @@ renewal, and its token is higher than any `a` held.
 
 Each C call returns at once and reports to a callback, so this program wraps
 each one in a `waiter` that blocks until the callback has run or ten seconds
-have passed. It has the same modes as above. Values and keys handed to a callback are valid only while it
-runs, so the callbacks copy what the program needs.
+have passed. It has the same modes as above. Values and keys handed to a
+callback are valid only while it runs, so the callbacks copy what the program
+needs.
 
 ```c
 #define _POSIX_C_SOURCE 200809L
