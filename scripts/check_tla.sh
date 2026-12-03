@@ -348,6 +348,7 @@ expectations=(
   "FelixRaftGroupsAttemptsFromEntriesOnly violates AttemptsKept"
   "FelixRaftGroupsFlushBeforeDrain violates DeliveriesBounded"
   "FelixRaftGroupsUnfenceInMemory violates DeliveriesBounded"
+  "FelixRaftGroupsSwitchClaimsOnly violates DeliveriesBounded"
   "FelixRaftStreamPurgeSmall pass"
   "FelixRaftStreamPurgeLearnerSmall pass"
   "FelixRaftStreamPurgeLearnerReformSmall pass"

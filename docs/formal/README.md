@@ -424,8 +424,8 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftGroupsDurableClaimsTwoChanges.cfg` | `durable`, two changes of leader, seek and delete only | pass the same (395,018 distinct states, 1 minute) |
 | `FelixRaftGroupsSwitchToLeader.cfg` | starts `durable`, switches to `leader` once, five entries | pass the same (296,513 distinct states, 24 seconds) |
 | `FelixRaftGroupsSwitchToDurable.cfg` | starts `leader`, switches to `durable` once | pass the same (292,324 distinct states, 28 seconds) |
-| `FelixRaftGroupsHandOverAttempts.cfg` | `leader`, one planned transfer that also writes the counts of records delivered and no longer held, two changes | pass the same (139,860 distinct states, 11 seconds) |
-| `FelixRaftGroupsHandOver.cfg` | the hand-over as the design states it: standing claims only | violate `DeliveriesBounded`: a first delivery lapses before the fence, the next leader delivers it as attempt 1 again, and the planned change is not counted |
+| `FelixRaftGroupsHandOverAttempts.cfg` | `leader`, one planned transfer that writes the standing claims and the counts of records delivered and no longer held, two changes | pass the same (139,860 distinct states, 11 seconds) |
+| `FelixRaftGroupsHandOver.cfg` | the hand-over writes the standing claims only (#3542) | violate `DeliveriesBounded`: a first delivery lapses before the fence, the next leader delivers it as attempt 1 again, and the planned change is not counted |
 | `FelixRaftGroupsDropTrackerInTerm.cfg` | a refused proposal drops the tracker while the term lasts | violate `OneHolderPerTerm`: the next poll hydrates from a table that has none of its claims and hands a held record out again |
 | `FelixRaftGroupsNoUntrackOnSeek.cfg` | apply leaves the tracker alone when a seek answered unsettled lands | violate `OneHolderPerTerm`: it serves the old incarnation, its next write is dropped, and a fresh tracker hands out a record it still holds |
 | `FelixRaftGroupsAnswerBeforeClaim.cfg` | `durable` answers a poll before its claim applies | violate `DurableExclusive`: a change of leader drops the claim and the next leader hands the record out while the first claim stands |
@@ -4474,11 +4474,16 @@ What is modelled:
   applied. A new leader holds every table claim again for a full lease and
   counts each record from the larger of its claim and its attempts entry. A
   record at its attempt bound is dead-lettered instead of handed out. A
-  switch to `durable` writes the standing claims first. A planned transfer
-  fences the group, waits for the polls in flight, writes the standing claims
-  and transfers, and serves as `durable` if the fence times out. A refused
-  proposal keeps the tracker; a seek or delete answered unsettled keeps it
-  until apply takes the seek or delete, which drops it.
+  switch holds the group's slot until its `configure` applies, and a switch
+  to `durable` first writes the standing claims and the counts of records
+  delivered and no longer held. A planned transfer fences
+  the group, waits for the polls in flight, writes the standing claims and
+  the counts of records delivered and no longer held, and transfers; if the
+  fence times out the leader serves as `durable`. A refused poll keeps the
+  tracker and gives its attempt back. A seek or delete answered unsettled
+  keeps the tracker until the entry applies, and any seek or delete voids
+  claims only when it applies. A delivered record can be acked while it is
+  unsettled, so a late ack after a lapse or a leader change is checked too.
 - Consumers' claims are a history beside the tracker: per record, in the
   order their leases started. Leases are equally long and run from the
   leader's hand-out, so one record's claims lapse in that order, and a
@@ -4505,13 +4510,13 @@ What is checked:
 - `DurableExclusive`: no record is handed out while a claim on it answered
   under `durable` stands, in any term.
 - `AttemptsKept`: a record whose latest delivery was a retry is counted at
-  least that high by the leader's tracker, across terms and switches.
+  least that high by the leader's tracker of the same incarnation, across
+  terms and switches.
 - `DeliveriesBounded`: since its last seek, redrive or settle, a record is
   delivered at most `MaxAttempts + C` times, `C` being the unplanned changes
   of leader while its latest delivery was a first one.
 
-What each setting keeps. Both keep every answered ack: it is never handed
-out again, by any leader. Within one term both keep one holder per record.
+Both settings keep every answered ack: no leader hands it out again. Within one term both keep one holder per record.
 Across terms only `durable` does: under `leader` a new leader hands out a
 record whose claim still stands, and can undercount its attempts by one per
 unplanned change while its latest delivery was a first one.
@@ -4526,16 +4531,17 @@ order with the advance over it, a redrive that keeps the record in memory
 only, and an ack above a gap kept in memory only. With claims: a refused
 proposal that drops the tracker, apply leaving a tracker that a seek answered
 unsettled has replaced, a durable poll answered before its claim applies, a
-leader hydrate counting from attempts entries only, the hand-over writing
-claims before the polls in flight are done, and serving as `leader` again
-after the fence times out.
+leader hydrate counting from attempts entries only, a hand-over that writes
+only the standing claims, a switch to `durable` that writes only the
+standing claims, a hand-over that writes before the polls in
+flight are done, and serving as `leader` again after the fence times out.
 
-The hand-over as the design states it fails `DeliveriesBounded`
-(`FelixRaftGroupsHandOver.cfg`): it writes only the standing claims, so a
-record whose first delivery lapsed or was nacked before the fence keeps no
-count, the next leader delivers it as attempt 1 again, and a planned
-transfer does not count towards `C`. Writing the counts of records the
-tracker delivered and no longer holds (`HandOverAttempts`) closes it.
+A hand-over that writes only the standing claims fails `DeliveriesBounded`
+(`FelixRaftGroupsHandOver.cfg`, #3542). A record whose first delivery
+lapsed or was nacked before the fence has no claim to write, so the next
+leader delivers it as attempt 1 again, and a planned transfer does not
+count towards `C`. The design therefore also writes the counts of records
+the tracker delivered and no longer holds (`HandOverAttempts`).
 
 Not modelled: the group marks' place in the stream's offsets. The rule that
 skipping a mark proposes nothing is what keeps two groups, or an idle group,

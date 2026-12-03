@@ -265,8 +265,12 @@ A seek on a `leader` group also drops the `attempts` map, as it drops claims.
 applies, so no poll interleaves and none is answered under a setting a
 change of leader could still drop.
 
-Switching to `durable` first writes the tracker's standing claims, then the
-`Configure`. A `Claim` entry has one holder and one `visibility_ms`
+Switching to `durable` first writes the tracker's standing claims and one
+`Attempts` entry with the count of every record it delivered and no longer
+holds, then the `Configure`. A `durable` leader writes nothing at a
+hand-over, so a count kept only in a `leader` tracker's memory would
+otherwise be lost at the next planned transfer, and that record would go
+out as attempt 1 again (found by the spec, `FelixRaftGroupsSwitchClaimsOnly`). A `Claim` entry has one holder and one `visibility_ms`
 (`queue/raft.rs:371` `visibility_ms`), so the flush writes one entry per holder at the
 longest remaining visibility among that holder's claims, rounded up to the
 millisecond. Rounding up only holds a record longer after a failover, never
@@ -318,7 +322,10 @@ for those to finish. Then it writes each group's standing claims (one `Claim` pe
 "Configure"), plus one `Attempts` entry with the count of every record the
 tracker delivered and no longer holds, waits for them to apply, then asks
 for the transfer. Without that entry a record whose first delivery lapsed
-before the fence would go out as attempt 1 again (#3542). The fence
+before the fence would go out as attempt 1 again (#3542). That entry holds
+one count per unsettled record the tracker has delivered, so it is no
+larger than the records between the cursor and the tracker's high water,
+the same set a leader's `Attempts` entries already cover. The fence
 stays up until `deposed` fires for the term, not until the transfer call
 returns: openraft can answer the call before the leader has stopped leading.
 If the term is not deposed within an election timeout, the leader unfences

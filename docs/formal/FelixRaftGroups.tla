@@ -79,12 +79,12 @@
 (* the group, waits for the polls in flight, writes the standing claims    *)
 (* and the counts of records it delivered and no longer holds (#3542), and *)
 (* asks for the transfer; if the term outlives an election timeout it      *)
-(* unfences and serves as `durable`. A switch to `durable` writes the      *)
-(* standing claims first, and a switch holds the group's slot until its    *)
-(* configure applies. A refused proposal keeps the tracker and gives back  *)
-(* the attempt; a seek or a delete answered unsettled keeps it too, and    *)
-(* apply drops it when the seek or delete lands. Any unsettled record can  *)
-(* be acked, late or not.                                                  *)
+(* unfences and serves as `durable`. A switch to `durable` first writes    *)
+(* the same claims and counts, and a switch holds the group's slot until   *)
+(* its configure applies. A refused proposal keeps the tracker and gives   *)
+(* back the attempt; a seek or a delete answered unsettled keeps it too,   *)
+(* and apply drops it when the seek or delete lands. A delivered record   *)
+(* can be acked while unsettled, late or not.                              *)
 (*                                                                         *)
 (* `held` is what consumers were told: per record, its claims in the order *)
 (* their leases started. Every lease is equally long and runs from the     *)
@@ -178,6 +178,8 @@
 (*   HandOverAttempts = FALSE   -- the hand-over writes the standing       *)
 (*                                 claims only, not the counts of records  *)
 (*                                 it delivered and no longer holds.       *)
+(*   SwitchAttempts = FALSE     -- a switch to `durable` likewise writes   *)
+(*                                 the standing claims only.               *)
 (*                                                                         *)
 (* Abstracted: elections and replication (a change of leader is one step), *)
 (* the group marks' place in the stream's offsets (skipping them proposes  *)
@@ -221,7 +223,8 @@ CONSTANTS
     SeedAttemptsFromClaims,
     DrainBeforeFlush,
     DurableAfterUnfence,
-    HandOverAttempts
+    HandOverAttempts,
+    SwitchAttempts
 
 ASSUME
     /\ N \in Nat /\ N > 0 /\ MaxChanges \in Nat /\ MaxLog \in Nat
@@ -239,7 +242,7 @@ ASSUME
     /\ KeepTrackerInTerm \in BOOLEAN /\ UntrackOnSeek \in BOOLEAN
     /\ ClaimBeforeAnswer \in BOOLEAN /\ SeedAttemptsFromClaims \in BOOLEAN
     /\ DrainBeforeFlush \in BOOLEAN /\ DurableAfterUnfence \in BOOLEAN
-    /\ HandOverAttempts \in BOOLEAN
+    /\ HandOverAttempts \in BOOLEAN /\ SwitchAttempts \in BOOLEAN
     \* The setting, refusals, switches and transfers exist only with claims.
     /\ ~Claims => (~ClaimsDurable /\ MaxRefusals = 0 /\ MaxSwitches = 0
                    /\ MaxTransfers = 0)
@@ -354,7 +357,11 @@ Step(T, e, i) ==
                            !.red = IF KeepRedriven THEN @ \cup {e.o} ELSE @]
             ELSE T
       [] e.kind = "finish" ->
-            [T EXCEPT !.red = @ \ {e.o}, !.cl[e.o] = 0, !.at[e.o] = 0]
+            \* Above the cursor the ack or advance written with it settles
+            \* the record; a change of leader can cut those and keep this.
+            IF e.o < T.cursor
+            THEN [T EXCEPT !.red = @ \ {e.o}, !.cl[e.o] = 0, !.at[e.o] = 0]
+            ELSE [T EXCEPT !.red = @ \ {e.o}]
       [] e.kind = "claim" -> [Live(T, e) EXCEPT !.cl = Counts(T, T.cl, e.cs)]
       [] e.kind = "attempts" -> [Live(T, e) EXCEPT !.at = Counts(T, T.at, e.cs)]
 
@@ -579,8 +586,10 @@ Lapse(o) ==
 \* letter above the cursor with no advance, and its redrive is then below
 \* the tracker only. The cursor is read with the leader's own entries
 \* applied, as the code waits for them before any operation. Any unsettled
-\* record can be acked, as the code accepts any offset below what was handed
-\* out: a late ack after a lapse, or of a previous leader's hand-out.
+\* record delivered since its last restart can be acked, as the code accepts
+\* any offset below what was handed out: a late ack after a lapse, or of a
+\* previous leader's hand-out. The code also takes an ack of a record no
+\* consumer was given; that only settles it early, and is left out.
 Ack(o) ==
     LET t == Lead
         t1 == [t EXCEPT !.out = @ \ {o}, !.owed = @ \ {o}, !.att[o] = 0]
@@ -596,6 +605,7 @@ Ack(o) ==
     IN
     /\ ~t.none
     /\ Unsettled(t, o)
+    /\ o \in t.out \/ seen[o].d > 0
     /\ Claims => ~Busy
     /\ trk' = [trk EXCEPT ![leader] = s.t]
     /\ pend' = pend \cup es
@@ -777,13 +787,21 @@ ForeignDelete ==
                    claimVars>>
 
 \* The setting changes under the group's slot lock. A switch to `durable`
-\* first writes the tracker's standing claims.
+\* first writes the tracker's standing claims and the counts of records it
+\* delivered and no longer holds: a durable leader writes nothing at a
+\* hand-over, so a count only in memory would be lost at the next transfer.
 Switch ==
     LET t == Lead
         cur == Fold(Full).dur
         cs == IF t.none THEN {} ELSE {[o |-> o, a |-> Max2(t.att[o], 1)] : o \in t.out}
-        fl == IF cur \/ cs = {} THEN <<>>
-              ELSE <<[kind |-> "claim", cs |-> cs, n |-> 0, hyd |-> t.hyd, cre |-> t.cre]>>
+        gone == IF t.none \/ cur \/ ~SwitchAttempts THEN {}
+                ELSE {o \in Records : o \notin t.out /\ t.att[o] > 0 /\ Unsettled(t, o)}
+        fl == (IF cur \/ cs = {} THEN <<>>
+               ELSE <<[kind |-> "claim", cs |-> cs, n |-> 0, hyd |-> t.hyd, cre |-> t.cre]>>)
+              \o (IF gone = {} THEN <<>>
+                  ELSE <<[kind |-> "attempts", n |-> 0,
+                          cs |-> {[o |-> o, a |-> t.att[o]] : o \in gone},
+                          hyd |-> t.hyd, cre |-> t.cre]>>)
         es == fl \o <<[kind |-> "configure", dur |-> ~cur]>>
     IN
     /\ spent.sw < MaxSwitches
