@@ -985,9 +985,8 @@ impl LogInner {
     pub(super) fn hold_append_at(&self, _at: HoldAt) {}
 
     /// Whether an append of `records` may be tried on its caller's thread.
-    /// Hybrid logs keep the hand-off, as their flush capture does: running
-    /// inline moves the simulator's schedule, and hybrid is frozen until it
-    /// is removed. A test's held append must hold the append thread, never
+    /// A log that is not a Raft member's keeps the hand-off, as its flush
+    /// capture does: running inline would move the simulator's schedule. A test's held append must hold the append thread, never
     /// a runtime worker.
     fn may_append_inline(&self, records: &[AppendRecord]) -> bool {
         #[cfg(test)]

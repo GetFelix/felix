@@ -31,8 +31,8 @@ impl LogInner {
         // lost bytes.
         self.check_healthy()?;
         let capturer = Arc::clone(&self);
-        // Hybrid logs keep the hand-off: taking the capture inline moves the
-        // simulator's schedule, and hybrid is frozen until it is removed.
+        // A log that is not a Raft member's keeps the hand-off: taking the
+        // capture inline would move the simulator's schedule.
         let inline = self.config.raft_log;
         let (handle, segment_id, synced_bytes, durable_upto, written) = self
             .appender

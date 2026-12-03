@@ -125,13 +125,9 @@ the key before deciding.
 
 For leases, use a `Quorum` cache. Reads (`cache_get`, `cache_get_versioned`)
 on a `Quorum` cache wait for a majority to hold everything the value reflects
-and confirm the owner still leads. By default the confirmation is the owner's
-lease, which is only as safe as the clocks of the brokers. Once an operator
-finalizes the `lease_free_reads` fleet feature, together with `majority_ack`
-and `generation_start`, the confirmation is a round of fences answered by a
-majority and the read is linearizable without trusting clocks.
-`FELIX_QUORUM_READS=lease` keeps a broker on the lease path. Writes use the
-owner's lease in every mode.
+and confirm the owner still leads with a read-index round answered by a
+majority, so the read is linearizable without trusting clocks.
+Writes use the owner's lease in every mode.
 
 The conditional publish has the same split. On a `Leader` stream the fence is
 only as strong as the leader's lease. After a failover the expected offset is
@@ -317,7 +313,7 @@ Against etcd, a Felix lease is one key with one TTL, renewed by writing it,
 where an etcd lease can own many keys and expire them together. etcd also gives
 a revision across the whole keyspace and multi-key transactions, and its
 reads and writes are linearizable by design. In Felix, reads on a `Quorum`
-cache are linearizable without clocks once `lease_free_reads` is finalized,
+cache are linearizable without clocks,
 and writes still rely on the owner's lease. In return the lease sits next to
 your streams and cache, and a conditional publish fences the data itself. Pick
 etcd when you need multi-key transactions or one lease over many keys.
