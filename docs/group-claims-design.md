@@ -263,7 +263,11 @@ every claim, leader-held or durable.
 before it proposes (`tracker.ack`, `take_redriven` in `propose_settled`).
 If the proposal is refused while this member still leads, the tracker
 gets back what the settle changed: the record's claim and count, the
-position and run, and the redrive mark. The ack fails retryable, and the
+position and run, and the redrive mark. The model treats a refused settle
+as if the ack never ran, so the rollback restores the tracker exactly to
+its state before the ack: the record's in-flight claim, its place in the redelivery queue, its
+attempt count, its mark in `acked_ahead`, the `committed` position with the
+skipped run above it, and its `redriven` entry. The ack fails retryable, and the
 retry proposes the same entries. Keeping the settled tracker would answer
 a retry with nothing durable: for a redriven record below the cursor the
 retry has nothing left to write (no redrive to finish, no advance, and no
