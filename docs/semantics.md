@@ -703,8 +703,8 @@ shard's replicas and answers only once a majority, itself included, confirms
 that no newer leader has reached it. A leader cut off from its replicas
 refuses the read (`leadership_lost`, retryable) as soon as the round fails,
 lease or not, and one cut off only from the control plane keeps serving reads.
-`FELIX_QUORUM_READS=lease` keeps a broker on the lease. Watches still follow
-the lease. See "Reads without the lease" in `docs/replication-design.md`.
+`FELIX_QUORUM_READS=lease` does not change this; it only keeps the broker
+from reporting `lease_free_reads`. Watches still follow the lease. See "Reads without the lease" in `docs/replication-design.md`.
 
 > `crates/testing/felix-cluster/tests/failures/lease_free_reads.rs::a_cut_off_leader_cannot_serve_a_quorum_read_once_a_new_leader_took_writes`,
 > `quorum_reads_continue_while_the_control_plane_is_partitioned`,

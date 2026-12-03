@@ -176,8 +176,8 @@ felixctl cache create sessions --shards 4 --replication 3 --consistency quorum
 itself.
 
 **Trade-off.** Every read costs a round trip to the nearest majority, shared
-by concurrent reads of the shard. `FELIX_QUORUM_READS=lease` makes reads
-cheaper by trusting the lease and the clocks, but a broker started with it
+by concurrent reads of the shard. `FELIX_QUORUM_READS=lease` does not make
+reads cheaper on Raft, and a broker started with it
 does not report `lease_free_reads`, so the fleet cannot finalize it, and once
 it is finalized such a broker is refused. A `Leader` cache is faster still
 and can lose its newest writes on a failover.

@@ -1514,7 +1514,7 @@ On a Raft shard a record over 32 MiB (payload, key and headers, and
 publisher) is refused before it is proposed, with nothing written. That is
 the most one append carries, and it keeps every entry well inside a frame
 and its deadline near a second. Cache writes take the same bound on key and
-value. The hybrid engine takes records up to the frame limit. A client
+value. A client
 publishing to the shard's leader is told the request is invalid and not to
 retry; an MQTT publish there is refused with `PUBACK` 0x83, reason string
 `record_too_large`. A publish forwarded from another broker is answered as a

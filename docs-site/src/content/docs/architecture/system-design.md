@@ -284,7 +284,7 @@ was replaced or loses its majority, and consumer-group writes are confirmed by
 the same round before they are acknowledged. The round
 vouches for leadership, not for the value, so a cache write the leader's
 storage refuses is answered as an error rather than acknowledged. A broker
-started with `FELIX_QUORUM_READS=lease` keeps its reads on the lease.
+started with `FELIX_QUORUM_READS=lease` only stops reporting `lease_free_reads`.
 
 Delivery guarantees:
 

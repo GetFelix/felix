@@ -685,10 +685,9 @@ match client.cache_get("acme", "prod", "sessions", session_id).await? {
 ```
 
 On a replicated `Quorum` cache, the broker confirms it still leads the shard
-before answering a get. `FELIX_QUORUM_READS` picks how: `majority` (the default)
-runs a round its replicas answer, and `lease` trusts the lease instead. Before
-the fleet has finalized `lease_free_reads`, a read uses the lease, and a broker
-that stands for election also runs the round.
+before answering a get, with a read-index round its replicas answer.
+`FELIX_QUORUM_READS` does not change this; it only decides whether the broker
+reports the `lease_free_reads` fleet feature.
 
 ### Cache delete
 

@@ -1152,7 +1152,7 @@ answered counts as unknown, not as older, so nothing created while a new
 group forms can set `adopts_existing` on it.
 
 `GET /v1/cluster/identity` returns `{"group_id": "...", "shard_engine":
-"hybrid"}`, plus `"adopts_existing": true` when set. Every snapshot and every
+"raft"}`, plus `"adopts_existing": true` when set. Every snapshot and every
 change-feed page (tenants, namespaces, streams, caches) carries `group_id`, so
 a broker checks each answer before applying it. Under Raft the route answers
 503 `identity_pending` until the record exists. The in-memory backend has no
@@ -1513,9 +1513,7 @@ the way it treats a region the shard may not use:
 - A stream create counts only brokers with storage when it warns that the
   replication factor is more than the live brokers.
 
-These rules hold under the deprecated hybrid engine too, where a broker
-without storage used to hold caches in memory: it now holds no cache shard,
-and a cluster whose only live brokers have no storage places no cache.
+A cluster whose only live brokers have no storage places no cache.
 
 Every cache is a Raft group on brokers with storage, so a broker without
 storage only routes a cache request to the group's leader. A durable stream
@@ -1836,17 +1834,17 @@ shard as above, and the brokers form its group from that set. After that it
 says which member it wants leading, and swaps one member at a time when a
 copy has to move:
 
-| Event | Hybrid shard | Raft shard |
-| --- | --- | --- |
-| Balance, drain or operator move to a member | Stage, fence, cut over | One write that changes only `leader`, to another member |
-| Operator move outside the set | Copied in first | One write that gives the destination the leader's seat and names it leader |
-| Balance with no member to take a leader | As any balance move | One write that swaps a follower for a live broker outside the set, two or more leaders under the leader, and names it leader (#3113). An RF 1 shard grows to that broker, then shrinks to it (#3118) |
-| Leader down | Failover to a caught-up follower, or `Unplaceable` | One write that names a live member as leader: the one the group reported electing, else the member leading fewest. The group elects on its own |
-| Follower on a draining broker | Replaced | Replaced: one write swaps it for a live node outside the set |
-| Follower on an internal node | Replaced | Replaced, the same way |
-| Follower lost past `restore_after_millis` | Replaced | Replaced, the same way |
-| Set short of the replication factor | Topped up (a restore) | One write adds a live node outside the set (`raft_top_up`), one member at a time |
-| Set placed short, group never formed | Topped up (a restore) | One write names the full set (`raft_fill`) once enough brokers are live |
+| Event | Raft shard |
+| --- | --- |
+| Balance, drain or operator move to a member | One write that changes only `leader`, to another member |
+| Operator move outside the set | One write that gives the destination the leader's seat and names it leader |
+| Balance with no member to take a leader | One write that swaps a follower for a live broker outside the set, two or more leaders under the leader, and names it leader (#3113). An RF 1 shard grows to that broker, then shrinks to it (#3118) |
+| Leader down | One write that names a live member as leader: the one the group reported electing, else the member leading fewest. The group elects on its own |
+| Follower on a draining broker | Replaced: one write swaps it for a live node outside the set |
+| Follower on an internal node | Replaced, the same way |
+| Follower lost past `restore_after_millis` | Replaced, the same way |
+| Set short of the replication factor | One write adds a live node outside the set (`raft_top_up`), one member at a time |
+| Set placed short, group never formed | One write names the full set (`raft_fill`) once enough brokers are live |
 
 A set change is one write that swaps one member for a live node outside the
 set, so the set keeps its size. The write changes the stored target, and the
@@ -2013,18 +2011,17 @@ cancelled mid-move lets the move finish.
 A leader-only write copies nothing, so it takes no move slot. One pass names
 at most 64 new Raft leaders, since brokers follow placement: each one is a
 leadership transfer, which closes the shard for an election. Pausing placement holds them, and balance
-waits while a broker is down, as for the hybrid. While a member is down the
+waits while a broker is down. While a member is down the
 group's leader does not hand over, so placement names the member the group
 reported electing ([per-shard-raft.md](per-shard-raft.md), "Leaders follow
 placement"), even while paused: the write moves nothing and asks for no
 transfer, it only records what the group did. A down leader is renamed even
-while paused, as the hybrid still replaces a failed leader: a broker with no
+while paused: a broker with no
 member forwards requests to the leader placement names, or, while that
 broker holds no voter yet (a move outside the set), to a voter the group's
 leader reported. The set changes only
 through the group's membership target
-([#2235](https://github.com/GetFelix/felix/issues/2235)). A shard switched
-from the hybrid is not placed here at all. See
+([#2235](https://github.com/GetFelix/felix/issues/2235)). See
 [per-shard-raft.md](per-shard-raft.md), "What placement does with a Raft
 shard".
 

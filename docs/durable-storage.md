@@ -701,8 +701,7 @@ Four properties:
 
    A per-shard Raft copy is the exception. On a `Quorum` stream under
    `Periodic` or `None`, a leader answers the publisher once a majority has
-   written the record, before it is synced (`await_quorum_ack`), as the
-   hybrid does. So the cut could remove a record that was acknowledged. Such a
+   written the record, before it is synced (`await_quorum_ack`). So the cut could remove a record that was acknowledged. Such a
    record is lost only if a majority of copies each lose their unsynced tail,
    by a power cut or a failed flush. Once the fleet finalizes
    `raft_written_commit`, as a new cluster does, the Raft log itself fsyncs on

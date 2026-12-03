@@ -602,8 +602,8 @@ field in place of `stream`, and carried on the cache's `Deleted` change as
 
 A cache takes `consistency` the same way, `"Leader"` when omitted. Under
 `"Quorum"`, puts, deletes and counter adds are acknowledged only once a
-majority of the shard's replicas hold them. How gets confirm the leader is set
-by the broker's `FELIX_QUORUM_READS`.
+majority of the shard's replicas hold them. Gets confirm the leader with a
+read-index round.
 
 ```http
 POST /v1/tenants/t1/namespaces/payments/caches
@@ -781,7 +781,7 @@ The endpoints not covered above:
 | `GET /v1/shard-assignments` | list shard assignments, paged | `node.view:cluster:*` |
 | `GET /v1/shard-assignments/{snapshot,changes}` | the assignment feed brokers follow. A Raft shard's `target` is left out, and the item carries `targets_withheld: true`, while some registered broker has not acknowledged the placement incarnation or a restore landed during the read; the field is absent otherwise | `node.view:cluster:*` |
 | `GET /v1/regions`, `GET /v1/regions/{region_id}` | the region this control plane serves (`FELIX_REGION_ID`, default `local`) | none |
-| `GET /v1/cluster/identity` | the cluster's identity, recorded once when the metadata group forms: `{"group_id": "...", "shard_engine": "hybrid"}`, plus `"adopts_existing": true` when the group recorded it over streams or caches it already held (an in-place upgrade), so brokers with older data adopt the group. 503 `identity_pending` under Raft until the group has recorded it, and 503 `unavailable` from a member catching up after a restart, so a broker retries. The in-memory backend has no group and leaves `group_id` out | `node.view:cluster:*` |
+| `GET /v1/cluster/identity` | the cluster's identity, recorded once when the metadata group forms: `{"group_id": "...", "shard_engine": "raft"}`, plus `"adopts_existing": true` when the group recorded it over streams or caches it already held (an in-place upgrade), so brokers with older data adopt the group. 503 `identity_pending` under Raft until the group has recorded it, and 503 `unavailable` from a member catching up after a restart, so a broker retries. The in-memory backend has no group and leaves `group_id` out | `node.view:cluster:*` |
 | `GET /v1/system/info` | region, API version and feature flags | none |
 | `GET /v1/system/live` | 200 while the process runs | none |
 | `GET /v1/system/ready`, `GET /v1/system/health` | 200 when the instance can serve metadata, 503 `not_ready` otherwise | none |

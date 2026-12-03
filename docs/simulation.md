@@ -174,11 +174,8 @@ cargo test -p felix-cluster --lib history::
    shards and a cache, all replicated three ways with quorum acknowledgement.
    Each broker opens a real durable log in its own in-memory data directory, waits
    for the stream catalog (the `seeded` gate a real broker has), registers, and
-   starts its shard tasks. The control plane starts as an upgraded fleet's,
-   so it finalizes nothing itself: these brokers run the hybrid, whose seeds
-   predate the new-cluster rule (`SimConfig::upgraded_fleet`). Once every
-   broker has registered, the run finalizes replica election, so brokers elect
-   a new leader themselves when one is lost.
+   starts its shard tasks. Each shard is a Raft group, so the
+   brokers elect a new leader themselves when one is lost.
 2. **Faults.** For the first 90 seconds a schedule drawn from the seed crashes
    and kills brokers or cuts their power and restarts them, partitions them,
    freezes them, drops one direction of a link, and makes the control plane
@@ -728,8 +725,8 @@ the shard has no leader for the rest of the run, and the test expects that
 stall and no lost record. Re-forming the group is an operator step the run
 does not have yet (#2350, which waits for the re-form command of #2250).
 
-**Power cuts.** Four modes cut members' power, with the variables of their
-hybrid twins ([Power loss](#power-loss)). They open members as the disk faults
+**Power cuts.** Four modes cut members' power, with the variables of the
+power-loss modes ([Power loss](#power-loss)). They open members as the disk faults
 do, and each start also writes a run record as a broker does
 (`run_state::begin`), so a cut of a relaxed run comes back under a new
 storage id. The Raft log always fsyncs on commit (#2248). What changes is
@@ -882,9 +879,6 @@ through `scripts/sim-sweep.sh`.
 The nightly sweep runs Raft groups only. The first 2000 seeds run in `raft`
 mode. Each night also runs 250 seeds in each opt-in nemesis, a window that
 moves 250 seeds a night, so eight nights cover seeds 1 to 2000 in every mode.
-The hybrid's modes (`off`, `clocks`, `placement`, `power-loss` and the
-disk modes without the `raft-` prefix) are not run in the sweep; the per-PR
-simulator jobs still run the hybrid's clusters until its code is deleted.
 
 | Mode | What it adds |
 | --- | --- |

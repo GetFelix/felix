@@ -4,6 +4,11 @@ This page says what must be proven before the per-shard Raft engine replaces
 the hybrid, and before the bridge build is released. It is a checklist with
 sizes and pass conditions. Nothing here is a new design.
 
+The hybrid is deleted and 0.8 has no bridge build or in-place switch: a 0.8
+cluster starts fresh ([`hybrid-retirement.md`](hybrid-retirement.md)). Rows and
+steps below that run the hybrid, the bridge build or the switch record the gate
+as it was set, and no longer run.
+
 The gate itself is defined in [`replication-engine.md`](replication-engine.md)
 ("The no-regression gate", criteria 1 to 7). The engine is in
 [`per-shard-raft.md`](per-shard-raft.md), the control plane's store in
