@@ -168,6 +168,7 @@ jobs:
           - FelixRaftPlacementFull
           - FelixRaftPlacementFullC1
           - FelixRaftPlacementRewindSpare
+          - FelixRaftPlacementDirectTerms
           - FelixRaftWrittenFailover
           - FelixRaftReformTwoReformsOldRestore
           - FelixRaftReformTwoReformsOldRestoreCut1

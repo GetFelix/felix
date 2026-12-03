@@ -1,13 +1,13 @@
-//! Power loss on a log moving onto segment format v9, on the simulator's
-//! filesystem.
+//! Power loss on a log whose records carry the generation that wrote them,
+//! on the simulator's filesystem.
 //!
-//! A gated log writes v3 segments, rolls onto v9, raises its generation,
-//! rolls again, takes records above the leader's generation, is cut back by
-//! a truncation and reopened. The power is cut
-//! after each of those steps, and during an append into a v9 segment, where
-//! the cut tears the 36-byte header, generation field included. Recovery
-//! must open what is left, keep every acknowledged record as a gap-free
-//! prefix, find generations that never fall, and take appends from the leader.
+//! A log takes records of unknown writers, then of a generation, rolls,
+//! raises its generation, rolls again, is cut back by a truncation and
+//! reopened. The power is cut after each of those steps, and during an
+//! append, where the cut tears the 36-byte header, generation field
+//! included. Recovery must open what is left, keep every acknowledged record
+//! as a gap-free prefix, find generations that never fall, and take appends
+//! at the newest one.
 //!
 //! Built only with the `sim` feature; CI runs it in the coverage job
 //! (`--all-features`).
@@ -16,15 +16,16 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::io::writeback::SplitMix64;
-use crate::segment::format::decode_record_in;
-use crate::segment::{GENERATION_VERSION, SEGMENT_HEADER_LEN, SegmentHeader, segment_file_name};
+use crate::log::UNKNOWN_WRITER;
+use crate::segment::format::decode_record;
+use crate::segment::{SEGMENT_HEADER_LEN, segment_file_name};
 use crate::sim_fs;
 
 const KEY: &str = "t/ns/s/0";
 const SEEDS: u64 = 12;
 
 fn config() -> LogConfig {
-    let config = LogConfig {
+    LogConfig {
         segment_size_bytes: 2 * 4096 + 300,
         index_spacing_bytes: 512,
         fsync_mode: FsyncMode::OnCommit,
@@ -32,9 +33,7 @@ fn config() -> LogConfig {
         rollover_threshold_percent: 100,
         max_overshoot_percent: 200,
         ..LogConfig::default()
-    };
-    config.generations.open_when(|| true);
-    config
+    }
 }
 
 fn payload(offset: Offset) -> Vec<u8> {
@@ -59,8 +58,10 @@ struct Sim(PathBuf);
 
 impl Sim {
     fn new(seed: u64) -> Self {
-        let root =
-            std::env::temp_dir().join(format!("felix-simfs-v9-{}-{seed}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "felix-simfs-generations-{}-{seed}",
+            std::process::id()
+        ));
         sim_fs::register_root(&root);
         Self(root)
     }
@@ -76,60 +77,51 @@ impl Drop for Sim {
     }
 }
 
-/// Make `generation` the log's leader: accepted, and recorded at the tail.
-async fn lead(log: &DiskLog, generation: u64) {
-    log.accept_generation(generation, Some("a"))
-        .await
-        .expect("accept");
-    let tail = log.tail_offset().await.expect("tail");
-    log.record_generation(generation, tail).expect("record");
-    log.lead_at(generation);
-}
-
-async fn append(log: &DiskLog, from: Offset, to: Offset) {
+/// Append the records at `from..to`, written by `generation`.
+async fn append(log: &DiskLog, from: Offset, to: Offset, generation: u64) {
     for offset in from..to {
-        log.append(&[record(offset)]).await.expect("append");
+        log.append_at_generation_rolling_for_tests(&[record(offset)], generation)
+            .await
+            .expect("append");
     }
 }
 
 /// Where the workload stops for the power cut.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Step {
-    /// Just rolled onto the first v9 segment.
-    FirstV9,
+    /// Just rolled past the records of unknown writers.
+    FirstRoll,
     /// A raised generation, across more rolls.
     Raised,
-    /// Cut back into a v9 segment, and appended again.
+    /// Cut back, and appended again.
     Truncated,
     /// Reopened after the cut, and appended again.
     Reopened,
 }
 
-const STEPS: [Step; 4] = [Step::FirstV9, Step::Raised, Step::Truncated, Step::Reopened];
+const STEPS: [Step; 4] = [
+    Step::FirstRoll,
+    Step::Raised,
+    Step::Truncated,
+    Step::Reopened,
+];
 
-/// Run the workload up to `stop`, returning the log and the tail it wrote.
-async fn run_to(dir: &Path, stop: Step) -> (DiskLog, Offset) {
+/// Run the workload up to `stop`, returning the log, the tail it wrote and
+/// the newest generation it wrote.
+async fn run_to(dir: &Path, stop: Step) -> (DiskLog, Offset, u64) {
     let log = DiskLog::open(dir, KEY, config()).expect("open");
-    lead(&log, 2).await;
-    // Starts on v3: the gate moves only the next segment.
-    append(&log, 0, 6).await;
+    append(&log, 0, 6, UNKNOWN_WRITER).await;
     log.roll_now().await.expect("roll");
-    append(&log, 6, 8).await;
-    if stop == Step::FirstV9 {
-        return (log, 8);
+    append(&log, 6, 8, 2).await;
+    if stop == Step::FirstRoll {
+        return (log, 8, 2);
     }
-    append(&log, 8, 20).await;
-    lead(&log, 4).await;
-    append(&log, 20, 38).await;
-    // Above the leader's generation, as after a raise whose `replica` file a
-    // crash lost. A leader below this floor is refused until it leads above.
-    log.append_v9_for_tests(&[record(38), record(39)], 6)
-        .await
-        .expect("append above the leader's generation");
-    lead(&log, 6).await;
+    append(&log, 8, 20, 2).await;
+    append(&log, 20, 38, 4).await;
+    append(&log, 38, 40, 6).await;
     // A background roll, then enough to roll inline.
     log.roll_now().await.expect("roll");
-    append(&log, 40, 70).await;
+    append(&log, 40, 70, 6).await;
     assert!(
         log.segments()
             .iter()
@@ -139,43 +131,41 @@ async fn run_to(dir: &Path, stop: Step) -> (DiskLog, Offset) {
         "never rolled inline above the floor"
     );
     if stop == Step::Raised {
-        return (log, 70);
+        return (log, 70, 6);
     }
     log.truncate(60).await.expect("truncate");
-    append(&log, 60, 62).await;
+    append(&log, 60, 62, 6).await;
     if stop == Step::Truncated {
-        return (log, 62);
+        return (log, 62, 6);
     }
     log.shutdown().await.expect("shutdown");
     drop(log);
     let log = DiskLog::open(dir, KEY, config()).expect("reopen");
-    log.lead_at(6);
-    append(&log, 62, 66).await;
-    (log, 66)
+    append(&log, 62, 66, 6).await;
+    (log, 66, 6)
 }
 
 /// Every segment's generations, oldest first, read from the simulated files.
-fn generations(dir: &Path, log: &DiskLog) -> Vec<(u16, Vec<Option<u64>>)> {
+fn generations(dir: &Path, log: &DiskLog) -> Vec<Vec<u64>> {
     log.segments()
         .iter()
         .map(|segment| {
             let bytes = crate::fs::read(dir.join(segment_file_name(segment.id))).expect("read");
-            let version = SegmentHeader::decode(&bytes).expect("header").version;
             let mut at = SEGMENT_HEADER_LEN as usize;
             let mut found = Vec::new();
             while at < bytes.len()
-                && let Ok((record, len)) = decode_record_in(&bytes[at..], version)
+                && let Ok((record, len)) = decode_record(&bytes[at..])
             {
                 found.push(record.header.generation);
                 at += len as usize;
             }
-            (version, found)
+            found
         })
         .collect()
 }
 
 /// Open what the cut left and check it. Returns how many records came back.
-async fn recover(dir: &Path, acknowledged: Offset, written: Offset) -> Offset {
+async fn recover(dir: &Path, acknowledged: Offset, written: Offset, generation: u64) -> Offset {
     let log = DiskLog::open(dir, KEY, config()).expect("recovery refused an honest crash");
     let records = log
         .read_range(ReadRange {
@@ -197,10 +187,8 @@ async fn recover(dir: &Path, acknowledged: Offset, written: Offset) -> Offset {
     }
     check_generations(dir, &log);
 
-    // The repaired log takes an append at its floor and opens again. Leading
-    // is not kept across the reopen, so the broker leads it again.
-    log.lead_at(log.accepted_generation());
-    log.append(&[record(kept)])
+    // The repaired log takes an append at its floor and opens again.
+    log.append_at_generation_rolling_for_tests(&[record(kept)], generation)
         .await
         .expect("append after recovery");
     log.shutdown().await.expect("shutdown");
@@ -211,21 +199,14 @@ async fn recover(dir: &Path, acknowledged: Offset, written: Offset) -> Offset {
     kept
 }
 
-/// Pre-v9 segments first, then v9 ones, with generations that never fall.
+/// Known generations never fall, whatever unknown writers sit between them.
 fn check_generations(dir: &Path, log: &DiskLog) {
     let found = generations(dir, log);
-    let mut seen_v9 = false;
     let mut newest = 0;
-    for (version, records) in &found {
-        if *version >= GENERATION_VERSION {
-            seen_v9 = true;
-            for generation in records {
-                let generation = generation.expect("a v9 record without a generation");
-                assert!(generation >= newest, "generations fell: {found:?}");
-                newest = generation;
-            }
-        } else {
-            assert!(!seen_v9, "an older segment after a v9 one: {found:?}");
+    for generation in found.iter().flatten().copied() {
+        if generation != UNKNOWN_WRITER {
+            assert!(generation >= newest, "generations fell: {found:?}");
+            newest = generation;
         }
     }
 }
@@ -235,33 +216,29 @@ async fn a_crash_after_each_step_recovers_the_acknowledged_prefix() {
     for step in STEPS {
         for seed in 0..SEEDS {
             let sim = Sim::new(seed + 100 * step as u64);
-            let (log, written) = run_to(&sim.log_dir(), step).await;
+            let (log, written, generation) = run_to(&sim.log_dir(), step).await;
             let acknowledged = log.durable_offset();
             assert_eq!(
                 acknowledged, written,
                 "{step:?}: OnCommit acknowledged early"
             );
             sim_fs::crash(&sim.0, seed).expect("crash");
-            let kept = recover(&sim.log_dir(), acknowledged, written).await;
+            let kept = recover(&sim.log_dir(), acknowledged, written, generation).await;
             assert_eq!(kept, written, "{step:?} seed {seed}");
             log.shutdown().await.expect("shutdown the cut-off log");
         }
     }
 }
 
-/// The cut lands inside an append to a v9 segment, so its header, the
-/// generation in it, or its body comes back short or torn. Recovery repairs
-/// that tail and keeps everything before it.
+/// The cut lands inside an append, so its header, the generation in it, or
+/// its body comes back short or torn. Recovery repairs that tail and keeps
+/// everything before it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_torn_v9_append_is_repaired_after_each_step() {
+async fn a_torn_append_is_repaired_after_each_step() {
     for step in STEPS {
         for seed in 0..SEEDS {
             let sim = Sim::new(5_000 + seed + 100 * step as u64);
-            let (log, written) = run_to(&sim.log_dir(), step).await;
-            assert_eq!(
-                log.segments().last().expect("active").version,
-                GENERATION_VERSION
-            );
+            let (log, written, generation) = run_to(&sim.log_dir(), step).await;
             let acknowledged = log.durable_offset();
             let torn = std::sync::Arc::new(std::sync::Mutex::new(None));
             let slot = std::sync::Arc::clone(&torn);
@@ -269,13 +246,15 @@ async fn a_torn_v9_append_is_repaired_after_each_step() {
                 *slot.lock().unwrap() = Some(path.to_path_buf());
             })
             .expect("arm");
-            let _ = log.append(&[record(written)]).await;
+            let _ = log
+                .append_at_generation_rolling_for_tests(&[record(written)], generation)
+                .await;
             assert!(
                 sim_fs::reboot(&sim.0).expect("reboot"),
                 "{step:?} seed {seed}: no cut"
             );
             let torn = torn.lock().unwrap().clone().expect("the torn segment");
-            let kept = recover(&sim.log_dir(), acknowledged, written).await;
+            let kept = recover(&sim.log_dir(), acknowledged, written, generation).await;
             assert_eq!(kept, written, "{step:?} seed {seed}");
             let repaired = sim_fs::torn_tails_repaired(&sim.0).expect("repairs");
             assert!(

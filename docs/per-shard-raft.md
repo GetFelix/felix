@@ -3186,8 +3186,10 @@ Two things are left for the pull request that puts stream shards on Raft
 Memory per member is measured by a test
 (`crates/server/felix-replication/tests/raft_memory.rs`): 120 idle members
 in one process, a third of them leaders, counting live heap bytes added on
-top of the open logs: 115 KB at the pinned openraft rev, 235 KB on 0.10.1.
-It fails above 160 KB and runs in PR CI with the `raft` tests. Run it with
+top of the open logs: about 87 KB in Linux CI at the pinned openraft rev.
+It is a drift alarm, not the memory bound: it fails above 96 KB, asserts only
+on Linux, and runs in PR CI with the `raft` tests. The release gate's row 10
+(250 MB over v0.7.3 at 1,500 members a broker) is the bound. Run it with
 `cargo test -p felix-replication --features raft --test raft_memory -- --nocapture`.
 `RAFT_MEMORY_TRACE=<bytes>` makes the test print the call sites of the live
 allocations of at least that size.
@@ -5847,14 +5849,14 @@ none skipped.
 ### Membership
 
 The control plane still chooses the replica set and paces moves. It records
-the target set before it asks the leader for anything, so it always knows
-every broker placed for a group, which the re-form command lists
-("Re-forming a group", step 1). The group's leader makes Raft's membership
-match it:
+the target set before it asks the leader for anything, so it always knows every
+broker placed for a group, which the re-form command lists ("Re-forming a
+group", step 1). The group's leader makes Raft's membership match it:
 
 1. Add each new member as a learner. Catch-up happens with the fence open.
-2. Call `change_membership` with the new set. openraft goes through joint
-   consensus on its own and commits the membership as the typed record.
+2. Call `change_membership` with the new set; openraft commits it as the typed
+   record. A seat swap is a joint entry; growing or shrinking the voters is one
+   entry, once the leader has committed in its term (`FelixRaftPlacement.tla`).
 3. If the leader is not in the new set, transfer leadership first.
 
 A copy that left the target keeps its directory until a committed
@@ -6063,7 +6065,7 @@ as idle, settled, converging or stuck with a reason. Across the broker:
 Only the leader acts, one change at a time, and the steps can be repeated
 safely. A leader that acts on a target the control plane has since replaced
 is safe too: a change goes through a joint configuration whenever a
-majority of the old voters could miss a majority of the new ones. Writes go on during every step, because membership entries and
+majority of the old voters could miss a majority of the new ones, as in a seat swap. Writes go on during every step, because membership entries and
 publishes both get their index from openraft. A copy with a new copy id is
 handled by the same loop: the set names the broker, the member id differs,
 so the old member is swapped for a learner with the new id.
@@ -7274,8 +7276,7 @@ on the hybrid.
 ## Moving a shard from the hybrid to Raft
 
 The switch is per shard, one way, and looks to Raft like a snapshot install.
-It needs the `record_generations` fleet feature finalized (records carry
-their term) and a new fleet feature, `shard_raft`, that says every broker
+It needs a fleet feature, `shard_raft`, that says every broker
 can run the Raft engine.
 
 ```mermaid
@@ -8334,8 +8335,7 @@ not a weaker flush.
   an unsynced entry. A truncation, a purge and a cache log's admit sync
   first, since under `none` nothing else would.
 - A snapshot, of either shard kind, syncs the log before it is stored.
-- The frame store (`raft_log::frame_store`, no group opens on it yet)
-  keeps these rules: `flushed` rises only after a sync, to the end it noted before it began.
+- The frame store (`raft_log::frame_store`) raises `flushed` only after a sync, to the end it noted.
 - A failed fsync, the periodic tick's included, wakes every flush waiting
   on the log, and `flushed` stays behind.
 - A crash under `periodic` restarted on `on_commit` rotates, and the
@@ -8418,13 +8418,13 @@ before `save_vote` returns in every mode.
 
 | Change | Where | Test |
 |---|---|---|
-| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:394` `rotates_on_crash`, `run_state.rs:189` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
+| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:400` `rotates_on_crash`, `run_state.rs:186` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
 | Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:147` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
 | Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:162` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:531` `mark_batched` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | new `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:13` `store`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |
 | Open the shard's Raft log with the broker's own fsync mode instead of `OnCommit` | `felix-broker-service/src/shards/raft.rs:250` `raft_fsync_mode` | a relaxed broker's shard commits before any fsync |
 | The written report: every leader asks; a strict follower reports at the write, after its marker sync; a relaxed follower's answer at the write is its report, counted by the leader | Built: `Ask` and `Router::call` in `felix-replication/src/raft/network.rs`, `Reports::ask` and `Reports::answered` in `raft/written.rs`, `Group::answer` in `raft/group.rs` | `raft/tests/written.rs`: `a_relaxed_leader_acknowledges_on_relaxed_followers_reports`, `relaxed_followers_answer_with_their_written_position`, `a_relaxed_leader_counts_only_reports_of_its_term`, `a_relaxed_leader_acknowledges_on_strict_followers_reports` |
-| A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:253` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
+| A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:250` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |
 | A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:96` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`), read by `felix_replication::raft::reform_report` | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
 | Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:771` `sync` | a snapshot never covers an entry above `flushed` |

@@ -139,7 +139,7 @@ where
             "the frame at index {index} is below the log's first index {first_index}"
         )));
     }
-    let term = term_of(Some(frame.generation), index)?;
+    let term = term_of(frame.generation, index)?;
     let (offset, generation) = (frame.base_offset, frame.generation);
     let payload = match (frame.kind, frame.body) {
         (FrameKind::Blank, FrameBody::Opaque(body)) => {
@@ -238,7 +238,7 @@ fn record_of(
         mark,
         publisher: record.publisher,
         headers: record.headers.map(Box::new),
-        generation: Some(generation),
+        generation,
     })
 }
 

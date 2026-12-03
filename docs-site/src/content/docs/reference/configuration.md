@@ -178,9 +178,6 @@ published each durable record. In a cluster, finalizing the
 
 **Environment**: `FELIX_RECORD_PUBLISHERS` (`1`, `true`, `yes` = enabled)
 
-Writing one moves the stream's log to storage format v6, which an older broker
-cannot open.
-
 ### `record_headers`
 
 **Description**: On a broker outside a cluster, accept record headers from
@@ -193,9 +190,8 @@ holds. In a cluster, the `record_headers` fleet feature decides instead.
 
 **Environment**: `FELIX_RECORD_HEADERS` (`1`, `true`, `yes`, `on` = enabled)
 
-Storing one moves the stream's log to storage format v8, which an older broker
-cannot open. Set it to `false` to keep the logs at v7: a publish that carries
-headers is then refused with `feature_not_enabled`. Turning it off later leaves
+Set it to `false` to refuse a publish that carries headers with
+`feature_not_enabled`. Turning it off later leaves
 stored headers readable.
 
 ### `ack_on_commit`

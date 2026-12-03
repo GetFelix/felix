@@ -928,7 +928,7 @@ async fn a_group_steps_over_membership_and_counter_records() {
         headers: None,
     };
     fx.log
-        .append_v9_for_tests(
+        .append_at_generation_for_tests(
             &[
                 record(felix_storage::log::RecordMark::Membership, b"set"),
                 record(felix_storage::log::RecordMark::CounterDelta, b"add"),
