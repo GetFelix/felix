@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796334839875,
+  "lastUpdate": 1796335389599,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -79092,6 +79092,58 @@ window.BENCHMARK_DATA = {
             "range": "12384.18",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1294780.38\nmean: 1290803.46\nstdev: 12384.18\ncv: 0.96%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a3097b64ef723ebbfc30cc62fa32138276237904",
+          "message": "refactor(wire,storage): retire the hybrid internal kinds, capability bits and storage files (hybrid retirement PR 7) (#3603)\n\n* refactor: retire the hybrid's internal kinds, capability bits and files (#2263)\n\nRemoves the hybrid engine's 38 internal peer kinds (replication, fence,\nelection, seal, FromCopy) and 15 capability bits from felix-wire, with\ntheir codec arms and peer routing. The numbers stay reserved in\ninternal/retired.rs, and tests hold every live kind and bit off them.\nA broker that receives a retired kind answers it as it did before\n(Unavailable, UnsupportedKind or Malformed, same detail), before a Hello\ntoo, and the stream reads on. INTERNAL_VERSION is unchanged.\n\nKinds 45/46 stay (lease cache ops), kind 9 stays (Raft listener answers),\nbit 17 stays (headered forwards). Bits 5 and 14 and the seal bit 24 go.\n\nStorage: deletes disk_log/set.rs, disk_log/switch/seal.rs and\nrun_state/copy_trust.rs (rotation and the Raft mark log move to\nrun_state/rotation.rs), and the hybrid-only ballot calls. An open removes\nreplica-set and switch-seal unread; a start removes copy-trust and\ncopy-trust-kept unread. ballot and replica stay: Raft keeps its vote and\ncommit offset in them.\n\nSpec-Unaffected: removes code no running path reaches; the Raft switch\nstart, vote and commit paths are unchanged\n\n* fix: keep copy-trust on a hybrid root, refuse it clustered too (#2263)\n\nA clustered start on a root the hybrid wrote removed copy-trust before\nrefusing each shard, so a rollback to 0.7 lost its doubted and unkept\nmarks. The start now refuses that root clustered as well as standalone,\nand run_state never removes the retired files from a root that still\nholds hybrid shard data. Pins the retired kind and bit lists as literals\nand checks every number up to the highest live one is live or retired.\nFixes durable-storage prose that still described the replica set and\ngiven-up ballots.\n\nSpec-Unaffected: start refusal and file cleanup only; no modelled\nprotocol step changes\n\n* docs: repoint line citations after merging main (#2263)\n\nSpec-Unaffected: docs only",
+          "timestamp": "2026-12-03T21:46:44Z",
+          "tree_id": "9d9a49586f24c7195b141a0e108231200af2bbf9",
+          "url": "https://github.com/GetFelix/felix/commit/a3097b64ef723ebbfc30cc62fa32138276237904"
+        },
+        "date": 1796335388569,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 360614.3,
+            "range": "10794.25",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 360614.30\nmean: 358306.38\nstdev: 10794.25\ncv: 3.01%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 360614.3,
+            "range": "10794.25",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 360614.30\nmean: 358306.38\nstdev: 10794.25\ncv: 3.01%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83737.81,
+            "range": "933.82",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83737.81\nmean: 83257.97\nstdev: 933.82\ncv: 1.12%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 837378.09,
+            "range": "9338.19",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 837378.09\nmean: 832579.73\nstdev: 9338.19\ncv: 1.12%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
