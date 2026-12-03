@@ -3217,13 +3217,12 @@ So a broker runs every group's tasks on a few group threads instead
 cores, where the runtime already has a worker per core. Operators have no
 setting for it. Cache groups get as many again, and one from four cores up
 where stream groups get none, so a lease read never queues behind stream
-groups opening in bulk. A group
-opens and stays on the single-threaded runtime of its kind least busy by
-sampled time share (ties to fewer groups; opens since a sample count).
-openraft spawns its tasks on the runtime it is started from, so starting a
-group's `Raft` on its thread puts all of them there without changing
-openraft. A wake between them is then a push onto that thread's queue, and
-one wake-up of the thread runs every ready task of every group on it.
+groups opening in bulk. A group opens and stays on the single-threaded
+runtime of its kind least busy by sampled time share (ties to fewer groups;
+opens since a sample count). openraft spawns its tasks on the runtime it is
+started from, so starting a group's `Raft` on its thread puts all of them
+there without changing openraft. A wake between them is then a push onto
+that thread's queue, and one wake-up runs every ready task of every group.
 
 - On the group thread: openraft's tasks, the publish task, the membership
   driver and the group's other tasks.
