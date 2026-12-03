@@ -94,8 +94,6 @@ struct Slot {
     payload_bytes: u64,
     forwarded_to: Option<felix_wire::binary::PublishOwner>,
     start: TelemetryInstant,
-    /// A single publish records its commit latency; a batch does not.
-    single: bool,
 }
 
 /// What one acknowledged publish is answered with.
@@ -105,7 +103,6 @@ pub(crate) struct AckRequest {
     pub(crate) payload_bytes: u64,
     pub(crate) forwarded_to: Option<felix_wire::binary::PublishOwner>,
     pub(crate) start: TelemetryInstant,
-    pub(crate) single: bool,
 }
 
 /// Travels with the publish job and answers the client when the job settles.
@@ -206,7 +203,6 @@ impl CommitAcks {
             payload_bytes: request.payload_bytes,
             forwarded_to: request.forwarded_to,
             start: request.start,
-            single: request.single,
         });
         Some((
             CommitReply {
@@ -503,10 +499,8 @@ impl CommitReply {
             Ok(offset) => {
                 count_publish_accepted("ok", slot.payload_bytes);
                 #[cfg(feature = "telemetry")]
-                if slot.single {
-                    t_histogram!("felix_publish_latency_ms", "mode" => "commit")
-                        .record(slot.start.elapsed().as_secs_f64() * 1000.0);
-                }
+                t_histogram!("felix_publish_latency_ms", "mode" => "commit")
+                    .record(slot.start.elapsed().as_secs_f64() * 1000.0);
                 slot.encoding
                     .ok_forwarded(slot.request_id, offset, slot.forwarded_to.clone())
             }
@@ -515,8 +509,6 @@ impl CommitReply {
                 slot.encoding.refuse(slot.request_id, &err)
             }
         };
-        #[cfg(not(feature = "telemetry"))]
-        let _ = slot.single;
         self.inner.answer(&slot, outgoing);
     }
 }

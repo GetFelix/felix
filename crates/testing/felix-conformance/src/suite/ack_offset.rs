@@ -159,7 +159,7 @@ async fn offered(connection: &QuicConnection, auth: &AuthFixture) -> Result<()> 
     ensure_flag_advertised(stream.auth_response.take(), FLAG_BINARY_PUBLISH_ACK_OFFSET)?;
 
     // ack.carries_the_offset: a two-record batch, then one more right behind
-    // it, as a binary ack and as a JSON publish_ok.
+    // it.
     let first = stream
         .acked_binary_batch(&[b"a".to_vec(), b"b".to_vec()])
         .await?
@@ -168,7 +168,7 @@ async fn offered(connection: &QuicConnection, auth: &AuthFixture) -> Result<()> 
         "the publish after a two-record batch",
         first,
         2,
-        stream.acked_json(b"c".to_vec()).await?,
+        stream.acked_binary_batch(&[b"c".to_vec()]).await?,
     )?;
 
     // An idempotent batch is answered after the write whatever the broker's
@@ -374,27 +374,6 @@ impl Stream {
             COMMIT_STREAM,
             payloads,
         )?)
-        .await?;
-        Ok((request_id, self.read().await?))
-    }
-
-    async fn acked_json(&mut self, payload: Vec<u8>) -> Result<Option<u64>> {
-        let (request_id, frame) = self.acked_json_frame(payload).await?;
-        publish_ack_offset(frame, request_id)
-    }
-
-    async fn acked_json_frame(&mut self, payload: Vec<u8>) -> Result<(u64, Frame)> {
-        let request_id = self.next_request_id();
-        self.write(Message::Publish {
-            shard: None,
-            tenant_id: self.tenant.clone(),
-            namespace: "default".to_string(),
-            stream: COMMIT_STREAM.to_string(),
-            payload,
-            key: None,
-            request_id: Some(request_id),
-            ack: Some(AckMode::PerMessage),
-        })
         .await?;
         Ok((request_id, self.read().await?))
     }

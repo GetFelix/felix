@@ -144,6 +144,27 @@ pub(crate) async fn report_health(
         }
     }
 
+    // Only from the node's current process, after its beat was accepted: a
+    // release it reports closed is placed on its successor now. A failure
+    // costs this beat only, as the next one reports the release again.
+    if request.incarnation == node.status.incarnation && !request.released_shards.is_empty() {
+        match crate::cluster::placement::place_released(
+            state.store.as_ref(),
+            &node.node_id,
+            &request.released_shards,
+        )
+        .await
+        {
+            Ok(0) => {}
+            Ok(_) => state.placement_wakes.request_pass(),
+            Err(err) => tracing::warn!(
+                node_id = %node.node_id,
+                error = %err,
+                "could not place the successors of the shards this broker released",
+            ),
+        }
+    }
+
     let fleet_features = state
         .store
         .enabled_fleet_features()

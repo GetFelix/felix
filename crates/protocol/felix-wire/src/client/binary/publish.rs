@@ -5,7 +5,7 @@ use serde::de::Error as SerdeError;
 
 use super::{checked_payload_count, min_record_len, take_extension, take_record_block};
 use crate::client::flags::{
-    EXT_RECORD_HEADERS, FLAG_BINARY_PUBLISH_ACKED, FLAG_BINARY_PUBLISH_BATCH,
+    EXT_PUBLISH_SHARD, EXT_RECORD_HEADERS, FLAG_BINARY_PUBLISH_ACKED, FLAG_BINARY_PUBLISH_BATCH,
     FLAG_BINARY_PUBLISH_IDEMPOTENT, FLAG_BINARY_PUBLISH_KEYED,
 };
 use crate::client::frame::{Frame, FrameHeader};
@@ -13,6 +13,9 @@ use crate::error::{Error, Result};
 
 // A keyed frame prefixes the body with a u16 length and the key bytes.
 const KEY_LEN_PREFIX: usize = 2;
+
+// `EXT_PUBLISH_SHARD`: a u32 shard before the key prefix.
+pub(super) const SHARD_PREFIX_LEN: usize = 4;
 
 /// Parsed representation of a binary publish batch frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +27,9 @@ pub struct PublishBatch {
     /// `FLAG_BINARY_PUBLISH_KEYED`. `None` means unkeyed, which is not the same
     /// as an empty key: an empty key is a key, and hashes like any other.
     pub key: Option<Bytes>,
+    /// The shard the client named, from `EXT_PUBLISH_SHARD`, used instead of
+    /// hashing `key`.
+    pub shard: Option<u32>,
     /// Record bodies, each a slice of the decoded frame's payload rather than
     /// a copy, so a retained record keeps its whole frame alive.
     pub payloads: Vec<Bytes>,
@@ -281,21 +287,23 @@ pub fn decode_publish_batch(frame: &Frame) -> Result<PublishBatch> {
     }
     let mut buf = frame.payload.clone();
     let ext = take_extension(frame.header.flags, &mut buf)?;
-    decode_publish_body(
-        buf,
-        frame.header.flags & FLAG_BINARY_PUBLISH_KEYED != 0,
-        ext & EXT_RECORD_HEADERS != 0,
-    )
+    decode_publish_body(buf, frame.header.flags, ext)
 }
 
-/// The batch after any extension word and acked prefix: the key prefix when
-/// `keyed`, the names, then the records, each preceded by its block when
-/// `with_headers`.
-pub(super) fn decode_publish_body(
-    mut buf: Bytes,
-    keyed: bool,
-    with_headers: bool,
-) -> Result<PublishBatch> {
+/// The batch after any extension word and acked prefix: the named shard under
+/// `EXT_PUBLISH_SHARD`, the key prefix when keyed, the names, then the
+/// records, each preceded by its block under `EXT_RECORD_HEADERS`.
+pub(super) fn decode_publish_body(mut buf: Bytes, flags: u16, ext: u32) -> Result<PublishBatch> {
+    let keyed = flags & FLAG_BINARY_PUBLISH_KEYED != 0;
+    let with_headers = ext & EXT_RECORD_HEADERS != 0;
+    let shard = if ext & EXT_PUBLISH_SHARD != 0 {
+        if buf.remaining() < SHARD_PREFIX_LEN {
+            return Err(Error::Incomplete);
+        }
+        Some(buf.get_u32())
+    } else {
+        None
+    };
     // The key prefix comes first, so everything after it is the ordinary body
     // at a shifted offset rather than a second layout to parse.
     let key = if keyed {
@@ -359,6 +367,7 @@ pub(super) fn decode_publish_body(
         namespace,
         stream,
         key,
+        shard,
         payloads,
         record_headers,
     })

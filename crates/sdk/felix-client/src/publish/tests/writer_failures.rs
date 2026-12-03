@@ -4,7 +4,7 @@ use felix_transport::{QuicClient, QuicServer, TransportConfig};
 use felix_wire::{AckMode, Message};
 use tokio::sync::{mpsc, oneshot};
 
-use super::test_publish_permit;
+use super::{acked_request_id, binary_request, binary_request_to, test_publish_permit};
 use crate::publish::writer::{PublishRequest, run_publisher_writer};
 use crate::test_support::{build_server_config, quinn_client_config};
 
@@ -22,12 +22,7 @@ async fn run_publisher_writer_error_drains_queue() -> Result<()> {
         let frame = crate::frame_io::read_frame_into(&mut recv, &mut scratch, false)
             .await?
             .context("missing publish frame")?;
-        let message = Message::decode(frame).context("decode message")?;
-        let request_id = match message {
-            Message::Publish { request_id, .. } => request_id,
-            other => return Err(anyhow::anyhow!("unexpected message: {other:?}")),
-        }
-        .context("missing request_id")?;
+        let request_id = acked_request_id(&frame).context("decode publish")?;
         let ack = Message::publish_error(request_id, "denied");
         let frame = ack.encode().context("encode ack")?;
         send.write_all(&frame.encode()).await.context("write ack")?;
@@ -50,40 +45,20 @@ async fn run_publisher_writer_error_drains_queue() -> Result<()> {
 
     let (resp_tx1, resp_rx1) = oneshot::channel();
     let (resp_tx2, resp_rx2) = oneshot::channel();
-    tx.send(PublishRequest::Message {
-        message: Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "ns".to_string(),
-            stream: "s".to_string(),
-            payload: b"bad".to_vec(),
-            key: None,
-            request_id: Some(1),
-            ack: Some(AckMode::PerMessage),
-        },
-        ack: AckMode::PerMessage,
-        request_id: Some(1),
-        _permit: test_publish_permit(),
-        response: resp_tx1,
-    })
+    tx.send(binary_request(
+        AckMode::PerMessage,
+        Some(1),
+        test_publish_permit(),
+        resp_tx1,
+    ))
     .await
     .context("send request1")?;
-    tx.send(PublishRequest::Message {
-        message: Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "ns".to_string(),
-            stream: "s".to_string(),
-            payload: b"queued".to_vec(),
-            key: None,
-            request_id: Some(2),
-            ack: Some(AckMode::PerMessage),
-        },
-        ack: AckMode::PerMessage,
-        request_id: Some(2),
-        _permit: test_publish_permit(),
-        response: resp_tx2,
-    })
+    tx.send(binary_request(
+        AckMode::PerMessage,
+        Some(2),
+        test_publish_permit(),
+        resp_tx2,
+    ))
     .await
     .context("send request2")?;
     drop(tx);
@@ -118,12 +93,7 @@ async fn run_publisher_writer_ack_mismatch_drains_queue() -> Result<()> {
         let frame = crate::frame_io::read_frame_into(&mut recv, &mut scratch, false)
             .await?
             .context("missing publish frame")?;
-        let message = Message::decode(frame).context("decode message")?;
-        let request_id = match message {
-            Message::Publish { request_id, .. } => request_id,
-            other => return Err(anyhow::anyhow!("unexpected message: {other:?}")),
-        }
-        .context("missing request_id")?;
+        let request_id = acked_request_id(&frame).context("decode publish")?;
         // Neither 9 nor 10: an ack for a request nobody is waiting on.
         let ack = Message::PublishOk {
             request_id: request_id + 100,
@@ -146,40 +116,20 @@ async fn run_publisher_writer_ack_mismatch_drains_queue() -> Result<()> {
 
     let (resp_tx1, resp_rx1) = oneshot::channel();
     let (resp_tx2, resp_rx2) = oneshot::channel();
-    tx.send(PublishRequest::Message {
-        message: Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "ns".to_string(),
-            stream: "s".to_string(),
-            payload: b"bad".to_vec(),
-            key: None,
-            request_id: Some(9),
-            ack: Some(AckMode::PerMessage),
-        },
-        ack: AckMode::PerMessage,
-        request_id: Some(9),
-        _permit: test_publish_permit(),
-        response: resp_tx1,
-    })
+    tx.send(binary_request(
+        AckMode::PerMessage,
+        Some(9),
+        test_publish_permit(),
+        resp_tx1,
+    ))
     .await
     .context("send request1")?;
-    tx.send(PublishRequest::Message {
-        message: Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "ns".to_string(),
-            stream: "s".to_string(),
-            payload: b"queued".to_vec(),
-            key: None,
-            request_id: Some(10),
-            ack: Some(AckMode::PerMessage),
-        },
-        ack: AckMode::PerMessage,
-        request_id: Some(10),
-        _permit: test_publish_permit(),
-        response: resp_tx2,
-    })
+    tx.send(binary_request(
+        AckMode::PerMessage,
+        Some(10),
+        test_publish_permit(),
+        resp_tx2,
+    ))
     .await
     .context("send request2")?;
     drop(tx);
@@ -282,22 +232,12 @@ async fn run_publisher_writer_send_closed_drains_queue() -> Result<()> {
 
     let (resp_tx1, resp_rx1) = oneshot::channel();
     let (resp_tx2, resp_rx2) = oneshot::channel();
-    tx.send(PublishRequest::Message {
-        message: Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "ns".to_string(),
-            stream: "s".to_string(),
-            payload: b"bad".to_vec(),
-            key: None,
-            request_id: Some(7),
-            ack: Some(AckMode::PerMessage),
-        },
-        ack: AckMode::PerMessage,
-        request_id: Some(7),
-        _permit: test_publish_permit(),
-        response: resp_tx1,
-    })
+    tx.send(binary_request(
+        AckMode::PerMessage,
+        Some(7),
+        test_publish_permit(),
+        resp_tx1,
+    ))
     .await
     .context("send publish request")?;
     tx.send(PublishRequest::Finish { response: resp_tx2 })
@@ -347,40 +287,20 @@ async fn run_publisher_writer_publish_batch_error_drains_queue() -> Result<()> {
 
     let (resp_tx1, resp_rx1) = oneshot::channel();
     let (resp_tx2, resp_rx2) = oneshot::channel();
-    tx.send(PublishRequest::Message {
-        message: Message::PublishBatch {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "ns".to_string(),
-            stream: "s".to_string(),
-            payloads: vec![b"a".to_vec(), b"b".to_vec()],
-            key: None,
-            request_id: Some(99),
-            ack: Some(AckMode::PerMessage),
-        },
-        ack: AckMode::PerMessage,
-        request_id: Some(99),
-        _permit: test_publish_permit(),
-        response: resp_tx1,
-    })
+    tx.send(binary_request(
+        AckMode::PerMessage,
+        Some(99),
+        test_publish_permit(),
+        resp_tx1,
+    ))
     .await
     .context("send request1")?;
-    tx.send(PublishRequest::Message {
-        message: Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "ns".to_string(),
-            stream: "s".to_string(),
-            payload: b"queued".to_vec(),
-            key: None,
-            request_id: Some(100),
-            ack: Some(AckMode::PerMessage),
-        },
-        ack: AckMode::PerMessage,
-        request_id: Some(100),
-        _permit: test_publish_permit(),
-        response: resp_tx2,
-    })
+    tx.send(binary_request(
+        AckMode::PerMessage,
+        Some(100),
+        test_publish_permit(),
+        resp_tx2,
+    ))
     .await
     .context("send request2")?;
     drop(tx);
@@ -422,12 +342,9 @@ async fn a_refused_publish_leaves_the_stream_serving_later_ones() -> Result<()> 
             while let Some(frame) =
                 crate::frame_io::read_frame_into(&mut recv, &mut scratch, false).await?
             {
-                let (stream, request_id) = match Message::decode(frame).context("decode")? {
-                    Message::Publish {
-                        stream, request_id, ..
-                    } => (stream, request_id.context("missing request_id")?),
-                    other => return Err(anyhow::anyhow!("unexpected message: {other:?}")),
-                };
+                let batch = felix_wire::binary::decode_acked_publish_batch(&frame)
+                    .context("decode publish")?;
+                let (stream, request_id) = (batch.batch.stream, batch.request_id);
                 let ack = if stream == "absent" {
                     refusal(request_id)
                 } else {
@@ -452,22 +369,13 @@ async fn a_refused_publish_leaves_the_stream_serving_later_ones() -> Result<()> 
 
         let publish = |stream: &str, request_id| {
             let (response, answer) = oneshot::channel();
-            let request = PublishRequest::Message {
-                message: Message::Publish {
-                    shard: None,
-                    tenant_id: "t1".to_string(),
-                    namespace: "ns".to_string(),
-                    stream: stream.to_string(),
-                    payload: b"x".to_vec(),
-                    key: None,
-                    request_id: Some(request_id),
-                    ack: Some(AckMode::PerMessage),
-                },
-                ack: AckMode::PerMessage,
-                request_id: Some(request_id),
-                _permit: test_publish_permit(),
+            let request = binary_request_to(
+                stream,
+                AckMode::PerMessage,
+                Some(request_id),
+                test_publish_permit(),
                 response,
-            };
+            );
             (request, answer)
         };
 
@@ -520,22 +428,12 @@ async fn a_publish_written_then_dropped_reports_a_lost_ack() -> Result<()> {
     let writer_task = tokio::spawn(run_publisher_writer(send, recv, rx, 1024));
 
     let (response, answer) = oneshot::channel();
-    tx.send(PublishRequest::Message {
-        message: Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "ns".to_string(),
-            stream: "s".to_string(),
-            payload: b"lost".to_vec(),
-            key: None,
-            request_id: Some(1),
-            ack: Some(AckMode::PerMessage),
-        },
-        ack: AckMode::PerMessage,
-        request_id: Some(1),
-        _permit: test_publish_permit(),
+    tx.send(binary_request(
+        AckMode::PerMessage,
+        Some(1),
+        test_publish_permit(),
         response,
-    })
+    ))
     .await
     .context("send request")?;
     let err = answer.await.context("response dropped")?.unwrap_err();

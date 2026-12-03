@@ -45,16 +45,12 @@ fn an_untyped_error_stays_a_publish_error() {
     ));
 }
 
-/// The JSON and binary encodings never emit `publish_refused`, whatever
-/// the error: a client that did not send `publish_idempotent` did not
-/// say it could decode one.
+/// The binary encoding never emits `publish_refused`, whatever the error: a
+/// client that did not send `publish_idempotent` did not say it could decode
+/// one.
 #[test]
-fn plain_publishes_are_never_answered_with_a_refusal() {
+fn binary_publishes_are_never_answered_with_a_refusal() {
     let err = anyhow::Error::from(felix_broker::BrokerError::SequenceGap { expected: 4 });
-    assert!(matches!(
-        AckEncoding::Json.refuse(3, &err),
-        Outgoing::Message(Message::PublishError { request_id: 3, .. })
-    ));
     assert!(matches!(
         AckEncoding::Binary.refuse(3, &err),
         Outgoing::PublishAck {

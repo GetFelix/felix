@@ -68,7 +68,7 @@ pub(crate) use admission::{ConnLimits, IdentityKey, IdentityLimits, PublishAdmis
 pub(crate) use commit_ack::CommitAcks;
 pub(crate) use control::{
     handle_acked_binary_publish_batch_control, handle_binary_publish_batch_control,
-    handle_publish_batch_message, handle_publish_message,
+    handle_publish_batch_message,
 };
 pub(crate) use ingress::{PublishTarget, admit_unqueued, decrement_depth, reset_local_depth_only};
 pub(crate) use order::AckOrder;
@@ -79,9 +79,7 @@ pub(crate) use route::{PublishRoute, resolve_route, shard_key_at};
 #[cfg(test)]
 pub(crate) use scheduler::{PublishScheduler, test_channel};
 pub(crate) use stream_cache::StreamHandleCache;
-pub(crate) use uni::{
-    handle_binary_publish_batch_uni, handle_publish_batch_message_uni, handle_publish_message_uni,
-};
+pub(crate) use uni::handle_binary_publish_batch_uni;
 #[cfg(test)]
 pub(crate) use worker::build_publish_context;
 pub(crate) use worker::build_tracked_publish_context;
@@ -363,16 +361,6 @@ impl From<String> for PublishAs {
             publisher: None,
         }
     }
-}
-
-/// Count a publish that arrived on the JSON encoding.
-///
-/// The data path is binary, and the Rust client never emits a JSON publish: the
-/// 0.8 baseline guarantees it the binary frame. Other clients may still send
-/// one, which this counter shows. `frame` separates the single publish from the
-/// batch.
-pub(crate) fn record_json_publish(frame: &'static str) {
-    metrics::counter!("felix_broker_json_publishes_total", "frame" => frame).increment(1);
 }
 
 #[cfg(test)]

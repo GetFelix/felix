@@ -140,6 +140,50 @@ fn a_growing_large_file_is_captured_from_where_the_last_capture_ended() {
     assert_eq!(captured(&small)[0], 9);
 }
 
+/// A large file overwritten in place through the `io` seam below what its
+/// last capture covered, as the mark log is, is captured from the write, and
+/// a crash before the next flush can tear the overwrite.
+#[test]
+fn an_in_place_write_below_the_captured_length_is_captured_and_can_tear() {
+    let root = tempfile::tempdir().expect("dir");
+    let observer = PowerLoss::install(root.path()).expect("install");
+    let file = crate::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(root.path().join("marks"))
+        .expect("create");
+    // The mark log's file is created durably. Without this, a seed may drop
+    // the unsynced name and the crash image has no file to look at.
+    crate::io::sync_dir(root.path()).expect("sync the directory");
+    let len = WHOLE_FILE_UP_TO as usize * 2;
+    crate::io::write_at(&file, &bytes(len, 0), 0).expect("zeros");
+    crate::io::sync_data(&file).expect("sync");
+    // Through the cursor, as the mark log writes.
+    std::io::Seek::seek(&mut &file, std::io::SeekFrom::Start(0)).expect("seek");
+    crate::io::write_all(&file, &bytes(PAGE, 7)).expect("overwrite");
+    crate::io::sync_data(&file).expect("sync");
+    let os = crate::io::os_file(&file).expect("a descriptor");
+    let inode = Inode::of(&os.metadata().expect("stat"), os);
+    let synced = observer.state.lock().files[&inode].clone();
+    assert_eq!(synced.len(), len);
+    assert_eq!(&synced[..PAGE], &bytes(PAGE, 7)[..]);
+
+    crate::io::write_at(&file, &bytes(PAGE, 8), PAGE as u64).expect("overwrite");
+    let mut torn = false;
+    for seed in 0..64 {
+        let image = tempfile::tempdir().expect("image");
+        observer
+            .crash(seed, Writeback::AnySubset, image.path())
+            .expect("crash");
+        let after = std::fs::read(image.path().join("marks")).expect("marks");
+        assert_eq!(&after[..PAGE], &bytes(PAGE, 7)[..], "seed {seed}");
+        let page = &after[PAGE..2 * PAGE];
+        torn |= page.contains(&8) && page.contains(&0);
+    }
+    assert!(torn, "the unsynced overwrite never tore");
+}
+
 /// A file that gets the inode number of one deleted before it is a new
 /// file: its first capture is read whole, not spliced onto the old file's
 /// bytes, and a crash that brings the old name back gives it the old bytes.

@@ -120,8 +120,8 @@ generation start (`felix-replication/src/quorum.rs` `counted_offset`), and publi
 `QuorumMarks` (`felix-replication/src/quorum.rs`). Writers wait in `await_quorum`
 (`felix-replication/src/quorum.rs`), called from the service:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:936` `await_commit` and `:1019` `await_commit`,
-  `serving/quic/handlers/publish/direct.rs:230` `await_commit`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:939` `await_commit` and `:1029` `await_commit`,
+  `serving/quic/handlers/publish/direct.rs:231` `await_commit`
 - MQTT: `serving/mqtt/writes.rs:459` `await_commit`
 - Kafka: `serving/kafka.rs:327` `await_commit`
 - Atomic commits: `serving/commit_ops.rs:439` `await_commit`
@@ -297,7 +297,7 @@ Raft log from Felix's write path and format.
 `crates/server/felix-storage/src/log/config.rs:513` `FsyncMode`), group commit
 (`disk_log/sync.rs`, one flush serves every waiter), the flush itself
 (`disk_log/flush.rs:27` `flush`), the io_uring flusher (`io/uring_fsync.rs`),
-`F_FULLFSYNC` on macOS (`io.rs:320` `F_FULLFSYNC`) and preallocation (`io.rs:204` `preallocate`) all live
+`F_FULLFSYNC` on macOS (`io.rs:325` `F_FULLFSYNC`) and preallocation (`io.rs:209` `preallocate`) all live
 under `DiskLog`. These `disk_log` and `io` paths are in
 `crates/server/felix-storage/src/`. Nothing in `felix-replication` writes a
 file itself: a follower stores records through the broker's `DurableLog`
@@ -1574,10 +1574,12 @@ needs reuses one Felix already depends on for acknowledged data:
   same group commit as every acknowledged publish, with a torn tail repaired
   and interior damage refused on open.
 - The vote and the snapshot metadata are small files written the way
-  `disk_log/replica_state.rs:146` `store` writes replica state: a temporary file, fsynced,
+  `disk_log/replica_state.rs:273` `replace` writes a file: a temporary file, fsynced,
   renamed over the old one, then the directory fsynced (`sync_dir`), so a
   crash leaves the old one or the new one and never neither. The ballot file
-  is written the same way.
+  is written the same way. A Raft log's replica state, written about once a
+  second, instead overwrites the older of two slots in place and syncs its
+  data, which also leaves the old state or the new one.
 - The snapshot data is written the same way, before its metadata, and the log
   is trimmed only after both are durable.
 
