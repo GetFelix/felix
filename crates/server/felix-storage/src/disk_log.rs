@@ -50,10 +50,7 @@ pub mod inspect;
 pub mod layout;
 
 mod append;
-pub(crate) use append::Refused;
 mod ballot;
-#[cfg(feature = "raft")]
-pub(crate) use ballot::VoteFile;
 pub(crate) mod crash_point;
 pub(crate) mod dir_lock;
 pub(crate) mod durable_mark;
@@ -3285,3 +3282,8 @@ fn now_micros() -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+// At the end, so line citations of this file in the docs do not move.
+pub(crate) use append::Refused;
+#[cfg(feature = "raft")]
+pub(crate) use ballot::VoteFile;

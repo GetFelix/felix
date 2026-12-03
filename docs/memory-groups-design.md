@@ -177,8 +177,10 @@ tests for the move:
 
 ### What exists
 
-Nothing openraft can use. `RaftLog` is a `DiskLog` read as an openraft log
-(`raft_log.rs:126` `RaftLog`, `raft_log.rs:184` `DiskLog`). The
+Nothing openraft can use. `RaftLog` is a log of records read as an
+openraft log, over a `RaftStore`: a `DiskLog`, or the frame log that no group
+opens on yet (`raft_log.rs:131` `RaftLog`,
+`raft_log/store.rs:28` `RaftStore`). The
 `AppendOnlyLog` trait has one implementation, the disk log
 (`felix-storage/src/log.rs:28` `AppendOnlyLog`), and `RaftLog` holds the
 concrete type, not the trait.
@@ -218,7 +220,7 @@ installs snapshots.
   exist.
 
 `MemLog` runs openraft's storage suite as `RaftLog` does
-(`raft_log/tests/suite.rs:49` `RaftLogStorage`).
+(`raft_log/tests/suite.rs:50` `RaftLogStorage`).
 
 ### A vote lost on restart
 

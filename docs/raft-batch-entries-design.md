@@ -3,7 +3,10 @@
 Status: decided. The storage frame (step 2) is built. Of step 3, the log of
 frame segments and the entry-to-frame mapping are built
 (`raft_log::frame_log`, `raft_log::entry_frame`), and the frame log takes a
-re-form epoch's start past its base; the Raft log does not use it yet.
+re-form epoch's start past its base. `RaftLog` runs over a storage trait
+(`raft_log::store`) with two stores, the record log and a frame store
+(`raft_log::frame_store`) that has its own group commit, vote and commit
+id. Every group still opens on the record log.
 Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk
