@@ -4,6 +4,11 @@ This page says what must be proven before the per-shard Raft engine replaces
 the hybrid, and before the bridge build is released. It is a checklist with
 sizes and pass conditions. Nothing here is a new design.
 
+The hybrid is deleted and 0.8 has no bridge build or in-place switch: a 0.8
+cluster starts fresh ([`hybrid-retirement.md`](hybrid-retirement.md)). Rows and
+steps below that run the hybrid, the bridge build or the switch record the gate
+as it was set, and no longer run.
+
 The gate itself is defined in [`replication-engine.md`](replication-engine.md)
 ("The no-regression gate", criteria 1 to 7). The engine is in
 [`per-shard-raft.md`](per-shard-raft.md), the control plane's store in
@@ -369,7 +374,7 @@ once per release for the write-up. They do not gate.
 | Raft history rules | Unit tests of each rule, with a history that must fail it | In every campaign | In every campaign |
 | Crash points of the Raft log, the metadata store and the conversion tool | Yes | Fuzz | Green on the release commit |
 | Storage power-loss suite | Eight seeds per scenario | 110 seeds | Green |
-| TLA+ | The registered configs | Walks, and the nightly exhaustive jobs | Every `FelixRaft` config and twin that the pull requests name, including #2244, #2266 and #2267. `FelixRaftPlacementStaleWipeRewind` must pass on the release commit. Run it with `scripts/tla-long-gcp.sh` before the tag (about eight hours; a hosted runner stopped at 39.9M of about 47M distinct states after six, run 46961334861). Last result: not yet run on a VM |
+| TLA+ | The registered configs | Walks, and the nightly exhaustive jobs | Every `FelixRaft` config and twin that the pull requests name, including #2244, #2266 and #2267. `FelixRaftPlacementStaleWipeRewind` must pass on the release commit. Run it with `scripts/tla-long-gcp.sh` before the tag (about eight hours; a hosted runner stopped at 39.9M of about 47M distinct states after six, run 46961334861). Last result: passed, 46,897,862 distinct states, depth 54, 1 h 49 min on 16 cores, at 390a9bb54 |
 | Perf | The fast subset, advisory. Cells 1 and 2 as an engine A/B on pull requests that touch replication or storage | Cells 1, 2 and 4 as a release A/B, six rounds. A fail opens an issue | Every cell of section 3, both comparisons |
 | Failover | Cluster tests | Scale run with a killed leader | Cells 7 and 8 |
 | Groups per broker | No | 2,000 members | 1,500 and 5,000 members. 10,000 is not run on a hosted runner |

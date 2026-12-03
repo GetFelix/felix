@@ -16,8 +16,9 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 
+use super::RaftStore;
+use crate::StorageError;
 use crate::log::Offset;
-use crate::{DiskLog, StorageError};
 
 pub(super) struct Removals {
     /// Removals asked for and not yet finished.
@@ -39,7 +40,7 @@ impl Removals {
     /// Remove `log`'s sealed segments wholly below `before`, behind the
     /// caller. A failed unlink stops the log, since the segments are off its
     /// list by then; one that never started is left for the next purge.
-    pub(super) fn behind(&self, log: &DiskLog, before: Offset) {
+    pub(super) fn behind(&self, log: &impl RaftStore, before: Offset) {
         self.pending.send_modify(|pending| *pending += 1);
         let settle = Settle(Arc::clone(&self.pending));
         let turn = Arc::clone(&self.turn);
@@ -51,7 +52,7 @@ impl Removals {
             let log = log;
             let _turn = turn.lock().await;
             match log.trim_before(before).await {
-                Ok(_) | Err(StorageError::Closed(_)) => {}
+                Ok(()) | Err(StorageError::Closed(_)) => {}
                 Err(err) => tracing::warn!(
                     shard = %log.label(),
                     before,

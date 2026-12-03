@@ -1,6 +1,7 @@
 //! The read side against logs written the way the write side will write
 //! them: one v9 record per entry, stamped with the entry's term plus one.
 
+mod both;
 mod commit_save;
 #[cfg(feature = "sim")]
 mod crash_points;
@@ -31,7 +32,8 @@ use openraft::type_config::alias::{CommittedLeaderIdOf, LogIdOf};
 use tempfile::{TempDir, tempdir};
 
 use super::codec::{entry_from_record, record_from_entry};
-use super::{EntryCodec, RaftLog};
+use super::frame_log::FrameLogConfig;
+use super::{EntryCodec, FrameStore, FrameStoreConfig, RaftLog};
 use crate::DiskLog;
 use crate::disk_log::WriterAt;
 use crate::log::{
@@ -132,6 +134,52 @@ pub(super) fn open(dir: &TempDir) -> RaftLog<Types, Codec> {
     RaftLog::new(log, Codec).expect("a Raft log")
 }
 
+/// [`config`] as a frame log takes it.
+pub(super) fn frame_config(fsync_mode: FsyncMode) -> FrameStoreConfig {
+    FrameStoreConfig {
+        frames: FrameLogConfig {
+            segment_bytes: 200,
+            index_spacing_bytes: 48,
+            preallocate: false,
+            repair_checksum_tail: false,
+        },
+        fsync_mode,
+    }
+}
+
+pub(super) fn open_frames(dir: &TempDir) -> RaftLog<Types, Codec, FrameStore> {
+    let store = FrameStore::open(dir.path(), "t/ns/raft/0", frame_config(FsyncMode::OnCommit))
+        .expect("open");
+    RaftLog::on_frames(store, Codec, super::TailBudget::process()).expect("a Raft log")
+}
+
+/// A store a test suite runs over: each test runs once per store.
+pub(crate) trait Backend: super::RaftStore {
+    fn open_raft(dir: &TempDir) -> RaftLog<Types, Codec, Self>;
+    /// Close the store, so the directory can be opened again.
+    async fn close(raft: RaftLog<Types, Codec, Self>);
+}
+
+impl Backend for DiskLog {
+    fn open_raft(dir: &TempDir) -> RaftLog<Types, Codec, Self> {
+        open(dir)
+    }
+
+    async fn close(raft: RaftLog<Types, Codec, Self>) {
+        raft.disk_log().close().await.expect("close");
+    }
+}
+
+impl Backend for FrameStore {
+    fn open_raft(dir: &TempDir) -> RaftLog<Types, Codec, Self> {
+        open_frames(dir)
+    }
+
+    async fn close(raft: RaftLog<Types, Codec, Self>) {
+        raft.frame_store().close().await.expect("close");
+    }
+}
+
 pub(crate) fn log_id(term: u64, index: u64) -> LogIdOf<Types> {
     LogIdOf::<Types>::new(term.into(), index)
 }
@@ -188,7 +236,9 @@ pub(crate) async fn store(raft: &RaftLog<Types, Codec>, entries: &[TestEntry]) -
     log.sync().await.map_err(io::Error::other)
 }
 
-pub(crate) async fn all(raft: &RaftLog<Types, Codec>) -> io::Result<Vec<TestEntry>> {
+pub(crate) async fn all<S: super::RaftStore>(
+    raft: &RaftLog<Types, Codec, S>,
+) -> io::Result<Vec<TestEntry>> {
     raft.reader().try_get_log_entries(..).await
 }
 

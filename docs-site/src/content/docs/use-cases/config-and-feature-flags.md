@@ -85,8 +85,7 @@ routing table cannot overwrite each other.
 
 Declare the cache with `Quorum` consistency and a write is acknowledged once a
 majority of the shard's replicas hold it, so a leader failover cannot take back
-a value a writer was told was stored. Once `lease_free_reads` is finalized, a
-watch on such a cache sees only committed changes.
+a value a writer was told was stored. A watch on such a cache sees only committed changes.
 
 ```mermaid
 sequenceDiagram
@@ -289,10 +288,8 @@ shards into one prefix watch. `watch_cache` opens one watch per shard, and a pre
 watch that names no shard on a multi-shard cache is refused. A one-shard cache avoids the
 question for config.
 
-**`Quorum` reads depend on a fleet feature.** By default a `Quorum` read
-confirms leadership with the owner's lease, which trusts clocks. After an
-operator finalizes the `lease_free_reads` fleet feature it uses a round of
-confirmations from a majority instead. Each shard is a Raft group, so
+**`Quorum` reads confirm leadership.** A `Quorum` read uses a round of
+confirmations from a majority, so it does not trust clocks. Each shard is a Raft group, so
 its members elect a new leader themselves and a dead leader is replaced
 with the control plane down. The replica election this page used to describe was the
 hybrid's and is retired; see [Failover without the control plane](/deployment/failover-without-control-plane/).

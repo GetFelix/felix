@@ -3,9 +3,12 @@
 //! fsync on commit.
 //!
 //! The count here releases a publisher's acknowledgement and nothing else.
-//! The commit index and the read bound rest on fsynced positions. Votes
-//! compare written logs, which is what keeps such a record from being cut
-//! by a candidate without it. See
+//! The commit index and the read bound rest on flushed positions. On a
+//! broker that fsyncs on commit that means fsynced. Once the fleet has
+//! finalized `raft_written_commit`, a relaxed broker's adapter reports an
+//! append flushed when it is written, so there they move on a written
+//! majority. Votes compare written logs, which is what keeps such a
+//! record from being cut by a candidate without it. See
 //! `docs/per-shard-raft.md`, "Two signals from one append", and
 //! `docs/formal/FelixRaftWritten.tla`.
 

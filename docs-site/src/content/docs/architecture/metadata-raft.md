@@ -424,8 +424,8 @@ heartbeat is also the lease renewal, so liveness and serving authority
 deliberately travel one channel to one authority. The 15 s liveness timeout is the
 lease, and a `Leader` shard has to wait it out (plus a 3.75 s margin) before
 another broker may lead, so faster detection buys nothing safety uses. The
-hybrid's lease-free `Quorum` stream failed over in about 5 s on its followers'
-word. And SWIM's constant-load advantage only pays off at
+Raft group elects its leader on its members' word, and the control plane only
+routes to the one it reports. And SWIM's constant-load advantage only pays off at
 hundreds of nodes, not tens. The full decision, including the asymmetric
 reachability gap that peer-reachability reports would cover more cheaply and
 the triggers for reopening, is in

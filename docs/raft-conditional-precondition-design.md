@@ -195,7 +195,7 @@ message, its own leader append and its own segment write, where today
 several queued batches share one. The fsync is still shared: the Raft log's
 flush task takes every append queued while a flush runs and answers them
 all from one flush of the newest
-(`crates/server/felix-storage/src/raft_log/flush_queue.rs:131` `recv_many`,
+(`crates/server/felix-storage/src/raft_log/flush_queue.rs:134` `recv_many`,
 and `crates/server/felix-storage/src/disk_log/sync.rs`, "Group commit").
 The per-call and per-append work is the cost; whether the refusals saved
 outweigh it is not known until it is measured. No perf cell publishes
