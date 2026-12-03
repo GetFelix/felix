@@ -138,7 +138,7 @@ impl Client {
     /// rather than the shard a key would hash to. For a producer that does its
     /// own partitioning. A shard the stream does not have is refused with
     /// `invalid_request` and nothing is written; a broker that does not
-    /// advertise explicit shards rejects the call without sending anything.
+    /// answer `EXT_PUBLISH_SHARD` rejects the call without sending anything.
     /// Resolves to the batch's first log offset, or `null` as `publish` does.
     #[napi]
     pub async fn publish_on_shard(

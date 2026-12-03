@@ -345,8 +345,8 @@ A client that offers FLAG_BINARY_PUBLISH_ACK_OFFSET gets the log offset of the
 batch's first record on every ack the broker sends after writing it: always
 for an idempotent batch, and for a plain acked publish when the broker acks on
 commit. The offsets agree with the log: a batch published right after an
-n-record batch at offset o lands at o + n, in the binary ack and in a JSON
-publish_ok alike. A client that exposes it returns it from the publish call,
+n-record batch at offset o lands at o + n, in the binary ack and in an
+idempotent publish_ok alike. A client that exposes it returns it from the publish call,
 and returns nothing, not zero, when the broker did not say.
 """
 
@@ -1061,9 +1061,10 @@ id = "explicit_shard.negotiated"
 required = false
 title = "A broker that honours a named shard says so"
 detail = """
-The broker advertises FEATURE_EXPLICIT_SHARD in server_features_hi. A client
-sends shard only to a broker that did; any other would ignore the field and
-route by the key.
+The broker advertises FEATURE_EXPLICIT_SHARD in server_features_hi, and answers
+EXT_PUBLISH_SHARD in server_flags_ext to a client that offered it. A client
+names a shard only to a broker that did; any other would route by the key, or
+refuse the extended publish frame.
 """
 
 [[scenario]]
@@ -1080,9 +1081,9 @@ id = "explicit_shard.out_of_range_is_refused"
 required = false
 title = "A shard the stream does not have is refused, and nothing is written"
 detail = """
-publish_batch and commit naming a shard at or past the stream's shard count are
-refused with invalid_request rather than wrapped onto another shard. The
-shard's next offset is unchanged afterwards.
+A binary publish batch (EXT_PUBLISH_SHARD) and a commit naming a shard at or
+past the stream's shard count are refused with invalid_request rather than
+wrapped onto another shard. The shard's next offset is unchanged afterwards.
 """
 
 # ---------------------------------------------------------------------------

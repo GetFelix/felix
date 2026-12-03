@@ -32,17 +32,7 @@ use crate::error::{Error, Result};
 /// ```
 /// use felix_wire::Message;
 ///
-/// let message = Message::Publish {
-///     tenant_id: "t1".to_string(),
-///     namespace: "default".to_string(),
-///     stream: "updates".to_string(),
-///     payload: b"hello".to_vec(),
-///     // No routing key: shard 0, exactly as before routing keys existed.
-///     key: None,
-///     shard: None,
-///     request_id: None,
-///     ack: None,
-/// };
+/// let message = Message::ProducerInit { request_id: 7 };
 /// let frame = message.encode().expect("encode");
 /// let decoded = Message::decode(frame).expect("decode");
 /// assert_eq!(message, decoded);
@@ -306,7 +296,7 @@ pub enum Message {
     /// picked from that width. A stream deleted and created again at another
     /// width leaves the client holding a stale one, and keys now sharing a
     /// shard can go out on two writers. The broker compares each keyed batch
-    /// (`publish_batch`, `publish_idempotent` and the binary batch frames) to
+    /// (`publish_idempotent` and the binary batch frames) to
     /// the stream named here against its own width for it, and refuses one
     /// that disagrees: `stale_width` when acknowledged, dropped when not.
     ///
@@ -321,72 +311,6 @@ pub enum Message {
         /// Absent is `modulo`, as on `stream_shards_view`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         routing: Option<crate::routing::ShardRouting>,
-    },
-    /// Publish a single payload to a stream.
-    Publish {
-        tenant_id: String,
-        namespace: String,
-        stream: String,
-        #[serde(with = "crate::client::message::base64_serde::base64_bytes")]
-        payload: Vec<u8>,
-        /// Which shard this record belongs to, resolved by hashing.
-        ///
-        /// Absent means shard 0, which is what every record did before routing
-        /// keys existed and what a single-shard stream does regardless. Present
-        /// means the broker hashes it against the stream's shard count.
-        ///
-        /// **Ordering is per key, not per stream.** Two records with the same
-        /// key are ordered with respect to each other; two with different keys
-        /// may be applied by different brokers in either order. A stream with
-        /// one shard keeps total order whatever keys are used, which is what
-        /// makes this safe to add.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            with = "crate::client::message::base64_serde::base64_option_bytes"
-        )]
-        key: Option<Bytes>,
-        /// The shard to write to, used instead of hashing `key`. Out of range
-        /// for the stream is refused with `invalid_request`. The key still
-        /// travels for whatever else reads it. Absent routes by `key`, as
-        /// every client did before. Sent only to a broker that advertised
-        /// `FEATURE_EXPLICIT_SHARD`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        shard: Option<u32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        request_id: Option<u64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        ack: Option<AckMode>,
-    },
-    /// Publish a batch of payloads in a single request.
-    PublishBatch {
-        tenant_id: String,
-        namespace: String,
-        stream: String,
-        #[serde(with = "crate::client::message::base64_serde::base64_vec")]
-        payloads: Vec<Vec<u8>>,
-        /// One key for the whole batch, with the same semantics as
-        /// `Publish.key`. A batch is routed as a unit, so every record in it
-        /// shares a shard — splitting a batch across shards would make it
-        /// several batches with several acknowledgements, which is not what
-        /// the caller asked for.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            with = "crate::client::message::base64_serde::base64_option_bytes"
-        )]
-        key: Option<Bytes>,
-        /// The shard to write to, used instead of hashing `key`. Out of range
-        /// for the stream is refused with `invalid_request`. The key still
-        /// travels for whatever else reads it. Absent routes by `key`, as
-        /// every client did before. Sent only to a broker that advertised
-        /// `FEATURE_EXPLICIT_SHARD`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        shard: Option<u32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        request_id: Option<u64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        ack: Option<AckMode>,
     },
     /// Publish ack with request id.
     PublishOk {
@@ -433,16 +357,18 @@ pub enum Message {
         stream: String,
         #[serde(with = "crate::client::message::base64_serde::base64_vec")]
         payloads: Vec<Vec<u8>>,
-        /// Routes the batch like `PublishBatch.key`. The sequence is per
-        /// shard, so a producer keeps one counter per key's shard.
+        /// The batch's routing key, hashed against the stream's width like a
+        /// binary batch's key. The sequence is per shard, so a producer keeps
+        /// one counter per key's shard.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             with = "crate::client::message::base64_serde::base64_option_bytes"
         )]
         key: Option<Bytes>,
-        /// Names the shard as on `publish_batch`. The sequence is then the
-        /// named shard's.
+        /// The shard to write to, used instead of hashing `key`. Out of range
+        /// for the stream is refused with `invalid_request`. The sequence is
+        /// then the named shard's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shard: Option<u32>,
         request_id: u64,
@@ -464,16 +390,16 @@ pub enum Message {
         stream: String,
         #[serde(with = "crate::client::message::base64_serde::base64_vec")]
         payloads: Vec<Vec<u8>>,
-        /// Routes the batch like `PublishBatch.key`. The expected offset is
-        /// the tail of the shard the key routes to.
+        /// Routes the batch like `publish_idempotent.key`. The expected
+        /// offset is the tail of the shard the key routes to.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             with = "crate::client::message::base64_serde::base64_option_bytes"
         )]
         key: Option<Bytes>,
-        /// Names the shard as on `publish_batch`; the expected offset is
-        /// then that shard's tail.
+        /// Names the shard as on `publish_idempotent`; the expected offset
+        /// is then that shard's tail.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shard: Option<u32>,
         expected_offset: u64,

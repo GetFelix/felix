@@ -534,3 +534,92 @@ async fn recovery_of_v9_directories_never_panics() {
         }
     }
 }
+
+/// A frame segment of `count` batches with pseudo-random records.
+fn build_frame_segment(rng: &mut Rng, count: usize) -> Vec<u8> {
+    use bytes::Bytes;
+    use felix_storage::segment::frame::{
+        Frame, FrameBody, FrameKind, FrameRecord, FrameSegmentHeader, encode_frame,
+    };
+    let mut bytes = FrameSegmentHeader {
+        base_offset: 40,
+        first_index: 3,
+        created_at_micros: 1,
+    }
+    .encode()
+    .to_vec();
+    let mut offset = 40;
+    for i in 0..count {
+        let records: Vec<FrameRecord> = (0..rng.below(4))
+            .map(|_| FrameRecord {
+                timestamp_micros: rng.next_u64(),
+                payload: Bytes::from(rng.bytes_below(24)),
+                headers: (rng.below(2) == 0).then(|| Bytes::from(rng.bytes_below(8))),
+                publisher: (rng.below(2) == 0).then(|| Bytes::from(rng.bytes_below(8))),
+            })
+            .collect();
+        let frame = Frame {
+            kind: if records.is_empty() {
+                FrameKind::Blank
+            } else {
+                FrameKind::Data { producer: None }
+            },
+            index: 3 + i as u64,
+            generation: 1,
+            base_offset: offset,
+            body: if records.is_empty() {
+                FrameBody::Opaque(Bytes::new())
+            } else {
+                FrameBody::Records(records)
+            },
+        };
+        offset = frame.end_offset().expect("end");
+        encode_frame(&mut bytes, &frame);
+    }
+    bytes
+}
+
+#[test]
+fn damaging_a_frame_segment_keeps_whole_frames_or_refuses() {
+    use felix_storage::segment::TailRepair;
+    use felix_storage::segment::frame::scan::scan_frames;
+    use felix_storage::segment::frame::{FRAME_SEGMENT_HEADER_LEN, decode_frame, encode_frame};
+
+    let mut rng = Rng::new(0xF4A3E);
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("frames.log");
+    for iteration in 0..300 {
+        let frames = 1 + rng.below(6);
+        let mut bytes = build_frame_segment(&mut rng, frames);
+        if rng.below(2) == 0 {
+            let at = rng.below(bytes.len());
+            bytes[at] ^= 1u8 << rng.below(8);
+        } else {
+            let keep = rng.below(bytes.len() + 1);
+            bytes.truncate(keep);
+        }
+        // Whatever decodes as a frame is exactly what the encoder writes.
+        let body = &bytes[(FRAME_SEGMENT_HEADER_LEN as usize).min(bytes.len())..];
+        if let Ok((frame, used)) = decode_frame(body) {
+            let mut again = Vec::new();
+            encode_frame(&mut again, &frame);
+            assert_eq!(again.as_slice(), &body[..used as usize]);
+        }
+        std::fs::write(&path, &bytes).expect("write");
+        let repair = TailRepair {
+            checksum_tail: rng.below(2) == 0,
+            unsynced_from: None,
+        };
+        match scan_frames(&path, 0, "fuzz/shard/0", 64, repair) {
+            Ok(scan) => {
+                assert!(scan.valid_bytes <= bytes.len() as u64, "{iteration}");
+                assert_eq!(scan.next_index - 3, scan.frame_count, "{iteration}");
+                if scan.torn_tail.is_none() {
+                    assert_eq!(scan.valid_bytes, bytes.len() as u64, "{iteration}");
+                }
+            }
+            Err(StorageError::Corruption(detail)) => assert!(detail.site.position.is_some()),
+            Err(other) => panic!("iteration {iteration}: unexpected error kind: {other}"),
+        }
+    }
+}

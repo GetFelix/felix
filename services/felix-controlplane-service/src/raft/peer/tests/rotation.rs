@@ -15,14 +15,14 @@ use super::super::live::{LivePeerTls, PeerTrust};
 use super::super::{PeerSecurity, PeerTls, client_tls, fingerprint};
 use crate::auth::cert_binding::PeerCertificates;
 
-const CLUSTER: &str = "rot-cluster";
+pub(super) const CLUSTER: &str = "rot-cluster";
 
-struct Ca {
+pub(super) struct Ca {
     issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
     pem: String,
 }
 
-fn ca() -> Ca {
+pub(super) fn ca() -> Ca {
     let key = rcgen::KeyPair::generate().expect("ca key");
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("ca params");
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -35,13 +35,13 @@ fn ca() -> Ca {
 
 /// Write a certificate naming member `id` into `dir`'s cert and key files,
 /// replacing what is there. Returns its DER.
-fn issue(ca: &Ca, dir: &Path, id: u64) -> CertificateDer<'static> {
+pub(super) fn issue(ca: &Ca, dir: &Path, id: u64) -> CertificateDer<'static> {
     issue_with(ca, dir, id, |_| {})
 }
 
 /// [`issue`], with `edit` applied to the certificate first. It covers
 /// `localhost` and ends in 2099 unless `edit` says otherwise.
-fn issue_with(
+pub(super) fn issue_with(
     ca: &Ca,
     dir: &Path,
     id: u64,
@@ -62,7 +62,7 @@ fn issue_with(
     cert.der().clone()
 }
 
-fn member_security(ca: &Ca, dir: &Path) -> PeerSecurity {
+pub(super) fn member_security(ca: &Ca, dir: &Path) -> PeerSecurity {
     std::fs::write(dir.join("ca.pem"), &ca.pem).expect("write ca");
     if !dir.join("revoked.txt").exists() {
         std::fs::write(dir.join("revoked.txt"), "").expect("revoked file");
@@ -82,7 +82,7 @@ fn member_security(ca: &Ca, dir: &Path) -> PeerSecurity {
 
 /// Serve, through the member's own peer listener, a route answering the
 /// fingerprint of the client certificate the connection was opened with.
-async fn serve(security: &PeerSecurity) -> u16 {
+pub(super) async fn serve(security: &PeerSecurity) -> u16 {
     let router = axum::Router::new().route(
         "/who",
         axum::routing::get(
@@ -106,7 +106,8 @@ async fn serve(security: &PeerSecurity) -> u16 {
 
 type Stream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
 
-/// Open a connection as `security`'s member; the server's leaf fingerprint.
+/// Open a connection as `security`'s member to member 1; the server's leaf
+/// fingerprint.
 async fn connect(security: &PeerSecurity, port: u16) -> std::io::Result<(Stream, String)> {
     let live = security
         .tls
@@ -114,7 +115,7 @@ async fn connect(security: &PeerSecurity, port: u16) -> std::io::Result<(Stream,
         .expect("tls")
         .live(CLUSTER)
         .expect("live");
-    let config = client_tls(live, CLUSTER).expect("client tls");
+    let config = client_tls(live, CLUSTER, 1).expect("client tls");
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
     let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
         .connect(ServerName::try_from("localhost").expect("name"), tcp)

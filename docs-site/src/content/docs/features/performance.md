@@ -679,9 +679,8 @@ queueing and flow-control effects.
 
 Felix is CPU-bound for:
 - QUIC encryption (TLS 1.3 AEAD, always on)
-- Wire encoding/decoding: binary by default for unacknowledged publishes
-  and always for event delivery; JSON only for acked publishes and explicit
-  `publish_json`/`publish_batch_json` calls
+- Wire encoding/decoding: binary for every publish, acked or not, and for
+  event delivery
 - Fanout: encoding happens once per publish batch and the encoded frame is
   shared across subscribers (not re-encoded per subscriber), so this scales
   with publish rate rather than `publish rate × fanout`

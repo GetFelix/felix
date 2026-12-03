@@ -467,6 +467,11 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 };
             }
         }
+        // Closed and reported since this write came in: a successor may be
+        // answering for the shard now.
+        if ingress.is_some_and(|ingress| !ingress.fence().answerable(key, generation)) {
+            return Sent::Refused(Refusal::NotOwner);
+        }
         Sent::Written
     }
 

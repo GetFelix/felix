@@ -181,8 +181,17 @@ pub const FLAG_EXTENDED: u16 = 0x8000;
 /// The block's layout is [`RecordHeaders`](crate::RecordHeaders).
 pub const EXT_RECORD_HEADERS: u32 = 0x0000_0001;
 
+/// Extension bit on a publish batch: the batch goes to the shard named by a
+/// big-endian `u32` that follows the acked and producer prefixes and comes
+/// before the routing key, instead of the shard its key hashes to.
+///
+/// A shard the stream does not have is refused with `invalid_request`. A key
+/// may still travel with it, and routes nothing. Valid only on a publish
+/// batch; an event batch carrying it is refused.
+pub const EXT_PUBLISH_SHARD: u32 = 0x0000_0002;
+
 /// Every extension bit this version implements.
-pub const KNOWN_EXT_FLAGS: u32 = EXT_RECORD_HEADERS;
+pub const KNOWN_EXT_FLAGS: u32 = EXT_RECORD_HEADERS | EXT_PUBLISH_SHARD;
 
 /// Every flag bit this version understands, apart from [`FLAG_EXTENDED`].
 ///
