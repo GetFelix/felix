@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796255215543,
+  "lastUpdate": 1796256168876,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -77740,6 +77740,58 @@ window.BENCHMARK_DATA = {
             "range": "10057.66",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1245346.60\nmean: 1247601.88\nstdev: 10057.66\ncv: 0.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bd4e9ad9afe6340b4af49e706efe2959d7ed77e0",
+          "message": "test(cache): a watch's resume offset may trail the edge by its own mark (#3431) (#3541)\n\n* test(cache-watch): the Raft watch resume offset is checked against the edge before the watch, not one read after it (#3431)\n\nSpec-Unaffected: test only\n\n* test(cache-watch): a delete's offset comes from its own entry, not the edge read after it (#3431)\n\nSpec-Unaffected: test only",
+          "timestamp": "2026-12-02T23:55:51Z",
+          "tree_id": "fafb55ca356103a931b2b070ec2a885638067186",
+          "url": "https://github.com/GetFelix/felix/commit/bd4e9ad9afe6340b4af49e706efe2959d7ed77e0"
+        },
+        "date": 1796256168144,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 564583.53,
+            "range": "52238.06",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 564583.53\nmean: 561934.63\nstdev: 52238.06\ncv: 9.30%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 564583.53,
+            "range": "52238.06",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 564583.53\nmean: 561934.63\nstdev: 52238.06\ncv: 9.30%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 129060.79,
+            "range": "3031.45",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 129060.79\nmean: 128675.53\nstdev: 3031.45\ncv: 2.36%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1290607.85,
+            "range": "30314.51",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1290607.85\nmean: 1286755.30\nstdev: 30314.51\ncv: 2.36%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
