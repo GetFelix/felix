@@ -146,6 +146,15 @@ Why each case keeps what it promised:
   reached the disk; the newest-segment scan cuts the rest. The result is a
   prefix no shorter than `durable`.
 
+Every delete of a provisional file outside the open (truncate, `reset_to`,
+`restart_at`) syncs the directory before it returns, so a deleted N+1 can
+never come back for the keep rule to judge. A header field, such as the
+term of N+1's first entry checked against N's tail, would also work, but
+the directory sync needs no format change,
+it matches what `remove_segment` already does for live segments
+(`frame_log.rs:1163-1171`), and it costs one directory sync on a leader
+change, which is rare.
+
 The old "unfinished" check (`frame_log.rs:970`) stays for live segments
 created by `reset_to` and `restart_at`.
 
@@ -165,13 +174,21 @@ handle and a roll sequence number) and `cuts` under one `log.read()`
 3. Take the seal lock. Check that the slot still holds the captured
    sequence, that both syncs succeeded, and that the log is not poisoned.
    Under `log.write()`, rename `pending-<n>.frames` and `.fidx` to their
-   real names and update the active path field. Release `log`.
-4. Still under the seal lock, `sync_dir`. It is a journal commit on ext4,
-   so it stays off `log`.
-5. Under `log.write()`, check `cuts` as today, clear the slot, call
-   `synced_by`, raise `durable`, and publish the seal's sequence on a
-   `sealed` watch. Release both locks, call the progress hook, and start
-   building the next spare.
+   real names, update the active path field and mark the slot renamed.
+   Release `log` and the seal lock.
+4. `sync_dir`, with no lock held. It is a journal commit on ext4, and
+   truncate and purge take the seal lock on the core path, so neither
+   waits on it.
+5. Under `log.write()`, check `cuts` as today and that the slot still holds
+   the captured sequence, then clear the slot, call `synced_by`, raise
+   `durable`, and publish the seal's sequence on a `sealed` watch. Release
+   `log`, call the progress hook, and start building the next spare.
+
+A slot marked renamed still counts as pending until step 5 clears it: the
+rename may not be on disk yet. A power cut then leaves N+1 provisional,
+and the keep rule keeps it because N was synced in step 1. So purge must
+not remove N, and a truncate at or past N+1 runs `sync_dir` itself before
+it cuts N+1.
 
 Without a pending slot the flush is today's flush and takes no seal lock.
 The guards carry over from the reviews of the `DiskLog` version:
@@ -211,13 +228,18 @@ At most one seal is pending. While one is, the active segment may grow past
 overshoot is sized from the log's flush p99 (`write_rate x 2 x flush p99`,
 capped), and each append that reaches the ceiling is counted.
 
-The wait at the ceiling happens with no lock held, since the flush needs
-`log` to capture and to rename. `FrameLog::append` writes frames until the
-next one would need a second roll while a seal is pending, and returns the
-frames it did not write with the pending sequence. `Inner::append`
-(`frame_store.rs:246-290`) calls `moved`, drops `log.write()`, waits on the
-`sealed` watch for that sequence (or for the log to be poisoned or
-stopped), then takes `log.write()` again and appends the rest. The append
+The wait at the ceiling holds no lock and no blocking worker. The flush
+needs `log` to capture and to rename, and under sim
+`felix_common::blocking::spawn` is a plain task on the one runtime
+(`felix-common/src/blocking.rs`), so a blocking wait there could keep the
+releasing flush from ever running. `FrameLog::append` writes frames until
+the next one would need a second roll while a seal is pending, and returns
+the frames it did not write with the pending sequence. `Inner::append`
+(`frame_store.rs:246-290`) calls `moved` and returns them from the
+blocking closure. The async `append_pending_at_timed` (`:556-566`) awaits
+the `sealed` watch for that sequence (or the log being poisoned or
+stopped), then spawns the second half, which takes `log.write()` again and
+appends the rest. The append
 issues no sync and seals nothing itself. openraft does not run another
 append or a truncate on the same log while this one is outstanding, so
 the split is invisible to it. A failure in the second half is handled as a
@@ -236,24 +258,28 @@ All of these take the seal lock before `log.write()`
 
 - **Truncate** (Raft's cut of an uncommitted suffix, `frame_store.rs:600`,
   `truncate_after` at `frame_log.rs:588`).
-  - A cut below N+1's first index deletes the pending N+1, cuts and syncs
-    N as today, and clears the slot. A flush that captured the slot then
-    fails its sequence check at step 3.
-  - A cut at or past N+1's first index finishes the seal first, holding
-    the seal lock and `log.write()` (steps 1 to 5 inline), then cuts N+1
-    as today. Otherwise `truncate_after`'s `synced = last` (`:658`) would
+  - A cut below N+1's first index deletes the pending N+1 and syncs the
+    directory, then cuts and syncs N as today and clears the slot. A flush
+    that captured the slot then fails its sequence check at step 3. The
+    directory sync is what makes the delete stick. Without it, a new
+    leader can refill N up to N+1's old first index, a power cut can undo
+    the unlink, and the keep rule would accept the old N+1, putting
+    truncated entries back behind entries of a newer term.
+  - A cut at or past N+1's first index finishes the seal first (steps 1
+    to 5 inline, or only `sync_dir` if the slot is already renamed), then
+    cuts N+1 as today. Otherwise `truncate_after`'s `synced = last` (`:658`) would
     claim entries in N+1 that are not durable.
 
   The core waits on this, but only on a leader change in the window of
   about one flush after a roll.
 - **Purge** (`trim_before`, `frame_store.rs:673`, and `purge_through`,
-  `frame_log.rs:690`). Purge stops before N while its seal is pending and
-  removes it on a later purge. openraft's purge is lazy, so this costs only
+  `frame_log.rs:690`). Purge stops before N until step 5 clears the slot,
+  renamed or not, and removes it on a later purge. openraft's purge is lazy, so this costs only
   disk space, and the seal's file handle never points at a removed
   segment.
 - **`reset_to` and `restart_at`** (`frame_store.rs:624`,
   `frame_log.rs:716`). They empty the slot and delete the provisional files
-  with the rest. The new segment is created and synced before the old ones
+  with the rest, and sync the directory before returning. The new segment is created and synced before the old ones
   go, as today.
 - **`start_epoch`** (`frame_log.rs:506`). It finishes any pending seal and
   keeps its inline roll; re-forms are rare.
@@ -367,10 +393,21 @@ suites in `raft_log/frame_store/tests/crash_points.rs` and
   check fails. The same test with the flush parked inside step 3 checks
   the lock order: it must finish within a timeout, and taking `log` before
   the seal lock in truncate makes it hang.
-- **The ceiling.** Fill a segment to the ceiling with the seal parked
-  before step 3. The append must wait, issue no sync of its own, and finish
-  once the seal is released. With the wait moved back under `log.write()`,
-  the flush cannot capture or rename and the test times out.
+- **The ceiling.** Under sim, fill a segment to the ceiling with the seal
+  parked before step 3. The append must wait, issue no sync of its own, and
+  finish once the seal is released. With the wait moved back under
+  `log.write()`, or into the blocking closure, the flush cannot run and
+  the test times out.
+- **A truncated N+1 stays gone.** Roll, truncate below N+1's first index,
+  append under a newer term until N ends exactly at N+1's old first index,
+  then cut the power with unsynced directory changes lost. The reopened log
+  must hold only the newer-term entries above the cut, and no old entry.
+  With the truncate's directory sync removed, the old N+1 comes back and
+  the keep rule accepts it.
+- **Purge and truncate do not wait on `sync_dir`.** Have sim fs delay
+  `sync_dir` by 3 s during step 4. A truncate and a purge must take the
+  seal lock and return without waiting for it. With the seal lock held
+  across step 4, they wait 3 s.
 - **The fallback without a spare.** Roll with no spare ready, then cut the
   power before step 2. The open must succeed. With the fallback using
   `create_segment`, N is torn behind a live N+1 and the open fails.
