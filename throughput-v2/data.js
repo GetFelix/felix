@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796265188170,
+  "lastUpdate": 1796268759117,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -78000,6 +78000,58 @@ window.BENCHMARK_DATA = {
             "range": "40633.88",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1807384.10\nmean: 1805357.03\nstdev: 40633.88\ncv: 2.25%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2a7b569a24856f56d12f704b4e1e7aac702eda2e",
+          "message": "docs(site): plainer prose across the docs site (#3552)\n\nEdits the wording of 105 pages so they read less stiffly: bold-label\nbullet lists become sentences, staged openers and one-line closers go,\ncontrasts used only for effect are stated directly, passive sentences get\nan actor, and Title Case headings in the broker API page move to sentence\ncase (anchors are unchanged). No fact, number, command, code block, link\nor status marker changes.\n\nThe Rust client examples file is re-blessed because it records the line\neach example sits on.",
+          "timestamp": "2026-12-02T19:09:38-08:00",
+          "tree_id": "f1a847c7cee4d76406923908f362df82bbd960b0",
+          "url": "https://github.com/GetFelix/felix/commit/2a7b569a24856f56d12f704b4e1e7aac702eda2e"
+        },
+        "date": 1796268758368,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 735778.72,
+            "range": "81377.46",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 735778.72\nmean: 714684.44\nstdev: 81377.46\ncv: 11.39%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 735778.72,
+            "range": "81377.46",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 735778.72\nmean: 714684.44\nstdev: 81377.46\ncv: 11.39%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 169782.09,
+            "range": "4798.83",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 169782.09\nmean: 171408.88\nstdev: 4798.83\ncv: 2.80%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1697820.94,
+            "range": "47988.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1697820.94\nmean: 1714088.84\nstdev: 47988.26\ncv: 2.80%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
