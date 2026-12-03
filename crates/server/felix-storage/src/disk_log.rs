@@ -531,11 +531,7 @@ impl DiskLog {
                     segments.check_open()?;
                     let log_base = segments.base_offset();
                     let carried = producers::CarriedFrom::new(inner.producers.lock().carried());
-                    (
-                        log_base,
-                        segments.first_markable_offset().max(log_base),
-                        carried,
-                    )
+                    (log_base, log_base, carried)
                 };
                 while next < base {
                     let records = {
@@ -702,7 +698,7 @@ impl DiskLog {
     /// at offsets their sender never assigned.
     ///
     /// `writers` names the generations that wrote the records where they
-    /// came from; a v9 segment stamps them with those, never its own.
+    /// came from; the records are stamped with those, never this log's own.
     pub async fn append_pending_at(
         &self,
         first_offset: Offset,
@@ -975,7 +971,6 @@ impl DiskLog {
                 Some(last) if operation.config.raft_log && last >= base => segments
                     .read_plan(last)
                     .generation_at(last, &operation.label)?
-                    .flatten()
                     .unwrap_or(0),
                 _ => 0,
             };
@@ -1072,8 +1067,8 @@ impl DiskLog {
             .record(generation, start_offset)
     }
 
-    /// Note that this broker leads the log at `generation` from now on. A v9
-    /// segment stamps the leader's own appends with it, and refuses them once
+    /// Note that this broker leads the log at `generation` from now on. A Raft
+    /// log stamps the leader's own appends with it, and refuses them once
     /// the log accepts a newer generation: that belongs to another leader,
     /// even after this log records where it begins (a deposed leader's
     /// history takes the new leader's labels). Only rises; kept in memory,
@@ -1082,16 +1077,6 @@ impl DiskLog {
         self.inner
             .led_generation
             .fetch_max(generation.saturating_add(1), Ordering::AcqRel);
-    }
-
-    /// Whether this log stamps records with the generation that wrote them,
-    /// or may soon: its active segment is v9, or its gate has said yes or
-    /// would now. A sender ships the writers of a batch only then, so a
-    /// cluster that has not finalized `record_generations` sends what it
-    /// always did.
-    pub fn stamps_generations(&self) -> bool {
-        self.inner.config.generations.heard()
-            || self.inner.segments.read().active().holds_generations()
     }
 
     /// Note that the leader wrote `generation`'s start record at `offset`.
@@ -2075,7 +2060,7 @@ fn committed_generation_here(
     if last < segments.base_offset() {
         return Ok(Some(saved));
     }
-    let Some(Some(found)) = segments.read_plan(last).generation_at(last, label)? else {
+    let Some(found) = segments.read_plan(last).generation_at(last, label)? else {
         return Ok(None);
     };
     let same_entry = found == saved || (lowered && found < saved);
@@ -2100,7 +2085,7 @@ fn another_entry_is_there(
         return Ok(false);
     }
     Ok(match segments.read_plan(last).generation_at(last, label)? {
-        Some(Some(found)) if found != crate::log::UNKNOWN_WRITER => {
+        Some(found) if found != crate::log::UNKNOWN_WRITER => {
             found > saved || (!lowered && found != saved)
         }
         _ => false,
@@ -2147,8 +2132,6 @@ pub enum WriterAt {
     /// No record: the offset is below the oldest segment, or at or past the
     /// tail.
     Absent,
-    /// A record in a segment older than format v9, which keeps no generation.
-    Unstamped,
     /// The generation stamped on the record. [`crate::log::UNKNOWN_WRITER`]
     /// means the writer is not known, never that generation 0 wrote it.
     Generation(u64),
@@ -2209,8 +2192,7 @@ impl DiskLog {
                     tail,
                     match found? {
                         None => WriterAt::Absent,
-                        Some(None) => WriterAt::Unstamped,
-                        Some(Some(generation)) => WriterAt::Generation(generation),
+                        Some(generation) => WriterAt::Generation(generation),
                     },
                 ));
             }
@@ -2426,8 +2408,7 @@ impl PendingAppend {
 struct Snapshot {
     as_of: Offset,
     producers: ProducerState,
-    /// `None` while the log holds no v7 segment, so has no trims to save.
-    head: Option<Vec<head::HeadEntry>>,
+    head: Vec<head::HeadEntry>,
 }
 
 /// Shared state behind every clone of a [`DiskLog`].
@@ -2879,17 +2860,12 @@ impl LogInner {
     /// snapshots taken at a rollover. Called holding the `segments` write
     /// lock.
     ///
-    /// The producer state is taken even when empty, which is almost every
-    /// log: without a snapshot an open has to read every v3 sealed segment to
-    /// learn there is nothing in them. The head entries are taken once the
-    /// log is on v7, for the same reason.
+    /// Both are taken even when empty, which is almost every log: without a
+    /// snapshot an open has to read every sealed segment to learn there is
+    /// nothing in them.
     fn snapshot(&self, segments: &SegmentSet) -> Snapshot {
         let producers = self.producers.lock().clone();
-        let head = {
-            let head = self.head.lock();
-            (!head.entries().is_empty() || segments.newest_sealed_holds_trims())
-                .then(|| head.entries().to_vec())
-        };
+        let head = self.head.lock().entries().to_vec();
         Snapshot {
             as_of: segments.tail_offset(),
             producers,
@@ -2913,9 +2889,7 @@ impl LogInner {
                 "could not save the producer snapshot; the next open reads further back",
             );
         }
-        if let Some(entries) = &snapshot.head
-            && let Err(err) = head::store(&self.dir, snapshot.as_of, entries)
-        {
+        if let Err(err) = head::store(&self.dir, snapshot.as_of, &snapshot.head) {
             tracing::warn!(
                 shard = %self.label,
                 error = %err,

@@ -231,7 +231,7 @@ pub(super) fn rebuild(
                 .collect::<Vec<_>>(),
             as_of.max(base),
         ),
-        None => (Vec::new(), segments.first_trimmable_offset().max(base)),
+        None => (Vec::new(), base),
     };
     let to = if active_has_trims { tail } else { active_base };
     let read_sealed = from < active_base;

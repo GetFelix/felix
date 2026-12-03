@@ -489,8 +489,8 @@ async fn a_crash_before_a_trim_is_synced_leaves_no_floor_or_its_floor() {
         ..quiet(FsyncMode::None)
     };
     let log = DiskLog::open(dir.path(), "t/ns/s/0", config.clone()).expect("open");
-    // A trim asking for nothing puts the log on v7 first, so the one under
-    // test lands in the same segment as the records before it.
+    // A trim asking for nothing goes first, so the one under test lands in
+    // the same segment as the records before it.
     log.append(&[trim(0, "v7")]).await.expect("trim");
     fill(&log, 1..6).await;
     log.sync().await.expect("sync");

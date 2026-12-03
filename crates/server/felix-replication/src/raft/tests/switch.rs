@@ -10,12 +10,10 @@ use felix_storage::DiskLog;
 const SEAL: u64 = 5;
 
 fn hybrid() -> LogConfig {
-    let config = LogConfig {
+    LogConfig {
         raft_log: false,
         ..log_config()
-    };
-    config.generations.open_when(|| true);
-    config
+    }
 }
 
 fn record(payload: &[u8], mark: RecordMark) -> AppendRecord {
@@ -48,7 +46,11 @@ async fn sealed_copy(dir: &Path, payloads: &[&[u8]], tail: &[&[u8]]) -> u64 {
         .iter()
         .map(|p| record(p, RecordMark::None))
         .collect();
-    log.append(&records).await.expect("append");
+    // The hybrid's leader stamped its records; this log is not a Raft log,
+    // so the test names the writer.
+    log.append_at_generation_for_tests(&records, 1)
+        .await
+        .expect("append");
     lead(&log, SEAL).await;
     let n = log.tail_offset().await.expect("tail");
     let mut side = Vec::new();
@@ -66,13 +68,15 @@ async fn sealed_copy(dir: &Path, payloads: &[&[u8]], tail: &[&[u8]]) -> u64 {
         cursors: side[1],
     };
     let seal = log
-        .append(&[base.record(1_700_000_000)])
+        .append_at_generation_for_tests(&[base.record(1_700_000_000)], SEAL)
         .await
         .expect("seal")
         .first_offset;
     let tail: Vec<_> = tail.iter().map(|p| record(p, RecordMark::None)).collect();
     if !tail.is_empty() {
-        log.append(&tail).await.expect("tail");
+        log.append_at_generation_for_tests(&tail, SEAL)
+            .await
+            .expect("tail");
     }
     log.shutdown().await.expect("shutdown");
     seal

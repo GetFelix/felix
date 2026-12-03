@@ -110,7 +110,7 @@ The broker's publish path takes offsets before it waits on durability
 driver, which ships each follower one batch from its cursor (`felix-replication/src/driver.rs`,
 `ship.rs` `ship_once`, `follower.rs` `FollowerCursor`). The follower
 stores it at the leader's offsets (`replica.rs` `apply`, through
-`crates/server/felix-broker/src/durable.rs:652` `append_pending_at`).
+`crates/server/felix-broker/src/durable.rs:647` `append_pending_at`).
 
 ### 2. Commit mark
 
@@ -144,7 +144,7 @@ broker through `WriteFence` callbacks (`felix-replication/src/driver.rs` onward)
 `withheld`, `serve_without_lease`, `passed`.
 
 Around that core sit the parts that make it safe across crashes and lost
-disks: ballots (`crates/server/felix-storage/src/disk_log/ballot.rs:201` `accept_generation`),
+disks: ballots (`crates/server/felix-storage/src/disk_log/ballot.rs:197` `accept_generation`),
 vouching and copy trust (`replica.rs` `record_vouch`, `follower.rs`),
 unclean starts (`unclean.rs`), reclaim (`reclaim.rs`), and opt-in election
 without the control plane (`felix-replication/src/election.rs`, `election/candidate.rs`,
@@ -294,14 +294,14 @@ segments would write every record twice. Here is how decoupled that leaves the
 Raft log from Felix's write path and format.
 
 **Durability stays where it is.** Fsync modes (`FsyncMode`,
-`crates/server/felix-storage/src/log/config.rs:513` `FsyncMode`), group commit
+`crates/server/felix-storage/src/log/config.rs:406` `FsyncMode`), group commit
 (`disk_log/sync.rs`, one flush serves every waiter), the flush itself
 (`disk_log/flush.rs:27` `flush`), the io_uring flusher (`io/uring_fsync.rs`),
 `F_FULLFSYNC` on macOS (`io.rs:325` `F_FULLFSYNC`) and preallocation (`io.rs:209` `preallocate`) all live
 under `DiskLog`. These `disk_log` and `io` paths are in
 `crates/server/felix-storage/src/`. Nothing in `felix-replication` writes a
 file itself: a follower stores records through the broker's `DurableLog`
-(`crates/server/felix-broker/src/durable.rs:652` `append_pending_at`), which calls `DiskLog`. An
+(`crates/server/felix-broker/src/durable.rs:647` `append_pending_at`), which calls `DiskLog`. An
 engine that writes through `DiskLog` keeps all of them.
 
 **openraft's `RaftLogStorage` maps onto `DiskLog`** (paths in
@@ -309,13 +309,13 @@ engine that writes through `DiskLog` keeps all of them.
 
 | Raft storage operation (openraft 0.10) | `DiskLog` today |
 | --- | --- |
-| `append`, then `IOFlushed` (`LogFlushed` in 0.9, which the control plane uses until it moves) | `append_pending_at` / `append_claimed_at` (`disk_log.rs:706` `append_pending_at`, `:677` `append_claimed_at`), then `disk_log.rs:789` `wait_durable`. Group commit is kept: the callback fires when the shared flush covers the offset. |
-| `truncate_after(Option<LogId>)`, cutting everything after the given id (0.9's `truncate(log_id)` cut from it) | The truncation path (`disk_log.rs:2318` `truncate`), refused below the commit offset with `BelowCommit` (`disk_log.rs:2333` `StorageError::BelowCommit`). `restore_to` (`disk_log.rs:949` `DiskLog::restore_to`) is the offline variant. |
-| `purge(log_id)` of a committed prefix | `trim_before` (`disk_log.rs:903` `DiskLog::trim_before`) and retention (`disk_log/retention.rs`). |
-| `install_snapshot` on the state machine | `reset_to` (`disk_log.rs:921` `DiskLog::reset_to`), which also refuses to drop committed records with `BelowCommit`, then catch-up as a rebuild does today. |
+| `append`, then `IOFlushed` (`LogFlushed` in 0.9, which the control plane uses until it moves) | `append_pending_at` / `append_claimed_at` (`disk_log.rs:702` `append_pending_at`, `:673` `append_claimed_at`), then `disk_log.rs:785` `wait_durable`. Group commit is kept: the callback fires when the shared flush covers the offset. |
+| `truncate_after(Option<LogId>)`, cutting everything after the given id (0.9's `truncate(log_id)` cut from it) | The truncation path (`disk_log.rs:2300` `truncate`), refused below the commit offset with `BelowCommit` (`disk_log.rs:2315` `StorageError::BelowCommit`). `restore_to` (`disk_log.rs:945` `DiskLog::restore_to`) is the offline variant. |
+| `purge(log_id)` of a committed prefix | `trim_before` (`disk_log.rs:899` `DiskLog::trim_before`) and retention (`disk_log/retention.rs`). |
+| `install_snapshot` on the state machine | `reset_to` (`disk_log.rs:917` `DiskLog::reset_to`), which also refuses to drop committed records with `BelowCommit`, then catch-up as a rebuild does today. |
 | Term of each entry (`LogId` with `leader_id_std::LeaderId`) | A generation field in every record's header, added in segment version 9 (see "Format version 9" under Decisions). The generation list in `disk_log/epochs.rs` stays a hint for finding truncation points and is never read as the term. |
-| `save_vote` / `read_vote` (`Vote` with its `committed` flag) | Two files, as today: the ballot (`disk_log/ballot.rs`, generation and leader) is written first and the replica state (`replica_state.rs`, generation) second, each by rename (`ballot.rs:558-587` `store`). The open takes the higher generation, so a crash between them never lowers the vote. openraft's `committed` flag on the vote is a new field in the ballot file, which bumps the ballot format (see Format version 9). Storage errors reach openraft as `io::Error`. |
-| `save_committed` / `read_committed` | The commit offset in `replica_state.rs` (`save_committed`, `disk_log.rs:2120` `DiskLog::save_committed`), written at most once a second on a Raft log. |
+| `save_vote` / `read_vote` (`Vote` with its `committed` flag) | Two files, as today: the ballot (`disk_log/ballot.rs`, generation and leader) is written first and the replica state (`replica_state.rs`, generation) second, each by rename (`ballot.rs:524-553` `store`). The open takes the higher generation, so a crash between them never lowers the vote. openraft's `committed` flag on the vote is a new field in the ballot file, which bumps the ballot format (see Format version 9). Storage errors reach openraft as `io::Error`. |
+| `save_committed` / `read_committed` | The commit offset in `replica_state.rs` (`save_committed`, `disk_log.rs:2105` `DiskLog::save_committed`), written at most once a second on a Raft log. |
 
 The offset is the Raft index: one record is one entry. The startup scan, the
 torn-tail rule and the derived indexes keep working as they do; version 9
@@ -333,8 +333,8 @@ reading its payload. The adapter passes openraft's whole storage suite
 (`Suite::test_all`, in `raft_log/tests/suite.rs`). No engine runs on it
 yet.
 
-**A Raft log is opened as one.** `LogConfig::raft_log` makes a log v9 from
-its first segment, lets it take membership records, and refuses retention
+**A Raft log is opened as one.** `LogConfig::raft_log` lets a log take
+membership records, stamps each record with its leader's generation, and refuses retention
 bounds, since retention deleting head segments would look like a purge
 nothing asked for. `RaftLog::new` refuses a log opened without it.
 
@@ -784,7 +784,7 @@ ordinary records.
 The blank entry already exists. The hybrid writes a generation-start record
 when a leader opens, for the same reason Raft writes its no-op (Raft's Figure
 8, see `replication-design.md`, "The generation-start record"). It takes an
-offset, readers skip it (`crates/server/felix-broker/src/durable.rs:778` `is_data`),
+offset, readers skip it (`crates/server/felix-broker/src/durable.rs:773` `is_data`),
 and a client that negotiated `skipped_before` does not count it as a drop
 (`docs/protocol.md`, Event batch offsets). The Raft engine writes its blank
 entry as that record, with no format change.
@@ -848,7 +848,7 @@ used by every shard group and by the control plane, tested once.
 - **Truncation is allowed.** The redb store's comments said the segment
   store forbids truncating an uncommitted suffix. It does not: records are never rewritten
   in place, but dropping a suffix above the commit offset is a supported
-  operation (`disk_log.rs:2318` `truncate`, and "Divergence and truncation" in
+  operation (`disk_log.rs:2300` `truncate`, and "Divergence and truncation" in
   `replication-design.md`).
 
 ### openraft version
@@ -1139,9 +1139,9 @@ section below and refined decision 5, and both were approved.
 **What it adds.** A generation field (8 bytes) in every record header, the
 membership record kind, the counter record kinds of decision 4, and the vote's
 `committed` flag in the ballot file. The last raises the ballot format from
-version 1 to 2 (`crates/server/felix-storage/src/disk_log/ballot.rs:42` `VERSION`), and
+version 1 to 2 (`crates/server/felix-storage/src/disk_log/ballot.rs:38` `VERSION`), and
 only a committed vote is written as version 2. A ballot
-that does not decode fails the open (`ballot.rs:531` `load`), so a broker that
+that does not decode fails the open (`ballot.rs:496` `load`), so a broker that
 predates the new ballot cannot open a shard that has one. It falls under the
 same fleet gate and rollback rule as the segment format. With
 openraft's `single-term-leader` feature turned on, a log id is just
@@ -1155,7 +1155,7 @@ generation list in `disk_log/epochs.rs` cannot provide it: an absent or
 unreadable file loads as empty (`epochs.rs:208-228` `load`), it keeps at most 512
 entries (`epochs.rs:34` `MAX_ENTRIES`), ranges that arrive after a cut are tracked only in
 memory (`epochs.rs:46-48` `unknown`), and a truncation syncs the segments before it
-stores the list (`disk_log.rs:2910-2921` `epochs::store`). That is fine for a hint, and it
+stores the list (`disk_log.rs:2841-2852` `epochs::store`). That is fine for a hint, and it
 stays one. Making it safety state would need ordering and crash rules for
 every one of those paths. A header field is checksummed with the record, cut
 with the record on a torn tail, and needs no rules of its own.
@@ -1169,18 +1169,15 @@ damage. A record's generation must never be below the generation of the
 record before it; the scan checks this, and a log that breaks the rule is
 corrupt.
 
-**Rollout.** Brokers write version 9 only after a fleet feature,
-`record_generations`, says every broker reads it and every peer negotiates `WRITER_GENERATIONS`, which carries the generation that wrote each record to followers. An operator finalizes it; a new cluster does not. A broker that predates it refuses a version 9 segment,
-so a broker cannot roll back once it has written one. The control plane
-starts fresh (decision 7) and only control-plane members read its log, so its
-log is version 9 from the first record, with no fleet gate and no rollback
-concern.
+**Rollout.** Every log is version 9 from its first segment, with no fleet
+gate. A log that is not a Raft log stamps every record with generation 0,
+"writer unknown": it has one writer and no replicas, so there is no
+divergence for a generation to detect. A segment of any other version is
+refused at open.
 
-**Unknown writers and the switch to Raft.** A record copied from a
-pre-version-9 segment carries generation 0, "writer unknown", because no
-replica can say for sure which generation wrote it. Replicas roll segments at
-different offsets, so one replica can hold 0 at an offset where another holds
-the real generation. Raft needs every replica to agree on each entry's term,
+**Unknown writers and the switch to Raft.** A stream log that is not a Raft
+log holds generation 0, "writer unknown", on its records, so no replica can
+say for sure which generation wrote them. Raft needs every replica to agree on each entry's term,
 so these records never become Raft entries:
 
 - When a shard switches to Raft, the leader takes the shard's committed end
@@ -1212,7 +1209,7 @@ skip the record the way they skip a generation-start record.
 
 **Performance.** The skip is one check of the record's mark, made on records
 already decoded for the read. Today that check sits at several read sites:
-`crates/server/felix-broker/src/durable.rs:778` `is_data`, `crates/server/felix-broker/src/queue/reader.rs:409` `is_data`,
+`crates/server/felix-broker/src/durable.rs:773` `is_data`, `crates/server/felix-broker/src/queue/reader.rs:409` `is_data`,
 and in the Kafka layer at `felix-kafka/src/records.rs:44` `is_data` and
 `api/list_offsets.rs:139` `is_data`. One predicate on `RecordMark` (in
 `crates/server/felix-storage/src/log.rs`) replaces those checks, so a new kind
@@ -1227,9 +1224,9 @@ offsets still reads any other jump as a drop. A client without event offsets
 (`docs/protocol.md`, Event batch offsets).
 
 **Safety.** All four record-kind bits are in use
-(`crates/server/felix-storage/src/segment/format.rs:376-377` `KIND_MASK`). The new kind
+(`crates/server/felix-storage/src/segment/format.rs:278-279` `KIND_MASK`). The new kind
 takes an unused pair, the way the trim record did in version 7, as part of
-version 9 (above), with the same fleet gate and rollback rule.
+version 9 (above).
 
 A membership record cut short by a crash is a torn tail. The open-time scan
 (`crates/server/felix-storage/src/segment/scan.rs`) cuts it off, and the
@@ -1274,7 +1271,7 @@ past the last index openraft knew. On restart openraft reads the log's last
 that term. A new leader keeps them or truncates them. Either way no client
 was told they were committed, because `await_commit` returned only on the
 commit index. Truncation goes through `DiskLog`'s truncate, which refuses to
-go below the commit offset (`disk_log.rs:2333` `StorageError::BelowCommit`). Raft never asks it to, so a
+go below the commit offset (`disk_log.rs:2315` `StorageError::BelowCommit`). Raft never asks it to, so a
 refusal there is a bug to stop on, not a case to handle.
 
 One ordering rule matters. The broker and openraft must agree on the next
@@ -1291,7 +1288,7 @@ what the prototype measures. The gate's single-node and RF 3 steady cells at
 
 With the `client_write` fallback the payload `Bytes` move into the entry by
 reference, so nothing is copied. The adapter's `append` calls the same
-`append_claimed_at` and `wait_durable` (`disk_log.rs:677` `append_claimed_at`, `:789` `wait_durable`), so group
+`append_claimed_at` and `wait_durable` (`disk_log.rs:673` `append_claimed_at`, `:785` `wait_durable`), so group
 commit is kept and there is no second fsync. The costs are a channel hop to
 the group's Raft task before the append, and openraft's single task per group
 setting the order in place of `CommitSequencer`. The gate's p99 cells measure
@@ -1308,7 +1305,7 @@ broker library builds without openraft. The control plane and
 broker binary links openraft once the Raft engine lands, and does not before.
 Nothing in `DiskLog`'s append, flush or read path changes when the feature is
 on. The adapter calls `DiskLog`'s methods from inside the crate, including
-`pub(crate)` ones such as `trim_before` (`disk_log.rs:903` `DiskLog::trim_before`), and changes none
+`pub(crate)` ones such as `trim_before` (`disk_log.rs:899` `DiskLog::trim_before`), and changes none
 of them.
 
 **Safety.** The control plane gains a dependency on `felix-storage`, never on
@@ -1344,8 +1341,7 @@ needs a counter delta record kind in version 9. The sums live in the
 member's snapshot beside the cache records, so the group log needs no
 checkpoint entry. The counter log was kept
 apart so that a build without counters could still read the cache's logs
-(`counter_log.rs:9-13` `cache`). Version 9's fleet gate and rollback rule now cover
-that.
+(`counter_log.rs:9-13` `cache`). Every log writes format 9, so that no longer applies.
 
 **Safety.** Puts and counter adds on one shard get one total order, where
 today they are ordered separately. That is a stronger guarantee, and nothing
@@ -1533,7 +1529,7 @@ of durability rules (fsync modes, `F_FULLFSYNC`, torn-tail repair).
 - **The vote.** Saved as shard replicas save it today, in two files: the
   ballot (`disk_log/ballot.rs`, the generation and the leader it was given to)
   is written first and the replica state second, each to a temporary name,
-  fsynced and renamed (`ballot.rs:558-587` `store`). The open takes the higher
+  fsynced and renamed (`ballot.rs:524-553` `store`). The open takes the higher
   generation, so a crash between the two never lowers the vote. It is not one
   atomic file, and it does not need to be. openraft's `committed` flag is
   added to the ballot file, so it is saved in the same rename as the leader.
@@ -1558,10 +1554,10 @@ for redb.
 does not, today. The rule is that bytes are never rewritten in place, so
 recovery can trust that valid bytes end at EOF. Cutting a suffix off is a
 separate, supported operation: `DiskLog`'s truncate
-(`crates/server/felix-storage/src/disk_log.rs:2318` `truncate`) cuts the log back to an
+(`crates/server/felix-storage/src/disk_log.rs:2300` `truncate`) cuts the log back to an
 offset under the append and segment locks, and refuses with `BelowCommit` only
-when the cut would reach below the commit offset (`disk_log.rs:2333` `StorageError::BelowCommit`). A
-diverged follower already uses it, and `restore_to` (`disk_log.rs:949` `DiskLog::restore_to`) goes
+when the cut would reach below the commit offset (`disk_log.rs:2315` `StorageError::BelowCommit`). A
+diverged follower already uses it, and `restore_to` (`disk_log.rs:945` `DiskLog::restore_to`) goes
 through the same path. Raft truncates only entries that are not committed,
 so the guard never refuses a correct Raft truncation; it is a backstop
 against a wrong one.

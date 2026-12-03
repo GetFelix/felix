@@ -1,12 +1,12 @@
-//! v9 segments: records carry a generation, the header is 36 bytes, and the
-//! scan holds generations to never fall.
+//! Records carry a generation, the header is 36 bytes, and the scan holds
+//! generations to never fall.
 
 use bytes::Bytes;
 use tempfile::tempdir;
 
 use super::*;
 use crate::io::writeback::{SplitMix64, Writeback, crash_contents};
-use crate::segment::format::{GENERATION_HEADER_LEN, GENERATION_VERSION, encode_record_at};
+use crate::segment::format::{RECORD_HEADER_LEN, encode_record_at};
 use crate::segment::test_support::read_all;
 
 const SECTOR: u64 = 512;
@@ -15,7 +15,7 @@ fn payload(offset: Offset) -> Vec<u8> {
     format!("record-{offset}").into_bytes()
 }
 
-/// A v9 segment holding one record per generation in `generations`, with the
+/// A segment holding one record per generation in `generations`, with the
 /// byte position each record starts at.
 fn v9_segment(generations: &[u64]) -> (Vec<u8>, Vec<u64>) {
     v9_segment_padded(generations, &|offset| payload(offset))
@@ -25,15 +25,13 @@ fn v9_segment_padded(
     generations: &[u64],
     payload: &dyn Fn(Offset) -> Vec<u8>,
 ) -> (Vec<u8>, Vec<u64>) {
-    let mut bytes = SegmentHeader::at_version(0, 1, GENERATION_VERSION)
-        .encode()
-        .to_vec();
+    let mut bytes = SegmentHeader::new(0, 1).encode().to_vec();
     let mut starts = Vec::new();
     for (offset, generation) in generations.iter().enumerate() {
         starts.push(bytes.len() as u64);
         encode_record_at(
             &mut bytes,
-            Some(*generation),
+            *generation,
             offset as u64,
             100 + offset as u64,
             &payload(offset as u64),
@@ -58,7 +56,6 @@ fn a_v9_segment_scans_and_reads_with_its_generations() {
     let (_dir, path) = write(&bytes);
 
     let outcome = scan_strict(&path).expect("scan");
-    assert_eq!(outcome.header.version, GENERATION_VERSION);
     assert_eq!(outcome.record_count, 5);
     assert_eq!(outcome.valid_bytes, bytes.len() as u64);
     assert_eq!(outcome.last_generation, Some(5));
@@ -149,10 +146,10 @@ fn a_v9_header_cut_at_any_byte_is_a_torn_tail() {
 /// field and both checksums included, is a torn tail.
 #[test]
 fn a_v9_header_zeroed_from_a_sector_boundary_is_a_torn_tail() {
-    for into_header in 1..GENERATION_HEADER_LEN {
+    for into_header in 1..RECORD_HEADER_LEN {
         // Pad the first record so the second starts `into_header` bytes
         // before a sector boundary.
-        let first_len = GENERATION_HEADER_LEN + payload(0).len() as u64;
+        let first_len = RECORD_HEADER_LEN + payload(0).len() as u64;
         let fill = SECTOR - SEGMENT_HEADER_LEN - first_len - into_header;
         let (mut bytes, starts) = v9_segment_padded(&[4, 4], &|offset| {
             let mut out = payload(offset);
@@ -184,7 +181,7 @@ fn a_v9_header_zeroed_from_a_sector_boundary_is_a_torn_tail() {
 fn a_v9_header_failing_its_checksum_at_the_end_is_repairable() {
     let (mut bytes, starts) = v9_segment(&[1, 1]);
     let last = starts[1] as usize;
-    bytes.truncate(last + GENERATION_HEADER_LEN as usize);
+    bytes.truncate(last + RECORD_HEADER_LEN as usize);
     bytes[last + 21] ^= 0xFF;
     let (_dir, path) = write(&bytes);
     let outcome = scan(&path).expect("repairable");

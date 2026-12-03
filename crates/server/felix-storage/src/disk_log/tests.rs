@@ -11,11 +11,14 @@ mod dir_lock;
 mod durability;
 #[cfg(feature = "sim")]
 mod flush_failures;
-#[cfg(feature = "raft")]
+#[cfg(feature = "sim")]
+mod generation_crash_points;
 mod generation_start;
+mod generations;
 mod head_floor;
 mod headers;
 mod inline_append;
+mod log_kinds;
 mod offload;
 mod placed_at_a_base_offset;
 #[cfg(target_os = "linux")]
@@ -23,7 +26,6 @@ mod power_loss;
 mod producers;
 mod provider;
 mod publisher;
-mod record_generations;
 mod replica_set;
 mod replica_state;
 mod reservation;
@@ -35,9 +37,6 @@ mod simulated_fs;
 mod stalled_write;
 mod trim;
 mod truncation;
-#[cfg(feature = "sim")]
-mod v9_crash_points;
-mod v9_kinds;
 #[cfg(feature = "sim")]
 mod vote_crash_points;
 

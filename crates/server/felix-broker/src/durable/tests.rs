@@ -178,7 +178,7 @@ async fn append_v9_kinds(log: &StreamLog, after: &'static str) {
         headers: None,
     })
     .collect();
-    log.append_v9_for_tests(&records, 1)
+    log.append_at_generation_for_tests(&records, 1)
         .await
         .expect("v9 append");
 }
@@ -234,7 +234,7 @@ async fn the_event_end_steps_back_over_membership_and_counter_records() {
             headers: None,
         })
         .collect();
-    log.append_v9_for_tests(&records, 1)
+    log.append_at_generation_for_tests(&records, 1)
         .await
         .expect("v9 append");
 
@@ -254,7 +254,7 @@ async fn append_v9_marked(log: &StreamLog, marks: &[(RecordMark, &'static str)])
             headers: None,
         })
         .collect();
-    log.append_v9_for_tests(&records, 1)
+    log.append_at_generation_for_tests(&records, 1)
         .await
         .expect("v9 append");
 }
@@ -316,77 +316,6 @@ async fn a_read_skips_a_cut_conditional_batch_and_stops_before_an_undecided_one(
     let page = log.read_log_from(6, usize::MAX).await.expect("read");
     assert_eq!(page.next, 7, "the page stops at the undecided batch");
     assert_eq!(log.event_end(0, 9).await.expect("end"), 7);
-}
-
-/// **Past the gate, events go into v9 and read back as written.** The log
-/// moves onto v9 only at a roll after the gate opens, and a read returns
-/// every event at its own offset, with nothing that is not one.
-#[tokio::test]
-async fn past_the_gate_a_stream_moves_onto_v9_and_reads_back() {
-    let dir = tempdir().expect("dir");
-    let storage = DurableStorage::open(
-        dir.path(),
-        LogConfig {
-            segment_size_bytes: felix_storage::segment::SEGMENT_HEADER_LEN + 120,
-            ..config()
-        },
-    )
-    .expect("open");
-    let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let check = Arc::clone(&open);
-    storage.record_generations_when(move || check.load(std::sync::atomic::Ordering::Acquire));
-    let log = storage
-        .open_stream("t1", "default", "orders", 0)
-        .expect("stream");
-    // A v9 segment stamps a leader's records with the generation it leads at.
-    log.accept_generation(1, Some("a")).await.expect("accept");
-    log.record_generation(1, 0).expect("record");
-    log.lead_at(1);
-    let events: Vec<String> = (0..12).map(|n| format!("e{n}")).collect();
-    for event in &events[..6] {
-        log.append(&payloads(&[event.as_str()]))
-            .await
-            .expect("append");
-    }
-    let versions = |log: &StreamLog| -> Vec<u16> {
-        log.disk_log()
-            .expect("a record log")
-            .segments()
-            .iter()
-            .map(|s| s.version)
-            .collect()
-    };
-    let closed = versions(&log);
-    assert!(
-        closed
-            .iter()
-            .all(|v| *v < felix_storage::segment::GENERATION_VERSION)
-    );
-    open.store(true, std::sync::atomic::Ordering::Release);
-    for event in &events[6..] {
-        log.append(&payloads(&[event.as_str()]))
-            .await
-            .expect("append");
-    }
-    let opened = versions(&log);
-    assert_eq!(
-        opened.last(),
-        Some(&felix_storage::segment::GENERATION_VERSION),
-        "{opened:?}"
-    );
-    let read: Vec<(Offset, Bytes)> = log
-        .read_from(0, usize::MAX)
-        .await
-        .expect("read")
-        .into_iter()
-        .map(|r| (r.offset, r.payload))
-        .collect();
-    let written: Vec<(Offset, Bytes)> = events
-        .iter()
-        .enumerate()
-        .map(|(offset, event)| (offset as Offset, Bytes::from(event.clone())))
-        .collect();
-    assert_eq!(read, written);
 }
 
 /// **A shard opened at a base begins there, and an existing shard keeps the

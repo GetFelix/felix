@@ -560,7 +560,7 @@ fn resolved(from: u64, marks: &[Holds]) -> Vec<u64> {
             },
             publisher: None,
             headers: None,
-            generation: Some(1),
+            generation: 1,
         })
         .collect();
     let end = from + marks.len() as u64;

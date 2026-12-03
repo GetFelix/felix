@@ -357,6 +357,18 @@ expectations=(
   "FelixRaftCondBatchReachCut violates NeverCutCommitted"
   "FelixRaftCondBatchReachRead violates NeverReadsBatch"
   "FelixRaftCondBatchReachEarlyCut violates NeverEarlyCut"
+  "FelixRaftCondPrecondition pass"
+  "FelixRaftCondBatchPrecondition pass"
+  "FelixRaftCondPreconditionMerged violates CondKeptAtExpected"
+  "FelixRaftCondPreconditionEarlyAnswer violates MismatchCommitted"
+  "FelixRaftCondPreconditionReachRefused violates NeverRefusalAnswered"
+  "FelixRaftCondPreconditionReachOk violates NeverOk"
+  "FelixRaftCondPreconditionNever violates RefusedOnlyOnMismatch"
+  "FelixRaftCondPreconditionStale violates RefusedOnlyOnMismatch"
+  "FelixRaftCondPreconditionThreeTerms pass"
+  "FelixRaftCondBatchPreconditionThreeTerms pass"
+  "FelixRaftCondPreconditionThreeTermsStale violates RefusedOnlyOnMismatch"
+  "FelixRaftCondBatchPreconditionThreeTermsStale violates RefusedOnlyOnMismatch"
   "FelixRaftReads pass"
   "FelixRaftReadsWritten pass"
   "FelixRaftReadsNoRound violates NoStaleRead"
@@ -414,7 +426,7 @@ expectations=(
   "FelixRaftPlacementReturnWipe pass"
   "FelixRaftPlacementStaleWipe pass"
   "FelixRaftPlacementStaleWipeNoVersion violates AckedOnDisk"
-  "FelixRaftPlacementStaleWipeRewind pass"
+  "FelixRaftPlacementStaleWipeRewindC2 pass"
   "FelixRaftPlacementStaleWipeRewindSameInc violates AckedOnDisk"
   "FelixRaftPlacementDirectTermsNoBarrier violates StateMachineSafety"
   "FelixRaftPlacementTransferMove pass"
@@ -895,13 +907,19 @@ fi
 # (191M distinct states) in 90 minutes on 16 cores, about ten hours on a CI
 # runner by its siblings' times, past the nightly job's six. Run it on a
 # build box.
-# FelixRaftPlacementFullC1 (52 minutes), the same with one change of term,
-# runs nightly beside FelixRaftPlacementFull (160 minutes on a CI runner) and
-# FelixRaftPlacementRewindSpare (176 minutes) run nightly (tla-walk.yml).
+# FelixRaftPlacementFull (160 minutes on a CI runner), its one-change-of-term
+# sibling FelixRaftPlacementFullC1 (52 minutes), FelixRaftPlacementRewindSpare
+# (176 minutes) and FelixRaftPlacementDirectTerms (4 h 49 min) run nightly
+# (tla-walk.yml).
+# FelixRaftPlacementStaleWipeRewind (about eight hours) is run with
+# scripts/tla-long-gcp.sh before each release tag; its last result is in the
+# release-gate row. A hosted runner stopped at 39.9M of about 47M distinct
+# states after six hours (run 46961334861). FelixRaftPlacementStaleWipeRewindC2
+# is its cheaper registered form.
 # FelixRaftPlacementMoveWipeFull did not finish in three hours and
 # FelixRaftPlacementTransferMoveFull, TransferMove with a write, not in six,
 # so nothing checks them yet (issue 2497).
-# FelixRaftPlacement{DirectTerms,MoveWipeTwoMoves,TransferMoveWipe,
+# FelixRaftPlacement{MoveWipeTwoMoves,TransferMoveWipe,
 # StaleWipeRewindNoAck} did not finish in six hours on a CI runner, and
 # FelixRaftPlacement{StaleReturnWipe,StaleReturnWipeAnyVersion} ran past
 # 45 minutes on a build box at their bounds; each is registered once a
@@ -984,11 +1002,11 @@ weights=(
   "FelixRaftPlacementStaleWipeNoVersion 60"
   "FelixRaftPlacementTransferMove 51"
   "FelixRaftPlacementRewindSpareCommitted 57"
-  "FelixRaftPlacementDirectTermsNoBarrier 46"
+  "FelixRaftPlacementDirectTermsNoBarrier 19"
   "FelixRaftPlacementPlacedTargetNoWrite 108"
   "FelixRaftPlacementStaleWipeTwoTerms 150"
-  "FelixRaftPlacementStaleWipeRewind 275"
   "FelixRaftPlacementStaleWipeRewindSameInc 191"
+  "FelixRaftPlacementStaleWipeRewindC2 150"
   "FelixRaftPlacementReturnWipe 2"
   "FelixRaftPlacementStaleFull 39"
   "FelixRaftPlacementSameId 2"
@@ -1051,6 +1069,10 @@ weights=(
   "FelixRaftCondTwoTerms 40"
   "FelixRaftCondLeaderDecidesNoMembers 200"
   "FelixRaftCondBatch 20"
+  "FelixRaftCondPrecondition 165"
+  "FelixRaftCondBatchPrecondition 31"
+  "FelixRaftCondPreconditionThreeTerms 15"
+  "FelixRaftCondBatchPreconditionThreeTerms 20"
   "FelixRaftIdempotent 20"
   "FelixRaftReads 8"
   "FelixRaftReadsWritten 1"
