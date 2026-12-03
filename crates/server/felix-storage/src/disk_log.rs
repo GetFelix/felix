@@ -1113,8 +1113,8 @@ impl DiskLog {
             .record(generation, start_offset)
     }
 
-    /// Note that this broker leads the log at `generation` from now on. A v9
-    /// segment stamps the leader's own appends with it, and refuses them once
+    /// Note that this broker leads the log at `generation` from now on. A Raft
+    /// log stamps the leader's own appends with it, and refuses them once
     /// the log accepts a newer generation: that belongs to another leader,
     /// even after this log records where it begins (a deposed leader's
     /// history takes the new leader's labels). Only rises; kept in memory,

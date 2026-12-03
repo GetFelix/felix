@@ -253,6 +253,10 @@ between could be entries a snapshot covered.
 
 ### Record
 
+<p align="center">
+  <img src="assets/storage/record.svg" alt="Record byte layout: payload_len, offset, timestamp_micros, generation, header_crc, checksum, then the tag and body" width="882">
+</p>
+
 | Offset | Size | Field | Notes |
 | --- | --- | --- | --- |
 | 0 | 4 | `payload_len` | the body's length, ≤ `MAX_PAYLOAD_BYTES` (64 MiB); bits 28 to 31: the record's kind, bit 27: the body ends with a publisher, bit 26: the body starts with a key and headers. All below |

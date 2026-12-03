@@ -61,7 +61,7 @@ pub struct ScanOutcome {
     /// so rebuilding producer state costs no second pass over the segment.
     pub marks: Vec<(Offset, RecordMark, u64)>,
     /// The generation of the last intact record in the scanned span, or
-    /// `None` when that span holds no v9 record. A [`ScanStart::Resume`] scan
+    /// `None` when that span holds no record. A [`ScanStart::Resume`] scan
     /// sees only the records after its resume point, so callers must not seed
     /// a generation floor from it.
     pub last_generation: Option<u64>,

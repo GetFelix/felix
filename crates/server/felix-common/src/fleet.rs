@@ -128,13 +128,13 @@ pub const LEASE_FREE_READS: FleetFeature = FleetFeature::new("lease_free_reads")
 pub const FENCED_CACHES: FleetFeature = FleetFeature::new("fenced_caches");
 
 /// A stream shard accepts atomic commits: an event and state updates written
-/// as one commit record. The record needs storage format v5 and a replication
+/// as one commit record. The record needs a replication
 /// mark an older build refuses, so it waits for the whole fleet. See
 /// `docs/atomic-commit.md`.
 pub const ATOMIC_COMMIT: FleetFeature = FleetFeature::new("atomic_commit");
 
 /// A durable stream stores the principal that published each record, and
-/// replication ships it. The record needs storage format v6 and a mark an
+/// replication ships it. The record carries a mark an
 /// older build refuses, so it waits for the whole fleet. See
 /// `docs/protocol.md` ("Publisher").
 pub const PUBLISHER_PRINCIPAL: FleetFeature = FleetFeature::new("publisher_principal");
@@ -163,7 +163,7 @@ pub const CACHE_INCARNATIONS: FleetFeature = FleetFeature::new("cache_incarnatio
 
 /// A durable stream shard accepts head trims: a trim record that hides the
 /// records below its floor, shipped with a replication mark an older build
-/// refuses and stored in storage format v7. So it waits for the whole fleet.
+/// refuses. So it waits for the whole fleet.
 /// See `docs/durable-storage.md` ("Conditional head trim").
 pub const HEAD_TRIM: FleetFeature = FleetFeature::new("head_trim");
 
@@ -181,8 +181,7 @@ pub const RAFT_HEAD_TRIM: FleetFeature = FleetFeature::new("raft_head_trim");
 pub const RAFT_FOLLOWER_READ: FleetFeature = FleetFeature::new("raft_follower_read");
 
 /// A durable stream stores each record's headers and key, and replication and
-/// forwarding carry them. A record with them needs storage format v8, which an
-/// older build refuses to open, so a cluster accepts headers only once the
+/// forwarding carry them. An older build refuses a record with them, so a cluster accepts headers only once the
 /// whole fleet has finalized this. A lone broker has no fleet and accepts
 /// them from the start. See `docs/protocol.md` ("Extended frames and record
 /// headers").

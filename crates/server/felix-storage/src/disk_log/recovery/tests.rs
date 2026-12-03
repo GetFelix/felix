@@ -4,7 +4,7 @@ use bytes::Bytes;
 use tempfile::{TempDir, tempdir};
 
 use super::*;
-use crate::log::{AppendRecord, FsyncMode};
+use crate::log::{AppendOnlyLog, AppendRecord, FsyncMode};
 use crate::segment::format::{RECORD_HEADER_LEN, SEGMENT_HEADER_LEN};
 
 fn segment_path(dir: &Path, id: SegmentId) -> PathBuf {
@@ -604,6 +604,51 @@ fn a_missing_index_is_rebuilt() {
         assert_eq!(index.seek_position(indexed.offset), indexed.position);
     }
     drop(recovered);
+}
+
+/// An index file written at another version is not read: recovery rebuilds
+/// it from its segment, and every record still reads back.
+#[tokio::test]
+async fn an_index_with_an_old_version_is_rebuilt_and_every_record_reads_back() {
+    let dir = tempdir().expect("dir");
+    populate(&dir, 12);
+    let ids = discover_segment_ids(dir.path()).expect("ids");
+    let version_at = 4..6;
+    for id in &ids {
+        let path = dir.path().join(index_file_name(*id));
+        let mut bytes = std::fs::read(&path).expect("read index");
+        bytes[version_at.clone()].copy_from_slice(&2u16.to_be_bytes());
+        std::fs::write(&path, bytes).expect("write index");
+        assert!(
+            SparseIndex::load(&path, 0).is_none(),
+            "an old version is refused"
+        );
+    }
+
+    let recovered = reopen(&dir).expect("recover");
+    assert!(recovered.index_rebuilds >= 2, "sealed plus active");
+    drop(recovered);
+    for id in &ids {
+        let bytes = std::fs::read(dir.path().join(index_file_name(*id))).expect("read index");
+        assert_eq!(
+            bytes[version_at.clone()],
+            crate::segment::format::INDEX_VERSION.to_be_bytes()
+        );
+    }
+
+    let log = crate::DiskLog::open(dir.path(), "t/ns/s/0", config()).expect("open");
+    let read = log
+        .read_range(crate::log::ReadRange {
+            start: 0,
+            max_bytes: usize::MAX,
+        })
+        .await
+        .expect("read");
+    let payloads: Vec<_> = read.records.iter().map(|r| r.payload.clone()).collect();
+    let expected: Vec<_> = (0..12)
+        .map(|i| Bytes::from(format!("value-{i:03}")))
+        .collect();
+    assert_eq!(payloads, expected);
 }
 
 #[test]

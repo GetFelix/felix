@@ -111,7 +111,7 @@ pub(crate) struct Resume {
     pub(crate) active: ScanOutcome,
     /// Sealed indexes rebuilt by the pass that succeeded.
     pub(crate) sealed_index_rebuilds: usize,
-    /// The generation of the newest v9 record in the log, which the active
+    /// The generation of the newest record in the log, which the active
     /// writer must not append below.
     pub(crate) generation_floor: Option<u64>,
 }

@@ -136,17 +136,17 @@ pub enum RecordMark {
     /// membership entry.
     Membership,
     /// A signed add to a counter, for a cache shard whose counters share its
-    /// log. The payload is the counter store's. v9 only, and nothing writes
+    /// log. The payload is the counter store's. Nothing writes
     /// one yet.
     CounterDelta,
     /// The running sum of every counter, written when counter deltas are
-    /// compacted. The payload is the counter store's. v9 only, and nothing
+    /// compacted. The payload is the counter store's. Nothing
     /// writes one yet.
     CounterCheckpoint,
     /// A consumer group's write on a Raft stream shard: an acknowledgement
     /// run closing, a dead letter, a seek, a delete. Every member folds them
     /// in log order into the same group table. The payload is the broker's
-    /// (`GroupEntry`). v9 only, and only a Raft log takes one.
+    /// (`GroupEntry`). Only a Raft log takes one.
     Group,
 }
 

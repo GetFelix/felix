@@ -28,7 +28,7 @@ pub const INDEX_MAGIC: u32 = 0x464C_5349;
 /// kind is open to every segment. A segment of any other version is refused
 /// at open with `CorruptionKind::SegmentVersion`, naming the version found,
 /// and never taken for a torn tail and cut. 0.8 starts fresh, so there is no
-/// older layout to read. The history is in `docs/storage-format.md`.
+/// older layout to read.
 pub const FORMAT_VERSION: u16 = 9;
 
 /// The longest publisher a record carries. Its length is stored in one byte.

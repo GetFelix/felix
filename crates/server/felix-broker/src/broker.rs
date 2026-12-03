@@ -300,10 +300,10 @@ impl Broker {
 
     /// Store each durable record's publisher whenever `gate` says so.
     ///
-    /// Asked on every durable publish. A record with a publisher needs
-    /// storage format v6, which an older build refuses to open, so the node
-    /// turns this on only once that is acceptable: in a cluster when the
-    /// fleet has finalized `publisher_principal`. Only the first call counts.
+    /// Asked on every durable publish. A record with a publisher is one
+    /// an older build in the fleet refuses, so the node turns this on only
+    /// once that is acceptable: in a cluster when the fleet has finalized
+    /// `publisher_principal`. Only the first call counts.
     pub fn record_publishers_when(&self, gate: impl Fn() -> bool + Send + Sync + 'static) {
         let _ = self.record_publishers.set(NodeGate(Arc::new(gate)));
     }
@@ -316,8 +316,7 @@ impl Broker {
     /// Accept record headers on publishes whenever `gate` says so.
     ///
     /// Asked on every durable publish. A durable record with headers is
-    /// storage format v8, which an older build refuses to open, so a cluster
-    /// member says yes only when its fleet has finalized `record_headers`.
+    /// one an older build in the fleet refuses, so a cluster member says yes only when its fleet has finalized `record_headers`.
     /// Only the first call counts.
     pub fn record_headers_when(&self, gate: impl Fn() -> bool + Send + Sync + 'static) {
         let _ = self.record_headers.set(NodeGate(Arc::new(gate)));

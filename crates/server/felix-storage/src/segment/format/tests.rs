@@ -278,7 +278,8 @@ fn index_header_rejects_bad_magic_and_version() {
         CorruptionKind::IndexMagic { .. }
     ));
     assert_eq!(good[4..6], INDEX_VERSION.to_be_bytes());
-    // Only the version written is read: 2 and 4 were older builds' layouts.
+    // Only the version written is read. A file of any other version is
+    // rebuilt from its segment.
     for version in [0, 2, 4, FORMAT_VERSION, 10] {
         let mut bad = good;
         bad[4..6].copy_from_slice(&version.to_be_bytes());

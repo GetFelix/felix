@@ -429,7 +429,7 @@ impl ReadPlan {
 impl ReadPlan {
     /// The generation in the header of the record at `offset`, for a plan
     /// made with that offset as its start. `None` when the plan holds no
-    /// such record; `Some(None)` when its segment predates v9.
+    /// such record.
     #[cfg(feature = "raft")]
     pub(super) fn generation_at(&self, offset: Offset, label: &str) -> Result<Option<u64>> {
         // The record is in the first span or nowhere: a plan starts at the

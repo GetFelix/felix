@@ -1340,8 +1340,7 @@ needs a counter delta record kind in version 9. The sums live in the
 member's snapshot beside the cache records, so the group log needs no
 checkpoint entry. The counter log was kept
 apart so that a build without counters could still read the cache's logs
-(`counter_log.rs:9-13` `cache`). Version 9's fleet gate and rollback rule now cover
-that.
+(`counter_log.rs:9-13` `cache`). Every log writes format 9, so that no longer applies.
 
 **Safety.** Puts and counter adds on one shard get one total order, where
 today they are ordered separately. That is a stronger guarantee, and nothing
