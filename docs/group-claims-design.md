@@ -209,7 +209,13 @@ so the map is bounded by operator action.
 `Attempts` is a slim `Claim`: no holder, no visibility. It records attempt
 counts for redeliveries only (see "Poll"). The fold keeps them in a new
 per-group `attempts: BTreeMap<u64, u32>`, pruned like claims at every
-advance, dead letter and seek.
+advance, ack, dead letter and seek, and at a finish below the cursor.
+
+Neither `Claim` nor `Attempts` creates a group: on a group the table does
+not hold, the fold ignores them. The poll writes the creation `Advance` and
+waits for it before either. Both keep a count only for a record still in
+play, meaning at or above the cursor and not acked, or redriven
+(`GroupState::in_play`).
 
 The table moves to version 4: per group, the `attempts` map after the
 claims, and after the groups the `settings` map in name order. No released build writes group entries (they are 0.8
@@ -247,11 +253,40 @@ answered only while it led. `durable`: today's one-record `Claim`.
 
 ### Ack, nack, dead letter, redrive, discard, seek, delete
 
-Unchanged in both modes. An ack writes the `Advance` it closes, or an `Ack`
+Unchanged in both modes, with two exceptions below. An ack writes the `Advance` it closes, or an `Ack`
 when it is above a gap (and `FinishRedrive` for a redriven record), and
 answers once applied, so an acknowledged ack is never handed out again. Nacks stay leader memory. A dead letter
 is written before the advance over it. Seek and delete are durable and void
 every claim, leader-held or durable.
+
+**A refused settle is rolled back.** The settle path changes the tracker
+before it proposes (`tracker.ack`, `take_redriven` in `propose_settled`).
+If the proposal is refused while this member still leads, the tracker
+gets back what the settle changed: the record's claim and count, the
+position and run, and the redrive mark. The ack fails retryable, and the
+retry proposes the same entries. Keeping the settled tracker would answer
+a retry with nothing durable: for a redriven record below the cursor the
+retry has nothing left to write (no redrive to finish, no advance, and no
+`Ack` below the cursor), so it is answered OK and the next leader hands
+the record out again. Forgetting the tracker, as `propose_held` does on
+`main`, would also be safe for the ack, but it drops every other claim the
+tracker holds in `leader` mode and hands them out again in the same term,
+which is what keeping the tracker is for. The rollback only has to undo
+one record's settle, and it runs under the slot lock, so nothing else
+changed the tracker in between. A `may_commit` error is not a refusal:
+the engine closes the term first, so the tracker goes with the term.
+`RollbackSettle` in the model; `FelixRaftGroupsAckRefusedSettled` fails
+`AckedStaysSettled` without it.
+
+**A stale ack does not finish a redrive.** An ack of a redriven record
+that this tracker has not handed out since the redrive is refused as
+`group_claim_lapsed` and writes nothing. `main` takes any offset below what
+was handed out, so an ack from a consumer that held the record before it
+was dead-lettered writes `FinishRedrive` and undoes the redrive with no
+delivery. Refusing it costs a consumer whose redelivery the previous
+leader made one more delivery, which at-least-once allows.
+`RefuseStaleRedrive` in the model; `FelixRaftGroupsStaleAckFinishesRedrive`
+fails `RedriveDelivered` without it.
 
 A seek on a `leader` group also drops the `attempts` map, as it drops claims.
 
@@ -302,7 +337,8 @@ A record first delivered under the old leader and not yet retried has no
 first delivery goes unrecorded, so the bound is exact: a record is delivered
 at most `FELIX_GROUP_MAX_ATTEMPTS + C` times before it is dead-lettered,
 where `C` is the number of unplanned leader changes while its latest
-delivery was a first one. A seek or a redrive starts the count again, as
+delivery was a first one. In a `durable` group every count is in a claim
+entry before the poll answers, so `C` is 0 there. A seek or a redrive starts the count again, as
 today. Planned transfers do not count, since the hand-over writes the
 standing claims and the counts of records already delivered (#3542).
 
@@ -346,7 +382,7 @@ term lasts**. Every place on `main` that drops a tracker or forgets it:
 
 | Site | When | Leader-held rule |
 |---|---|---|
-| `write_held`, `queue/raft.rs:831` `propose_held` | proposal refused | Unsafe today. A `!may_commit` refusal (`shards/raft/groups.rs:131` `may_commit`) can come while this member still leads. Keep the tracker; the failed operation unclaims only what it handed out. Drop only when the term is over. |
+| `write_held`, `queue/raft.rs:831` `propose_held` | proposal refused | Unsafe today. A `!may_commit` refusal (`shards/raft/groups.rs:131` `may_commit`) can come while this member still leads. Keep the tracker. A failed hand-out unclaims only what it handed out; a failed settle rolls the settle back (see "Ack, nack, dead letter"). Drop only when the term is over. |
 | `write_held`, `queue/raft.rs:765` `applied_kept` | fold dropped our entry | Safe: only after a seek or delete of the group, which voids its claims, or before the creation committed, when no claim was answered. |
 | `seek`, `queue/raft.rs:642` `write` | any write error | Unsafe today, same as `write_held`. On a refusal keep the tracker. On an unsettled write keep it too: the next operation's `ready` waits for the seek's outcome in this term, and `locked` drops the tracker if the seek applied, which voids the claims anyway. That needs the fold change below. |
 | `seek`, `queue/raft.rs:651` `seek` | a delete applied after the seek | Safe: the delete voids the claims. |
@@ -430,7 +466,8 @@ serves it and there is no feature bit to negotiate. `group_describe` answers
 client. The Python, TypeScript, C# and C clients follow in their own PRs.
 
 New group ops are refused by a member that does not know them, which stops
-that member. No release has shipped Raft groups, so the new ops join the 0.8
+that member: its apply fails the entry as invalid
+(`felix-replication/src/raft/machine.rs:583` `GroupEntry::decode`). No release has shipped Raft groups, so the new ops join the 0.8
 baseline feature set (#3362) and get no fleet bit of their own. A cluster
 mixing a 0.8 build with a `main` build from before these ops is not
 supported, as for the rest of the baseline.
@@ -456,7 +493,11 @@ New properties:
   excluded.
 - `DeliveriesBounded`: since its last seek or redrive, a record is delivered
   at most `MaxAttempts + C` times, where `C` counts the unplanned leader
-  changes while its latest delivery was a first one.
+  changes while the committed table lacked the count of its latest
+  delivery. Under `leader` that is a first delivery; under `durable` it
+  never happens, so a durable hydrate that loses a count fails it.
+- `RedriveDelivered`: an ack finishes a redrive only if the record was
+  delivered since the redrive.
 - `NoSkip` stays as it is and must still hold: an answered ack's advance is
   never lost.
 
@@ -472,10 +513,17 @@ memory; `DeliveriesBounded` fails),
 `SeedAttemptsFromClaims = FALSE` (a `leader` hydrate ignores table claims;
 `AttemptsKept` fails after a switch from `durable`),
 `ClaimBeforeAnswer = FALSE` with `ClaimsDurable` (`DurableExclusive` fails),
-and `DrainBeforeFlush = FALSE` (the leader flushes claims right after setting
+`DrainBeforeFlush = FALSE` (the leader flushes claims right after setting
 the fence flag, without taking each slot lock, so a poll that passed
 `locked` before the flag hands out a claim the flush missed;
-`DeliveriesBounded` fails once the transfer completes). These run in Actions, not locally.
+`DeliveriesBounded` fails once the transfer completes),
+`RollbackSettle = FALSE` (a refused ack leaves the record settled in the
+tracker; the retry is answered with nothing written and
+`AckedStaysSettled` fails at the next leader), `SeedFirstDeliveries =
+FALSE` (a hydrate ignores a claim's count of 1; `DeliveriesBounded` fails
+for a `durable` group), and `RefuseStaleRedrive = FALSE` (a stale ack
+finishes a redrive; `RedriveDelivered` fails). A retried ack is modelled
+wherever refusals are. These run in Actions, not locally.
 
 **`FelixRaftSessions.tla`** names "a poll's claim" as a group commit. In
 `leader` mode a poll is a read, covered by `FelixRaftReads`' read. The model
@@ -537,10 +585,12 @@ so group entries stop using up stream offsets. Three consequences here:
    line that says so. KBL's group is `durable` before the default flips.
 4. **Leader-held claims, the default.** The poll and extend rules above, `Attempts` for
    retries, hydrate restoring attempts, the tracker kept on a refused proposal
-   while the term lasts, and the `reset` assertion. Unit tests in
+   while the term lasts with a refused settle rolled back, a stale ack of a
+   redriven record refused, and the `reset` assertion. Unit tests in
    `queue/raft/tests.rs`: a leader-held claim is redelivered after a change of
    leader; attempts survive a change of leader; a refused proposal mid-term
-   does not hand a standing claim out twice (revert-checked). The existing
+   does not hand a standing claim out twice; a refused ack of a redriven
+   record is not answered OK on retry (revert-checked). The existing
    durable-claim unit and cluster tests run on a group configured `durable`.
    A new cluster test for leader-held redelivery. Docs: `protocol.md`,
    `features/queues.md`, `architecture/semantics.md`, changelog fragment.

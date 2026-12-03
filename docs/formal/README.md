@@ -234,6 +234,11 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftGroupsReachSecondRound.cfg` | witness: in `LeaderClaimsRounds`' scope a redriven record's retry writes its count again | violate `NeverSecondRound` |
 | `FelixRaftGroupsTransferOps.cfg` | `leader`, two records, two attempts, one switch, one planned transfer and seeks, six entries | not registered: no violation in six hours on a CI runner (263M distinct states, queue still growing) |
 | `FelixRaftGroupsTransferOpsSmall.cfg` | the same over one record and five entries | pass the same (501,393 distinct states, 23 seconds) |
+| `FelixRaftGroupsTransferOpsTwoChanges.cfg` | `TransferOpsSmall` with two changes of leader, so a switch, a planned transfer and an unplanned change meet in one run | pass the same (STATS_TWO) |
+| `FelixRaftGroupsTransferOpsTwoChangesRefusals.cfg` | the same with one refused proposal | pass the same (STATS_REF) |
+| `FelixRaftGroupsAckRefusedSettled.cfg` | a refused ack leaves the tracker settled | violate `AckedStaysSettled`: a redriven record below the cursor is acked and refused, the retry has nothing to write and is answered, and the next leader hands the record out again |
+| `FelixRaftGroupsDurableFirstCountLost.cfg` | a `durable` hydrate ignores a claim's count of 1 | violate `DeliveriesBounded`: the next leader delivers a first delivery as attempt 1 again although its claim was committed |
+| `FelixRaftGroupsStaleAckFinishesRedrive.cfg` | an ack of a redriven record not delivered since the redrive is taken | violate `RedriveDelivered`: an ack from before the dead letter finishes the redrive |
 | `FelixRaftGroupsSwitchClaimsOnly.cfg` | `TransferOpsSmall` with a switch to `durable` writing the standing claims only | violate `DeliveriesBounded`: a first delivery lapses under `leader`, the switch writes nothing for it, the durable leader's hand-over writes nothing, and after the transfer the record goes out as attempt 1 again |
 | `FelixRaftStreamPurge.cfg` | `FelixRaftStreamPurge.tla`: three voters, four entries, two trims, one change of leader, one restart, one re-form; every rule on | pass `NoReadBelowFloor`, `NoAckedLoss`, `PurgeBelowFloor`, `AppliedCoversPurge`, `TablesAgree`, `HeadersAgree`, `OffsetNeverReused`, `CatchUpPossible`. Not registered, run by dispatch: over 80M distinct states and unfinished after 45 minutes on a build box |
 | `FelixRaftStreamPurgeSmall.cfg` | the same with three entries | pass the same (13,827,652 distinct states, 69.2M generated, 3.6 minutes with 10 workers on a shared 32-core box) |
@@ -3028,7 +3033,11 @@ What is modelled:
   the group, waits for the polls in flight, writes the standing claims and
   the counts of records delivered and no longer held, and transfers; if the
   fence times out the leader serves as `durable`. A refused poll keeps the
-  tracker and gives its attempt back. A seek or delete answered unsettled
+  tracker and gives its attempt back, and a refused ack undoes its settle;
+  where refusals are modelled, a client retries an ack the tracker already
+  took. An ack of a redriven record not delivered since the redrive is
+  refused. A claim or a count never creates a group, and the fold keeps one
+  only while its record is in play. A seek or delete answered unsettled
   keeps the tracker until the entry applies, and any seek or delete voids
   claims only when it applies. A delivered record can be acked while it is
   unsettled, so a late ack after a lapse or a leader change is checked too.
@@ -3062,7 +3071,10 @@ What is checked:
   terms and switches.
 - `DeliveriesBounded`: since its last seek, redrive or settle, a record is
   delivered at most `MaxAttempts + C` times, `C` being the unplanned changes
-  of leader while its latest delivery was a first one.
+  of leader while the committed table lacked its latest count: a first
+  delivery under `leader`, never under `durable`.
+- `RedriveDelivered`: an ack finishes a redrive only if the record was
+  delivered since the redrive.
 
 Both settings keep every answered ack: no leader hands it out again. Within one term both keep one holder per record.
 Across terms only `durable` does: under `leader` a new leader hands out a
@@ -3082,7 +3094,9 @@ unsettled has replaced, a durable poll answered before its claim applies, a
 leader hydrate counting from attempts entries only, a hand-over that writes
 only the standing claims, a switch to `durable` that writes only the
 standing claims, a hand-over that writes before the polls in
-flight are done, and serving as `leader` again after the fence times out.
+flight are done, serving as `leader` again after the fence times out, a
+refused ack that keeps its settle, a `durable` hydrate that drops a count
+of 1, and a stale ack that finishes a redrive.
 
 A hand-over that writes only the standing claims fails `DeliveriesBounded`
 (`FelixRaftGroupsHandOver.cfg`, #3542). A record whose first delivery

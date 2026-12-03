@@ -82,9 +82,12 @@
 (* unfences and serves as `durable`. A switch to `durable` first writes    *)
 (* the same claims and counts, and a switch holds the group's slot until   *)
 (* its configure applies. A refused proposal keeps the tracker and gives   *)
-(* back the attempt; a seek or a delete answered unsettled keeps it too,   *)
-(* and apply drops it when the seek or delete lands. A delivered record   *)
-(* can be acked while unsettled, late or not.                              *)
+(* back the attempt; a refused ack undoes its settle; a seek or a delete   *)
+(* answered unsettled keeps the tracker too, and apply drops it when the   *)
+(* seek or delete lands. A delivered record can be acked while unsettled,  *)
+(* late or not, but a redriven one only once delivered since the redrive.  *)
+(* A claim or a count never creates a group, and is kept only while its    *)
+(* record is in play, as the code's fold does.                             *)
 (*                                                                         *)
 (* `held` is what consumers were told: per record, its claims in the order *)
 (* their leases started. Every lease is equally long and runs from the     *)
@@ -122,8 +125,12 @@
 (*                       switches.                                         *)
 (*   DeliveriesBounded -- since its last seek, redrive or settle, a record *)
 (*                       is delivered at most MaxAttempts + C times, C     *)
-(*                       being the unplanned changes of leader while its   *)
-(*                       latest delivery was a first one.                  *)
+(*                       being the unplanned changes of leader while the   *)
+(*                       committed table lacked its latest count: under    *)
+(*                       `leader` only a first delivery, under `durable`   *)
+(*                       never.                                            *)
+(*   RedriveDelivered -- no ack finishes a redrive unless the record was   *)
+(*                       delivered since the redrive.                      *)
 (* NeverSecondRound is a witness, violated once a redriven record's next  *)
 (* round writes its count, so a configuration shows it reaches that.      *)
 (*                                                                         *)
@@ -180,6 +187,13 @@
 (*                                 it delivered and no longer holds.       *)
 (*   SwitchAttempts = FALSE     -- a switch to `durable` likewise writes   *)
 (*                                 the standing claims only.               *)
+(*   RollbackSettle = FALSE     -- a refused ack leaves the tracker        *)
+(*                                 settled with nothing durable.           *)
+(*   SeedFirstDeliveries = FALSE -- a hydrate ignores a claim's count of  *)
+(*                                 1, so a durable first delivery is lost. *)
+(*   RefuseStaleRedrive = FALSE -- an ack of a redriven record that was    *)
+(*                                 not delivered since its redrive         *)
+(*                                 finishes it.                            *)
 (*                                                                         *)
 (* Abstracted: elections and replication (a change of leader is one step), *)
 (* the group marks' place in the stream's offsets (skipping them proposes  *)
@@ -224,7 +238,10 @@ CONSTANTS
     DrainBeforeFlush,
     DurableAfterUnfence,
     HandOverAttempts,
-    SwitchAttempts
+    SwitchAttempts,
+    RollbackSettle,
+    SeedFirstDeliveries,
+    RefuseStaleRedrive
 
 ASSUME
     /\ N \in Nat /\ N > 0 /\ MaxChanges \in Nat /\ MaxLog \in Nat
@@ -243,6 +260,8 @@ ASSUME
     /\ ClaimBeforeAnswer \in BOOLEAN /\ SeedAttemptsFromClaims \in BOOLEAN
     /\ DrainBeforeFlush \in BOOLEAN /\ DurableAfterUnfence \in BOOLEAN
     /\ HandOverAttempts \in BOOLEAN /\ SwitchAttempts \in BOOLEAN
+    /\ RollbackSettle \in BOOLEAN /\ SeedFirstDeliveries \in BOOLEAN
+    /\ RefuseStaleRedrive \in BOOLEAN
     \* The setting, refusals, switches and transfers exist only with claims.
     /\ ~Claims => (~ClaimsDurable /\ MaxRefusals = 0 /\ MaxSwitches = 0
                    /\ MaxTransfers = 0)
@@ -269,9 +288,10 @@ VARIABLES
     xfer,      \* the leader's planned transfer: where it is, and whether a
                \* poll that passed the slot lock before the fence may still
                \* hand out
-    spent      \* refusals, switches and transfers used
+    spent,     \* refusals, switches and transfers used
+    cancelled  \* history: a redrive was finished with no delivery since it
 
-hist == <<waiting, answered, reissued>>
+hist == <<waiting, answered, reissued, cancelled>>
 claimVars == <<held, polls, seen, xfer, spent>>
 vars == <<log, tail, pend, leader, trk, acks, served, badIfNew, changes, hist,
           claimVars>>
@@ -320,9 +340,9 @@ Stale(T, e) ==
 \* An entry that names an absent group creates it with the entry's `cre`.
 Live(T, e) == [T EXCEPT !.exists = TRUE, !.cre = IF T.exists THEN @ ELSE e.cre]
 
-\* A count is kept until the record is settled: the cursor passes it, it is
-\* acknowledged or dead-lettered, or a redriven record is finished.
-Kept(T, o, c) == o >= c \/ o \in T.red
+\* A count is kept while the record is in play, as `GroupState::in_play`:
+\* at or above the cursor and not acknowledged there, or redriven.
+Kept(T, o, c) == (o >= c /\ o \notin T.acked) \/ o \in T.red
 Counts(T, f, cs) ==
     [o \in Records |->
         IF \E x \in cs : x.o = o
@@ -362,8 +382,12 @@ Step(T, e, i) ==
             IF e.o < T.cursor
             THEN [T EXCEPT !.red = @ \ {e.o}, !.cl[e.o] = 0, !.at[e.o] = 0]
             ELSE [T EXCEPT !.red = @ \ {e.o}]
-      [] e.kind = "claim" -> [Live(T, e) EXCEPT !.cl = Counts(T, T.cl, e.cs)]
-      [] e.kind = "attempts" -> [Live(T, e) EXCEPT !.at = Counts(T, T.at, e.cs)]
+      \* A claim or a count never creates a group: the poll writes the
+      \* creation advance first.
+      [] e.kind = "claim" ->
+            IF T.exists THEN [T EXCEPT !.cl = Counts(T, T.cl, e.cs)] ELSE T
+      [] e.kind = "attempts" ->
+            IF T.exists THEN [T EXCEPT !.at = Counts(T, T.at, e.cs)] ELSE T
 
 RECURSIVE FoldFrom(_, _, _)
 FoldFrom(T, L, i) == IF i > Len(L) THEN T ELSE FoldFrom(Step(T, L[i], i), L, i + 1)
@@ -471,6 +495,7 @@ Init ==
     /\ seen = [o \in Records |-> Fresh]
     /\ xfer = NoXfer
     /\ spent = [ref |-> 0, sw |-> 0, xf |-> 0]
+    /\ cancelled = FALSE
 
 \* A dead letter or an ack at or above the cursor starts settled: a leader
 \* change before the advance over it leaves it there. With claims, every
@@ -480,8 +505,9 @@ Rebuilt(k, T) ==
     LET D == {o \in T.dead \cup T.acked : o >= T.cursor}
         p == RunEnd(T.cursor, D)
         live(o) == (o >= p /\ o \notin D) \/ o \in T.red
+        claimed(o) == IF ~SeedFirstDeliveries /\ T.cl[o] = 1 THEN 0 ELSE T.cl[o]
         seed(o) == IF T.dur \/ SeedAttemptsFromClaims
-                   THEN Max2(T.cl[o], T.at[o]) ELSE T.at[o]
+                   THEN Max2(claimed(o), T.at[o]) ELSE T.at[o]
         t == Tracker(k, T.cre, p, T.red, TRUE, {})
     IN [t EXCEPT !.done = {o \in D : o >= p},
                  !.out = IF Claims THEN {o \in Records : T.cl[o] > 0 /\ live(o)}
@@ -547,7 +573,7 @@ HandOut(o) ==
     /\ served' = Max2(served, t.hyd)
     /\ reissued' = (reissued \/ \E x \in answered : x.o = o /\ x.cre = t.cre)
     /\ UNCHANGED <<log, tail, leader, acks, badIfNew, changes, waiting, answered,
-                   xfer, spent>>
+                   xfer, spent, cancelled>>
 
 \* A poll is answered once what it waits for has applied.
 AnswerPoll(p) ==
@@ -577,20 +603,14 @@ Lapse(o) ==
     /\ UNCHANGED <<log, tail, pend, leader, acks, served, badIfNew, changes, hist,
                    polls, seen, xfer, spent>>
 
-\* The acknowledgement is answered once what it proposed has applied (see
-\* Answer), and so has everything the leader decided before it: the code
-\* waits for its own last proposal before any operation of the group. With
-\* nothing to wait on it is answered at once. An ack that closes no run
-\* and that the table's cursor has not passed proposes `ack(o)` of its own.
-\* The tracker's position is not enough: a rebuilt tracker settles a dead
-\* letter above the cursor with no advance, and its redrive is then below
-\* the tracker only. The cursor is read with the leader's own entries
-\* applied, as the code waits for them before any operation. Any unsettled
-\* record delivered since its last restart can be acked, as the code accepts
-\* any offset below what was handed out: a late ack after a lapse, or of a
-\* previous leader's hand-out. The code also takes an ack of a record no
-\* consumer was given; that only settles it early, and is left out.
-Ack(o) ==
+\* What an acknowledgement of `o` decides: the tracker after the settle and
+\* the entries it proposes. An ack that closes no run and that the table's
+\* cursor has not passed proposes `ack(o)` of its own. The tracker's
+\* position is not enough: a rebuilt tracker settles a dead letter above
+\* the cursor with no advance, and its redrive is then below the tracker
+\* only. The cursor is read with the leader's own entries applied, as the
+\* code waits for them before any operation.
+AckPlan(o) ==
     LET t == Lead
         t1 == [t EXCEPT !.out = @ \ {o}, !.owed = @ \ {o}, !.att[o] = 0]
         s == Settle(t1, o)
@@ -600,15 +620,38 @@ Ack(o) ==
         ahead == IF DurableAckAhead /\ s.adv = {} /\ o >= Fold(Full).cursor
                  THEN {[kind |-> "ack", o |-> o, hyd |-> t.hyd, cre |-> t.cre]}
                  ELSE {}
-        es == s.adv \cup fin \cup ahead
-        wait == es \cup pend \cup Range(tail)
-    IN
+    IN [t |-> s.t, es |-> s.adv \cup fin \cup ahead, fin |-> fin]
+
+\* Which acknowledgements the leader takes. Any unsettled record delivered
+\* since its last restart, as the code accepts any offset below what was
+\* handed out: a late ack after a lapse, or of a previous leader's
+\* hand-out. A redriven record not delivered since its redrive is refused
+\* (RefuseStaleRedrive): an ack from before the dead letter would finish
+\* the redrive with no delivery. Where refusals are modelled, an ack this
+\* tracker already took can come again, as a client retries a refused one;
+\* it settles nothing new and proposes only what the table still lacks.
+\* The code also takes an ack of a record no consumer was given; that only
+\* settles it early, and is left out.
+CanAck(o) ==
+    LET t == Lead IN
     /\ ~t.none
-    /\ Unsettled(t, o)
-    /\ o \in t.out \/ seen[o].d > 0
     /\ Claims => ~Busy
-    /\ trk' = [trk EXCEPT ![leader] = s.t]
-    /\ pend' = pend \cup es
+    /\ \/ Unsettled(t, o) /\ (o \in t.out \/ seen[o].d > 0)
+       \/ Unsettled(t, o) /\ ~RefuseStaleRedrive /\ Claims /\ o \in t.owed
+       \/ MaxRefusals > 0 /\ ~Unsettled(t, o) /\ t.hyd \in acks[o]
+
+\* The acknowledgement is answered once what it proposed has applied (see
+\* Answer), and so has everything the leader decided before it: the code
+\* waits for its own last proposal before any operation of the group. With
+\* nothing to wait on it is answered at once.
+Ack(o) ==
+    LET t == Lead
+        p == AckPlan(o)
+        wait == p.es \cup pend \cup Range(tail)
+    IN
+    /\ CanAck(o)
+    /\ trk' = [trk EXCEPT ![leader] = p.t]
+    /\ pend' = pend \cup p.es
     /\ acks' = [acks EXCEPT ![o] = @ \cup {t.hyd}]
     /\ IF wait = {}
        THEN /\ answered' = answered \cup {[o |-> o, cre |-> t.cre]}
@@ -616,10 +659,32 @@ Ack(o) ==
        ELSE /\ waiting' = waiting \cup {[o |-> o, cre |-> t.cre, es |-> wait]}
             /\ UNCHANGED answered
     /\ held' = IF Claims THEN [held EXCEPT ![o] = <<>>] ELSE held
-    /\ polls' = {p \in polls : p.o # o}
+    /\ polls' = {x \in polls : x.o # o}
     /\ seen' = IF Claims THEN [seen EXCEPT ![o] = Fresh] ELSE seen
+    /\ cancelled' = (cancelled \/
+                     (Claims /\ p.fin # {} /\ o \notin t.out /\ seen[o].d = 0))
     /\ UNCHANGED <<log, tail, leader, served, badIfNew, changes, reissued,
                    xfer, spent>>
+
+\* The ack's proposal is refused while this member still leads: nothing is
+\* appended and the ack is not answered. With RollbackSettle the settle is
+\* undone, so the state is the one before the ack and only the broken rule
+\* needs the step. Without it the tracker stays settled with nothing
+\* durable: a retry proposes nothing for a redriven record below the
+\* cursor and is answered at once.
+RefuseAck(o) ==
+    LET t == Lead
+        p == AckPlan(o)
+    IN
+    /\ ~RollbackSettle
+    /\ spent.ref < MaxRefusals
+    /\ CanAck(o)
+    /\ p.es # {}
+    /\ trk' = [trk EXCEPT ![leader] = p.t]
+    /\ acks' = [acks EXCEPT ![o] = @ \cup {t.hyd}]
+    /\ spent' = [spent EXCEPT !.ref = @ + 1]
+    /\ UNCHANGED <<log, tail, pend, leader, served, badIfNew, changes, hist,
+                   held, polls, seen, xfer>>
 
 \* Every entry the acknowledgement waits on has committed and applied.
 Answer(w) ==
@@ -628,7 +693,7 @@ Answer(w) ==
     /\ answered' = answered \cup {[o |-> w.o, cre |-> w.cre]}
     /\ waiting' = waiting \ {w}
     /\ UNCHANGED <<log, tail, pend, leader, trk, acks, served, badIfNew, changes,
-                   reissued, claimVars>>
+                   reissued, cancelled, claimVars>>
 
 \* The dead letter is appended before the run closes, as the code writes it
 \* before settling: an advance past it never lands ahead of it. With claims
@@ -656,9 +721,13 @@ DeadLetter(o) ==
     /\ UNCHANGED <<log, leader, acks, served, badIfNew, changes, hist,
                    xfer, spent>>
 
-\* A tracker's decision reaches the log, in any order.
+\* A tracker's decision reaches the log, in any order, except that a claim
+\* or a count follows the advance its tracker decided before it: the poll
+\* writes the creation advance and waits for it before its own entry.
 Propose(e) ==
     /\ e \in pend
+    /\ e.kind \in {"claim", "attempts"} =>
+           ~\E x \in pend : x.kind = "advance" /\ x.cre = e.cre
     /\ Room
     /\ tail' = Append(tail, e)
     /\ pend' = pend \ {e}
@@ -929,23 +998,26 @@ NewTerm(m, planned) ==
                    ELSE [o \in Records |->
                             SelectSeq(held[o], LAMBDA x :
                                 ~void(x) /\ ~\E p \in lost : p.o = o /\ Mine(x, p))]
-        \* Counts restart at a delete or a seek. A first delivery still being
-        \* answered counts as the latest one.
+        \* Counts restart at a delete or a seek. A delivery still being
+        \* answered counts as the latest one. C grows only when the table
+        \* the next leader starts from lacks the latest count, so it stays
+        \* 0 for a durable group.
         /\ seen' = IF ~Claims THEN seen
-                   ELSE [o \in Records |->
-                            LET b == IF restart THEN Fresh ELSE seen[o] IN
-                            IF /\ ~planned
-                               /\ \/ b.l = 1
-                                  \/ \E p \in live : p.o = o /\ p.a = 1
-                            THEN [b EXCEPT !.c = @ + 1]
-                            ELSE b]
+                   ELSE LET T == Fold(L) IN
+                        [o \in Records |->
+                            LET b == IF restart THEN Fresh ELSE seen[o]
+                                S == {b.l} \cup {p.a : p \in {q \in live : q.o = o}}
+                                lat == CHOOSE x \in S : \A y \in S : y <= x
+                            IN IF ~planned /\ lat > Max2(T.cl[o], T.at[o])
+                               THEN [b EXCEPT !.c = @ + 1]
+                               ELSE b]
     /\ pend' = {}
     /\ leader' = m
     /\ trk' = IF TermBoundTrackers THEN [x \in Members |-> None] ELSE trk
     /\ changes' = changes + 1
     /\ served' = -1
     /\ xfer' = NoXfer
-    /\ UNCHANGED <<badIfNew, answered, reissued, spent>>
+    /\ UNCHANGED <<badIfNew, answered, reissued, spent, cancelled>>
 
 ChangeLeader(m) == NewTerm(m, FALSE)
 
@@ -957,7 +1029,7 @@ Transfer(m) ==
 Next ==
     \/ Hydrate
     \/ \E o \in Records :
-           \/ HandOut(o) \/ Ack(o) \/ DeadLetter(o)
+           \/ HandOut(o) \/ Ack(o) \/ RefuseAck(o) \/ DeadLetter(o)
            \/ Redrive(o) \/ Lapse(o)
     \/ \E e \in pend : Propose(e)
     \/ \E w \in waiting : Answer(w)
@@ -1024,5 +1096,7 @@ NeverSecondRound ==
 
 DeliveriesBounded ==
     \A o \in Records : seen[o].d <= MaxAttempts + seen[o].c
+
+RedriveDelivered == ~cancelled
 
 =============================================================================
