@@ -4381,3 +4381,48 @@ async fn a_silent_member_does_not_drop_a_fixed_chain_end() {
     assert_eq!(next.chain_expires_at_secs, first.chain_expires_at_secs);
     assert!(next.expires_at_secs <= first.expires_at_secs);
 }
+
+/// **A refresh the level refuses answers 409 and spends nothing** (#3600),
+/// like the exchange. A fixed chain is never rotated into a record an older
+/// member would drop the end from, so while a member reports below 59 the
+/// refresh is refused before anything is written, and the same token works
+/// once the member is back at 59.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_refused_for_the_level_is_a_conflict_and_keeps_the_token() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, version) = store_with_member_at(dir.path(), 59).await;
+    let state = refresh_fixture(&store).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store.group_level().await.unwrap_or(0) < 59 {
+        assert!(std::time::Instant::now() < deadline, "level never read");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let presented = exchange_for_chain(&state).await;
+
+    version.store(58, std::sync::atomic::Ordering::SeqCst);
+    store.handle.forget_reported_versions();
+    assert_eq!(store.group_level().await.expect("level"), 58);
+    let Err(refused) = crate::auth::refresh::refresh_token_handler(
+        axum::extract::Path("t1".to_string()),
+        axum::extract::State(state.clone()),
+        None,
+        axum::Json(crate::auth::refresh::TokenRefreshRequest {
+            refresh_token: presented.clone(),
+            audience: None,
+        }),
+    )
+    .await
+    else {
+        panic!("a refresh below the level was answered");
+    };
+    assert_eq!(refused.status, axum::http::StatusCode::CONFLICT);
+    assert!(
+        chain_record(&store, &presented)
+            .await
+            .is_live(crate::auth::refresh::now_secs())
+    );
+
+    version.store(59, std::sync::atomic::Ordering::SeqCst);
+    store.handle.forget_reported_versions();
+    refresh_chain(&state, presented).await;
+}
