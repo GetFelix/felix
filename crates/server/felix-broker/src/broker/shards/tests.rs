@@ -343,6 +343,57 @@ mod engine_log {
         assert_eq!(log.tail_offset().await.expect("tail"), 2, "nothing written");
     }
 
+    /// **A head trim on a Raft group's frame log is refused before it
+    /// writes.** Its answer would otherwise wait on
+    /// `StreamLog::advance_commit_offset`, which a frame log refuses: only
+    /// the group's own `save_committed` moves its commit.
+    #[cfg(feature = "raft")]
+    #[tokio::test]
+    async fn a_head_trim_on_a_frame_log_is_refused() {
+        use felix_storage::log::{AppendRecord, RecordMark};
+        use felix_storage::raft_log::frame_log::FrameLogConfig;
+        use felix_storage::raft_log::{FrameStore, FrameStoreConfig};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let config = FrameStoreConfig {
+            frames: FrameLogConfig {
+                segment_bytes: 1 << 20,
+                index_spacing_bytes: 4096,
+                preallocate: false,
+                repair_checksum_tail: false,
+            },
+            fsync_mode: felix_storage::log::FsyncMode::None,
+        };
+        let frames = FrameStore::open(dir.path(), "t1/ns/orders/0", config).expect("open");
+        let records = (0..2)
+            .map(|_| AppendRecord {
+                payload: Bytes::from_static(b"x"),
+                timestamp_micros: 0,
+                mark: RecordMark::None,
+                publisher: None,
+                headers: None,
+            })
+            .collect();
+        frames
+            .append_for_tests(0, records, 1)
+            .await
+            .expect("append");
+        let log = StreamLog::from_frames(frames);
+        let (broker, _) = broker(ReadBound::Committed(2)).await;
+        broker.allow_head_trims_when(|| true);
+        let handle = open(&broker, &log).await;
+        let trimmed = broker.trim_before_at(&handle, 1, 2, Bytes::new()).await;
+        assert!(
+            matches!(
+                trimmed,
+                Err(BrokerError::NotOnEngineStream { what: "head trims" })
+            ),
+            "{trimmed:?}"
+        );
+        assert_eq!(log.tail_offset().await.expect("tail"), 2, "nothing written");
+        assert_eq!(log.readable_base(), 0);
+    }
+
     /// **On a shard bounded by its commit, a subscription's live offset is
     /// the committed tail, not the raw tail (#3129).** Records past the
     /// commit reach the subscriber live once they commit, so a `Latest`

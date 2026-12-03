@@ -1117,12 +1117,13 @@ impl StreamLog {
         on_log!(self, log => log.commit_offset(), frames => frames.committed_offset())
     }
 
-    /// Record that every record below `offset` is committed. A frame log's
-    /// commit id is its Raft log's to raise, so there is nothing to do.
+    /// Record that every record below `offset` is committed.
+    ///
+    /// Refused on a frame log: its commit id moves only with the Raft log's
+    /// `save_committed`, which openraft awaits before it applies. The one
+    /// caller, a head trim's answer, never reaches a frame log, because a
+    /// frame log is always an engine log and a trim there is refused first.
     pub async fn advance_commit_offset(&self, offset: Offset) -> Result<()> {
-        if self.disk_log().is_none() {
-            return Ok(());
-        }
         self.disk()?
             .advance_commit_offset(offset)
             .await

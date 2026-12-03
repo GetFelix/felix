@@ -502,6 +502,7 @@ mod frames {
         refused(log.append_generation_start(2).await.map(drop));
         refused(log.enforce_retention_now().await.map(drop));
         refused(log.record_generation(2, 3).map(drop));
+        refused(log.advance_commit_offset(1).await);
         // Nothing was written.
         assert_eq!(log.tail_offset().await.expect("tail"), 3);
         assert_eq!((log.flushes(), log.unsynced_bytes()), (0, 0));
