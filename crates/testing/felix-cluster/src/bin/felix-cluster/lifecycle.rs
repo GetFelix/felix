@@ -24,6 +24,13 @@ pub(crate) async fn up(args: &[String]) -> Result<()> {
     // The start does not wait for every hand-over to the placed leader; the census counts them.
     config.pending_raft_hand_overs = census_secs.is_some();
     config.broker_env = perf_broker_env(|name| std::env::var(name).ok());
+    // The perf gate reads this line to show which kind of stream it measured.
+    for stream in &config.streams {
+        eprintln!(
+            "stream {}: {} shard(s), replication factor {}, durable: {}",
+            stream.name, stream.shards, stream.replication_factor, stream.durable
+        );
+    }
     let cluster = Cluster::start(config).await?;
 
     let path = session::default_path();
@@ -103,7 +110,7 @@ pub(crate) async fn smoke_command(args: &[String]) -> Result<()> {
 
 /// The stream `up` creates. `--stream`, `--shards` and `--replication-factor`
 /// let a perf run measure a replicated stream; a factor above 1 is
-/// quorum-acknowledged.
+/// quorum-acknowledged. `--in-memory` makes it an in-memory stream.
 pub(crate) fn up_stream(args: &[String]) -> Result<StreamSpec> {
     let name = flag(args, "--stream")?.unwrap_or_else(|| STREAM.to_string());
     let shards = flag_usize(args, "--shards")?.unwrap_or(1);
@@ -112,10 +119,15 @@ pub(crate) fn up_stream(args: &[String]) -> Result<StreamSpec> {
         bail!("--shards and --replication-factor must be at least 1");
     }
     let (shards, factor) = (shards as u32, factor as u32);
-    Ok(if factor == 1 {
+    let spec = if factor == 1 {
         StreamSpec::new(name, shards)
     } else {
         StreamSpec::quorum(name, shards, factor)
+    };
+    Ok(if args.iter().any(|arg| arg == "--in-memory") {
+        spec.in_memory()
+    } else {
+        spec
     })
 }
 

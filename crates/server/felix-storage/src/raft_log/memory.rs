@@ -7,6 +7,12 @@
 //! dies with the process that cast it, so that is all it can mean here. A
 //! restart opens a new, empty log. The design is in
 //! `docs/memory-groups-design.md`, "The memory log".
+//!
+//! A single voter's own writes may skip openraft: once openraft has applied
+//! everything it wrote, the log can be held for direct writes
+//! ([`MemLog::hold_for_direct`]). From then on [`MemLog::append_direct`] is
+//! the only writer and openraft's appends are refused, so the two never take
+//! the same index.
 
 use std::collections::VecDeque;
 use std::io;
@@ -14,6 +20,7 @@ use std::num::NonZeroUsize;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
+use openraft::LogId;
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
 use openraft::type_config::alias::{LogIdOf, VoteOf};
@@ -45,7 +52,9 @@ struct Inner<C: RaftTypeConfig> {
     /// or by the log state. Entries between it and `purged` went without it
     /// knowing.
     told: Option<u64>,
-    applied: Option<u64>,
+    applied: Option<LogIdOf<C>>,
+    /// Held for [`MemLog::append_direct`]: openraft may not write.
+    direct: bool,
     keep: usize,
     /// openraft's suite appends into an empty log at any index; a group's
     /// first append is always at index 0.
@@ -86,6 +95,7 @@ where
                 purged: None,
                 told: None,
                 applied: None,
+                direct: false,
                 keep: keep.get(),
                 any_first,
                 vote: None,
@@ -94,16 +104,85 @@ where
         }
     }
 
-    /// The state machine has applied every entry up to `index`, so entries
+    /// The state machine has applied every entry up to `log_id`, so entries
     /// at or below it may go once more than `keep` are held. Call it only
     /// after `RaftStateMachine::apply` has returned for that entry: the apply
     /// reads it from this log.
-    pub fn applied(&self, index: u64) {
+    pub fn applied(&self, log_id: LogIdOf<C>) {
         let mut inner = self.inner.lock();
-        if inner.applied.is_none_or(|applied| applied < index) {
-            inner.applied = Some(index);
-        }
+        inner.raise_applied(log_id);
         inner.trim();
+    }
+
+    /// The last entry applied, by openraft's state machine or by
+    /// [`MemLog::append_direct`]. A state machine over this log reports it,
+    /// so an openraft started on the log reads what direct writes applied.
+    pub fn last_applied(&self) -> Option<LogIdOf<C>> {
+        self.inner.lock().applied.clone()
+    }
+
+    /// Hold the log for [`MemLog::append_direct`]. From here on openraft's
+    /// append and truncate are refused, so a core whose view stopped here
+    /// can never write at an index a direct write took.
+    ///
+    /// Refused unless every entry is committed and applied: openraft must
+    /// have nothing in flight that would still write or apply.
+    pub fn hold_for_direct(&self) -> io::Result<()> {
+        let mut inner = self.inner.lock();
+        let last = inner.last_log_id();
+        if last.is_none() || inner.committed != last || inner.applied != last {
+            return Err(io::Error::other(format!(
+                "memory log: held for direct writes with last {last:?}, committed {:?} and \
+                 applied {:?}; openraft has not finished",
+                inner.committed, inner.applied
+            )));
+        }
+        inner.direct = true;
+        Ok(())
+    }
+
+    /// Give the log back to openraft. Direct writes are refused from here
+    /// on, and an openraft started on the log reads every one already made.
+    pub fn release_to_openraft(&self) {
+        self.inner.lock().direct = false;
+    }
+
+    /// Append one entry per payload at the next indexes, under the leader of
+    /// the last entry, and mark them committed and applied, in one step.
+    /// These are the entries openraft's leader would build: its log ids
+    /// carry the leader id of the entry it wrote when it took office, and
+    /// one voter is a majority of itself. Returns the last one's log id.
+    ///
+    /// The index is taken and the entries pushed under one lock, so two
+    /// direct writes never share an index. Refused, with nothing appended,
+    /// unless the log is held for direct writes.
+    pub fn append_direct<I>(&self, payloads: I) -> io::Result<LogIdOf<C>>
+    where
+        I: IntoIterator<Item = C::Payload>,
+    {
+        let mut inner = self.inner.lock();
+        if !inner.direct {
+            return Err(io::Error::other("memory log: not held for direct writes"));
+        }
+        let Some(last) = inner.last_log_id() else {
+            return Err(io::Error::other("memory log: no leader has written"));
+        };
+        let leader = last.leader_id.clone();
+        let mut index = last.index;
+        for payload in payloads {
+            index += 1;
+            inner
+                .entries
+                .push_back(C::Entry::new(LogId::new(leader.clone(), index), payload));
+        }
+        if index == last.index {
+            return Err(io::Error::other("memory log: a direct write of nothing"));
+        }
+        let written = LogId::new(leader, index);
+        inner.committed = Some(written.clone());
+        inner.raise_applied(written.clone());
+        inner.trim();
+        Ok(written)
     }
 
     /// The bytes this log holds beyond its handle: its shared block and the
@@ -141,6 +220,28 @@ where
         }
     }
 
+    fn raise_applied(&mut self, log_id: LogIdOf<C>) {
+        if self
+            .applied
+            .as_ref()
+            .is_none_or(|applied| applied.index < log_id.index)
+        {
+            self.applied = Some(log_id);
+        }
+    }
+
+    /// Refuse openraft's write while the log is held for direct writes.
+    fn openraft_may_write(&self, what: &str) -> io::Result<()> {
+        if self.direct {
+            return Err(io::Error::other(format!(
+                "memory log: openraft's {what} refused, the log is held for direct writes \
+                 after {:?}",
+                self.last_log_id()
+            )));
+        }
+        Ok(())
+    }
+
     fn last_log_id(&self) -> Option<LogIdOf<C>> {
         match self.entries.back() {
             Some(last) => Some(last.log_id()),
@@ -150,7 +251,7 @@ where
 
     /// Drop applied entries from the front while more than `keep` are held.
     fn trim(&mut self) {
-        let Some(applied) = self.applied else {
+        let Some(applied) = self.applied.as_ref().map(|applied| applied.index) else {
             return;
         };
         let mut dropped = None;
@@ -255,8 +356,17 @@ where
         Ok(())
     }
 
+    /// While the log is held for direct writes, a committed mark at or
+    /// below the one held is stale and ignored; a higher one is refused.
     async fn save_committed(&mut self, committed: Option<LogIdOf<C>>) -> io::Result<()> {
-        self.inner.lock().committed = committed;
+        let mut inner = self.inner.lock();
+        if inner.direct {
+            if committed <= inner.committed {
+                return Ok(());
+            }
+            inner.openraft_may_write("committed mark")?;
+        }
+        inner.committed = committed;
         Ok(())
     }
 
@@ -273,6 +383,7 @@ where
         I::IntoIter: OptionalSend,
     {
         let mut inner = self.inner.lock();
+        inner.openraft_may_write("append")?;
         for entry in entries {
             if !inner.follows(entry.index()) {
                 return Err(io::Error::new(
@@ -294,6 +405,7 @@ where
 
     async fn truncate_after(&mut self, last_log_id: Option<LogIdOf<C>>) -> io::Result<()> {
         let mut inner = self.inner.lock();
+        inner.openraft_may_write("truncate")?;
         let keep_to = last_log_id.map(|id| id.index());
         while let Some(last) = inner.entries.back() {
             if keep_to.is_some_and(|to| last.index() <= to) {

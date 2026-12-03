@@ -16,6 +16,15 @@
 //!
 //! It runs no driver, no ticker and no background snapshot: a single voter
 //! has nobody to replicate to and nothing to elect after its first term.
+//!
+//! Its writes skip openraft. openraft forms the group and writes its first
+//! two entries; once it has applied them, the group holds its log for direct
+//! writes and openraft proposes nothing more. The writer's task then appends
+//! the entries openraft's leader would, at the next indexes, and marks them
+//! committed and applied in the same step. The log refuses openraft's
+//! appends from then on, so an index is never taken twice, and it keeps
+//! the committed and applied marks openraft reads when it starts, so an
+//! openraft started over the log carries on at the next index.
 //! The design is in `docs/memory-groups-design.md`.
 
 mod alone;
@@ -29,10 +38,10 @@ use std::time::Duration;
 
 use felix_storage::raft_log::LogPoint;
 use felix_storage::raft_log::memory::MemLog;
-use futures::StreamExt;
 use openraft::async_runtime::watch::WatchReceiver;
-use openraft::error::ClientWriteError;
-use openraft::raft::WriteOption;
+use openraft::entry::RaftPayload;
+use openraft::storage::RaftLogStorage;
+use openraft::type_config::alias::PayloadOf;
 use openraft::{Config, Raft, ServerState, SnapshotPolicy};
 
 use super::propose::Record;
@@ -77,6 +86,12 @@ pub(crate) struct MemoryGroup {
     /// write must carry. Never the Raft term.
     generation: AtomicU64,
     raft: Raft<ShardTypes, MemoryMachine>,
+    /// Held for direct writes once the group is open.
+    log: MemLog<ShardTypes>,
+    #[cfg(test)]
+    member: MemberId,
+    #[cfg(test)]
+    machine: MemoryMachine,
     lease: Arc<dyn BrokerLease>,
     /// Set first by a close, so a write admitted before it is refused at its
     /// answer.
@@ -95,9 +110,9 @@ impl MemoryGroup {
     ) -> Result<Self, OpenError> {
         let log = MemLog::new(keep);
         let machine = MemoryMachine::new(log.clone());
-        let storage = OneVoterLog::new(log, member.clone());
+        let storage = OneVoterLog::new(log.clone(), member.clone());
         let config = Arc::new(config()?);
-        let raft = Raft::new(member.clone(), config, NoPeers, storage, machine)
+        let raft = Raft::new(member.clone(), config, NoPeers, storage, machine.clone())
             .await
             .map_err(|err| OpenError::Raft(err.to_string()))?;
         let opened = async {
@@ -113,7 +128,7 @@ impl MemoryGroup {
                 .state(ServerState::Leader, "a memory group leads")
                 .await
                 .map_err(|err| err.to_string())?;
-            Ok::<_, String>(())
+            hold_for_direct(&raft, &log, &member).await
         };
         if let Err(err) = opened.await {
             let _ = raft.shutdown().await;
@@ -123,6 +138,11 @@ impl MemoryGroup {
             id,
             generation: AtomicU64::new(generation),
             raft,
+            log,
+            #[cfg(test)]
+            member,
+            #[cfg(test)]
+            machine,
             lease,
             stopped: AtomicBool::new(false),
         })
@@ -156,10 +176,11 @@ impl MemoryGroup {
     /// is once they are in the log. `generation` is the one the caller was
     /// routed at; zero takes any. Returns the batch's last entry.
     ///
-    /// The batch goes to openraft as one message, which appends all of it at
-    /// consecutive indexes or none of it, so concurrent batches never
-    /// interleave. A caller that stops waiting after that leaves the whole
-    /// batch written and unanswered.
+    /// The batch is appended on the caller's task, without openraft, at
+    /// consecutive indexes in one step, so concurrent batches never
+    /// interleave or share an index. Once appended it is committed and
+    /// applied; it is acknowledged only if the lease still holds and the
+    /// group has not begun to close.
     pub(crate) async fn write(
         &self,
         generation: u64,
@@ -169,27 +190,15 @@ impl MemoryGroup {
             return Err(not_appended("it held no record"));
         }
         self.admit(generation)?;
-        let mut results = self
-            .raft
-            .client_write_many(records.into_iter().map(command), WriteOption::default())
-            .await
-            // Not submitted: openraft had stopped.
-            .map_err(|_| not_appended("the memory group has stopped"))?;
-        let mut last = None;
-        while let Some(result) = results.next().await {
-            match result {
-                Ok(Ok(written)) => {
-                    last = Some(LogPoint {
-                        term: written.log_id.leader_id.term,
-                        index: written.log_id.index,
-                    });
-                }
-                Ok(Err(err)) => return Err(refused(&err, last.is_some())),
-                Err(_) => return Err(unanswered("the memory group stopped")),
-            }
-        }
+        let written = self
+            .log
+            .append_direct(records.into_iter().map(payload))
+            .map_err(|_| not_appended("the memory group's log is not held for its writes"))?;
         self.answer()?;
-        last.ok_or_else(|| unanswered("the memory group stopped"))
+        Ok(LogPoint {
+            term: written.leader_id.term,
+            index: written.index,
+        })
     }
 
     /// Stop admitting and answering. A write already admitted is refused at
@@ -219,6 +228,31 @@ impl MemoryGroup {
         &self.raft
     }
 
+    #[cfg(test)]
+    pub(crate) fn log(&self) -> &MemLog<ShardTypes> {
+        &self.log
+    }
+
+    /// Stop this group's openraft and start another over the same log and
+    /// state machine, with the log given back to it, as openraft would
+    /// start after a restart. Nothing in the broker does this; it shows that
+    /// what openraft reads when it starts matches the direct writes.
+    #[cfg(test)]
+    pub(crate) async fn reopen_openraft(&self) -> Raft<ShardTypes, MemoryMachine> {
+        let _ = self.raft.shutdown().await;
+        self.log.release_to_openraft();
+        let storage = OneVoterLog::new(self.log.clone(), self.member.clone());
+        Raft::new(
+            self.member.clone(),
+            Arc::new(config().expect("config")),
+            NoPeers,
+            storage,
+            self.machine.clone(),
+        )
+        .await
+        .expect("reopened")
+    }
+
     /// The voters and learners of the membership in force.
     #[cfg(test)]
     pub(crate) fn members(&self) -> BTreeSet<MemberId> {
@@ -232,7 +266,7 @@ impl MemoryGroup {
 
     /// The admission check, before anything is proposed.
     fn admit(&self, generation: u64) -> Result<(), CommitError> {
-        if self.stopped.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire) || !self.leads() {
             return Err(not_appended("the memory group has stopped"));
         }
         // A broker with stale routes may forward to a group a newer or older
@@ -250,12 +284,14 @@ impl MemoryGroup {
 
     /// The answer check. The write is in the log, but if the lease lapsed
     /// meanwhile a successor may serve, so it is not acknowledged.
+    /// The close is read last, so a close that begins while the lease is
+    /// read is still seen.
     fn answer(&self) -> Result<(), CommitError> {
-        if self.stopped.load(Ordering::Acquire) {
-            return Err(unanswered("the memory group stopped"));
-        }
         if !self.lease.holds() {
             return Err(unanswered("this broker's control-plane lease lapsed"));
+        }
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(unanswered("the memory group stopped"));
         }
         Ok(())
     }
@@ -276,6 +312,8 @@ fn config() -> Result<Config, OpenError> {
         enable_heartbeat: false,
         enable_elect: false,
         snapshot_policy: SnapshotPolicy::Never,
+        // Restarted over its log, it waits to be asked before it elects.
+        enable_leader_restore: Some(false),
         // The log drops applied entries itself; openraft never purges.
         max_in_snapshot_log_to_keep: u64::MAX,
         api_channel_size: Some(256),
@@ -290,7 +328,46 @@ fn config() -> Result<Config, OpenError> {
     .map_err(|err| OpenError::Raft(err.to_string()))
 }
 
-fn command(record: Record) -> Command {
+/// Hand the log to direct writes, once openraft has applied what it wrote
+/// to form the group and take office. The group must have exactly this one
+/// voter: direct writes count this member alone as the majority.
+async fn hold_for_direct(
+    raft: &Raft<ShardTypes, MemoryMachine>,
+    log: &MemLog<ShardTypes>,
+    me: &MemberId,
+) -> Result<(), String> {
+    let last = log
+        .clone()
+        .get_log_state()
+        .await
+        .map_err(|err| err.to_string())?
+        .last_log_id
+        .map(|last| last.index);
+    let metrics = raft
+        .wait(Some(LEADS_WITHIN))
+        .applied_index(last, "a memory group applied its first term")
+        .await
+        .map_err(|err| err.to_string())?;
+    let membership = metrics.membership_config.membership();
+    let members: Vec<_> = membership
+        .voter_ids()
+        .chain(membership.learner_ids())
+        .collect();
+    if members != [me.clone()] {
+        return Err(format!(
+            "a memory group must have only {me} as a member, not {members:?}"
+        ));
+    }
+    log.hold_for_direct().map_err(|err| err.to_string())
+}
+
+/// The payload openraft's leader stores for a client write: `client_write`
+/// builds it with the same call.
+pub(super) fn payload(record: Record) -> PayloadOf<ShardTypes> {
+    PayloadOf::<ShardTypes>::normal(command(record))
+}
+
+pub(super) fn command(record: Record) -> Command {
     Command {
         timestamp_micros: record.timestamp_micros,
         payload: record.payload,
@@ -318,19 +395,6 @@ fn unanswered(detail: &'static str) -> CommitError {
     CommitError::LeadershipLost {
         what: "write",
         detail,
-    }
-}
-
-/// What an entry's refusal means for its batch. openraft refuses a batch
-/// whole with `ForwardToLeader` before appending any of it; a refusal after
-/// an entry of the batch was applied leaves that entry written, so the
-/// outcome is unknown.
-fn refused(err: &ClientWriteError<ShardTypes>, applied_before: bool) -> CommitError {
-    match err {
-        ClientWriteError::ForwardToLeader(_) if !applied_before => {
-            not_appended("the memory group does not lead")
-        }
-        _ => unanswered("the memory group stopped"),
     }
 }
 

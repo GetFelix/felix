@@ -113,12 +113,12 @@ The commit mark is openraft's commit index. `RaftEngine::await_commit`
 (`raft/engine.rs:190` `await_commit`) waits on it, and the service calls it through
 `Engine::await_commit`:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:946` `await_commit` and `:1036` `await_commit`,
-  `serving/quic/handlers/publish/direct.rs:231` `await_commit`
-- MQTT: `serving/mqtt/writes.rs:459` `await_commit`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:960` `await_commit` and `:1065` `await_commit`,
+  `serving/quic/handlers/publish/direct.rs:240` `await_commit`
+- MQTT: `serving/mqtt/writes.rs:472` `await_commit`
 - Kafka: `serving/kafka.rs:329` `await_commit`
 - Atomic commits: `serving/commit_ops.rs:446` `await_commit`
-- Forwarded writes: `serving/forward/owner.rs:256` `await_commit`
+- Forwarded writes: `serving/forward/owner.rs:278` `await_commit`
 
 A `Leader` write is acknowledged on its own log once
 `RaftEngine::admit_local_ack` (`raft/engine.rs:143` `admit_local_ack`) says the lease holds;
@@ -152,7 +152,7 @@ learner that replicates without a vote before it becomes a voter. A follower
 too far behind to catch up from the log gets a snapshot (`raft/install.rs`).
 The broker learns of a change through the routing feed, so
 `Engine::placement_changed` has nothing left to do on `StreamEngine`
-(`services/felix-broker-service/src/shards/engine.rs:944` `placement_changed`).
+(`services/felix-broker-service/src/shards/engine.rs:990` `placement_changed`).
 
 ### 5. Read bound
 
