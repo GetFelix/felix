@@ -150,6 +150,19 @@ pub(crate) fn frame_open(
     )
 }
 
+/// Wait for the spare segment `store`'s open builds in the background, so
+/// a test that compares a directory's files before and after sees it in
+/// both.
+pub(crate) async fn spare_built(store: &crate::raft_log::FrameStore) {
+    for _ in 0..2_000 {
+        if store.spare_path().is_some() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("no spare segment was built");
+}
+
 pub(crate) fn vote(generation: u64, leader: &str, committed: bool) -> VoteMark {
     VoteMark {
         generation,

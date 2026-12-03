@@ -33,7 +33,7 @@ async fn trim(store: &FrameStore, at: u64, floor: u64) {
 #[tokio::test]
 async fn a_trim_applies_once_durable_and_committed() {
     let dir = tempdir().expect("dir");
-    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
     put(&store, 0, 10).await;
     trim(&store, 10, 5).await;
     assert_eq!(store.readable_base(), 0);

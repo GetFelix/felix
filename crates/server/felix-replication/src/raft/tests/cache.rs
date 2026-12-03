@@ -2064,6 +2064,7 @@ async fn a_cache_answers_while_the_stream_groups_thread_is_busy() {
     use std::sync::atomic::Ordering::Relaxed;
     let threads = RuntimeConfig {
         group_threads: 1,
+        cache_threads: 1,
         ..timers()
     };
     let lease = threads.lease;
@@ -2119,6 +2120,7 @@ async fn a_cache_answers_while_the_stream_groups_thread_is_busy() {
 async fn cache_groups_spread_over_their_own_threads() {
     let threads = RuntimeConfig {
         group_threads: 2,
+        cache_threads: 2,
         ..timers()
     };
     let mut cluster = Cluster::with(threads, true);
@@ -2128,6 +2130,32 @@ async fn cache_groups_spread_over_their_own_threads() {
         let runtime = cluster.runtime(broker);
         assert_eq!(runtime.cache_thread_loads(), vec![1, 1], "{broker}");
         assert_eq!(runtime.group_thread_loads(), vec![0, 0], "{broker}");
+    }
+    cluster.stop().await;
+}
+
+/// A broker with too few cores for stream group threads still runs its
+/// cache groups on a thread of their own, the default from four to seven
+/// cores. Without it a lease cache's core shares the broker runtime with
+/// every stream group being opened, and its reads wait seconds (#3577).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn caches_get_their_own_thread_where_stream_groups_get_none() {
+    let small_host = RuntimeConfig {
+        group_threads: runtime::group_threads_for(4),
+        cache_threads: runtime::cache_threads_for(4),
+        ..timers()
+    };
+    let mut cluster = Cluster::with(small_host, true);
+    cluster.form(0).await;
+    cluster.form(N).await;
+    for broker in BROKERS {
+        let runtime = cluster.runtime(broker);
+        assert_eq!(
+            runtime.group_thread_loads(),
+            Vec::<usize>::new(),
+            "{broker}"
+        );
+        assert_eq!(runtime.cache_thread_loads(), vec![1], "{broker}");
     }
     cluster.stop().await;
 }

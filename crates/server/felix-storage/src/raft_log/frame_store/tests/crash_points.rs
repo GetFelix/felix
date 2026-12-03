@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::raft_log::tests::TestEntry;
+use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, FRAME_SEGMENT_SUFFIX, FrameSegmentHeader};
 use crate::sim_fs;
 
 const SEEDS: u64 = 8;
@@ -31,6 +32,17 @@ impl Sim {
         let store = open_store(&self.0.join("shard"), mode);
         RaftLog::on_frames(store, Codec, crate::raft_log::TailBudget::process())
             .expect("a Raft log")
+    }
+
+    fn open_unrolled(&self, mode: FsyncMode) -> Raft {
+        let store = open_store_unrolled(&self.0.join("shard"), mode);
+        RaftLog::on_frames(store, Codec, crate::raft_log::TailBudget::process())
+            .expect("a Raft log")
+    }
+
+    fn open_written_unrolled(&self, mode: FsyncMode) -> Raft {
+        crate::run_state::begin(&self.0, true, None, None, || false, || [7; 16]).expect("begin");
+        self.open_unrolled(mode)
     }
 
     fn open_written(&self, mode: FsyncMode) -> Raft {
@@ -104,15 +116,49 @@ fn reboot_short(sim: &Sim, landed: &parking_lot::Mutex<Option<PathBuf>>, at: &st
         path.extension().is_some_and(|ext| ext == "frames"),
         "{at}: the cut tore {path:?}, not a frame segment"
     );
-    let written = sim_fs::file_len(&sim.0, &path)
-        .expect("len")
-        .expect("the segment");
+    let before = frame_lengths(sim, path.parent().expect("a directory"));
     assert!(sim_fs::reboot(&sim.0).expect("reboot"), "{at}: no cut");
-    let kept = sim_fs::file_len(&sim.0, &path).expect("len").unwrap_or(0);
+    let Some(kept) = sim_fs::file_len(&sim.0, &path).expect("len") else {
+        // Its create never reached the disk: everything written went.
+        return;
+    };
+    let written = match before.get(&path) {
+        Some(&written) => written,
+        // A provisional segment a flush renamed after the cut. The reboot
+        // undid the rename, and its header names where it went.
+        None => {
+            let bytes = sim_fs::unobserved(|| crate::fs::read(sim.0.join(&path))).expect("read");
+            let Some(header) = bytes
+                .get(..FRAME_SEGMENT_HEADER_LEN as usize)
+                .and_then(|header| FrameSegmentHeader::decode(header).ok())
+            else {
+                // The process wrote a whole header before any frame.
+                return;
+            };
+            let live =
+                path.with_file_name(format!("{:020}{FRAME_SEGMENT_SUFFIX}", header.first_index));
+            *before
+                .get(&live)
+                .unwrap_or_else(|| panic!("{at}: {path:?} was neither there nor renamed"))
+        }
+    };
     assert!(
         kept < written,
         "{at}: the cut dropped nothing ({kept} of {written} bytes kept)"
     );
+}
+
+/// The length of every frame segment in `dir` below the root, by path.
+fn frame_lengths(sim: &Sim, dir: &std::path::Path) -> std::collections::HashMap<PathBuf, u64> {
+    crate::fs::read_dir(sim.0.join(dir))
+        .expect("list")
+        .map(|entry| dir.join(entry.expect("entry").file_name()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "frames"))
+        .filter_map(|path| {
+            let len = sim_fs::file_len(&sim.0, &path).expect("len")?;
+            Some((path, len))
+        })
+        .collect()
 }
 
 /// The cut tears the first of several appends waiting on one sync. None of
@@ -122,7 +168,7 @@ async fn a_cut_with_appends_waiting_on_the_sync_keeps_what_was_synced() {
     for seed in 0..SEEDS {
         let at = format!("seed {seed}");
         let sim = Sim::new("queued", seed);
-        let mut raft = sim.open(FsyncMode::OnCommit);
+        let mut raft = sim.open_unrolled(FsyncMode::OnCommit);
         let written = entries(0..26);
         append_flushed(&mut raft, &written[..20]).await;
 
@@ -184,7 +230,8 @@ async fn a_cut_under_written_commit_keeps_everything_flushed_named() {
     for seed in 0..SEEDS {
         let at = format!("seed {seed}");
         let sim = Sim::new("written", seed);
-        let mut raft = sim.open_written(FsyncMode::None);
+        // No roll, which asks for a flush of its own.
+        let mut raft = sim.open_written_unrolled(FsyncMode::None);
         let written = entries(0..26);
         append_flushed(&mut raft, &written[..20]).await;
         RaftStore::sync(raft.frame_store()).await.expect("sync");
@@ -210,4 +257,502 @@ async fn a_cut_under_written_commit_keeps_everything_flushed_named() {
         let kept = recover(&sim, 20, &written, &at).await;
         assert!(kept < 26, "{at}: the torn append came back whole");
     }
+}
+
+use super::seal::{Releasing, STOPS, Stop, history, release, roll_to, spare_ready, until};
+
+/// The modes a seal is cut in. A broker never gives a Raft log `None` (it
+/// maps it to `Periodic`), so that run repeats the written-commit cases.
+const MODES: [FsyncMode; 3] = [
+    FsyncMode::OnCommit,
+    FsyncMode::Periodic {
+        interval: Duration::from_secs(3600),
+    },
+    FsyncMode::None,
+];
+
+impl Sim {
+    fn open_in(&self, mode: FsyncMode) -> Raft {
+        if mode == FsyncMode::OnCommit {
+            self.open(mode)
+        } else {
+            self.open_written(mode)
+        }
+    }
+
+    /// The provisional files, as paths below the root.
+    fn provisional(&self) -> Vec<PathBuf> {
+        let mut names: Vec<PathBuf> = crate::fs::read_dir(self.0.join("shard"))
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .filter(|name| name.to_string_lossy().starts_with("pending-"))
+            .map(|name| PathBuf::from("shard").join(name))
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+/// Open what a cut or a crash left, and check the open settled every
+/// provisional file: only the new spare may be there.
+async fn settled(sim: &Sim, at: &str) {
+    let raft = sim.open(FsyncMode::OnCommit);
+    let store = raft.frame_store().clone();
+    spare_ready(&store).await;
+    let spare = store.spare_path().expect("a spare");
+    let spare = PathBuf::from("shard").join(spare.file_name().expect("a name"));
+    assert_eq!(
+        sim.provisional(),
+        vec![spare],
+        "{at}: a provisional file outlived the open"
+    );
+    store.close().await.expect("close");
+}
+
+/// **A power cut at each step of a seal keeps what was promised.** Under
+/// every mode, the open succeeds, keeps a prefix no shorter than the
+/// durable bound, and leaves no provisional file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_at_each_step_of_a_seal_keeps_the_durable_prefix() {
+    for mode in MODES {
+        for stop in STOPS {
+            for seed in 0..SEEDS {
+                let at = format!("{mode:?} {stop:?} seed {seed}");
+                let sim = Sim::new(
+                    &format!("seal-{stop:?}-{}", mode == FsyncMode::OnCommit),
+                    seed,
+                );
+                let mut raft = sim.open_in(mode);
+                let store = raft.frame_store().clone();
+                let _release = Releasing(store.clone());
+                let written = history(0..60);
+                append_flushed(&mut raft, &written[..2]).await;
+                spare_ready(&store).await;
+                let appended = 2 + roll_to(&mut raft, &written[2..], stop).await;
+                let durable = store.durable_through() as usize;
+                store.poison("cut".to_owned());
+                sim_fs::crash(&sim.0, seed).expect("crash");
+                release(&store);
+                drop((raft, store));
+
+                settled(&sim, &at).await;
+                recover(&sim, durable, &written[..appended], &at).await;
+            }
+        }
+    }
+}
+
+/// **A process crash at each step of a seal loses no written entry.**
+/// Under written commit every entry counts once written, so a seal the
+/// crash interrupted must be finished at open, not thrown away: every
+/// entry is there, and the saved commit id is not lowered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_process_crash_at_each_step_of_a_seal_keeps_every_written_entry() {
+    for mode in &MODES[1..] {
+        for stop in STOPS.iter().copied().map(Some).chain([None]) {
+            let at = format!("{mode:?} {stop:?}");
+            let sim = Sim::new(&format!("died-{stop:?}-{}", mode == &MODES[1]), 0);
+            let mut raft = sim.open_written(*mode);
+            let store = raft.frame_store().clone();
+            let _release = Releasing(store.clone());
+            let written = history(0..60);
+            append_flushed(&mut raft, &written[..2]).await;
+            let appended = match stop {
+                Some(stop) => {
+                    spare_ready(&store).await;
+                    2 + roll_to(&mut raft, &written[2..], stop).await
+                }
+                // During a spare build: the one the seal starts.
+                None => {
+                    spare_ready(&store).await;
+                    store.hold_seal(SealStep::SpareMade);
+                    let appended = 2 + roll_to(&mut raft, &written[2..], Stop::Finished).await;
+                    until("a spare build", || {
+                        store.seal_reached(SealStep::SpareMade) > 0
+                    })
+                    .await;
+                    appended
+                }
+            };
+            let last = appended as u64 - 1;
+            assert!(
+                store
+                    .commit_now(&written_at(last))
+                    .is_some_and(|ok| ok.is_ok()),
+                "{at}"
+            );
+            let WriterAt::Generation(generation) = store.writer_at(last).await.expect("writer")
+            else {
+                panic!("{at}: no writer at {last}");
+            };
+            RaftStore::save_committed(&store, last, generation)
+                .await
+                .expect("save");
+            sim_fs::process_died(&sim.0);
+            // The dead process's flush stays where it stopped while the
+            // new one opens, and goes, poisoned, even if a check fails.
+            let dead = Dead(store.clone());
+            let reopened = sim.open_written(*mode);
+            assert_eq!(
+                all(&reopened).await.expect("read"),
+                written[..appended],
+                "{at}: a written entry was lost"
+            );
+            assert!(
+                reopened.frame_store().committed().0 > last,
+                "{at}: the commit id went back to {:?}",
+                reopened.frame_store().committed()
+            );
+            drop((dead, raft, store, reopened));
+        }
+    }
+}
+
+/// A dead process's store: poisoned and let go when dropped, so a stopped
+/// flush can neither touch the new process's files nor hang the runtime.
+struct Dead(FrameStore);
+
+impl Drop for Dead {
+    fn drop(&mut self) {
+        self.0.poison("died".to_owned());
+        release(&self.0);
+    }
+}
+
+fn written_at(index: u64) -> FramePending {
+    FramePending {
+        target: index + 1,
+        holds_trim: false,
+    }
+}
+
+/// **Only the flush that captured a seal finishes it.** F0 synced before
+/// the roll and is held until the retired segment has more frames and the
+/// new one exists. Its sync did not cover those frames, so it must not
+/// name the new segment live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_from_before_the_roll_leaves_the_seal_alone() {
+    for seed in 0..SEEDS {
+        let at = format!("seed {seed}");
+        let sim = Sim::new("f0", seed);
+        let mut raft = sim.open_written(FsyncMode::None);
+        let store = raft.frame_store().clone();
+        let _release = Releasing(store.clone());
+        let written = history(0..60);
+        append_flushed(&mut raft, &written[..2]).await;
+        spare_ready(&store).await;
+        store.hold_seal(SealStep::Synced);
+        let f0 = {
+            let store = store.clone();
+            tokio::spawn(async move { RaftStore::sync(&store).await })
+        };
+        until("F0's sync", || store.seal_reached(SealStep::Synced) > 0).await;
+        store.hold_fsyncs();
+        let appended = 2 + roll_to(&mut raft, &written[2..], Stop::Rolled).await;
+        drop(
+            append(&mut raft, &written[appended..appended + 2])
+                .await
+                .expect("append"),
+        );
+        let appended = appended + 2;
+        store.release_seal(SealStep::Synced);
+        let _ = tokio::time::timeout(BOUND, f0).await.expect("F0 finished");
+        assert!(store.sealing().is_some(), "{at}: F0 finished the seal");
+        let durable = store.durable_through() as usize;
+        store.poison("cut".to_owned());
+        sim_fs::crash(&sim.0, seed).expect("crash");
+        release(&store);
+        drop((raft, store));
+
+        recover(&sim, durable, &written[..appended], &at).await;
+    }
+}
+
+/// **A failed sync of the retired segment never leads to a rename.** Linux
+/// reports a writeback error once, so the log is poisoned and the new
+/// segment keeps its provisional name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_seal_sync_poisons_the_log_and_renames_nothing() {
+    for seed in 0..SEEDS {
+        let at = format!("seed {seed}");
+        let sim = Sim::new("failed-seal", seed);
+        let mut raft = sim.open_written(FsyncMode::None);
+        let store = raft.frame_store().clone();
+        let _release = Releasing(store.clone());
+        let written = history(0..60);
+        append_flushed(&mut raft, &written[..2]).await;
+        spare_ready(&store).await;
+        let turn = store.hold_syncs().await;
+        let appended = 2 + roll_to(&mut raft, &written[2..], Stop::Rolled).await;
+        store.hold_fsyncs();
+        let before = store.fsyncs_started();
+        drop(turn);
+        until("the seal's flush", || store.fsyncs_started() > before).await;
+        sim_fs::fail_flush(&sim.0, 0).expect("fail");
+        store.release_fsyncs();
+        until("the poison", || store.is_poisoned()).await;
+        assert!(sim_fs::flush_failed(&sim.0).expect("failed"), "{at}");
+        assert!(
+            sim.provisional()
+                .iter()
+                .any(|path| sim_fs::file_len(&sim.0, path).expect("len") > Some(0)),
+            "{at}: the new segment lost its provisional name"
+        );
+        let durable = store.durable_through() as usize;
+        sim_fs::crash(&sim.0, seed).expect("crash");
+        drop((raft, store));
+
+        recover(&sim, durable, &written[..appended], &at).await;
+    }
+}
+
+/// **A truncation against a stopped seal.** Below the new segment it
+/// removes it and the flush finds its seal gone; at or past it, it
+/// finishes the seal first, so every entry it keeps is durable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_truncation_against_a_stopped_seal_keeps_exactly_what_it_kept() {
+    for below in [true, false] {
+        for seed in 0..SEEDS {
+            let at = format!("below {below} seed {seed}");
+            let sim = Sim::new(&format!("truncate-seal-{below}"), seed);
+            let mut raft = sim.open_written(FsyncMode::None);
+            let store = raft.frame_store().clone();
+            let _release = Releasing(store.clone());
+            let written = history(0..60);
+            append_flushed(&mut raft, &written[..2]).await;
+            spare_ready(&store).await;
+            let appended = 2 + roll_to(&mut raft, &written[2..], Stop::SealedSynced).await;
+            drop(
+                append(&mut raft, &written[appended..appended + 1])
+                    .await
+                    .expect("append"),
+            );
+            let first = store.active_first();
+            let kept = if below { first - 1 } else { first + 1 };
+            // The store's own truncation: the Raft log's waits for the
+            // flushes the stopped seal holds back.
+            store.truncate(kept).await.expect("truncate");
+            if below {
+                // The truncation gave the seal up; its flush must find it gone.
+                assert_eq!(store.sealing(), None, "{at}");
+                release(&store);
+                RaftStore::sync(&store).await.expect("sync");
+                assert!(
+                    !store.is_poisoned(),
+                    "{at}: the flush tripped over the truncation"
+                );
+            }
+            store.poison("cut".to_owned());
+            sim_fs::crash(&sim.0, seed).expect("crash");
+            release(&store);
+            drop((raft, store));
+
+            let found = recover(&sim, kept as usize, &written[..kept as usize], &at).await;
+            assert_eq!(found, kept as usize, "{at}");
+        }
+    }
+}
+
+/// **Once a poison returns, the flush renames nothing.** A cut test
+/// poisons the store and then reboots. A flush that checked the poison
+/// just before must not rename on the disk the reboot left, where the new
+/// segment's header may never have arrived: that file would take a live
+/// name and the next open would find interior corruption.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_poison_waits_for_a_rename_it_raced() {
+    for seed in 0..SEEDS {
+        let at = format!("seed {seed}");
+        let sim = Sim::new("poison-rename", seed);
+        let mut raft = sim.open(FsyncMode::OnCommit);
+        let store = raft.frame_store().clone();
+        let _release = Releasing(store.clone());
+        let written = entries(0..30);
+        append_flushed(&mut raft, &written[..20]).await;
+        append(&mut raft, &written[20..26])
+            .await
+            .expect("append")
+            .await
+            .expect("flush");
+        // This append rolls, and the cut tears its first frame, in the new
+        // segment. The roll's flush stops once it has checked the poison,
+        // after the append returns: from there a check of the log waits.
+        store.hold_fsyncs();
+        let landed = arm(&sim, seed);
+        let torn = append(&mut raft, &written[26..]).await.expect("append");
+        assert!(landed.lock().is_some(), "{at}: the cut never went off");
+        store.hold_seal(SealStep::PoisonChecked);
+        store.release_fsyncs();
+        until("the rename's poison check", || {
+            store.seal_reached(SealStep::PoisonChecked) > 0
+        })
+        .await;
+        let dying = store.clone();
+        let root = sim.0.clone();
+        let rebooted = std::thread::spawn(move || {
+            dying.poison("cut".to_owned());
+            sim_fs::reboot(&root).expect("reboot")
+        });
+        // Without a fence the poison and the reboot finish at once, and the
+        // rename released below lands on the rebooted disk.
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while !rebooted.is_finished() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        release(&store);
+        assert!(rebooted.join().expect("reboot"), "{at}: no cut");
+        drop((raft, store, torn));
+
+        let kept = recover(&sim, 26, &written, &at).await;
+        assert!(kept < 30, "{at}: the torn append came back whole");
+    }
+}
+
+/// **Once a poison returns, a truncation removes nothing.** A truncation
+/// that checked the poison just before one must finish before the poison
+/// returns, or it would remove segments from the disk a crash test has
+/// just rebooted into.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_poison_waits_for_a_truncation_it_raced() {
+    for seed in 0..SEEDS {
+        let at = format!("seed {seed}");
+        let sim = Sim::new("poison-truncate", seed);
+        let mut raft = sim.open(FsyncMode::OnCommit);
+        let store = raft.frame_store().clone();
+        let _release = Releasing(store.clone());
+        append_flushed(&mut raft, &entries(0..30)).await;
+        store.hold_seal(SealStep::CutChecked);
+        let truncation = {
+            let store = store.clone();
+            tokio::spawn(async move { store.truncate(5).await })
+        };
+        until("the truncation's poison check", || {
+            store.seal_reached(SealStep::CutChecked) > 0
+        })
+        .await;
+        let tree = crate::fs::tree_at(&sim.0).expect("a tree");
+        let dying = store.clone();
+        let poisoned = std::thread::spawn(move || {
+            dying.poison("cut".to_owned());
+            tree.save(std::path::Path::new("shard")).expect("save")
+        });
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while !poisoned.is_finished() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        release(&store);
+        let at_poison = poisoned.join().expect("poison");
+        let _ = tokio::time::timeout(BOUND, truncation)
+            .await
+            .expect("the truncation finished");
+        let after = crate::fs::tree_at(&sim.0)
+            .expect("a tree")
+            .save(std::path::Path::new("shard"))
+            .expect("save");
+        assert!(
+            at_poison == after,
+            "{at}: the directory changed after the poison returned"
+        );
+        drop((raft, store));
+    }
+}
+
+/// **The ceiling waits without a lock or a blocking worker.** With one
+/// blocking thread and every flush held back, an append past the ceiling
+/// waits, syncs nothing itself, and finishes once the seal can run.
+#[test]
+fn an_append_at_the_ceiling_waits_for_the_seal_off_the_blocking_pool() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let sim = Sim::new("ceiling", 0);
+        let mut raft = sim.open_written(FsyncMode::None);
+        let store = raft.frame_store().clone();
+        let _release = Releasing(store.clone());
+        let written = history(0..60);
+        append_flushed(&mut raft, &written[..2]).await;
+        spare_ready(&store).await;
+        let turn = store.hold_syncs().await;
+        let appended = 2 + roll_to(&mut raft, &written[2..], Stop::Rolled).await;
+        store.release_fsyncs();
+        let (syncs, fsyncs) = (store.syncs(), store.fsyncs_started());
+        let mut past = std::pin::pin!(append(&mut raft, &written[appended..appended + 10]));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut past)
+                .await
+                .is_err(),
+            "an append past the ceiling did not wait for the seal"
+        );
+        assert_eq!((store.syncs(), store.fsyncs_started()), (syncs, fsyncs));
+        drop(turn);
+        drop(
+            tokio::time::timeout(BOUND, past)
+                .await
+                .expect("the append finished once the seal ran")
+                .expect("append"),
+        );
+        assert_eq!(store.tail_now(), appended as u64 + 10);
+        release(&store);
+    });
+    runtime.shutdown_background();
+}
+
+/// **A roll syncs nothing on the append path** (#3452). With every file
+/// sync taking 3 s, an append that rolls returns at once, and reads go on
+/// while the flush seals the old segment. The core awaits both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_roll_returns_without_waiting_on_a_slow_sync() {
+    const SLOW: Duration = Duration::from_secs(3);
+    let sim = Sim::new("slow-roll", 0);
+    let mut raft = sim.open(FsyncMode::OnCommit);
+    let store = raft.frame_store().clone();
+    let written = history(0..60);
+    append_flushed(&mut raft, &written[..2]).await;
+    spare_ready(&store).await;
+    sim_fs::slow_flushes(&sim.0, Some(SLOW), None).expect("slow");
+    let reading = std::sync::Arc::new(AtomicBool::new(true));
+    let reader = {
+        let (store, reading) = (store.clone(), reading.clone());
+        tokio::spawn(async move {
+            let mut longest = Duration::ZERO;
+            while reading.load(Ordering::Acquire) {
+                let asked = std::time::Instant::now();
+                store.read_held(0, 2).expect("read");
+                longest = longest.max(asked.elapsed());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            longest
+        })
+    };
+    let mut rolling = Duration::ZERO;
+    for entry in &written[2..] {
+        let asked = std::time::Instant::now();
+        drop(
+            append(&mut raft, std::slice::from_ref(entry))
+                .await
+                .expect("append"),
+        );
+        if store.seals() > 0 {
+            rolling = asked.elapsed();
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    reading.store(false, Ordering::Release);
+    let longest = reader.await.expect("reader");
+    eprintln!("rolling append {rolling:?}, longest read {longest:?}");
+    assert!(store.seals() > 0, "no roll");
+    assert!(
+        rolling < Duration::from_millis(500),
+        "the rolling append took {rolling:?}"
+    );
+    assert!(
+        longest < Duration::from_millis(500),
+        "a read waited {longest:?}"
+    );
+    sim_fs::slow_flushes(&sim.0, None, None).expect("fast");
+    store.close().await.expect("close");
 }

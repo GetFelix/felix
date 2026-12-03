@@ -938,8 +938,41 @@ control plane's metadata log still stores entries as records (see
   reopen agree on what is a jump. The segment header carries no flag for
   it, since the epoch file records the jump, and a Raft log of frames has
   no gap segments.
-- **A segment is synced before the next is created.** So only the newest
-  segment can have a torn tail. A sealed segment with one fails the open.
+- **A segment gets its live name only after the one before it is synced.**
+  A roll syncs nothing. The new segment starts as `pending-<n>.frames`, a
+  blank file made and preallocated ahead of time (or created at the roll
+  when none is ready), with its header written into it. The next flush
+  syncs the retired segment, then the new one, renames the new one to its
+  first index and syncs the directory. Only then does the durable bound
+  rise past the old segment. So only the newest live segment can have a
+  torn tail, and a sealed segment with one fails the open. At most one seal
+  is pending. Meanwhile the new segment may grow past the segment size up
+  to a ceiling, and an append that would pass it waits for the seal
+  without holding the log's lock. The ceiling is twice the most written
+  while any of the last 32 seals was pending, between a quarter of a
+  segment and a whole one. `felix_storage_raft_log_seal_ceiling_total`
+  counts the appends that waited, and
+  `felix_storage_raft_log_roll_fallback_total` the rolls that found no
+  spare. Truncation, purges and resets take a
+  seal lock before the log's, and the flush holds it only for the rename,
+  never across the directory sync.
+- **The open settles provisional files before it lists segments.** It
+  first removes a newest live segment whose creation never finished (see
+  below), so a restart that crashed while creating its segment does not
+  hide the segment a provisional one follows. Then it keeps one
+  `pending-<n>.frames` only when it is the only one with a whole header and
+  the newest live segment holds a frame, has no torn tail and ends exactly
+  at that header's first index and base offset. Then it syncs both, renames
+  the provisional one and syncs the directory before it lists segments. Every
+  other provisional file is removed. Only a provisional file's header is
+  read. An error reading it fails the open, since the file may hold
+  written entries. After a process crash the page cache
+  still holds both segments, so the check passes and every written entry
+  survives, as `Periodic` and `Quorum` need. After a power cut that tore the
+  older segment, the newer one was never synced, so removing it loses
+  nothing a sync covered. A truncation or reset that removes a provisional
+  segment syncs the directory before it returns, so the file cannot come
+  back to pass the check after the log was filled again.
 - **Sealed segments open by their tail.** Their index is loaded and only
   the frames after its last entry are checked, as for record segments; a
   missing or stale index, or a tail that does not check out, costs a full

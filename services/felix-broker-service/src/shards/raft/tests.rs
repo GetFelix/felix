@@ -927,14 +927,19 @@ fn timers() -> RuntimeConfig {
             backoff_cap: Duration::from_secs(5),
             ..felix_replication::raft::Placement::default()
         },
-        // `0` runs these tests without group threads, as a broker under
-        // four cores does.
-        group_threads: std::env::var("FELIX_TEST_RAFT_GROUP_THREADS")
-            .ok()
-            .and_then(|threads| threads.parse().ok())
-            .unwrap_or(RuntimeConfig::default().group_threads),
+        // `0` runs every group on the test's runtime, as a broker under four
+        // cores does.
+        group_threads: test_group_threads().unwrap_or(RuntimeConfig::default().group_threads),
+        cache_threads: test_group_threads().unwrap_or(RuntimeConfig::default().cache_threads),
         ..RuntimeConfig::default()
     }
+}
+
+/// `FELIX_TEST_RAFT_GROUP_THREADS`, which sets cache group threads too.
+fn test_group_threads() -> Option<usize> {
+    std::env::var("FELIX_TEST_RAFT_GROUP_THREADS")
+        .ok()
+        .and_then(|threads| threads.parse().ok())
 }
 
 /// The index of the last entry `shard`'s log on `shards` has written.

@@ -11,7 +11,7 @@ use super::{
     CarriedFrom, ForgottenCuts, ProducerState, SavedForgotten, load_forgotten, marked_digest,
     store_forgotten,
 };
-use crate::log::{AppendRecord, LogRecord, Offset};
+use crate::log::{AppendRecord, LogRecord, Offset, RecordMark};
 
 pub(crate) struct FrameProducers {
     dir: PathBuf,
@@ -56,18 +56,26 @@ impl FrameProducers {
     }
 
     /// The digests [`Self::observe`] takes, worked out before the log's
-    /// lock is taken.
+    /// lock is taken. None when no record is marked, as on a record log.
     pub(crate) fn digests(records: &[AppendRecord]) -> Vec<u64> {
+        if records.iter().all(|record| record.mark == RecordMark::None) {
+            return Vec::new();
+        }
         records
             .iter()
             .map(|record| marked_digest(record.mark, &record.payload))
             .collect()
     }
 
-    /// Account for `records`, just written from `first`.
+    /// Account for `records`, just written from `first`. An unmarked
+    /// record is skipped unless a batch is open, as a record log skips it.
     pub(crate) fn observe(&mut self, first: Offset, records: &[AppendRecord], digests: &[u64]) {
-        for ((offset, record), digest) in (first..).zip(records).zip(digests) {
-            self.state.observe(offset, record.mark, *digest);
+        for (at, (offset, record)) in (first..).zip(records).enumerate() {
+            if record.mark == RecordMark::None && !self.state.is_open() {
+                continue;
+            }
+            let digest = digests.get(at).copied().unwrap_or(0);
+            self.state.observe(offset, record.mark, digest);
         }
     }
 

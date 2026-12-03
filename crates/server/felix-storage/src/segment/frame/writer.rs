@@ -13,7 +13,7 @@ use crate::log::Offset;
 use crate::segment::format::INDEX_HEADER_LEN;
 use crate::segment::frame::index::{FRAME_INDEX_ENTRY_LEN, FrameIndex, FrameIndexEntry, Spacing};
 use crate::segment::frame::scan::FrameScan;
-use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, Frame, FrameSegmentHeader, encode_frame};
+use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, FrameSegmentHeader, WriteFrame};
 use crate::{Result, StorageError};
 
 /// The writer of one segment of batch frames.
@@ -39,6 +39,40 @@ pub struct FrameWriter {
     last_generation: Option<u64>,
     poisoned: Option<String>,
     staging: Vec<u8>,
+}
+
+/// A segment file made ahead of a roll: preallocated, with no header yet.
+/// [`FrameWriter::activate`] writes the header and starts appending to it.
+#[derive(Debug)]
+pub struct BlankSegment {
+    path: PathBuf,
+    file: File,
+}
+
+impl BlankSegment {
+    /// Create an empty file at `path`, reserving `reserve_bytes` after where
+    /// the header will go. With `sync_entry` the directory entry is synced
+    /// too. The file has no header, so recovery never takes it for a
+    /// segment.
+    pub fn create(path: &Path, reserve_bytes: u64, sync_entry: bool) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        preallocate(&file, FRAME_SEGMENT_HEADER_LEN, reserve_bytes)?;
+        if sync_entry && let Some(dir) = path.parent() {
+            sync_dir(dir)?;
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 impl FrameWriter {
@@ -92,6 +126,41 @@ impl FrameWriter {
         })
     }
 
+    /// Write `header` into `blank` and append to it, with its index at
+    /// `index_path`. Nothing is synced: the caller syncs the header with the
+    /// frames after it.
+    pub fn activate(
+        blank: BlankSegment,
+        index_path: &Path,
+        header: FrameSegmentHeader,
+        index_spacing_bytes: u64,
+    ) -> Result<Self> {
+        write_at(&blank.file, &header.encode(), 0)?;
+        let index_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(index_path)?;
+        write_at(&index_file, &FrameIndex::file_header(&header), 0)?;
+        Ok(Self {
+            path: blank.path,
+            file: std::sync::Arc::new(blank.file),
+            index_file,
+            index: FrameIndex::new(&header),
+            header,
+            spacing: Spacing::new(index_spacing_bytes),
+            unwritten_index: Vec::new(),
+            index_end: Some(INDEX_HEADER_LEN),
+            size: FRAME_SEGMENT_HEADER_LEN,
+            synced: 0,
+            next_index: header.first_index,
+            next_offset: header.base_offset,
+            last_generation: None,
+            poisoned: None,
+            staging: Vec::new(),
+        })
+    }
+
     /// Reopen a scanned segment for appends. This is where a torn tail is
     /// repaired: the file is cut back to the last whole frame and synced
     /// before any frame goes after it, and the index is rewritten from the
@@ -129,6 +198,12 @@ impl FrameWriter {
         &self.path
     }
 
+    /// The segment's file was renamed to `path`.
+    #[cfg(feature = "raft")]
+    pub(crate) fn renamed(&mut self, path: PathBuf) {
+        self.path = path;
+    }
+
     pub fn header(&self) -> &FrameSegmentHeader {
         &self.header
     }
@@ -160,36 +235,44 @@ impl FrameWriter {
     /// Write `frames` after the last one, in one write. Not durable until
     /// [`Self::sync`]. A frame that does not follow the one before it is
     /// refused before anything is written.
-    pub fn append(&mut self, frames: &[Frame]) -> Result<()> {
+    pub fn append<F: WriteFrame>(&mut self, frames: &[F]) -> Result<()> {
+        for frame in frames {
+            frame.check().map_err(StorageError::Unsupported)?;
+        }
+        self.append_checked(frames)
+    }
+
+    /// [`Self::append`] of frames the caller has run [`WriteFrame::check`]
+    /// on, which is not run again.
+    pub(crate) fn append_checked<F: WriteFrame>(&mut self, frames: &[F]) -> Result<()> {
         self.check_usable()?;
         let (mut index, mut offset, mut generation) =
             (self.next_index, self.next_offset, self.last_generation);
         for frame in frames {
-            frame.check().map_err(StorageError::Unsupported)?;
-            if frame.index != index {
+            if frame.index() != index {
                 return Err(StorageError::Unsupported(
                     "frame index does not follow the log",
                 ));
             }
-            if frame.base_offset < offset {
+            if frame.base_offset() < offset {
                 return Err(StorageError::Unsupported(
                     "frame starts below the end of the frame before it",
                 ));
             }
-            if generation.is_some_and(|last| frame.generation < last) {
+            if generation.is_some_and(|last| frame.generation() < last) {
                 return Err(StorageError::Unsupported("frame generation fell"));
             }
             index += 1;
             offset = frame.end_offset().ok_or(StorageError::Unsupported(
                 "frame offsets run past the largest offset",
             ))?;
-            generation = Some(frame.generation);
+            generation = Some(frame.generation());
         }
         self.staging.clear();
         let mut positions = Vec::with_capacity(frames.len());
         for frame in frames {
             let at = self.size + self.staging.len() as u64;
-            positions.push((at, encode_frame(&mut self.staging, frame)));
+            positions.push((at, frame.encode(&mut self.staging)));
         }
         if let Err(err) = write_frames(&self.file, &self.staging, self.size) {
             // Some of the bytes may have landed. Cut them back off, so the
@@ -211,8 +294,8 @@ impl FrameWriter {
         self.size += self.staging.len() as u64;
         for (frame, (position, len)) in frames.iter().zip(positions) {
             let entry = FrameIndexEntry {
-                index: frame.index,
-                base_offset: frame.base_offset,
+                index: frame.index(),
+                base_offset: frame.base_offset(),
                 position,
             };
             if let Some(entry) = self.spacing.observe(entry, len) {

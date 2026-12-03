@@ -1,6 +1,7 @@
 use tempfile::tempdir;
 
 use super::*;
+use crate::segment::frame::Frame;
 use crate::segment::frame::scan::scan_frames;
 use crate::segment::frame::tests::{blank, data, segment_header};
 use crate::segment::scan::TailRepair;

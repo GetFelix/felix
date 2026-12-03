@@ -516,6 +516,7 @@ async fn a_start_is_refused_before_it_writes_while_another_open_holds_the_copy()
     stopped_copy(&copies, &dir).await;
 
     let member = super::frame_open(&dir, LABEL).expect("open");
+    super::spare_built(&member).await;
     let before = files_in(&dir);
     let err = start_stopped(&copies, &dir, bases(0), &learner())
         .await
@@ -548,6 +549,7 @@ async fn a_stop_and_a_fresh_epoch_are_refused_while_a_log_holds_the_copy() {
     voted_copy(&copies, &dir).await;
 
     let member = super::frame_open(&dir, LABEL).expect("open");
+    super::spare_built(&member).await;
     let before = files_in(&dir);
     let err = stop(&dir, Some(1)).expect_err("stopped under an open log");
     assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{err}");

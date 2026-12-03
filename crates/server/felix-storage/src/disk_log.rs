@@ -78,6 +78,8 @@ pub mod switch;
 mod sync;
 
 #[cfg(feature = "raft")]
+#[cfg(feature = "raft")]
+pub(crate) use append::InlineWrites;
 pub(crate) use append::WriteClock;
 pub use carried_floor::CarriedFloor;
 pub use dir_lock::RootLock;

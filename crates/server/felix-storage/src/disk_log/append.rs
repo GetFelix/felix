@@ -8,6 +8,8 @@
 //! terminal.
 
 use std::sync::Arc;
+#[cfg(feature = "raft")]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use super::segments::{RollOutcome, SegmentSet};
@@ -462,6 +464,37 @@ pub(super) fn since_start() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let start = *START.get_or_init(std::time::Instant::now);
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// When a Raft frame log may write an append on its caller's thread, by
+/// the record log's rules: up to [`INLINE_APPEND_BYTES`] of records, and
+/// none for [`INLINE_PAUSE`] after a write slower than
+/// [`SLOW_APPEND_WRITE`].
+#[derive(Debug, Default)]
+#[cfg(feature = "raft")]
+pub(crate) struct InlineWrites {
+    /// Nanoseconds past [`since_start`]'s epoch before the next inline write.
+    paused_until: AtomicU64,
+}
+
+#[cfg(feature = "raft")]
+impl InlineWrites {
+    pub(crate) fn allow(&self, records: &[AppendRecord]) -> bool {
+        since_start() >= self.paused_until.load(Ordering::Relaxed)
+            && records
+                .iter()
+                .map(|r| r.payload.len() + r.headers.as_ref().map_or(0, |h| h.len()))
+                .sum::<usize>()
+                <= INLINE_APPEND_BYTES
+    }
+
+    pub(crate) fn note_write(&self, took: std::time::Duration) {
+        if took > SLOW_APPEND_WRITE {
+            let until = since_start()
+                .saturating_add(u64::try_from(INLINE_PAUSE.as_nanos()).unwrap_or(u64::MAX));
+            self.paused_until.fetch_max(until, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Where one caller's appends spent their time, summed over its batches:

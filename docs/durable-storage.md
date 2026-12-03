@@ -1007,6 +1007,20 @@ only what was written before it began, or nothing if a truncation came in
 between.
 A frame write the disk refuses is cut back off and tried again, as a record
 write is.
+
+A frame store's segment roll syncs nothing under the log's lock. openraft's
+core awaits every append, and an inline `fdatasync` of the retired segment
+held every member of a group for seconds at each roll, since all members
+roll at the same index. The roll takes a spare segment built ahead of time,
+writes its header and asks for a flush. That flush syncs the retired
+segment, syncs the new one, gives the new one its live name and syncs the
+directory, in that order, with the lock held only to capture and to rename.
+Until it finishes, the new segment's entries are not durable and the old
+segment is not purged. If the new segment fills before then, the append
+waits for the seal with no lock and no blocking thread held. A failed sync
+of the retired segment poisons the log and leaves the new segment
+provisional. `docs/storage-format.md`, "A Raft log of frames", has the
+recovery rule, and `docs/segment-seal-design.md` the full design.
 Recovery treats a frame the way it treats a record above, so the unit it
 keeps or drops is a whole batch. A cut anywhere inside a frame drops that
 frame and everything after it, and the log ends at the previous whole frame.

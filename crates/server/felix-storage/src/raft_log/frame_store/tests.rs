@@ -8,6 +8,7 @@ mod head;
 mod producers;
 mod purge;
 mod reads;
+mod seal;
 
 use std::path::Path;
 use std::time::Duration;
@@ -29,6 +30,16 @@ type Raft = RaftLog<Types, Codec, FrameStore>;
 
 fn open_store(dir: &Path, mode: FsyncMode) -> FrameStore {
     FrameStore::open(dir, "t/ns/raft/0", frame_config(mode)).expect("open")
+}
+
+/// A store whose segments are too large to roll in a test. A flush held
+/// back holds back a seal too, and appends past a pending seal's ceiling
+/// wait for it, so a test that holds every flush while it appends uses
+/// this.
+fn open_store_unrolled(dir: &Path, mode: FsyncMode) -> FrameStore {
+    let mut config = frame_config(mode);
+    config.frames.segment_bytes = 1 << 20;
+    FrameStore::open(dir, "t/ns/raft/0", config).expect("open")
 }
 
 /// A frame log that counts written entries, on a root whose run rotates on
@@ -56,7 +67,9 @@ fn vote(term: u64, node: u64, committed: bool) -> VoteOf<Types> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_sync_answers_every_waiting_append() {
     let dir = tempdir().expect("dir");
-    let mut raft = open_frames(&dir);
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let mut raft = RaftLog::on_frames(store, Codec, crate::raft_log::TailBudget::process())
+        .expect("a Raft log");
     let store = raft.frame_store().clone();
     append_flushed(&mut raft, &[blank(1, 0)]).await;
 
@@ -197,7 +210,8 @@ async fn an_append_and_a_read_complete_while_an_fsync_is_held() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_fsync_that_spans_a_cut_raises_nothing() {
     let dir = tempdir().expect("dir");
-    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    // Unrolled: a roll's own flush could sync through 5 before the hold.
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
     put(&store, 0, 3).await;
     store.sync().await.expect("sync");
     put(&store, 3, 2).await;
@@ -279,7 +293,6 @@ async fn a_roll_during_an_fsync_keeps_the_bound_at_what_it_covered() {
     put(&store, 0, 2).await;
     store.sync().await.expect("sync");
     put(&store, 2, 2).await;
-    let first_segments = segments(dir.path());
 
     store.hold_fsyncs();
     let started = store.fsyncs_started();
@@ -288,10 +301,14 @@ async fn a_roll_during_an_fsync_keeps_the_bound_at_what_it_covered() {
         async move { store.sync().await }
     });
     let reached = until(|| store.fsyncs_started() > started).await;
-    for at in 4..30 {
-        put(&store, at, 1).await;
+    // One roll: a second would wait for the first one's seal, which the
+    // held fsync holds back.
+    let mut tail = 4;
+    while store.seals() == 0 && tail < 30 {
+        put(&store, tail, 1).await;
+        tail += 1;
     }
-    let rolled = segments(dir.path()) > first_segments;
+    let rolled = store.seals() > 0;
     store.pass_fsyncs(1);
     let answered = tokio::time::timeout(BOUND, syncing).await;
     let through = store.inner.durable.borrow().through;
@@ -301,18 +318,7 @@ async fn a_roll_during_an_fsync_keeps_the_bound_at_what_it_covered() {
     answered.expect("synced").expect("task").expect("sync");
     assert_eq!(through, 4, "the bound passed what the held fsync covered");
     store.sync().await.expect("sync");
-    assert_eq!(store.inner.durable.borrow().through, 30);
-}
-
-fn segments(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
-        .expect("dir")
-        .filter(|entry| {
-            entry
-                .as_ref()
-                .is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "frames"))
-        })
-        .count()
+    assert_eq!(store.inner.durable.borrow().through, tail);
 }
 
 /// Append `count` one-record entries at `first`, written by generation 1.
@@ -590,4 +596,59 @@ async fn the_vote_and_commit_id_survive_a_reopen() {
         "lowered to the log's end"
     );
     assert_eq!(all(&raft).await.expect("read").len(), 1);
+}
+
+/// **A small append that fits the active segment is written on the
+/// caller's thread**, as a record log writes one. A large one, or one that
+/// finds the log's lock taken, goes to the blocking pool and still lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_small_append_is_written_inline_and_the_rest_on_the_pool() {
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let inline = || store.inner.inline_appends.load(Ordering::Relaxed);
+
+    put(&store, 0, 4).await;
+    assert_eq!(inline(), 1, "a small append is written inline");
+
+    let large = vec![AppendRecord {
+        payload: bytes::Bytes::from(vec![b'x'; 200 << 10]),
+        timestamp_micros: 0,
+        mark: RecordMark::None,
+        publisher: None,
+        headers: None,
+    }];
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    let appended = store
+        .append_pending_at_timed(4, large, writers, None)
+        .await
+        .map_err(|_| "refused")
+        .expect("append");
+    assert!(appended.is_some());
+    assert_eq!(inline(), 1, "a large append goes to the pool");
+
+    let held = store.inner.log.read();
+    let waiting = tokio::spawn({
+        let store = store.clone();
+        async move { put(&store, 5, 1).await }
+    });
+    // Blocks this worker, not the one the append runs on.
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !waiting.is_finished(),
+        "the append waits for the lock on the pool"
+    );
+    drop(held);
+    tokio::time::timeout(BOUND, waiting)
+        .await
+        .expect("the append lands once the lock is free")
+        .expect("task");
+    assert_eq!(
+        inline(),
+        1,
+        "an append that finds the lock taken goes to the pool"
+    );
+    assert_eq!(store.inner.log.read().next_index(), 6);
 }
