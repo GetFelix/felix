@@ -2104,25 +2104,10 @@ pub(crate) enum OtherCommit {
 
 /// The commit offset and its generation as `dir` saved them, read without
 /// opening the log. Zeros for a directory that saved none.
-#[cfg(feature = "raft")]
+#[cfg(all(test, feature = "raft"))]
 pub(crate) fn saved_commit(dir: &std::path::Path) -> Result<(Offset, u64)> {
     let replica = replica_state::load(dir)?;
     Ok((replica.commit_offset, replica.committed_generation))
-}
-
-/// Save `offset` and its generation as `dir`'s commit, read back by
-/// [`saved_commit`]. For a directory no log has open; it may lower the
-/// commit, as a re-form start does.
-#[cfg(feature = "raft")]
-pub(crate) fn store_saved_commit(
-    dir: &std::path::Path,
-    offset: Offset,
-    generation: u64,
-) -> Result<()> {
-    let mut replica = replica_state::load(dir)?;
-    replica.commit_offset = offset;
-    replica.committed_generation = generation;
-    replica_state::store(dir, &replica)
 }
 
 /// Raise the vote `dir` saved to `generation`, for `leader`, when it is

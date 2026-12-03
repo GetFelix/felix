@@ -707,6 +707,7 @@ async fn an_emptied_learner_claims_no_commit() {
             .0,
         0
     );
+    assert!(!dir.path().join("replica").exists(), "record state written");
 }
 
 /// A voter's saved commit past the first index is lowered only by a re-form
@@ -1198,6 +1199,11 @@ async fn an_open_adopts_a_staged_base_or_rolls_its_adoption_forward() {
         opened.log.close().await.expect("close");
         assert!(!dir.join(ADOPTING).exists(), "{case}");
         assert!(!dir.join(STAGING_DIR).exists(), "{case}");
+        // The emptied directory's commit is the frame store's alone.
+        assert!(
+            !dir.join("replica").exists(),
+            "{case}: record state written"
+        );
         // Hidden from openraft until the gap snapshot installs.
         assert_eq!(
             crate::raft_log::adopted::held(&dir).expect("mark"),
@@ -1352,6 +1358,24 @@ async fn copy_kept_copies_a_frame_log_that_then_opens() {
             .0,
         0,
         "the saved commit belongs to the log that was replaced"
+    );
+}
+
+/// A copy rebuilt into an emptied directory saves its commit only as the
+/// frame store's: no record log's replica state is left beside the frames.
+#[tokio::test]
+async fn copy_kept_into_an_emptied_directory_writes_no_record_state() {
+    let frames: Vec<_> = (0..4).map(|index| normal(1, index, "frames")).collect();
+    let kept = tempfile::tempdir().expect("kept");
+    frame_log_of(kept.path(), &frames).await;
+    let dir = tempfile::tempdir().expect("copy");
+
+    crate::raft_copy::start::copy_kept(kept.path(), dir.path(), &|| Ok(())).expect("copy");
+
+    assert_eq!(frame_entries(dir.path()).await, (0..4).collect::<Vec<_>>());
+    assert!(
+        !dir.path().join("replica").exists(),
+        "an emptied directory got a record log's replica state"
     );
 }
 
