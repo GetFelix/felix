@@ -1117,8 +1117,12 @@ impl StreamLog {
         on_log!(self, log => log.commit_offset(), frames => frames.committed_offset())
     }
 
-    /// Record that every record below `offset` is committed.
+    /// Record that every record below `offset` is committed. A frame log's
+    /// commit id is its Raft log's to raise, so there is nothing to do.
     pub async fn advance_commit_offset(&self, offset: Offset) -> Result<()> {
+        if self.disk_log().is_none() {
+            return Ok(());
+        }
         self.disk()?
             .advance_commit_offset(offset)
             .await

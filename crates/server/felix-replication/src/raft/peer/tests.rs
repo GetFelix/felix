@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use felix_storage::DiskLog;
 use felix_storage::log::{FsyncMode, LogConfig};
+use felix_storage::raft_log::{FrameStore, FrameStoreConfig};
 use felix_wire::internal::{InternalMessage, PeerCapabilities, RaftLayouts};
 use openraft::raft::VoteRequest;
 use openraft::type_config::alias::VoteOf;
@@ -118,7 +118,7 @@ impl Broker {
     }
 }
 
-fn open_log(root: &TempDir, broker: &str) -> DiskLog {
+fn open_log(root: &TempDir, broker: &str) -> FrameStore {
     let dir = root.path().join(broker);
     std::fs::create_dir_all(&dir).expect("dir");
     let config = LogConfig {
@@ -127,7 +127,7 @@ fn open_log(root: &TempDir, broker: &str) -> DiskLog {
         raft_log: true,
         ..LogConfig::default()
     };
-    DiskLog::open(dir, "t/ns/orders/0", config).expect("open")
+    FrameStore::open(&dir, "t/ns/orders/0", FrameStoreConfig::from(&config)).expect("open")
 }
 
 /// Votes and appends, entries included, cross real listeners: three brokers

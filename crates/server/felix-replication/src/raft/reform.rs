@@ -10,8 +10,8 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use felix_storage::DiskLog;
 use felix_storage::raft_copy::{BrokerReport, GapFold, MembershipReader, VoterSets, build_report};
+use felix_storage::raft_log::FrameStore;
 use felix_storage::raft_log::{EntryCodec, LogPoint, StoredSnapshot};
 
 use super::codec::ShardCodec;
@@ -77,7 +77,7 @@ impl GapFold for GapSnapshot {
     fn fold<'a>(
         &'a self,
         dir: &'a Path,
-        log: &'a DiskLog,
+        log: &'a FrameStore,
         base: Option<LogPoint>,
         gap_end: LogPoint,
     ) -> Pin<Box<dyn Future<Output = io::Result<StoredSnapshot>> + Send + 'a>> {

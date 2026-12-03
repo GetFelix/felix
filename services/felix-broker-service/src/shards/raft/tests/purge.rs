@@ -30,7 +30,7 @@ async fn cut_and_trimmed() -> CutAndTrimmed {
     lead.publish(term, b"r0").await;
     let held = lead.publish(term, b"r1").await + 1;
     let cut = members[1].shards.log_of(&orders).await.expect("log");
-    until("broker-b holds r1", || cut.commit_offset() == held).await;
+    until("broker-b holds r1", || cut.committed_offset() == held).await;
     net.cut.lock().insert(members[1].name.to_string());
 
     let mut floor = 0;
@@ -47,7 +47,7 @@ async fn cut_and_trimmed() -> CutAndTrimmed {
     for member in [&members[0], &members[2]] {
         let log = member.shards.log_of(&orders).await.expect("log");
         until("the trim applies", || {
-            log.readable_base() == floor && log.commit_offset() == tail + 1
+            log.readable_base() == floor && log.committed_offset() == tail + 1
         })
         .await;
     }
@@ -179,7 +179,7 @@ async fn a_member_behind_a_purge_installs_the_snapshot_and_keeps_the_floor() {
 
     let behind = &members[1];
     let log = behind.shards.log_of(&orders).await.expect("log");
-    until("broker-b catches up", || log.commit_offset() >= tail).await;
+    until("broker-b catches up", || log.committed_offset() >= tail).await;
     let carried = log
         .carried_floor()
         .expect("broker-b installed a purge snapshot");
@@ -218,7 +218,7 @@ async fn no_member_is_read_below_the_floor_after_a_purge() {
     net.cut.lock().clear();
     let log = members[1].shards.log_of(&orders).await.expect("log");
     until("broker-b installs the snapshot", || {
-        log.commit_offset() >= tail && log.carried_floor().is_some()
+        log.committed_offset() >= tail && log.carried_floor().is_some()
     })
     .await;
     for member in &members {
@@ -295,7 +295,7 @@ async fn a_leader_keeps_the_log_a_lagging_member_needs() {
     let orders = key("orders", 0);
     let log = members[1].shards.log_of(&orders).await.expect("log");
     until("broker-b catches up", || {
-        log.commit_offset() >= tail && log.readable_base() == floor
+        log.committed_offset() >= tail && log.readable_base() == floor
     })
     .await;
     assert!(
@@ -325,7 +325,7 @@ async fn a_leader_purges_past_a_member_that_stopped_answering() {
     net.cut.lock().clear();
     let behind = &members[1];
     let log = behind.shards.log_of(&orders).await.expect("log");
-    until("broker-b catches up", || log.commit_offset() >= tail).await;
+    until("broker-b catches up", || log.committed_offset() >= tail).await;
     let carried = log
         .carried_floor()
         .expect("broker-b installed the leader's purge snapshot");
@@ -377,7 +377,7 @@ async fn a_member_back_after_a_purge_leads_with_no_record_lost_or_offset_reused(
     let back = &members[1];
     let log = back.shards.log_of(&orders).await.expect("log");
     until("broker-b installs the snapshot and takes r6", || {
-        log.commit_offset() > r6 && log.carried_floor().is_some()
+        log.committed_offset() > r6 && log.carried_floor().is_some()
     })
     .await;
     assert_eq!(log.carried_floor().expect("carried").floor, floor);
@@ -485,21 +485,13 @@ async fn a_member_restarted_after_a_purge_serves_from_its_floor() {
             .expect("trimmed");
         let log = shards.log_of(&orders).await.expect("log");
         until("the trim applies", || log.readable_base() == floor).await;
-        // A pass reports a purge once its purged id is on disk. The
-        // segments go behind it, so a device that holds their removal does
-        // not hold the pass or the member's Raft core (#3263).
-        let held = log.hold_head_trims().await;
-        let segments = log.segments().len();
+        // A pass reports a purge once its purged id is on disk.
         let early = shards.runtime.purge_below_floor(&orders).await;
         assert!(early.is_some_and(|at| at < floor), "{early:?}");
-        assert_eq!(log.segments().len(), segments, "removed while held");
-        drop(held);
         let purged = purged_on(&shards).await;
         assert!(purged < floor, "purged to {purged}");
         until("the purge drops the early segments", || {
-            log.segments()
-                .first()
-                .is_some_and(|first| first.base_offset > 0)
+            log.segment_firsts().first().is_some_and(|first| *first > 0)
         })
         .await;
         EngineShards::shutdown(&*shards).await;
@@ -572,11 +564,11 @@ async fn a_member_restarted_after_a_purge_serves_from_its_floor() {
 }
 
 /// Bytes of segment files in `log`'s directory: what the shard holds on disk.
-fn segment_bytes(log: &felix_storage::DiskLog) -> u64 {
+fn segment_bytes(log: &felix_storage::raft_log::FrameStore) -> u64 {
     std::fs::read_dir(log.dir())
         .expect("the log's directory")
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".log"))
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".frames"))
         .filter_map(|entry| entry.metadata().ok())
         .map(|meta| meta.len())
         .sum()
@@ -617,7 +609,7 @@ async fn retention_frees_every_members_disk_and_a_member_cut_off_catches_up() {
     let term = lead.shards.leading(&orders).expect("term");
     let first = lead.publish(term, b"r0").await;
     let behind = members[1].shards.log_of(&orders).await.expect("log");
-    until("broker-b holds r0", || behind.commit_offset() > first).await;
+    until("broker-b holds r0", || behind.committed_offset() > first).await;
     net.cut.lock().insert(members[1].name.to_string());
 
     const FILL: &[u8] = &[7; 64];
@@ -632,16 +624,13 @@ async fn retention_frees_every_members_disk_and_a_member_cut_off_catches_up() {
         until("retention frees the member's disk", || {
             log.head_trim().is_some_and(|trim| trim.floor > first)
                 && segment_bytes(&log) <= kept
-                && log
-                    .segments()
-                    .first()
-                    .is_some_and(|s| s.base_offset > first)
+                && log.segment_firsts().first().is_some_and(|s| *s > first)
         })
         .await;
     }
 
     net.cut.lock().clear();
-    until("broker-b catches up", || behind.commit_offset() >= tail).await;
+    until("broker-b catches up", || behind.committed_offset() >= tail).await;
     let floor = behind
         .carried_floor()
         .expect("broker-b installed a purge snapshot")

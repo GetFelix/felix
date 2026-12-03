@@ -9,12 +9,12 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use std::path::Path;
 
-use felix_storage::DiskLog;
 use felix_storage::log::LogConfig;
 use felix_storage::raft_copy::{
     CopyMarks, CopyRoot, KeptReport, LogMarkMode, MarkLog, Rotation, StoppedCopy, reached_before,
     reclaim_kept,
 };
+use felix_storage::raft_log::FrameStore;
 use felix_storage::raft_log::{LogPoint, LogPositions, TailBudget};
 use openraft::impls::leader_id_std::LeaderId;
 use openraft::raft::{VoteRequest, VoteResponse};
@@ -432,7 +432,7 @@ pub struct OpenedMember {
     /// This broker and the copy id the directory holds.
     pub member: MemberId,
     /// The shard's log. Close it once the member is closed.
-    pub log: DiskLog,
+    pub log: FrameStore,
     /// Set when the directory's copy was rotated.
     pub rotation: Option<Rotation>,
     /// What reclaiming the copies earlier rotations kept did at open. The
@@ -834,7 +834,7 @@ impl GroupRuntime {
     /// and no marks are kept, so only tests open a member this way. A
     /// broker opens its members through [`Self::open_copy`].
     #[cfg(any(test, feature = "testing"))]
-    pub async fn open(&self, group: GroupId, copy: u64, log: DiskLog) -> Result<(), OpenError> {
+    pub async fn open(&self, group: GroupId, copy: u64, log: FrameStore) -> Result<(), OpenError> {
         self.open_in_epoch(group, 0, copy, log).await
     }
 
@@ -845,7 +845,7 @@ impl GroupRuntime {
         group: GroupId,
         reform_epoch: u64,
         copy: u64,
-        log: DiskLog,
+        log: FrameStore,
     ) -> Result<(), OpenError> {
         let reserved = self.reserve(&group)?;
         let member = MemberId::new(self.inner.broker.clone(), copy);
@@ -1072,7 +1072,7 @@ impl GroupRuntime {
         group: GroupId,
         reform_epoch: u64,
         member: MemberId,
-        log: DiskLog,
+        log: FrameStore,
         marks: Option<CopyMarks>,
         reached_before: bool,
     ) -> Result<(), OpenError> {

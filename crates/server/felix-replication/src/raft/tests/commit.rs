@@ -1522,8 +1522,9 @@ async fn a_member_resuming_inside_a_batch_reads_it_back_from_its_log() {
         headers: None,
     };
     let cond = |position| RecordMark::CondPiece(CondPiece { position, len: 3 });
-    log.append_v9_for_tests(
-        &[
+    log.append_for_tests(
+        0,
+        vec![
             mark(RecordMark::GenerationStart),
             mark(RecordMark::None),
             mark(cond(0)),

@@ -23,8 +23,8 @@ use felix_replication::raft::{
     RuntimeConfig,
 };
 use felix_replication::{ShardKey, ShardKind};
-use felix_storage::DiskLog;
 use felix_storage::log::{FsyncMode, LogConfig};
+use felix_storage::raft_log::{FrameStore, FrameStoreConfig};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 
@@ -109,7 +109,8 @@ async fn a_pipelined_write_through_propose() {
         raft_log: true,
         ..LogConfig::default()
     };
-    let log = DiskLog::open(dir.path(), "t/ns/orders/0", config).expect("log");
+    let log = FrameStore::open(dir.path(), "t/ns/orders/0", FrameStoreConfig::from(&config))
+        .expect("log");
     runtime
         .open(GroupId::new(shard(), 0), 1, log)
         .await

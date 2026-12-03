@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use felix_storage::DiskLog;
 use felix_storage::raft_copy::{CopyMarks, LogMarkMode, MarkLog};
+use felix_storage::raft_log::FrameStore;
 use felix_storage::raft_log::{LogPoint, LogPositions, RaftLog, SnapshotStore, TailBudget};
 use felix_storage::waiters::Waiters;
 use openraft::error::{ForwardReason, InitializeError, LinearizableReadError, RaftError};
@@ -77,7 +77,7 @@ pub(crate) struct Group {
     pub(crate) member: MemberId,
     raft: Raft<ShardTypes, Machine>,
     /// The member's log, to drain its queued flushes at the stop.
-    log: RaftLog<ShardTypes, ShardCodec>,
+    log: RaftLog<ShardTypes, ShardCodec, FrameStore>,
     /// Where the next stream snapshot is to be written, for a purge.
     purge_at: machine::PurgeAt,
     pace: Arc<Pace>,
@@ -771,7 +771,7 @@ impl Group {
         id: GroupId,
         reform_epoch: u64,
         member: MemberId,
-        log: DiskLog,
+        log: FrameStore,
         marks: Option<(CopyMarks, LogMarkMode)>,
         config: Arc<Config>,
         transport: Arc<dyn RaftTransport>,
@@ -808,7 +808,7 @@ impl Group {
             });
         let snapshots = SnapshotStore::open(log.dir())?;
         let log =
-            RaftLog::<ShardTypes, ShardCodec>::with_tail_budget(log, ShardCodec, tail_budget)?;
+            RaftLog::<ShardTypes, ShardCodec, FrameStore>::on_frames(log, ShardCodec, tail_budget)?;
         let own_saves = Arc::new(AtomicU64::new(0));
         log.time_vote_saves(Arc::new(VoteClock {
             saves: vote_saves,
@@ -847,7 +847,7 @@ impl Group {
         let positions = log.positions();
         let (written_waiters, flushed_waiters) = (log.written_waiters(), log.flushed_waiters());
         let copy = felix_storage::raft_copy::CurrentCopy::new(
-            log.disk_log().clone(),
+            log.frame_store().clone(),
             copy_id,
             log.first_index_reader(),
         );
@@ -862,7 +862,7 @@ impl Group {
         } = Machine::open(
             snapshots.clone(),
             id.shard.kind,
-            Some(log.disk_log()),
+            Some(log.frame_store()),
             cache_changes.map(|observer| {
                 CacheWatch::new(observer, Arc::clone(&id.shard), Arc::clone(&watch_signal))
             }),
@@ -1433,7 +1433,7 @@ impl Group {
         if self.id.shard.kind != ShardKind::Stream || self.stopped.load(Ordering::Relaxed) {
             return None;
         }
-        let floor = self.log.disk_log().head_trim()?.floor;
+        let floor = self.log.frame_store().head_trim()?.floor;
         let metrics = self.raft.metrics().borrow_watched().clone();
         let mut at = metrics.last_applied?.index.min(floor.checked_sub(1)?);
         if metrics.state == ServerState::Leader {
@@ -1902,8 +1902,8 @@ impl Group {
             from: self.member.clone(),
             deadline: Duration::from_millis(self.pace.timers.election_max),
         };
-        let dir = self.log.disk_log().dir().to_path_buf();
-        let config = self.log.disk_log().config().clone();
+        let dir = self.log.frame_store().dir().to_path_buf();
+        let config = self.log.frame_store().config();
         super::base_pull::spawn(
             &self.runtime,
             Arc::clone(&self.base_pull),
@@ -1921,7 +1921,7 @@ impl Group {
     /// it ends exactly at the base's last entry in the base's term. A learner
     /// holds that once it has adopted a pulled base.
     async fn held_base(&self) -> Option<HeldBase> {
-        let dir = self.log.disk_log().dir().to_path_buf();
+        let dir = self.log.frame_store().dir().to_path_buf();
         let base =
             felix_common::blocking::spawn(move || felix_storage::raft_copy::latest_base(&dir))
                 .await
@@ -1941,7 +1941,7 @@ impl Group {
         };
         (entry.log_id.index == last.index && entry.log_id.leader_id.term == last.term).then(|| {
             HeldBase {
-                first: self.log.disk_log().base_offset(),
+                first: self.log.frame_store().base_offset(),
                 last: last.index,
                 first_index: base.first_index,
             }
@@ -1970,7 +1970,7 @@ impl Group {
         if !check {
             return;
         }
-        let dir = self.log.disk_log().dir().to_path_buf();
+        let dir = self.log.frame_store().dir().to_path_buf();
         let first_index = held.first_index;
         let asked = felix_common::blocking::spawn(move || {
             felix_storage::raft_copy::request_discard(&dir, first_index, refused_for)
@@ -2017,7 +2017,7 @@ impl Group {
                 "only a stream group serves a base".into(),
             ));
         }
-        let dir = self.log.disk_log().dir().to_path_buf();
+        let dir = self.log.frame_store().dir().to_path_buf();
         let base =
             felix_common::blocking::spawn(move || felix_storage::raft_copy::latest_base(&dir))
                 .await
@@ -2025,7 +2025,7 @@ impl Group {
                 .map_err(|err| Refused::Unreachable(err.to_string()))?;
         // The oldest entry on disk, not the log's first index: a re-formed
         // voter's purged id sits at the gap's end, with the base below it.
-        let disk = self.log.disk_log().clone();
+        let disk = self.log.frame_store().clone();
         let floor = move |base: u64| disk.base_offset().max(disk.floor_as_of(base));
         let mut reader = self.log.reader();
         let chunk = super::base_pull::serve(&mut reader, floor, base, start, max_bytes, max_count)
