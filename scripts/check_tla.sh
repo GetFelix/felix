@@ -848,6 +848,7 @@ expectations=(
   "FelixRaftCacheFullSnapshotRawSize violates MembersAgree"
   "FelixRaftCacheFullReachFull violates NeverFull"
   "FelixRaftReplace pass"
+  "FelixRaftReplaceDrift pass"
   "FelixRaftReplaceNoReport violates AtMostOneAdmitting"
   "FelixRaftReplaceIgnoresLease violates AtMostOneAdmitting"
   "FelixRaftReplaceNoAnswerCheck violates AtMostOneAdmitting"

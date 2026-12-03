@@ -54,7 +54,9 @@
 (* surrenders its lease (`LeaseState::surrender`). It may register again.  *)
 (* Its renewals then count only once it has applied the assignments that   *)
 (* were current when the first of them arrived (`routes_current`, after    *)
-(* `MemoryShards::apply` in the feed pass).                                *)
+(* `MemoryShards::apply` in the feed pass). The heartbeat loop reads       *)
+(* only the answer to its current request, so an answer older than a       *)
+(* refusal is dropped with it.                                             *)
 (*                                                                         *)
 (* A write is admitted through the gate at the generation it is open at,   *)
 (* with the lease read on the clock (`ShardFence::admit`; the claim's      *)
@@ -342,13 +344,15 @@ ReceiveOk(m) ==
     /\ UNCHANGED <<cpVars, unconfirmed, suspended, suspends, shardVars, writeVars,
                    histVars>>
 
-\* `surrender`.
+\* `surrender`. The heartbeat loop sends one request at a time and takes
+\* only its answer, so an answer to an earlier heartbeat is never read
+\* after the refusal: it goes with it.
 ReceiveReject(m) ==
     /\ m.kind = "reject" /\ ~suspended[m.b]
     /\ leaseAge' = [leaseAge EXCEPT ![m.b] = Old]
     /\ unconfirmed' = [unconfirmed EXCEPT ![m.b] = TRUE]
     /\ confirmAt' = [confirmAt EXCEPT ![m.b] = 0]
-    /\ msgs' = msgs \ {m}
+    /\ msgs' = {x \in msgs \ {m} : ~(x.kind = "ok" /\ x.b = m.b)}
     /\ UNCHANGED <<cpVars, suspended, suspends, shardVars, writeVars, histVars>>
 
 Lose(m) ==
