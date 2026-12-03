@@ -212,7 +212,8 @@ const CONTROLPLANE: &str = "https://controlplane:8443/v1/tenants/acme";
 #[derive(Deserialize)]
 struct Minted {
     felix_token: String,
-    refresh_token: String,
+    // Absent when the IdP's issuer turned refresh off for its tokens.
+    refresh_token: Option<String>,
 }
 
 async fn exchange(http: &reqwest::Client, oidc_token: &str) -> Result<Minted> {
@@ -243,21 +244,31 @@ async fn refresh(http: &reqwest::Client, refresh_token: &str) -> Result<Minted> 
     Ok(minted)
 }
 
-async fn configure(config: &mut ClientConfig, oidc_token: &str) -> Result<()> {
+// `oidc_token` returns a current IdP token. It is called again whenever the
+// last answer carried no refresh token.
+async fn configure(
+    config: &mut ClientConfig,
+    oidc_token: impl Fn() -> String + Send + Sync + 'static,
+) -> Result<()> {
     // Well inside the client's 30 second limit on one fetch.
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()?;
-    let first = exchange(&http, oidc_token).await?;
+    let first = exchange(&http, &oidc_token()).await?;
     // The client runs one fetch at a time, so this lock is never contended;
     // it only gives the `Fn` closure somewhere to keep the newest refresh token.
     let refresh_token = Arc::new(Mutex::new(first.refresh_token));
+    let oidc_token = Arc::new(oidc_token);
 
     let tokens = RefreshingToken::with_initial(first.felix_token, move || {
         let (http, refresh_token) = (http.clone(), Arc::clone(&refresh_token));
+        let oidc_token = Arc::clone(&oidc_token);
         async move {
             let mut refresh_token = refresh_token.lock().await;
-            let minted = refresh(&http, &refresh_token).await?;
+            let minted = match refresh_token.as_deref() {
+                Some(token) => refresh(&http, token).await?,
+                None => exchange(&http, &oidc_token()).await?,
+            };
             *refresh_token = minted.refresh_token;
             Ok(minted.felix_token)
         }
@@ -271,7 +282,9 @@ async fn configure(config: &mut ClientConfig, oidc_token: &str) -> Result<()> {
 The refresh token works once: every refresh returns a replacement, so the
 provider stores it before it returns. A 403 means the refresh token expired or
 was revoked: run the exchange again (fresh OIDC login) and connect a new
-client; the client keeps the last token until it expires.
+client; the client keeps the last token until it expires. An issuer can turn
+refresh off for its tokens, and then the exchange answers with no refresh
+token, so the provider exchanges a current IdP token each time instead.
 
 A gateway gives each user's handle a provider of its own; see [Acting for many
 users](#acting-for-many-users).

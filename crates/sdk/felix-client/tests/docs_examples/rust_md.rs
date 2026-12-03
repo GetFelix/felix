@@ -90,7 +90,8 @@ mod getting_and_refreshing_a_token_1 {
     #[derive(Deserialize)]
     struct Minted {
         felix_token: String,
-        refresh_token: String,
+        // Absent when the IdP's issuer turned refresh off for its tokens.
+        refresh_token: Option<String>,
     }
 
     async fn exchange(http: &reqwest::Client, oidc_token: &str) -> Result<Minted> {
@@ -121,21 +122,31 @@ mod getting_and_refreshing_a_token_1 {
         Ok(minted)
     }
 
-    async fn configure(config: &mut ClientConfig, oidc_token: &str) -> Result<()> {
+    // `oidc_token` returns a current IdP token. It is called again whenever the
+    // last answer carried no refresh token.
+    async fn configure(
+        config: &mut ClientConfig,
+        oidc_token: impl Fn() -> String + Send + Sync + 'static,
+    ) -> Result<()> {
         // Well inside the client's 30 second limit on one fetch.
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()?;
-        let first = exchange(&http, oidc_token).await?;
+        let first = exchange(&http, &oidc_token()).await?;
         // The client runs one fetch at a time, so this lock is never contended;
         // it only gives the `Fn` closure somewhere to keep the newest refresh token.
         let refresh_token = Arc::new(Mutex::new(first.refresh_token));
+        let oidc_token = Arc::new(oidc_token);
 
         let tokens = RefreshingToken::with_initial(first.felix_token, move || {
             let (http, refresh_token) = (http.clone(), Arc::clone(&refresh_token));
+            let oidc_token = Arc::clone(&oidc_token);
             async move {
                 let mut refresh_token = refresh_token.lock().await;
-                let minted = refresh(&http, &refresh_token).await?;
+                let minted = match refresh_token.as_deref() {
+                    Some(token) => refresh(&http, token).await?,
+                    None => exchange(&http, &oidc_token()).await?,
+                };
                 *refresh_token = minted.refresh_token;
                 Ok(minted.felix_token)
             }
@@ -146,7 +157,7 @@ mod getting_and_refreshing_a_token_1 {
     }
 }
 
-/// rust.md line 283: "ClientConfig", block 1.
+/// rust.md line 296: "ClientConfig", block 1.
 mod clientconfig_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -187,7 +198,7 @@ mod clientconfig_1 {
     }
 }
 
-/// rust.md line 322: "Acting for many users", block 1.
+/// rust.md line 335: "Acting for many users", block 1.
 mod acting_for_many_users_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -215,7 +226,7 @@ mod acting_for_many_users_1 {
     }
 }
 
-/// rust.md line 387: "TLS and ALPN", block 1.
+/// rust.md line 400: "TLS and ALPN", block 1.
 mod tls_and_alpn_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -229,7 +240,7 @@ mod tls_and_alpn_1 {
     }
 }
 
-/// rust.md line 401: "TLS and ALPN", block 2.
+/// rust.md line 414: "TLS and ALPN", block 2.
 mod tls_and_alpn_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -246,7 +257,7 @@ mod tls_and_alpn_2 {
     }
 }
 
-/// rust.md line 420: "Configuration Tuning", block 1.
+/// rust.md line 433: "Configuration Tuning", block 1.
 mod configuration_tuning_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -264,7 +275,7 @@ mod configuration_tuning_1 {
     }
 }
 
-/// rust.md line 433: "Configuration Tuning", block 2.
+/// rust.md line 446: "Configuration Tuning", block 2.
 mod configuration_tuning_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;

@@ -245,6 +245,9 @@ async fn rotation_never_extends_the_chain() {
             "{}",
             refreshed.refresh_expires_in
         );
+        // The access token ends with the chain, not an access TTL later.
+        assert!(refreshed.expires_in <= 100, "{}", refreshed.expires_in);
+        assert!(felix_exp(&refreshed.felix_token) <= deadline);
         presented = refreshed.refresh_token;
         let (token_id, _) = refresh_token::split(&presented).expect("token");
         let next = state
@@ -255,4 +258,15 @@ async fn rotation_never_extends_the_chain() {
             .expect("stored");
         assert_eq!(next.expires_at_secs, deadline);
     }
+}
+
+/// The `exp` of a minted Felix token, read without checking its signature.
+fn felix_exp(token: &str) -> i64 {
+    use base64::Engine;
+    let payload = token.split('.').nth(1).expect("payload");
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .expect("base64");
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).expect("claims");
+    claims["exp"].as_i64().expect("exp")
 }

@@ -22,7 +22,7 @@ use crate::api::AppState;
 use crate::api::error::{ApiError, api_internal, api_internal_message};
 use crate::auth::bearer::{Refusal, refused};
 use crate::auth::cert_binding::ExchangeBinding;
-use crate::auth::felix_token::mint_token_may_act;
+use crate::auth::felix_token::{Validity, mint_token_valid};
 use crate::auth::rbac::enforcer::build_enforcer;
 use crate::auth::rbac::permissions::effective_permissions;
 use crate::auth::refresh_token::{self, RefreshToken, RefreshTokenTake};
@@ -352,19 +352,30 @@ pub async fn refresh_token_handler(
         None
     };
     crate::auth::revocation::wait_past(cutoff).await;
-    let access_ttl = crate::auth::exchange::access_token_ttl();
-    let felix_token = mint_token_may_act(
+    // The access token ends with the chain too, or a chain's end would leave
+    // one more access TTL of use.
+    let next_expires_at = next.expires_at_secs;
+    let minted_at = now_secs();
+    let validity = Validity {
+        iat: minted_at,
+        exp: minted_at
+            .saturating_add(crate::auth::exchange::access_token_ttl().as_secs() as i64)
+            .min(next_expires_at),
+    };
+    if validity.exp <= minted_at {
+        return Err(unusable());
+    }
+    let felix_token = mint_token_valid(
         &keys,
         &tenant_id,
         &found.principal_id,
         perms,
-        access_ttl,
+        validity,
         audience,
         may_act,
     )
     .map_err(|_| api_internal_message("failed to mint token"))?;
 
-    let next_expires_at = next.expires_at_secs;
     let record = match rotate(&state, &tenant_id, token_id, now, next).await? {
         RefreshTokenTake::Taken(record) => *record,
         RefreshTokenTake::Replayed(record) => {
@@ -386,7 +397,7 @@ pub async fn refresh_token_handler(
 
     Ok(Json(TokenRefreshResponse {
         felix_token,
-        expires_in: access_ttl.as_secs(),
+        expires_in: (validity.exp - minted_at) as u64,
         token_type: "Bearer".to_string(),
         refresh_token: next_secret,
         refresh_expires_in: next_expires_at.saturating_sub(now).max(0) as u64,

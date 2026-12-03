@@ -427,8 +427,9 @@ chain immediately.
 A refresh chain's end is fixed when the exchange starts it. Each refresh hands
 back a replacement that expires when the chain's first token did, so
 `refresh_expires_in` counts down across rotations and a chain that refreshes
-every few minutes still ends on schedule. Once it ends, the holder exchanges a
-new IdP token.
+every few minutes still ends on schedule. An access token a refresh mints
+expires by the chain's end too. Once it ends, the holder exchanges a new IdP
+token.
 
 The exchange picks the chain's length as the shortest of:
 

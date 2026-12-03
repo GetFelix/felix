@@ -114,6 +114,7 @@ The answer has the same shape as the exchange's. A refresh token works once;
 each refresh returns its replacement. The chain lasts
 `FELIX_REFRESH_TOKEN_TTL_SECONDS` (30 days by default) from the exchange, and a
 replacement expires when the chain does, so `refresh_expires_in` counts down.
+The access token a refresh mints expires by then too.
 The token keeps the audience its exchange chose, and naming a different
 `audience` is a `400`.
 

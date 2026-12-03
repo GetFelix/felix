@@ -636,15 +636,19 @@ def _doc_snippets():
 class FakeControlPlane:
     """Refresh tokens work once, like the real control plane's."""
 
-    def __init__(self):
+    def __init__(self, refresh=True):
         self.live = {"rt0"}
         self.serial = 0
         self.refreshes = 0
+        self.exchanges = 0
+        # False: the issuer turned refresh off, so no answer carries one.
+        self.refresh = refresh
 
     def handle(self, url, body, authorization):
         """Return the reply, or raise PermissionError for a spent token."""
         if url.endswith("/token/exchange"):
             assert authorization == "Bearer oidc"
+            self.exchanges += 1
         else:
             used = body["refresh_token"]
             if used not in self.live:
@@ -652,6 +656,8 @@ class FakeControlPlane:
             self.live.discard(used)
             self.refreshes += 1
         self.serial += 1
+        if not self.refresh:
+            return {"felix_token": f"ft{self.serial}", "expires_in": 60}
         self.live.add(f"rt{self.serial}")
         return {"felix_token": f"ft{self.serial}", "refresh_token": f"rt{self.serial}"}
 
@@ -769,13 +775,13 @@ def test_the_documented_example_rotates_the_refresh_token(monkeypatch):
     for snippet in snippets:
         exec(compile(snippet, "python.md", "exec"), namespace)  # noqa: S102
 
-    namespace["connect"]("oidc")
+    namespace["connect"](lambda: "oidc")
     sync = built["client"]
     assert sync["token"] == "ft1"
     assert [sync["token_provider"]() for _ in range(3)] == ["ft2", "ft3", "ft4"]
 
     async def use_async():
-        async with namespace["connect_async"]("oidc") as client:
+        async with namespace["connect_async"](lambda: "oidc") as client:
             assert built["async"]["token"] == "ft5"
             fetch = built["async"]["token_provider"]
             assert asyncio.iscoroutinefunction(fetch)
@@ -795,5 +801,60 @@ def test_the_documented_example_rotates_the_refresh_token(monkeypatch):
     assert log == ["published", "client closed", "session closed"]
 
     log.clear()
-    asyncio.run(namespace["main"]("oidc"))
+    asyncio.run(namespace["main"](lambda: "oidc"))
     assert log == ["published", "client closed", "session closed"]
+
+
+def test_the_documented_example_exchanges_again_without_a_refresh_token(monkeypatch):
+    """An issuer can turn refresh off (`refresh_ttl_seconds: 0`), and the
+    exchange then answers with no `refresh_token`. The provider exchanges a
+    fresh IdP token instead of failing on the missing field."""
+    import urllib.request
+
+    plane = FakeControlPlane(refresh=False)
+    monkeypatch.setattr(urllib.request, "urlopen", plane.urlopen)
+    monkeypatch.setitem(sys.modules, "aiohttp", plane.aiohttp_module([]))
+    built = {}
+
+    class FakeClient:
+        def __init__(self, addrs, **kwargs):
+            built["client"] = kwargs
+
+    class FakeAsyncClient:
+        @staticmethod
+        async def connect(addrs, **kwargs):
+            built["async"] = kwargs
+            return FakeAsyncClient()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(felix, "Client", FakeClient)
+    monkeypatch.setattr(felix, "AsyncClient", FakeAsyncClient)
+    namespace = {}
+    for snippet in _doc_snippets():
+        exec(compile(snippet, "python.md", "exec"), namespace)  # noqa: S102
+
+    asked = []
+
+    def get_oidc_token():
+        asked.append(1)
+        return "oidc"
+
+    namespace["connect"](get_oidc_token)
+    sync = built["client"]
+    assert sync["token"] == "ft1"
+    assert [sync["token_provider"]() for _ in range(2)] == ["ft2", "ft3"]
+
+    async def use_async():
+        async with namespace["connect_async"](get_oidc_token):
+            assert built["async"]["token"] == "ft4"
+            assert await built["async"]["token_provider"]() == "ft5"
+
+    asyncio.run(use_async())
+    assert plane.refreshes == 0
+    assert plane.exchanges == 5
+    assert len(asked) == 5, "each exchange asks for a current IdP token"
