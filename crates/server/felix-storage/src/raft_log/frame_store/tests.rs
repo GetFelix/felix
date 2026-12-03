@@ -185,10 +185,11 @@ async fn an_append_and_a_read_complete_while_an_fsync_is_held() {
 }
 
 /// **A cut during an fsync keeps that fsync from vouching for the ids the
-/// cut freed.** Ids 1 and 2 are cut and a new id 1 written while an fsync
-/// that began before the cut is held; when it returns, the durable bound
-/// stays at the cut. Driven on the store, since a Raft log does not cut
-/// while it waits on a flush.
+/// cut freed, and the sync returns only once a later fsync covers its
+/// target.** Ids 2 to 4 are cut and written again while an fsync that began
+/// before the cut is held. When it returns the durable bound stays at the
+/// cut, and the sync waits for a second fsync. Driven on the store, since a
+/// Raft log does not cut while it waits on a flush.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_fsync_that_spans_a_cut_raises_nothing() {
     let dir = tempdir().expect("dir");
@@ -206,21 +207,108 @@ async fn an_fsync_that_spans_a_cut_raises_nothing() {
     let reached = until(|| store.fsyncs_started() > started).await;
     let cut = tokio::time::timeout(Duration::from_secs(2), store.truncate(2)).await;
     if cut.is_ok() {
-        put(&store, 2, 1).await;
+        put(&store, 2, 3).await;
     }
+    // Let the first fsync through, and hold the one after it.
+    store.pass_fsyncs(1);
+    let second = until(|| store.fsyncs_started() > started + 1).await;
+    let through = store.inner.durable.borrow().through;
+    let early = syncing.is_finished();
     store.release_fsyncs();
     assert!(reached, "the sync never reached its fsync");
     cut.expect("a cut waited for an fsync").expect("cut");
+    assert!(
+        !early,
+        "the sync returned before an fsync covered its target"
+    );
+    assert!(second, "the sync did not fsync again after the cut");
+    assert_eq!(
+        through, 2,
+        "an fsync from before the cut vouched for an id written after it"
+    );
     tokio::time::timeout(BOUND, syncing)
         .await
         .expect("synced")
         .expect("task")
         .expect("sync");
-    assert_eq!(
-        store.inner.durable.borrow().through,
-        2,
-        "an fsync from before the cut vouched for an id written after it"
+    assert_eq!(store.inner.durable.borrow().through, 5);
+}
+
+/// **A truncation below the log's first index is refused**, and the log
+/// keeps every entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_truncation_below_the_first_index_is_refused() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 5).await;
+    store.sync().await.expect("sync");
+    store.trim_before(3).await.expect("purge");
+    assert_eq!(store.inner.log.read().first_index(), 3);
+
+    let err = store
+        .truncate(1)
+        .await
+        .expect_err("a truncation below the first index was taken");
+    assert!(
+        err.to_string().contains("below the log's first index"),
+        "{err}"
     );
+    assert_eq!(store.tail_now(), 5);
+    assert_eq!(
+        store.inner.log.read().last_held().map(|last| last.index),
+        Some(4)
+    );
+    store
+        .truncate(3)
+        .await
+        .expect("a truncation at the first index");
+    assert_eq!(store.tail_now(), 3);
+}
+
+/// **A roll during an fsync does not let the bound pass what was synced.**
+/// The held fsync covers the old active segment; frames appended after it
+/// roll into new segments no fsync of theirs has covered yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_roll_during_an_fsync_keeps_the_bound_at_what_it_covered() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 2).await;
+    store.sync().await.expect("sync");
+    put(&store, 2, 2).await;
+    let first_segments = segments(dir.path());
+
+    store.hold_fsyncs();
+    let started = store.fsyncs_started();
+    let syncing = tokio::spawn({
+        let store = store.clone();
+        async move { store.sync().await }
+    });
+    let reached = until(|| store.fsyncs_started() > started).await;
+    for at in 4..30 {
+        put(&store, at, 1).await;
+    }
+    let rolled = segments(dir.path()) > first_segments;
+    store.pass_fsyncs(1);
+    let answered = tokio::time::timeout(BOUND, syncing).await;
+    let through = store.inner.durable.borrow().through;
+    store.release_fsyncs();
+    assert!(reached, "the sync never reached its fsync");
+    assert!(rolled, "the appends did not roll a segment");
+    answered.expect("synced").expect("task").expect("sync");
+    assert_eq!(through, 4, "the bound passed what the held fsync covered");
+    store.sync().await.expect("sync");
+    assert_eq!(store.inner.durable.borrow().through, 30);
+}
+
+fn segments(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .expect("dir")
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "frames"))
+        })
+        .count()
 }
 
 /// Append `count` one-record entries at `first`, written by generation 1.

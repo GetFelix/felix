@@ -372,11 +372,20 @@ impl FrameStore {
             return done;
         }
         let _turn = self.inner.sync_turn.lock().await;
-        // A sync that held the turn while this waited may have covered it.
-        if let Some(done) = self.inner.synced_now(target) {
-            return done;
+        loop {
+            // A sync that held the turn while this waited may have covered
+            // it, and a sync that spanned a cut raised nothing.
+            if let Some(done) = self.inner.synced_now(target) {
+                return done;
+            }
+            if self.tail_now() < target {
+                return Err(StorageError::Io(io::Error::other(format!(
+                    "{}: entries below {target} were cut before a sync covered them",
+                    self.inner.label
+                ))));
+            }
+            self.blocking(Inner::sync_now).await?;
         }
-        self.blocking(Inner::sync_now).await
     }
 
     /// Wait for a sync someone else starts.
@@ -594,6 +603,16 @@ impl RaftStore for FrameStore {
             let mut log = inner.log.write();
             if offset >= log.next_index() {
                 return Ok(());
+            }
+            if offset < log.first_index() {
+                return Err(StorageError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{}: a truncation at {offset} is below the log's first index {}",
+                        inner.label,
+                        log.first_index()
+                    ),
+                )));
             }
             let kept = (offset > log.first_index()).then(|| offset - 1);
             inner.poison_on("a truncation", log.truncate_after(kept))?;
