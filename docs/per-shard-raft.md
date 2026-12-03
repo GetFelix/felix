@@ -4183,6 +4183,17 @@ been had it waited for the write.
   a term asks to open, or after a deposal asks for the lock, the pass stops waiting for it: the subscriber is
   ended, with the batch counted as its drop, so it knows where to resume. A slow reader never holds up a new term's
   writes.
+- The pass hands over everything the member applied since the last one. After
+  the follower lagged (a slow disk, a cut, a busy runtime: under `Quorum` the
+  leader commits with the other follower), that is a backlog at memory speed,
+  and a `DropNew` queue would overflow even for a reader that drains faster
+  than the stream grows. So the pass waits for room in a full `DropNew` or
+  `DropOld` queue too, while passes have been finding one full for under
+  `LOG_FULL_GRACE` (1 s). The clock resets at the first batch every queue
+  had room for. Past it the pass drops for full queues as a leader does,
+  and the subscriber ends with `subscription_lagged`. While it waits, the
+  stream's other subscribers on this broker wait with it; a term that wants
+  to open still waits at most 50 ms (#2946).
 - A pass that keeps failing (a read error on the member's log) backs off,
   and on the fifth failure in a row ends the stream's subscribers so they
   resubscribe instead of waiting.
@@ -4197,8 +4208,10 @@ been had it waited for the write.
 > `crates/server/felix-broker/src/broker/shards/tests.rs`,
 > `a_follower_with_no_subscriber_reads_nothing_back`,
 > `a_subscriber_joining_mid_stream_gets_every_offset_once`,
-> `a_jump_past_a_generation_start_still_reports_it_skipped` and
-> `leading_after_a_jump_reports_the_generation_start_run`;
+> `a_jump_past_a_generation_start_still_reports_it_skipped`,
+> `leading_after_a_jump_reports_the_generation_start_run`,
+> `a_follower_catching_up_waits_for_a_reader_that_keeps_up` and
+> `a_follower_drops_for_a_reader_full_past_the_grace`;
 > `crates/server/felix-replication/src/raft/tests/deliver.rs`,
 > `a_record_a_later_leader_replaced_reaches_no_subscriber`,
 > `a_record_is_delivered_only_once_a_majority_holds_it`,

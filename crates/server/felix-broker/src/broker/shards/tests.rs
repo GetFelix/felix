@@ -1791,4 +1791,73 @@ mod engine_log {
             Some((2, 1))
         );
     }
+
+    /// A follower holding `records` committed publishes of one record each,
+    /// and a subscriber of it whose queue holds `queue` batches.
+    async fn backlog(
+        dir: &std::path::Path,
+        records: u64,
+        queue: usize,
+    ) -> (Broker, StreamHandle, crate::Subscription) {
+        let log = engine_log(dir, 0).await;
+        let (broker, bound) = broker(ReadBound::Committed(0)).await;
+        let handle = open(&broker, &log).await;
+        let subscription = broker
+            .subscribe_sized("t1", "ns", "orders", 0, Some(queue))
+            .await
+            .expect("subscribe");
+        for n in 0..records {
+            append_numbered(&log, n).await;
+        }
+        *bound.0.lock() = ReadBound::Committed(records);
+        (broker, handle, subscription)
+    }
+
+    /// **A follower catching up waits for a reader that keeps up instead of
+    /// dropping its records (#2946).** The pass hands over everything the
+    /// member applied at once. Dropped at the first full queue, a reader
+    /// that drains faster than the stream grows would lose records to the
+    /// follower's own lag.
+    #[tokio::test(start_paused = true)]
+    async fn a_follower_catching_up_waits_for_a_reader_that_keeps_up() {
+        const RECORDS: u64 = 40;
+        let dir = tempfile::tempdir().expect("dir");
+        let (_broker, handle, subscription) = backlog(dir.path(), RECORDS, 4).await;
+        let (mut receiver, guard) = subscription.into_parts();
+        let reader = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while seen.len() < RECORDS as usize {
+                let (first, _, delivered) = batch(&mut receiver).await;
+                seen.extend(first..first + delivered.len() as u64);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            seen
+        });
+        handle.deliver_from_log().await.expect("pass");
+        assert_eq!(
+            reader.await.expect("reader"),
+            (0..RECORDS).collect::<Vec<_>>()
+        );
+        let drops = guard.drop_account().expect("subscribed");
+        assert_eq!(drops.resume_from(), None);
+    }
+
+    /// **A reader still full a second after the pass first found it so is
+    /// dropped, as at a leader (#2946).** Waited on for good, one stuck
+    /// reader would hold up the stream's other readers on this follower.
+    #[tokio::test(start_paused = true)]
+    async fn a_follower_drops_for_a_reader_full_past_the_grace() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (_broker, handle, subscription) = backlog(dir.path(), 10, 4).await;
+        let (_receiver, guard) = subscription.into_parts();
+        let started = tokio::time::Instant::now();
+        handle.deliver_from_log().await.expect("pass");
+        let waited = started.elapsed();
+        assert!(
+            (Duration::from_secs(1)..Duration::from_secs(2)).contains(&waited),
+            "waited {waited:?}"
+        );
+        let drops = guard.drop_account().expect("still subscribed");
+        assert_eq!(drops.resume_from(), Some(4));
+    }
 }

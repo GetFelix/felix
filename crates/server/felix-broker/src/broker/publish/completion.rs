@@ -74,10 +74,15 @@ struct Delivery {
     first_offset: Option<u64>,
     /// The next subscriber to hand it to.
     next: usize,
-    /// Under `Block`, subscribers passed over because their queue was full,
-    /// by index into `senders`. They are waited on once everyone with room
-    /// has the batch.
+    /// Under `Block`, or with `wait_when_full`, subscribers passed over
+    /// because their queue was full, by index into `senders`. They are
+    /// waited on once everyone with room has the batch.
     full: Vec<usize>,
+    /// Wait on a full `DropNew` or `DropOld` subscriber instead of dropping
+    /// the batch for it. Only a pass over an engine's log sets it.
+    wait_when_full: bool,
+    /// Some subscriber had no room when the batch was offered.
+    found_full: bool,
     sent: usize,
     closed: Vec<u64>,
 }
@@ -266,15 +271,39 @@ impl Completion {
     /// caller waits to lead the shard here, or a deposal waits to end the
     /// deposed term's subscribers, a `Block` subscriber still full is ended,
     /// with the batch counted as its drop, instead of waited on.
+    ///
+    /// A `DropNew` or `DropOld` subscriber found full is waited on too, as
+    /// long as passes have been finding one full for under
+    /// [`LOG_FULL_GRACE`]. The records are already in the log, and a
+    /// follower that catches up hands a whole backlog over at once: dropped
+    /// at the first full queue, a reader that keeps up with the stream
+    /// would lose records to the follower's own lag. Past the grace it is
+    /// dropped as at a leader.
     async fn deliver_unless_led(&mut self) {
+        let state = Arc::clone(&self.handle.state);
+        let paced = state.subscriber_queue_policy != SubQueuePolicy::Block;
+        let now = tokio::time::Instant::now();
+        let give_up = paced.then(|| state.log_full_since.lock().unwrap_or(now) + LOG_FULL_GRACE);
+        if let Some(delivery) = self.delivery.as_mut() {
+            delivery.wait_when_full = give_up.is_some_and(|at| at > now);
+        }
         // Outside the race below: cut short at a budget check, the offer
         // would leave subscribers neither sent the batch nor counted full.
         self.offer().await;
-        let state = Arc::clone(&self.handle.state);
+        if paced && let Some(delivery) = self.delivery.as_ref() {
+            let mut since = state.log_full_since.lock();
+            *since = delivery.found_full.then(|| since.unwrap_or(now));
+        }
         let wanted = state.lead_wanted.notified();
         tokio::pin!(wanted);
         wanted.as_mut().enable();
         let waiting = state.leads_wanted.load(Ordering::SeqCst) > 0;
+        let given_up = async {
+            match give_up {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             _ = self.deliver() => return,
@@ -285,6 +314,7 @@ impl Completion {
                 // A queue that drains at once is not worth ending a reader for.
                 tokio::time::sleep(FULL_GRACE).await;
             } => {}
+            () = given_up => {}
         }
         let Some(delivery) = self.delivery.as_mut() else {
             return;
@@ -293,7 +323,11 @@ impl Completion {
         for index in std::mem::take(&mut delivery.full) {
             let subscriber = &delivery.senders[index];
             record_drop(&state, subscriber, &delivery.envelope);
-            ended.push(subscriber.id);
+            // A dropping subscriber stays, as at a leader: its lag ends it,
+            // or its reader fills the gap from the log.
+            if !paced {
+                ended.push(subscriber.id);
+            }
         }
         state.remove_subscribers(&ended);
     }
@@ -402,6 +436,8 @@ impl Completion {
             first_offset,
             next: 0,
             full: Vec::new(),
+            wait_when_full: false,
+            found_full: false,
             sent: 0,
             closed: Vec::new(),
         });
@@ -462,45 +498,52 @@ fn offer_run(stream_state: &StreamState, delivery: &mut Delivery) {
     let sent_before = delivery.sent;
     while delivery.next < end {
         let subscriber = &delivery.senders[delivery.next];
-        match stream_state.subscriber_queue_policy {
-            SubQueuePolicy::Block => match subscriber.sender.try_reserve() {
+        let waits = delivery.wait_when_full
+            || stream_state.subscriber_queue_policy == SubQueuePolicy::Block;
+        if waits {
+            match subscriber.sender.try_reserve() {
                 Ok(permit) => match subscriber.bytes.try_hold(bytes) {
                     Ok(held) => {
                         send(stream_state, permit, &delivery.envelope, held);
                         delivery.sent += item_count;
                     }
-                    Err(_) => delivery.full.push(delivery.next),
+                    Err(_) => {
+                        delivery.found_full = true;
+                        delivery.full.push(delivery.next);
+                    }
                 },
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    delivery.found_full = true;
                     delivery.full.push(delivery.next);
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                     delivery.closed.push(subscriber.id);
                 }
-            },
-            SubQueuePolicy::DropNew | SubQueuePolicy::DropOld => {
-                match subscriber.sender.try_reserve() {
-                    Ok(permit) => match subscriber.bytes.try_hold(bytes) {
-                        Ok(held) => {
-                            send(stream_state, permit, &delivery.envelope, held);
-                            delivery.sent += item_count;
-                        }
-                        // Dropping the permit gives the entry back.
-                        Err(bound) => {
-                            metrics::counter!(
-                                "felix_sub_queue_byte_dropped_total",
-                                "bound" => bound.label()
-                            )
-                            .increment(item_count as u64);
-                            record_drop(stream_state, subscriber, &delivery.envelope);
-                        }
-                    },
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            }
+        } else {
+            match subscriber.sender.try_reserve() {
+                Ok(permit) => match subscriber.bytes.try_hold(bytes) {
+                    Ok(held) => {
+                        send(stream_state, permit, &delivery.envelope, held);
+                        delivery.sent += item_count;
+                    }
+                    // Dropping the permit gives the entry back.
+                    Err(bound) => {
+                        delivery.found_full = true;
+                        metrics::counter!(
+                            "felix_sub_queue_byte_dropped_total",
+                            "bound" => bound.label()
+                        )
+                        .increment(item_count as u64);
                         record_drop(stream_state, subscriber, &delivery.envelope);
                     }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                        delivery.closed.push(subscriber.id);
-                    }
+                },
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    delivery.found_full = true;
+                    record_drop(stream_state, subscriber, &delivery.envelope);
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    delivery.closed.push(subscriber.id);
                 }
             }
         }
@@ -762,6 +805,11 @@ pub enum LogDelivery {
 /// How long a pass waits on a full `Block` subscriber once a term wants
 /// to open, before ending it.
 const FULL_GRACE: Duration = Duration::from_millis(50);
+
+/// How long passes over an engine's log may keep finding a `DropNew` or
+/// `DropOld` subscriber full before they drop batches for it. While they
+/// wait, the stream's other subscribers on this broker wait too.
+const LOG_FULL_GRACE: Duration = Duration::from_secs(1);
 
 /// How much of the log one read of a pass takes.
 const LOG_PAGE_BYTES: usize = 1 << 20;

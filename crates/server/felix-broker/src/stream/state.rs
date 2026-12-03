@@ -96,6 +96,10 @@ pub(crate) struct StreamState {
     pub(crate) leads_wanted: AtomicUsize,
     /// Wakes a pass waiting on full subscribers when `leads_wanted` rises.
     pub(crate) lead_wanted: tokio::sync::Notify,
+    /// Since when passes over the engine's log have found some `DropNew` or
+    /// `DropOld` subscriber full on every batch. `None` once a batch had
+    /// room everywhere. See `deliver_from_log`.
+    pub(crate) log_full_since: parking_lot::Mutex<Option<tokio::time::Instant>>,
     /// Wakes a state read waiting for `next_seq` to reach the read bound.
     pub(crate) ring_moved: tokio::sync::Notify,
     /// Holds a release just before its ring append, for a test to act there.
@@ -239,6 +243,7 @@ impl StreamState {
             log_pass: tokio::sync::Mutex::new(()),
             leads_wanted: AtomicUsize::new(0),
             lead_wanted: tokio::sync::Notify::new(),
+            log_full_since: parking_lot::Mutex::new(None),
             ring_moved: tokio::sync::Notify::new(),
             #[cfg(test)]
             stall_release: Stall::default(),

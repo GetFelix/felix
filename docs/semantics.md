@@ -415,7 +415,14 @@ frame under `FLAG_BINARY_PUBLISH_KEYED` (`0x0040`), negotiated on the handshake.
   > `one_key_always_lands_on_one_shard`.
 - **A slow subscriber is dropped from, not blocked on.** Each subscriber has a
   bounded queue with an explicit overflow policy, `DropNew` by default. A
-  publisher never waits for a subscriber.
+  publisher never waits for a subscriber. A broker that follows a Raft shard
+  reads its subscribers' records from the log and waits up to a second for room
+  in a full queue before it drops. A follower that catches up hands over its
+  whole backlog at once, and a subscriber that keeps up should not lose
+  records to that.
+
+  > `a_follower_catching_up_waits_for_a_reader_that_keeps_up`,
+  > `a_follower_drops_for_a_reader_full_past_the_grace`.
 - **A drop is detectable.** Delivered events on durable streams carry log
   offsets, so a gap in offsets is a drop. The one gap that is not is a
   new leader's generation-start record, which takes an offset and is never

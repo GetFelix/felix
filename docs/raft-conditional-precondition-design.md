@@ -174,8 +174,8 @@ change:
 - `finish` holds every failed batch as a gap
   (`crates/server/felix-broker/src/broker/publish/proposed.rs:889` `gap`),
   and releasing a gap restarts the replay ring
-  (`crates/server/felix-broker/src/broker/publish/completion.rs:704` `restart_ring`,
-  `crates/server/felix-broker/src/stream/state.rs:334` `clear`). A gap is
+  (`crates/server/felix-broker/src/broker/publish/completion.rs:747` `restart_ring`,
+  `crates/server/felix-broker/src/stream/state.rs:339` `clear`). A gap is
   for an unknown outcome. Today a mismatch is held as a blank, which keeps
   the ring
   (`crates/server/felix-broker/src/stream/committed.rs:444` `blank`). Held
