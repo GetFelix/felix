@@ -273,8 +273,8 @@ prerequisite of `lease_free_reads` and `fenced_caches`.
 
 Changes nothing about how a Raft shard reads. A `Quorum` read is bounded by the
 shard's commit index. A cache get or watch confirms leadership with a read-index
-round, and a group or atomic-commit state read checks the broker's control-plane
-lease (see [Semantics](/architecture/semantics/)).
+round, and a group or atomic-commit state read takes one too (see
+[Semantics](/architecture/semantics/)).
 
 What the feature still does is gate the finalize. A broker reports it unless it
 runs with `FELIX_QUORUM_READS=lease`, so one such broker keeps the fleet from

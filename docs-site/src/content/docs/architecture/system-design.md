@@ -276,11 +276,10 @@ subscriptions, replay, Kafka fetches and cache watches. A cache get, a counter
 get and a cache watch also confirm leadership first, with a read-index round:
 the leader asks a majority whether it still leads after the read began, and the
 read takes its value after the answer, so it is linearizable without relying
-on clocks. A consumer-group or atomic-commit state read checks the broker's
-control-plane lease instead, and a cache or counter get is also refused once
-that lease lapses ([`docs/per-shard-raft.md`](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md), "Reads").
-`FELIX_QUORUM_READS` picks no read path; it only changes whether the broker
-reports the `lease_free_reads` fleet feature, which changes nothing on a Raft shard.
+on clocks. A consumer-group poll and an atomic-commit state read use the same
+round. Only a shard with no Raft group, an in-memory stream or cache, checks
+the broker's control-plane lease on a read
+([`docs/per-shard-raft.md`](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md), "Reads").
 
 Delivery guarantees:
 

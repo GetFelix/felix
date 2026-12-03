@@ -174,10 +174,9 @@ subscriptions, replay, Kafka fetches and cache watches only ever see committed
 records, which a replaced leader cannot overstate. A get or counter get on a
 replicated cache, and a cache watch, first confirm leadership with a read-index
 round ([Cache Semantics](#consistency-model) describes it). A consumer-group
-poll takes its bound after the same wait, and a group or atomic-commit state
-read checks the broker's control-plane lease before it answers. `FELIX_QUORUM_READS` picks no read path; it
-only changes whether the broker reports the `lease_free_reads` fleet feature
-(see [Upgrades](/deployment/upgrades/)).
+poll takes its bound after the same wait, and an atomic-commit state read
+takes the round before it reads the value. Only a shard with no Raft group, an
+in-memory stream or cache, checks the broker's control-plane lease on a read.
 
 #### What each one costs
 
@@ -473,8 +472,6 @@ The confirmation is a read-index round: the leader asks a majority whether it
 still leads, after the read began. That makes the read linearizable without
 relying on clocks ([`docs/per-shard-raft.md`](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md), "Reads"). A cache watch
 takes the same round and then delivers only committed changes.
-`FELIX_QUORUM_READS` does not change this; the setting only decides whether the
-broker reports the `lease_free_reads` fleet feature.
 
 At every level one owner applies each key's changes in order, so there are no
 torn writes. `cache_put_if` and `cache_delete_if` write only when the key is

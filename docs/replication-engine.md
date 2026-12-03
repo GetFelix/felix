@@ -162,10 +162,10 @@ core's readers take it through `StreamEngine::committed_bound`
 (`services/felix-broker-service/src/shards/engine.rs`), which
 `CommittedReads` hands to the broker's `ReadBounds` trait
 (`crates/server/felix-broker/src/stream/committed.rs:66` `ReadBounds`). A
-reader of shard-local state confirms the broker still leads by the lease
-(`Engine::confirm_read`). A cache watch takes one read-index round instead
-(`RaftEngine::confirm_read`, `raft/engine.rs:263` `confirm_read`, `raft/read_rounds.rs`).
-Callers: `serving/kafka.rs:348` `read_bound`,
+reader of a Raft shard's state confirms the broker still leads with one
+read-index round (`RaftEngine::confirm_read`, `raft/engine.rs:263`
+`confirm_read`, `raft/read_rounds.rs`). `Engine::confirm_read` checks the
+lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:348` `read_bound`,
 `serving/group_ops.rs:274` `confirm_read_leader` and `:433` `confirm_read_leader`, `serving/commit_ops.rs:491` `confirm_read_leader`,
 `serving/quic/handlers/cache_watch.rs:703` `confirm_read`.
 
@@ -180,7 +180,7 @@ replication asks of the broker.
 | Commit mark | `await_commit(handle, shard, outcome, generation, timeout)` | Waits on the commit index for a `Quorum` stream, returns at once for a stream that does not acknowledge by its replicas |
 | Commit mark | `admit_local_ack(shard, generation)` | Always yes. The lease was checked when the write entered the write fence |
 | Read bound | `read_bound(consistency, shard)` | The commit index, at every level |
-| Leadership for a read | `confirm_read(shard)` | The lease check on the broker's serving state |
+| Leadership for a read | `confirm_read(shard)` | The lease check on the broker's serving state, for an in-memory shard. A Raft shard's reader takes a read-index round instead |
 | Membership change | `placement_changed(shard, Placement)` | Nothing. A Raft group follows its placement through the routing feed |
 | Peer messages | `handle(from, caller, request)` | Refused. Raft messages reach the runtime on their own path |
 
@@ -1292,14 +1292,13 @@ different points after a failover.
    lease does. It is still there as a second gate. It is the time since the
    broker's last accepted control-plane heartbeat (`cluster/lease.rs`), and a
    write is refused with `LeaseLapsed` when it has lapsed
-   (`shards/lifecycle/fence.rs:85` `lease_valid`). The same check refuses a
-   replicated shard's read bound (`shards/engine/local.rs:116`
-   `committed_bound`), `confirm_read` (`shards/engine/local.rs:136`), cache and
-   counter gets (`serving/cache_routing.rs:561` `refuse_read_on_lapse`) and
-   forwarded reads (`serving/forward/owner.rs:610`). `FELIX_QUORUM_READS`
-   picks no read path; it only changes the fleet feature a broker reports
-   (`services/felix-broker-service/src/config/env.rs:637`
-   `quorum_reads_by_lease`).
+   (`shards/lifecycle/fence.rs:85` `lease_valid`). A read on a Raft shard
+   does not use it: the read bound is the commit index, and a state read
+   confirms leadership with a read-index round. The lease check on reads runs
+   only for a shard with no Raft group, which is an in-memory shard
+   (`shards/engine/local.rs:116` `committed_bound`, `:136` `confirm_read`,
+   `serving/forward/owner.rs:610`). `FELIX_QUORUM_READS` is described in the
+   environment variable reference.
 2. **One delivery rule.** Readers receive only committed records, on
    `Leader` streams as well as `Quorum` ones, through every read path. A
    `Leader` publisher is still acknowledged as soon as the leader has the
@@ -1328,8 +1327,10 @@ path takes its bound from it:
   (`crates/server/felix-broker/src/stream/committed.rs`).
 - Kafka fetch and list-offsets (`services/felix-broker-service/src/serving/kafka.rs:348` `read_bound`).
 - Cache watch (`services/felix-broker-service/src/serving/quic/handlers/cache_watch.rs:703` `confirm_read`).
-- Group reads and atomic-commit state reads, which already use it for `Quorum`
-  (`serving/group_ops.rs:274` `confirm_read_leader` and `:433` `confirm_read_leader`, `serving/commit_ops.rs:491` `confirm_read_leader`).
+- Group reads and atomic-commit state reads take a read-index round on a
+  Raft shard (`serving/group_ops/raft.rs` `confirmed_end`,
+  `serving/commit_ops.rs` `state_get_on_raft`). Only an in-memory shard
+  reaches the lease check (`serving/commit_ops.rs` `confirm_read_leader`).
 
 These callers go through `Engine::read_bound`, so the rule changes in one
 place.

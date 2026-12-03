@@ -686,8 +686,6 @@ match client.cache_get("acme", "prod", "sessions", session_id).await? {
 
 On a replicated `Quorum` cache, the broker confirms it still leads the shard
 before answering a get, with a read-index round its replicas answer.
-`FELIX_QUORUM_READS` does not change this; it only decides whether the broker
-reports the `lease_free_reads` fleet feature, which changes nothing on a Raft shard.
 
 ### Cache delete
 

@@ -235,9 +235,7 @@ vouch for it, so retry. An owner whose lease has lapsed refuses operations with
 
 A `Quorum` read on a Raft shard confirms leadership with a read-index round
 answered by a majority, which makes the read linearizable without clocks.
-`FELIX_QUORUM_READS` does not change that; it only decides whether the broker
-reports the `lease_free_reads` fleet feature, which changes nothing on a Raft shard. Writes need the owner's lease in
-every mode. A watch sees only committed changes, and ends when its broker
+Writes need the owner's lease in every mode. A watch sees only committed changes, and ends when its broker
 learns it was replaced. [Upgrades](/deployment/upgrades/) has the finalize runbook, and
 [Delivery Semantics](/architecture/semantics/#consistency-model) the full
 contract.

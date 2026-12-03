@@ -127,9 +127,7 @@ For leases, use a `Quorum` cache. Reads (`cache_get`, `cache_get_versioned`)
 on a `Quorum` cache wait for a majority to hold everything the value reflects
 and confirm the owner still leads with a read-index round answered by a
 majority, so the read is linearizable without trusting clocks.
-`FELIX_QUORUM_READS=lease` does not change how reads confirm; it only keeps
-the broker from reporting `lease_free_reads`. Writes use the owner's lease in
-every mode.
+Writes use the owner's lease in every mode.
 
 The conditional publish has the same split. On a `Leader` stream the fence is
 only as strong as the leader's lease. After a failover the expected offset is

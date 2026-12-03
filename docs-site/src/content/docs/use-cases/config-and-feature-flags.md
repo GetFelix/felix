@@ -289,8 +289,7 @@ watch that names no shard on a multi-shard cache is refused. A one-shard cache a
 question for config.
 
 **`Quorum` reads confirm leadership.** A `Quorum` read uses a round of
-confirmations from a majority, not the owner's lease, so it does not trust
-clocks. `FELIX_QUORUM_READS` does not change that. Each shard is a Raft group, so
+confirmations from a majority, so it does not trust clocks. Each shard is a Raft group, so
 its members elect a new leader themselves and a dead leader is replaced
 with the control plane down. The replica election this page used to describe was the
 hybrid's and is retired; see [Failover without the control plane](/deployment/failover-without-control-plane/).
