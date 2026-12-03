@@ -286,9 +286,12 @@ async fn a_truncation_below_the_first_index_is_refused() {
 async fn a_roll_during_an_fsync_keeps_the_bound_at_what_it_covered() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
-    put(&store, 0, 2).await;
+    put(&store, 0, 1).await;
     store.sync().await.expect("sync");
-    put(&store, 2, 2).await;
+    put(&store, 1, 1).await;
+    // A roll before the hold starts a flush of its own, which can sync
+    // through the tail first and leave the explicit sync nothing to fsync.
+    assert_eq!(store.seals(), 0, "rolled before the fsync was held");
 
     store.hold_fsyncs();
     let started = store.fsyncs_started();
@@ -299,7 +302,7 @@ async fn a_roll_during_an_fsync_keeps_the_bound_at_what_it_covered() {
     let reached = until(|| store.fsyncs_started() > started).await;
     // One roll: a second would wait for the first one's seal, which the
     // held fsync holds back.
-    let mut tail = 4;
+    let mut tail = 2;
     while store.seals() == 0 && tail < 30 {
         put(&store, tail, 1).await;
         tail += 1;
@@ -312,7 +315,7 @@ async fn a_roll_during_an_fsync_keeps_the_bound_at_what_it_covered() {
     assert!(reached, "the sync never reached its fsync");
     assert!(rolled, "the appends did not roll a segment");
     answered.expect("synced").expect("task").expect("sync");
-    assert_eq!(through, 4, "the bound passed what the held fsync covered");
+    assert_eq!(through, 2, "the bound passed what the held fsync covered");
     store.sync().await.expect("sync");
     assert_eq!(store.inner.durable.borrow().through, tail);
 }
