@@ -10,10 +10,10 @@ A control-plane Raft member is named by its id alone. Under peer mTLS the
 certificate binds the caller to that id (`raft/peer.rs`, `require_member`),
 and every Raft RPC names the id it is meant for (`TARGET_HEADER`, checked by
 `require_target` at `services/felix-controlplane-service/src/raft/peer.rs:632`
-and sent at `raft/network.rs:204`). Neither check can tell two processes with
+and sent at `services/felix-controlplane-service/src/raft/network.rs:204`). Neither check can tell two processes with
 the same id apart. The membership record holds an address and nothing else
-(`Node = openraft::impls::BasicNode`, `raft/types.rs:29`; stored as
-`wire::Node { addr }`, `raft/wire.rs:111`).
+(`Node = openraft::impls::BasicNode`, `services/felix-controlplane-service/src/raft/types.rs:29`; stored as
+`wire::Node { addr }`, `services/felix-controlplane-service/src/raft/wire.rs:111`).
 
 So when member 3's volume is wiped and a new process (call it 3b) starts
 empty under id 3, an old process of id 3 (3a) that is still alive with a
@@ -58,7 +58,7 @@ Like the broker's storage identity (`<data dir>/storage-id`, see
 2. **The membership records it.** `Node` becomes
    `MemberNode { addr, incarnation: Option<[u8; 16]> }`, and `wire::Node`
    gains `#[serde(default)] incarnation`. The membership is JSON in the log
-   and the snapshot (`raft/store.rs:303`), so old entries still read, as
+   and the snapshot (`services/felix-controlplane-service/src/raft/store.rs:303`), so old entries still read, as
    `None`.
 3. **Every Raft RPC names both ends.** The sender adds
    `x-felix-raft-target-incarnation` from the target's `MemberNode`, which
