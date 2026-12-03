@@ -34,12 +34,12 @@ answers only once that entry has applied (`queue/raft.rs:377` `write_held`). An 
 a one-record `Claim` the same way (`queue/raft.rs:509` `GroupOp::Claim`).
 
 The table keeps every standing claim until the cursor passes it, a dead letter
-replaces it, or a seek voids it (`queue/table.rs:41` `claims`, `:133` `claims`). Nacks are not
+replaces it, or a seek voids it (`queue/table.rs:42` `claims`, `:147` `claims`). Nacks are not
 written, so their records stay in the table as claims. A new leader rebuilds every table claim as held for its full
 visibility from the moment it hydrates (`queue/raft.rs:1068` `visibility_ms`), with its attempt
 count, on connection 0 so a named member's `reclaim` takes it back
-(`queue/tracker.rs:501` `restore_claim`). The snapshot carries the claims and the acks (table version 3,
-`queue/table.rs:249` `TABLE_VERSION`).
+(`queue/tracker.rs:501` `restore_claim`). The snapshot carries the claims, acks, counts and settings (table version 4,
+`queue/table.rs:293` `TABLE_VERSION`).
 
 Nacks and delayed nacks are leader memory already (`queue/raft.rs:460` `nack`).
 An ack is not: every ack answered OK is durable, so it is never handed out
@@ -47,7 +47,7 @@ again, even after a change of leader. An ack that closes a run writes the
 `Advance`; one that closes no run and is at or above the table's cursor (an
 ack above a gap, or of a redriven dead letter there) writes a `GroupOp::Ack`
 (op 8) of its own, which the table keeps until the cursor passes it and a new
-leader takes as settled (`queue/raft.rs:800` `GroupOp::Ack`, `queue/table.rs:223` `GroupOp::Ack`,
+leader takes as settled (`queue/raft.rs:800` `GroupOp::Ack`, `queue/table.rs:245` `GroupOp::Ack`,
 `queue/raft.rs:1050` `acked`). The ack is answered only after that entry has applied.
 
 The ack proposes its entries while it holds the group's slot and waits for
@@ -343,16 +343,16 @@ term lasts**. Every place on `main` that drops a tracker or forgets it:
 | `seek`, `queue/raft.rs:651` `seek` | a delete applied after the seek | Safe: the delete voids the claims. |
 | `delete`, `queue/raft.rs:692` `written` | always, even when the write failed | Unsafe on failure. Forget only once the delete applied; on a refusal or an unsettled write, keep the tracker as for a seek. |
 | `locked`, `queue/raft.rs:932` `locked` | new term, or the registry names another tracker | Safe only with the fold change below: today it compares the registry alone (`queue/raft.rs:451` `tracker`), and an applied seek or delete leaves the registry as it was. |
-| `ShardGroups::apply`, `queue/table.rs:480` `apply` | a dropped entry carried our token | Safe: the fold-dropped case, seen through `locked`. |
+| `ShardGroups::apply`, `queue/table.rs:585` `apply` | a dropped entry carried our token | Safe: the fold-dropped case, seen through `locked`. |
 | `ShardGroups::reset`, `raft/machine.rs:141` `reset`, `:1253` `reset` | open, snapshot install | A leader must not reset its live table mid-term. Open precedes leading; a stream member refuses installs today. Assert it. |
-| `ShardGroups::end_term`, `queue/table.rs:509` `end_term` | no caller outside tests | Keep it that way or call it only from `deposed`. |
+| `ShardGroups::end_term`, `queue/table.rs:614` `end_term` | no caller outside tests | Keep it that way or call it only from `deposed`. |
 | `step_down` from `deposed`, `shards/raft.rs:2672` `step_down` | term over | Safe. |
 | `saw_term`, `queue/raft.rs:1116` `saw_term` | trackers of an older term | Safe. |
 | `evict_idle`, `queue/raft.rs:1097` `evict_idle` | idle | Safe: keeps any tracker with a standing claim. |
 
 **The fold untracks on seek and delete.** `locked` keeps a tracker while the
 registry holds its token, and the registry is cleared only when the fold
-drops an entry carrying that token (`queue/table.rs:480` `apply`). A seek or delete
+drops an entry carrying that token (`queue/table.rs:585` `apply`). A seek or delete
 that applies after an unsettled answer leaves it alone, so a kept tracker
 would go on serving from the old cursor, and in `leader` mode nothing it
 writes would be checked by the fold. So `ShardGroups::apply` untracks the

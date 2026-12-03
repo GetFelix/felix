@@ -4,10 +4,11 @@
 //! The fold is `Step` in `docs/formal/FelixRaftGroups.tla`, for every group
 //! of the shard at once. A group's state is its creation token, its cursor,
 //! its dead letters, the dead letters redriven and not yet settled, the acks
-//! above the cursor, and the records handed out and not yet passed (claims
-//! are not in the model). The
-//! shard keeps one more number, the index of its latest delete of any group,
-//! and nothing per deleted name.
+//! above the cursor, the records handed out and not yet passed, and the
+//! attempt counts of redelivered ones (`cl` and `at` in the model). The
+//! shard also keeps the index of its latest delete of any group and each
+//! configured group's claims setting, by name, and nothing else per
+//! deleted name.
 //!
 //! A write decided by a tracker carries the token of the group incarnation
 //! the tracker served. Apply drops it when the live group has another token
@@ -19,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use super::entry::{ClaimHolder, CreatedBy, CreationToken, GroupEntry, GroupOp};
+use super::entry::{ClaimHolder, ClaimsSetting, CreatedBy, CreationToken, GroupEntry, GroupOp};
 
 /// One group's state on a Raft stream shard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +40,9 @@ pub struct GroupState {
     /// A nack is not written, so its record stays here until the cursor
     /// passes it.
     pub claims: BTreeMap<u64, ClaimState>,
+    /// Attempt counts written for redeliveries, kept for the same records
+    /// as `claims` and pruned with them.
+    pub attempts: BTreeMap<u64, u32>,
 }
 
 /// One standing claim, as the table holds it.
@@ -71,6 +75,10 @@ pub enum Folded {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroupTable {
     groups: BTreeMap<String, GroupState>,
+    /// Each configured group's claims setting, by name. A seek or a delete
+    /// leaves it, so only configures change it, and only configured names
+    /// are here.
+    settings: BTreeMap<String, ClaimsSetting>,
     /// The index of the shard's latest delete of any group, 0 for none.
     last_delete: u64,
     /// The last index applied.
@@ -95,6 +103,11 @@ impl GroupTable {
         self.groups
             .iter()
             .map(|(name, state)| (name.as_str(), state))
+    }
+
+    /// The claims setting `group` was configured with, if any.
+    pub fn setting(&self, group: &str) -> Option<ClaimsSetting> {
+        self.settings.get(group).copied()
     }
 
     pub fn last_delete(&self) -> u64 {
@@ -129,8 +142,10 @@ impl GroupTable {
                         // A seek delivers everything from `to` again, dead
                         // letters included. Redriven ones are still owed.
                         state.dead.split_off(&to);
-                        // Every claim and ack made before the seek is void.
+                        // Every claim, count and ack made before the seek is
+                        // void.
                         state.claims.clear();
+                        state.attempts.clear();
                         state.acked.clear();
                     }
                     None => {
@@ -142,6 +157,10 @@ impl GroupTable {
             GroupOp::Delete => {
                 self.groups.remove(group);
                 self.last_delete = index;
+                return Folded::Applied;
+            }
+            GroupOp::Configure { claims } => {
+                self.settings.insert(group.clone(), claims);
                 return Folded::Applied;
             }
             _ => {}
@@ -165,6 +184,9 @@ impl GroupTable {
                 state
                     .claims
                     .retain(|offset, _| *offset >= cursor || redriven.contains(offset));
+                state
+                    .attempts
+                    .retain(|offset, _| *offset >= cursor || redriven.contains(offset));
                 state.acked = state.acked.split_off(&cursor);
             }
             GroupOp::DeadLetter { offset, .. } => {
@@ -179,6 +201,7 @@ impl GroupTable {
                 state.redriven.remove(&offset);
                 state.acked.remove(&offset);
                 state.claims.remove(&offset);
+                state.attempts.remove(&offset);
             }
             GroupOp::Redrive { offset, .. } => {
                 if let Some(state) = self.groups.get_mut(group)
@@ -192,6 +215,7 @@ impl GroupTable {
                     state.redriven.remove(&offset);
                     if offset < state.cursor {
                         state.claims.remove(&offset);
+                        state.attempts.remove(&offset);
                     }
                 }
             }
@@ -205,9 +229,7 @@ impl GroupTable {
                 // group. Below the cursor only a redriven record is in play.
                 if let Some(state) = self.groups.get_mut(group) {
                     for &(offset, attempts) in &claims.records {
-                        if (offset >= state.cursor && !state.acked.contains(&offset))
-                            || state.redriven.contains(&offset)
-                        {
+                        if state.in_play(offset) {
                             state.claims.insert(
                                 offset,
                                 ClaimState {
@@ -230,8 +252,22 @@ impl GroupTable {
                     state.acked.insert(offset);
                 }
                 state.claims.remove(&offset);
+                state.attempts.remove(&offset);
             }
-            GroupOp::Seek { .. } | GroupOp::Delete => unreachable!("applied above"),
+            GroupOp::Attempts { ref records, .. } => {
+                // Like a claim: never makes a group, and kept only for a
+                // record still in play.
+                if let Some(state) = self.groups.get_mut(group) {
+                    for &(offset, attempts) in records {
+                        if state.in_play(offset) {
+                            state.attempts.insert(offset, attempts);
+                        }
+                    }
+                }
+            }
+            GroupOp::Seek { .. } | GroupOp::Delete | GroupOp::Configure { .. } => {
+                unreachable!("applied above")
+            }
         }
         Folded::Applied
     }
@@ -246,22 +282,33 @@ impl GroupTable {
     }
 }
 
-const TABLE_VERSION: u8 = 3;
+impl GroupState {
+    /// Whether `offset` can still be handed out: at or above the cursor and
+    /// not acked, or a redriven record below it.
+    fn in_play(&self, offset: u64) -> bool {
+        (offset >= self.cursor && !self.acked.contains(&offset)) || self.redriven.contains(&offset)
+    }
+}
+
+const TABLE_VERSION: u8 = 4;
 
 /// Why [`GroupTable::decode`] refused a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TableRefused {
     #[error("the group table does not parse")]
     Damaged,
-    /// Versions 1 and 2 hold no acks above the cursor, so loading one as
-    /// "no acks" could redeliver acked records. 0.8 starts fresh: a
-    /// preview's snapshot with an older table is refused, and the shard
-    /// must be recreated.
+    /// Versions 1 and 2 hold no acks above the cursor, and version 3 no
+    /// attempt counts or settings, so loading one could redeliver acked
+    /// records or forget a group's setting. 0.8 starts fresh: a preview's
+    /// snapshot with an older table is refused, and the shard must be
+    /// recreated.
     #[error("group table version {0} is not supported; only version {TABLE_VERSION} is read")]
     Version(u8),
 }
 const BY_HYDRATE: u8 = 0;
 const BY_SEEK: u8 = 1;
+const SETTING_LEADER: u8 = 0;
+const SETTING_DURABLE: u8 = 1;
 
 impl GroupTable {
     /// The table as a stream shard's snapshot carries it: a member that
@@ -269,7 +316,7 @@ impl GroupTable {
     /// it learns of them. One table always encodes to the same bytes.
     ///
     /// ```text
-    /// u8   version (3)
+    /// u8   version (4)
     /// u64  applied, u64 last_delete
     /// u32  groups, then per group in name order:
     ///   u32 name length, name (UTF-8)
@@ -282,9 +329,15 @@ impl GroupTable {
     ///     u64 offset, u32 attempts, u64 visibility in milliseconds
     ///     u8 1 if a named member holds it, else 0
     ///     u32 principal length, principal, u32 name length, name   (if named)
+    ///   u32 attempt counts, then each ascending by offset:
+    ///     u64 offset, u32 attempts
+    /// u32  settings, then per configured group in name order:
+    ///   u32 name length, name (UTF-8)
+    ///   u8  0 leader, 1 durable
     /// ```
     ///
-    /// Versions 1 and 2, which lacked acks (and claims), are refused.
+    /// Versions 1 to 3, which lacked acks, claims, counts or settings, are
+    /// refused.
     pub fn encode(&self) -> Bytes {
         let mut out = BytesMut::new();
         out.put_u8(TABLE_VERSION);
@@ -323,6 +376,20 @@ impl GroupTable {
                     None => out.put_u8(0),
                 }
             }
+            out.put_u32(state.attempts.len() as u32);
+            for (offset, attempts) in &state.attempts {
+                out.put_u64(*offset);
+                out.put_u32(*attempts);
+            }
+        }
+        out.put_u32(self.settings.len() as u32);
+        for (name, setting) in &self.settings {
+            out.put_u32(name.len() as u32);
+            out.put_slice(name.as_bytes());
+            out.put_u8(match setting {
+                ClaimsSetting::Leader => SETTING_LEADER,
+                ClaimsSetting::Durable => SETTING_DURABLE,
+            });
         }
         out.freeze()
     }
@@ -365,6 +432,7 @@ impl GroupTable {
             let redriven = offsets(&mut buf)?;
             let acked = offsets(&mut buf)?;
             let claims = claims(&mut buf)?;
+            let attempts = counts(&mut buf)?;
             groups.insert(
                 name.clone(),
                 GroupState {
@@ -374,12 +442,31 @@ impl GroupTable {
                     redriven,
                     acked,
                     claims,
+                    attempts,
                 },
             );
             last_name = Some(name);
         }
+        let count = take(&mut buf, 4)?.get_u32();
+        let mut settings = BTreeMap::new();
+        let mut last_name: Option<String> = None;
+        for _ in 0..count {
+            let len = take(&mut buf, 4)?.get_u32() as usize;
+            let name = std::str::from_utf8(take(&mut buf, len)?).ok()?.to_owned();
+            if name.is_empty() || last_name.as_ref().is_some_and(|last| *last >= name) {
+                return None;
+            }
+            let setting = match take(&mut buf, 1)?.get_u8() {
+                SETTING_LEADER => ClaimsSetting::Leader,
+                SETTING_DURABLE => ClaimsSetting::Durable,
+                _ => return None,
+            };
+            settings.insert(name.clone(), setting);
+            last_name = Some(name);
+        }
         buf.is_empty().then_some(Self {
             groups,
+            settings,
             last_delete,
             applied,
         })
@@ -445,6 +532,23 @@ fn claims(buf: &mut &[u8]) -> Option<BTreeMap<u64, ClaimState>> {
     Some(claims)
 }
 
+/// Attempt counts strictly ascending by offset, as [`GroupTable::encode`]
+/// writes them.
+fn counts(buf: &mut &[u8]) -> Option<BTreeMap<u64, u32>> {
+    let count = take(buf, 4)?.get_u32();
+    let mut counts = BTreeMap::new();
+    let mut last = None;
+    for _ in 0..count {
+        let offset = take(buf, 8)?.get_u64();
+        if last.is_some_and(|last| last >= offset) {
+            return None;
+        }
+        counts.insert(offset, take(buf, 4)?.get_u32());
+        last = Some(offset);
+    }
+    Some(counts)
+}
+
 fn text(buf: &mut &[u8]) -> Option<String> {
     let len = take(buf, 4)?.get_u32() as usize;
     Some(std::str::from_utf8(take(buf, len)?).ok()?.to_owned())
@@ -459,6 +563,7 @@ fn fresh(cre: CreationToken, cursor: u64) -> GroupState {
         redriven: BTreeSet::new(),
         acked: BTreeSet::new(),
         claims: BTreeMap::new(),
+        attempts: BTreeMap::new(),
     }
 }
 

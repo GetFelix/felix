@@ -4,9 +4,10 @@
 //! ```text
 //! u8   version (1)
 //! u8   op: 0 advance, 1 dead letter, 2 redrive, 3 finish redrive,
-//!          4 discard, 5 seek, 6 delete, 7 claim, 8 ack
+//!          4 discard, 5 seek, 6 delete, 7 claim, 8 ack, 9 configure,
+//!          10 attempts
 //! u32  group name length, then the name (UTF-8, never empty)
-//! creation token                                    (ops 0 to 4, 7, 8)
+//! creation token                                    (ops 0 to 4, 7, 8, 10)
 //!   u64  term
 //!   u64  index
 //!   u8   by: 0 hydrate, 1 seek
@@ -17,6 +18,9 @@
 //!   u8   1 if a named member holds it, else 0
 //!   u32  principal length, principal, u32 name length, name   (if named)
 //!   u32  records, then per record ascending: u64 offset, u32 attempts
+//! u8   claims setting: 0 leader, 1 durable          (op 9 only)
+//! u32  records, then per record ascending:          (op 10 only)
+//!      u64 offset, u32 attempts
 //! ```
 //!
 //! Big-endian, like the segment format around it. A group's writes are
@@ -29,8 +33,8 @@
 //! dead letter dropped), claims, and `if_new`, which the leader decides before it
 //! proposes and the fold does not read.
 //!
-//! Op 8 changes bytes on disk, so it lands before the format v9 freeze
-//! (`docs/raft-batch-entries-design.md`).
+//! Ops 8 to 10 change bytes on disk, so they land before the format v9
+//! freeze (`docs/raft-batch-entries-design.md`).
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
@@ -46,6 +50,10 @@ const OP_SEEK: u8 = 5;
 const OP_DELETE: u8 = 6;
 const OP_CLAIM: u8 = 7;
 const OP_ACK: u8 = 8;
+const OP_CONFIGURE: u8 = 9;
+const OP_ATTEMPTS: u8 = 10;
+const SETTING_LEADER: u8 = 0;
+const SETTING_DURABLE: u8 = 1;
 const BY_HYDRATE: u8 = 0;
 const BY_SEEK: u8 = 1;
 const IF_NEW: u8 = 1;
@@ -86,6 +94,25 @@ pub enum GroupOp {
     /// covers it yet. The table keeps it settled until the cursor passes it,
     /// and a new leader does not hand it out again.
     Ack { cre: CreationToken, offset: u64 },
+    /// How the group's claims are held from now on. Kept by name, apart
+    /// from the group's incarnations, so it survives a seek and a delete.
+    /// Carries no token and always applies.
+    Configure { claims: ClaimsSetting },
+    /// Attempt counts of records redelivered, `(offset, attempts)` strictly
+    /// ascending by offset. A slim [`GroupOp::Claim`]: no holder, no lease.
+    Attempts {
+        cre: CreationToken,
+        records: Vec<(u64, u32)>,
+    },
+}
+
+/// How a group's claims are held (`docs/group-claims-design.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimsSetting {
+    /// In the leader's memory; a new leader redelivers what it held.
+    Leader,
+    /// Written to the shard's log at every hand-out.
+    Durable,
 }
 
 /// What one [`GroupOp::Claim`] holds.
@@ -126,7 +153,8 @@ pub enum CreatedBy {
 }
 
 impl GroupOp {
-    /// The creation token the write carries. A seek and a delete carry none.
+    /// The creation token the write carries. A seek, a delete and a
+    /// configure carry none.
     pub fn creation(&self) -> Option<CreationToken> {
         match *self {
             Self::Advance { cre, .. }
@@ -135,8 +163,9 @@ impl GroupOp {
             | Self::FinishRedrive { cre, .. }
             | Self::Discard { cre, .. }
             | Self::Claim { cre, .. }
-            | Self::Ack { cre, .. } => Some(cre),
-            Self::Seek { .. } | Self::Delete => None,
+            | Self::Ack { cre, .. }
+            | Self::Attempts { cre, .. } => Some(cre),
+            Self::Seek { .. } | Self::Delete | Self::Configure { .. } => None,
         }
     }
 
@@ -151,6 +180,8 @@ impl GroupOp {
             Self::Delete => OP_DELETE,
             Self::Claim { .. } => OP_CLAIM,
             Self::Ack { .. } => OP_ACK,
+            Self::Configure { .. } => OP_CONFIGURE,
+            Self::Attempts { .. } => OP_ATTEMPTS,
         }
     }
 
@@ -162,7 +193,9 @@ impl GroupOp {
             | Self::FinishRedrive { offset, .. }
             | Self::Discard { offset, .. }
             | Self::Ack { offset, .. } => Some(offset),
-            Self::Delete | Self::Claim { .. } => None,
+            Self::Delete | Self::Claim { .. } | Self::Configure { .. } | Self::Attempts { .. } => {
+                None
+            }
         }
     }
 }
@@ -201,11 +234,16 @@ impl GroupEntry {
                 }
                 None => out.put_u8(0),
             }
-            out.put_u32(claims.records.len() as u32);
-            for &(offset, attempts) in &claims.records {
-                out.put_u64(offset);
-                out.put_u32(attempts);
-            }
+            put_records(&mut out, &claims.records);
+        }
+        if let GroupOp::Configure { claims } = self.op {
+            out.put_u8(match claims {
+                ClaimsSetting::Leader => SETTING_LEADER,
+                ClaimsSetting::Durable => SETTING_DURABLE,
+            });
+        }
+        if let GroupOp::Attempts { records, .. } = &self.op {
+            put_records(&mut out, records);
         }
         out.freeze()
     }
@@ -244,18 +282,7 @@ impl GroupEntry {
                     }),
                     other => return Err(malformed(format!("unknown holder flag {other}"))),
                 };
-                let count = take_u32(&mut buf)?;
-                let mut records = Vec::new();
-                for _ in 0..count {
-                    let record = (take_u64(&mut buf)?, take_u32(&mut buf)?);
-                    if records
-                        .last()
-                        .is_some_and(|last: &(u64, u32)| last.0 >= record.0)
-                    {
-                        return Err(malformed("claimed offsets out of order".to_owned()));
-                    }
-                    records.push(record);
-                }
+                let records = take_records(&mut buf)?;
                 GroupOp::Claim {
                     cre,
                     claims: Claims {
@@ -287,6 +314,18 @@ impl GroupEntry {
                 GroupOp::Seek { to, if_new }
             }
             OP_DELETE => GroupOp::Delete,
+            OP_CONFIGURE => GroupOp::Configure {
+                claims: match take_u8(&mut buf)? {
+                    SETTING_LEADER => ClaimsSetting::Leader,
+                    SETTING_DURABLE => ClaimsSetting::Durable,
+                    other => return Err(malformed(format!("unknown claims setting {other}"))),
+                },
+            },
+            OP_ATTEMPTS => {
+                let cre = take_creation(&mut buf)?;
+                let records = take_records(&mut buf)?;
+                GroupOp::Attempts { cre, records }
+            }
             other => return Err(malformed(format!("unknown operation {other}"))),
         };
         if buf.has_remaining() {
@@ -294,6 +333,28 @@ impl GroupEntry {
         }
         Ok(Self { group, op })
     }
+}
+
+fn put_records(out: &mut BytesMut, records: &[(u64, u32)]) {
+    out.put_u32(records.len() as u32);
+    for &(offset, attempts) in records {
+        out.put_u64(offset);
+        out.put_u32(attempts);
+    }
+}
+
+/// `(offset, attempts)` pairs, refused unless strictly ascending by offset.
+fn take_records(buf: &mut &[u8]) -> Result<Vec<(u64, u32)>> {
+    let count = take_u32(buf)?;
+    let mut records: Vec<(u64, u32)> = Vec::new();
+    for _ in 0..count {
+        let record = (take_u64(buf)?, take_u32(buf)?);
+        if records.last().is_some_and(|last| last.0 >= record.0) {
+            return Err(malformed("record offsets out of order".to_owned()));
+        }
+        records.push(record);
+    }
+    Ok(records)
 }
 
 fn take_creation(buf: &mut &[u8]) -> Result<CreationToken> {
