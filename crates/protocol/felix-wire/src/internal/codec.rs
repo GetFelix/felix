@@ -3,37 +3,26 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use super::replicate::GenerationStart;
-use super::replicate::{
-    ProducerMark, any_block, put_blocks, put_marks, take_blocks, take_marks, writers_well_formed,
-};
+use super::replicate::{any_block, put_blocks, take_blocks};
 use super::{
-    AckMode, CacheOpKind, ErrorCode, Fence, FenceAttestation, FenceElection, FenceOk,
-    ForwardCacheCondition, ForwardCacheError, ForwardCacheOk, ForwardCacheOp, ForwardCacheOutcome,
-    ForwardLease, ForwardProducer, ForwardPublish, ForwardPublishError, ForwardPublishOk, Hello,
-    HelloOk, InternalHeader, InternalMessage, Kind, LeaseForwardCacheOk, MAX_BATCH_PAYLOADS,
-    MAX_BODY_BYTES, MAX_CREDENTIAL_BYTES, MAX_ENVELOPE_BYTES, MAX_IDENT_BYTES,
-    MAX_INNER_BODY_BYTES, MAX_SET_MEMBERS, MAX_SET_NODE_BYTES, NotLeader, PeerCapabilities, Ping,
-    Pong, PreVote, PreVoteAnswer, PreVoteRefusal, RaftAnswer, RaftCall, RefusalReason, ReplicaLog,
-    ReplicaSetView, ReplicateBootstrap, ReplicateError, ReplicateFetch, ReplicateOk,
-    ReplicateRebuild, ReplicateRecords, SetMember, ShardRef,
+    AckMode, CacheOpKind, ErrorCode, ForwardCacheCondition, ForwardCacheError, ForwardCacheOk,
+    ForwardCacheOp, ForwardCacheOutcome, ForwardLease, ForwardProducer, ForwardPublish,
+    ForwardPublishError, ForwardPublishOk, Hello, HelloOk, InternalHeader, InternalMessage, Kind,
+    LeaseForwardCacheOk, MAX_BATCH_PAYLOADS, MAX_BODY_BYTES, MAX_CREDENTIAL_BYTES,
+    MAX_ENVELOPE_BYTES, MAX_IDENT_BYTES, MAX_INNER_BODY_BYTES, NotLeader, PeerCapabilities, Ping,
+    Pong, RaftAnswer, RaftCall, RefusalReason, ReplicateError, ShardRef,
 };
 use super::{ClientCertified, MAX_CLIENT_CERTS, MAX_CLIENT_CHAIN_BYTES, RaftLayouts};
-use super::{FROM_COPY_BYTES, FromCopy, SealAck, SealAckOk, SealFence, SealFenceOk, SealStarts};
 use crate::error::{Error, Result};
 
 /// Every payload is a 4-byte length prefix plus its bytes, so a body can never
 /// hold more payloads than it has 4-byte groups left.
 const LEN_PREFIX: usize = 4;
 
-/// The most generations one labelled batch names: as many as a log's history
-/// keeps.
-const MAX_GENERATIONS: usize = 512;
-
 /// One envelope: correlation id, the stamped value, the inner kind.
 const ENVELOPE_BYTES: usize = 18;
 
-/// Header plus both envelopes, reserved in front of every encoded body.
+/// Header plus the envelope margin, reserved in front of every encoded body.
 const PREFIX: usize = InternalHeader::LEN + MAX_ENVELOPE_BYTES as usize;
 
 fn put_envelope(mut buf: &mut [u8], correlation_id: u64, value: u64, kind: Kind) {
@@ -108,20 +97,14 @@ impl InternalMessage {
 
     /// Encode a complete frame: header then body.
     pub fn encode(&self) -> Result<Bytes> {
-        if let Self::FromCopy(m) = self {
-            return encode_from_copy(m);
-        }
         if let Self::ClientCertified(m) = self {
             return encode_client_certified(m);
         }
-        // Room for the header and both envelopes goes in front, so wrapping a
-        // batch writes a few bytes instead of copying its body. The unused
-        // front is advanced past at the end.
+        // Room for the header and an envelope goes in front, so wrapping a
+        // body writes a few bytes instead of copying it. The unused front is
+        // advanced past at the end.
         let mut body = BytesMut::new();
         body.put_bytes(0, PREFIX);
-        // Set by the records arm, so the common frame pays one test of an
-        // `Option` and not a second match on the message.
-        let mut set_generation = None;
         match self {
             Self::ForwardPublish(m) => {
                 body.put_u64(m.correlation_id);
@@ -248,118 +231,10 @@ impl InternalMessage {
                     _ => return Err(Error::Incomplete),
                 }
             }
-            Self::Fence(m) => {
-                body.put_u64(m.correlation_id);
-                put_str(&mut body, &m.shard.tenant_id)?;
-                put_str(&mut body, &m.shard.namespace)?;
-                put_str(&mut body, &m.shard.stream)?;
-                body.put_u32(m.shard.shard);
-                body.put_u64(m.shard.generation);
-                body.put_u8(m.log as u8);
-                if let Some(election) = &m.election {
-                    election.check()?;
-                    body.put_u8(u8::from(election.candidate));
-                    put_set(&mut body, &election.set);
-                    match &election.leaving {
-                        Some(leaving) => {
-                            body.put_u8(1);
-                            put_set(&mut body, leaving);
-                        }
-                        None => body.put_u8(0),
-                    }
-                    if !election.earlier.is_empty() {
-                        body.put_u16(election.earlier.len() as u16);
-                        for earlier in &election.earlier {
-                            put_set(&mut body, earlier);
-                        }
-                    }
-                }
-            }
-            Self::PreVote(m) => {
-                body.put_u64(m.correlation_id);
-                put_str(&mut body, &m.shard.tenant_id)?;
-                put_str(&mut body, &m.shard.namespace)?;
-                put_str(&mut body, &m.shard.stream)?;
-                body.put_u32(m.shard.shard);
-                body.put_u64(m.shard.generation);
-                body.put_u8(m.log as u8);
-                body.put_u64(m.last_generation);
-                body.put_u64(m.log_end);
-                body.put_u64(m.set_generation);
-            }
-            Self::PreVoteAnswer(m) => {
-                body.put_u64(m.correlation_id);
-                match m.refusal {
-                    None => body.put_slice(&[1, 0]),
-                    Some(reason) => body.put_slice(&[0, reason as u8]),
-                }
-            }
-            Self::ReplicateFetch(m) => {
-                // The stamped kind reads back as headered, so any other
-                // combination would decode as a different fetch.
-                if m.writers && !(m.labelled && m.timed && m.headers) {
-                    return Err(Error::InvalidRecordHeaders(
-                        "a fetch asking for writers must ask for headers",
-                    ));
-                }
-                body.put_u64(m.correlation_id);
-                put_str(&mut body, &m.shard.tenant_id)?;
-                put_str(&mut body, &m.shard.namespace)?;
-                put_str(&mut body, &m.shard.stream)?;
-                body.put_u32(m.shard.shard);
-                body.put_u64(m.shard.generation);
-                body.put_u8(m.log as u8);
-                body.put_u64(m.from_offset);
-                body.put_u32(m.max_bytes);
-                // `labelled` is the kind, not the body.
-            }
             Self::Ping(Ping { correlation_id }) | Self::Pong(Pong { correlation_id }) => {
                 body.put_u64(*correlation_id);
             }
-            Self::SealFence(m) => {
-                // The seal's fence is a promotion's, never an election's.
-                if m.fence.election.is_some() {
-                    return Err(Error::Incomplete);
-                }
-                body.put_u64(m.fence.correlation_id);
-                put_str(&mut body, &m.fence.shard.tenant_id)?;
-                put_str(&mut body, &m.fence.shard.namespace)?;
-                put_str(&mut body, &m.fence.shard.stream)?;
-                body.put_u32(m.fence.shard.shard);
-                body.put_u64(m.fence.shard.generation);
-                body.put_u8(m.fence.log as u8);
-                body.put_slice(&m.sealer);
-            }
-            Self::SealFenceOk(m) => {
-                if m.ok.attestation.is_some() {
-                    return Err(Error::Incomplete);
-                }
-                body.put_u64(m.ok.correlation_id);
-                body.put_u64(m.ok.log_end);
-                body.put_u64(m.ok.commit_offset);
-                body.put_u64(m.ok.last_generation);
-                body.put_u8(u8::from(m.ok.kept_ballot));
-                body.put_u64(m.starts.log);
-                body.put_u64(m.starts.dead_letters);
-                body.put_u64(m.starts.cursors);
-            }
-            Self::SealAck(m) => {
-                body.put_u64(m.correlation_id);
-                put_str(&mut body, &m.shard.tenant_id)?;
-                put_str(&mut body, &m.shard.namespace)?;
-                put_str(&mut body, &m.shard.stream)?;
-                body.put_u32(m.shard.shard);
-                body.put_u64(m.shard.generation);
-                body.put_slice(&m.sealer);
-                body.put_u64(m.offset);
-                body.put_u64(m.timestamp_micros);
-                body.extend_from_slice(&m.payload);
-            }
-            Self::SealAckOk(m) => {
-                body.put_u64(m.correlation_id);
-                body.put_slice(&m.copy);
-            }
-            Self::FromCopy(_) | Self::ClientCertified(_) => {
+            Self::ClientCertified(_) => {
                 unreachable!("encoded before the body")
             }
             Self::Raft(RaftCall {
@@ -373,149 +248,6 @@ impl InternalMessage {
                 body.put_u64(*correlation_id);
                 body.extend_from_slice(raft);
             }
-            Self::FenceOk(m) => {
-                body.put_u64(m.correlation_id);
-                body.put_u64(m.log_end);
-                body.put_u64(m.commit_offset);
-                body.put_u64(m.last_generation);
-                // Without an attestation, `kept_ballot` is the kind, not the body.
-                if let Some(attestation) = m.attestation {
-                    body.put_u64(attestation.kept_from);
-                    body.put_u8(
-                        u8::from(attestation.trusted)
-                            | (u8::from(m.kept_ballot) << 1)
-                            | (u8::from(attestation.by_record) << 2),
-                    );
-                }
-            }
-            Self::ReplicateRecords(m)
-            | Self::ReplicateCacheRecords(m)
-            | Self::ReplicateGroupRecords(m)
-            | Self::ReplicateDeadLetterRecords(m)
-            | Self::ReplicateCounterRecords(m)
-            | Self::ReplicateMarkedRecords(m) => {
-                set_generation = m.set_generation;
-                // Blocks ride only the headered kind. Sending the batch as
-                // another would store its records without them.
-                if m.headers.as_deref().is_some_and(any_block)
-                    && !matches!(
-                        self.kind(),
-                        Kind::ReplicateHeaderedRecords | Kind::ReplicateStampedRecords
-                    )
-                {
-                    return Err(Error::InvalidRecordHeaders(
-                        "headers need generations and times",
-                    ));
-                }
-                body.put_u64(m.correlation_id);
-                put_str(&mut body, &m.shard.tenant_id)?;
-                put_str(&mut body, &m.shard.namespace)?;
-                put_str(&mut body, &m.shard.stream)?;
-                body.put_u32(m.shard.shard);
-                body.put_u64(m.shard.generation);
-                body.put_u64(m.first_offset);
-                body.put_u64(m.checksum);
-                if m.payloads.len() > MAX_BATCH_PAYLOADS {
-                    return Err(Error::FrameTooLarge);
-                }
-                body.put_u32(m.payloads.len() as u32);
-                for payload in &m.payloads {
-                    body.put_u32(u32::try_from(payload.len()).map_err(|_| Error::FrameTooLarge)?);
-                    body.extend_from_slice(payload);
-                }
-                // Only the marked, committed and labelled kinds have the
-                // section, and it has one mark per record however many are
-                // unmarked; the other kinds' layout is frozen and cannot carry
-                // any.
-                let labelled = m.generations.as_deref();
-                if matches!(self, Self::ReplicateMarkedRecords(_))
-                    || m.commit_offset.is_some()
-                    || labelled.is_some()
-                    || !m.publishers.is_empty()
-                {
-                    let mut marks = m.marks.clone();
-                    marks.resize(m.payloads.len(), ProducerMark::None);
-                    put_marks(&mut body, &marks, &m.publishers);
-                } else {
-                    debug_assert!(
-                        m.marks.iter().all(|mark| *mark == ProducerMark::None),
-                        "producer marks travel only as ReplicateMarkedRecords",
-                    );
-                }
-                if m.commit_offset.is_some() || labelled.is_some() {
-                    let log = match self {
-                        Self::ReplicateCacheRecords(_) => ReplicaLog::Cache,
-                        Self::ReplicateGroupRecords(_) => ReplicaLog::GroupCursors,
-                        Self::ReplicateDeadLetterRecords(_) => ReplicaLog::GroupDeadLetters,
-                        Self::ReplicateCounterRecords(_) => ReplicaLog::Counters,
-                        _ => ReplicaLog::Stream,
-                    };
-                    body.put_u8(log as u8);
-                    match labelled {
-                        Some(generations) => {
-                            body.put_u8(u8::from(m.commit_offset.is_some()));
-                            body.put_u64(m.commit_offset.unwrap_or(0));
-                            if generations.len() > MAX_GENERATIONS {
-                                return Err(Error::FrameTooLarge);
-                            }
-                            body.put_u32(generations.len() as u32);
-                            for start in generations {
-                                body.put_u64(start.generation);
-                                body.put_u64(start.start_offset);
-                            }
-                        }
-                        None => body.put_u64(m.commit_offset.unwrap_or(0)),
-                    }
-                }
-                let stamped = self.kind() == Kind::ReplicateStampedRecords;
-                if stamped && (m.generations.is_none() || m.times.is_none()) {
-                    return Err(Error::InvalidRecordHeaders(
-                        "writers need generations and times",
-                    ));
-                }
-                let headered = stamped || self.kind() == Kind::ReplicateHeaderedRecords;
-                if headered || self.kind() == Kind::ReplicateTimedRecords {
-                    let times = m.times.as_deref().unwrap_or_default();
-                    debug_assert_eq!(times.len(), m.payloads.len(), "one time per record");
-                    for index in 0..m.payloads.len() {
-                        body.put_u64(times.get(index).copied().unwrap_or(0));
-                    }
-                }
-                if headered {
-                    let none;
-                    let headers = match m.headers.as_deref() {
-                        Some(headers) => headers,
-                        None if stamped => {
-                            none = vec![None; m.payloads.len()];
-                            &none
-                        }
-                        None => &[],
-                    };
-                    if headers.len() != m.payloads.len() {
-                        return Err(Error::InvalidRecordHeaders(
-                            "headers count differs from payloads",
-                        ));
-                    }
-                    put_blocks(&mut body, headers);
-                }
-                if stamped {
-                    let writers = m.writers.as_deref().unwrap_or_default();
-                    if writers.len() > MAX_GENERATIONS
-                        || !writers_well_formed(m.first_offset, m.payloads.len(), writers)
-                    {
-                        return Err(Error::InvalidRecordHeaders("writers are malformed"));
-                    }
-                    body.put_u32(writers.len() as u32);
-                    for run in writers {
-                        body.put_u64(run.generation);
-                        body.put_u64(run.start_offset);
-                    }
-                }
-            }
-            Self::ReplicateOk(m) => {
-                body.put_u64(m.correlation_id);
-                body.put_u64(m.durable_offset);
-            }
             Self::ReplicateError(m) => {
                 body.put_u64(m.correlation_id);
                 body.put_u16(m.code as u16);
@@ -524,29 +256,6 @@ impl InternalMessage {
                 if let Some(reason) = &m.reason {
                     put_refusal_reason(&mut body, reason)?;
                 }
-            }
-            Self::ReplicateBootstrap(m)
-            | Self::ReplicateCacheBootstrap(m)
-            | Self::ReplicateGroupBootstrap(m)
-            | Self::ReplicateDeadLetterBootstrap(m)
-            | Self::ReplicateCounterBootstrap(m) => {
-                body.put_u64(m.correlation_id);
-                put_str(&mut body, &m.shard.tenant_id)?;
-                put_str(&mut body, &m.shard.namespace)?;
-                put_str(&mut body, &m.shard.stream)?;
-                body.put_u32(m.shard.shard);
-                body.put_u64(m.shard.generation);
-                body.put_u64(m.base_offset);
-            }
-            Self::ReplicateRebuild(m) => {
-                body.put_u64(m.correlation_id);
-                put_str(&mut body, &m.shard.tenant_id)?;
-                put_str(&mut body, &m.shard.namespace)?;
-                put_str(&mut body, &m.shard.stream)?;
-                body.put_u32(m.shard.shard);
-                body.put_u64(m.shard.generation);
-                body.put_u8(m.log as u8);
-                body.put_u64(m.base_offset);
             }
             Self::ForwardCacheOp(m) | Self::LeaseForwardCacheOp(m) => {
                 // A lease op always has the conditional layout.
@@ -646,7 +355,7 @@ impl InternalMessage {
 
         let incarnation = self.incarnated_shard().and_then(|shard| shard.incarnation);
         let inner_len = body.len() - PREFIX;
-        if inner_len > body_limit(incarnation.is_some() || set_generation.is_some()) {
+        if inner_len > body_limit(incarnation.is_some()) {
             return Err(Error::FrameTooLarge);
         }
 
@@ -656,18 +365,6 @@ impl InternalMessage {
             start -= ENVELOPE_BYTES;
             put_envelope(&mut body[start..], self.correlation_id(), incarnation, kind);
             kind = Kind::Incarnated;
-        }
-        // Outermost, so a stamped batch for an incarnated stream is a stamp
-        // around the incarnation.
-        if let Some(set_generation) = set_generation {
-            start -= ENVELOPE_BYTES;
-            put_envelope(
-                &mut body[start..],
-                self.correlation_id(),
-                set_generation,
-                kind,
-            );
-            kind = Kind::SetStamped;
         }
         let length = (body.len() - start) as u32;
         start -= InternalHeader::LEN;
@@ -699,9 +396,8 @@ impl InternalMessage {
                 let correlation_id = take_u64(&mut body)?;
                 let incarnation = take_u64(&mut body)?;
                 let kind = Kind::from_u16(take_u16(&mut body)?)?;
-                // One incarnation envelope, never two, and a set stamp goes
-                // around it, not inside.
-                if kind == Kind::Incarnated || kind == Kind::SetStamped {
+                // One incarnation envelope, never two.
+                if kind == Kind::Incarnated {
                     return Err(Error::Incomplete);
                 }
                 let mut message = Self::decode_body(kind, body)?;
@@ -710,21 +406,6 @@ impl InternalMessage {
                 }
                 let shard = message.incarnated_shard_mut().ok_or(Error::Incomplete)?;
                 shard.incarnation = Some(incarnation);
-                Ok(message)
-            }
-            Kind::SetStamped => {
-                let correlation_id = take_u64(&mut body)?;
-                let set_generation = take_u64(&mut body)?;
-                let kind = Kind::from_u16(take_u16(&mut body)?)?;
-                if kind == Kind::SetStamped {
-                    return Err(Error::Incomplete);
-                }
-                let mut message = Self::decode_body(kind, body)?;
-                if message.correlation_id() != correlation_id {
-                    return Err(Error::Incomplete);
-                }
-                // Only a records batch is stamped.
-                *message.set_generation_mut().ok_or(Error::Incomplete)? = Some(set_generation);
                 Ok(message)
             }
             kind @ (Kind::ForwardPublish
@@ -902,210 +583,6 @@ impl InternalMessage {
                 expect_empty(&body)?;
                 Ok(Self::HelloOk(message))
             }
-            Kind::Fence | Kind::ElectionFence | Kind::ElectionKeptFence => {
-                let mut message = Fence {
-                    correlation_id: take_u64(&mut body)?,
-                    shard: ShardRef {
-                        tenant_id: take_str(&mut body)?,
-                        namespace: take_str(&mut body)?,
-                        stream: take_str(&mut body)?,
-                        shard: take_u32(&mut body)?,
-                        generation: take_u64(&mut body)?,
-                        incarnation: None,
-                    },
-                    log: ReplicaLog::from_u8(take_u8(&mut body)?)?,
-                    election: None,
-                };
-                if kind != Kind::Fence {
-                    let candidate = take_flag(&mut body)?;
-                    let set = take_set(&mut body)?;
-                    let leaving = if take_flag(&mut body)? {
-                        Some(take_set(&mut body)?)
-                    } else {
-                        None
-                    };
-                    let mut earlier = Vec::new();
-                    if kind == Kind::ElectionKeptFence {
-                        // Zero would be a second encoding of kind 41.
-                        let count = take_u16(&mut body)? as usize;
-                        if count == 0 || count > super::election::MAX_EARLIER_SETS {
-                            return Err(Error::Incomplete);
-                        }
-                        for _ in 0..count {
-                            earlier.push(take_set(&mut body)?);
-                        }
-                    }
-                    let election = FenceElection {
-                        candidate,
-                        set,
-                        leaving,
-                        earlier,
-                    };
-                    election.check()?;
-                    message.election = Some(election);
-                }
-                expect_empty(&body)?;
-                Ok(Self::Fence(message))
-            }
-            Kind::PreVote => {
-                let message = PreVote {
-                    correlation_id: take_u64(&mut body)?,
-                    shard: ShardRef {
-                        tenant_id: take_str(&mut body)?,
-                        namespace: take_str(&mut body)?,
-                        stream: take_str(&mut body)?,
-                        shard: take_u32(&mut body)?,
-                        generation: take_u64(&mut body)?,
-                        incarnation: None,
-                    },
-                    log: ReplicaLog::from_u8(take_u8(&mut body)?)?,
-                    last_generation: take_u64(&mut body)?,
-                    log_end: take_u64(&mut body)?,
-                    set_generation: take_u64(&mut body)?,
-                };
-                expect_empty(&body)?;
-                Ok(Self::PreVote(message))
-            }
-            Kind::PreVoteAnswer => {
-                let correlation_id = take_u64(&mut body)?;
-                let granted = take_flag(&mut body)?;
-                let reason = take_u8(&mut body)?;
-                // A grant has no reason and a refusal has one, so each answer
-                // has a single encoding.
-                let refusal = match (granted, reason) {
-                    (true, 0) => None,
-                    (false, reason) => Some(PreVoteRefusal::from_u8(reason)?),
-                    (true, _) => return Err(Error::Incomplete),
-                };
-                expect_empty(&body)?;
-                Ok(Self::PreVoteAnswer(PreVoteAnswer {
-                    correlation_id,
-                    refusal,
-                }))
-            }
-            Kind::ReplicateFetch
-            | Kind::ReplicateLabelledFetch
-            | Kind::ReplicateTimedFetch
-            | Kind::ReplicateHeaderedFetch
-            | Kind::ReplicateStampedFetch => {
-                let message = ReplicateFetch {
-                    correlation_id: take_u64(&mut body)?,
-                    shard: ShardRef {
-                        tenant_id: take_str(&mut body)?,
-                        namespace: take_str(&mut body)?,
-                        stream: take_str(&mut body)?,
-                        shard: take_u32(&mut body)?,
-                        generation: take_u64(&mut body)?,
-                        incarnation: None,
-                    },
-                    log: ReplicaLog::from_u8(take_u8(&mut body)?)?,
-                    from_offset: take_u64(&mut body)?,
-                    max_bytes: take_u32(&mut body)?,
-                    labelled: kind != Kind::ReplicateFetch,
-                    timed: matches!(
-                        kind,
-                        Kind::ReplicateTimedFetch
-                            | Kind::ReplicateHeaderedFetch
-                            | Kind::ReplicateStampedFetch
-                    ),
-                    headers: matches!(
-                        kind,
-                        Kind::ReplicateHeaderedFetch | Kind::ReplicateStampedFetch
-                    ),
-                    writers: kind == Kind::ReplicateStampedFetch,
-                };
-                expect_empty(&body)?;
-                Ok(Self::ReplicateFetch(message))
-            }
-            Kind::SealFence => {
-                let fence = Fence {
-                    correlation_id: take_u64(&mut body)?,
-                    shard: ShardRef {
-                        tenant_id: take_str(&mut body)?,
-                        namespace: take_str(&mut body)?,
-                        stream: take_str(&mut body)?,
-                        shard: take_u32(&mut body)?,
-                        generation: take_u64(&mut body)?,
-                        incarnation: None,
-                    },
-                    log: ReplicaLog::from_u8(take_u8(&mut body)?)?,
-                    election: None,
-                };
-                let sealer = take_identity(&mut body)?;
-                expect_empty(&body)?;
-                Ok(Self::SealFence(SealFence { fence, sealer }))
-            }
-            Kind::SealFenceOk => {
-                let mut ok = FenceOk {
-                    correlation_id: take_u64(&mut body)?,
-                    log_end: take_u64(&mut body)?,
-                    commit_offset: take_u64(&mut body)?,
-                    last_generation: take_u64(&mut body)?,
-                    kept_ballot: false,
-                    attestation: None,
-                };
-                ok.kept_ballot = match take_u8(&mut body)? {
-                    0 => false,
-                    1 => true,
-                    // An unknown bit may change what the answer means.
-                    _ => return Err(Error::Incomplete),
-                };
-                let starts = SealStarts {
-                    log: take_u64(&mut body)?,
-                    dead_letters: take_u64(&mut body)?,
-                    cursors: take_u64(&mut body)?,
-                };
-                expect_empty(&body)?;
-                Ok(Self::SealFenceOk(SealFenceOk { ok, starts }))
-            }
-            Kind::SealAck => {
-                let correlation_id = take_u64(&mut body)?;
-                let shard = ShardRef {
-                    tenant_id: take_str(&mut body)?,
-                    namespace: take_str(&mut body)?,
-                    stream: take_str(&mut body)?,
-                    shard: take_u32(&mut body)?,
-                    generation: take_u64(&mut body)?,
-                    incarnation: None,
-                };
-                let sealer = take_identity(&mut body)?;
-                let offset = take_u64(&mut body)?;
-                let timestamp_micros = take_u64(&mut body)?;
-                Ok(Self::SealAck(SealAck {
-                    correlation_id,
-                    shard,
-                    sealer,
-                    offset,
-                    timestamp_micros,
-                    payload: body,
-                }))
-            }
-            Kind::SealAckOk => {
-                let correlation_id = take_u64(&mut body)?;
-                let copy = take_identity(&mut body)?;
-                expect_empty(&body)?;
-                Ok(Self::SealAckOk(SealAckOk {
-                    correlation_id,
-                    copy,
-                }))
-            }
-            Kind::FromCopy => {
-                let correlation_id = take_u64(&mut body)?;
-                let copy = take_identity(&mut body)?;
-                let kind = Kind::from_u16(take_u16(&mut body)?)?;
-                // Outermost and once.
-                if kind == Kind::FromCopy || kind == Kind::ClientCertified {
-                    return Err(Error::Incomplete);
-                }
-                let message = Self::decode_body(kind, body)?;
-                if message.correlation_id() != correlation_id {
-                    return Err(Error::Incomplete);
-                }
-                Ok(Self::FromCopy(FromCopy {
-                    copy,
-                    message: Box::new(message),
-                }))
-            }
             Kind::ClientCertified => {
                 let correlation_id = take_u64(&mut body)?;
                 let count = usize::from(take_u8(&mut body)?);
@@ -1173,213 +650,6 @@ impl InternalMessage {
                     Self::Pong(Pong { correlation_id })
                 })
             }
-            Kind::FenceOk | Kind::FenceKeptOk | Kind::FenceAttestedOk => {
-                let mut message = FenceOk {
-                    correlation_id: take_u64(&mut body)?,
-                    log_end: take_u64(&mut body)?,
-                    commit_offset: take_u64(&mut body)?,
-                    last_generation: take_u64(&mut body)?,
-                    kept_ballot: kind == Kind::FenceKeptOk,
-                    attestation: None,
-                };
-                if kind == Kind::FenceAttestedOk {
-                    let kept_from = take_u64(&mut body)?;
-                    let flags = take_u8(&mut body)?;
-                    // A bit this build does not know may change what the
-                    // answer means, so it is refused rather than dropped.
-                    if flags & !7 != 0 {
-                        return Err(Error::Incomplete);
-                    }
-                    message.kept_ballot = flags & 2 != 0;
-                    message.attestation = Some(FenceAttestation {
-                        kept_from,
-                        trusted: flags & 1 != 0,
-                        by_record: flags & 4 != 0,
-                    });
-                }
-                expect_empty(&body)?;
-                Ok(Self::FenceOk(message))
-            }
-            Kind::ReplicateRecords
-            | Kind::ReplicateCacheRecords
-            | Kind::ReplicateGroupRecords
-            | Kind::ReplicateDeadLetterRecords
-            | Kind::ReplicateCounterRecords
-            | Kind::ReplicateMarkedRecords
-            | Kind::ReplicateCommittedRecords
-            | Kind::ReplicateLabelledRecords
-            | Kind::ReplicateTimedRecords
-            | Kind::ReplicateHeaderedRecords
-            | Kind::ReplicateStampedRecords => {
-                let correlation_id = take_u64(&mut body)?;
-                let tenant_id = take_str(&mut body)?;
-                let namespace = take_str(&mut body)?;
-                let stream = take_str(&mut body)?;
-                let shard = take_u32(&mut body)?;
-                let generation = take_u64(&mut body)?;
-                let first_offset = take_u64(&mut body)?;
-                let checksum = take_u64(&mut body)?;
-
-                let declared = take_u32(&mut body)? as usize;
-                // Bounded against what the body could hold before it reaches
-                // `with_capacity`, exactly as `ForwardPublish` documents.
-                if declared > MAX_BATCH_PAYLOADS || declared > body.remaining() / LEN_PREFIX {
-                    return Err(Error::Incomplete);
-                }
-                let mut payloads = Vec::with_capacity(declared);
-                for _ in 0..declared {
-                    let len = take_u32(&mut body)? as usize;
-                    if len > body.remaining() {
-                        return Err(Error::Incomplete);
-                    }
-                    payloads.push(body.split_to(len));
-                }
-                let stamped = kind == Kind::ReplicateStampedRecords;
-                let headered = kind == Kind::ReplicateHeaderedRecords || stamped;
-                let timed = kind == Kind::ReplicateTimedRecords || headered;
-                let labelled = kind == Kind::ReplicateLabelledRecords || timed;
-                let committed = kind == Kind::ReplicateCommittedRecords || labelled;
-                let (mut marks, publishers) = if kind == Kind::ReplicateMarkedRecords || committed {
-                    take_marks(&mut body, payloads.len())?
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                let (log, commit_offset) = if labelled {
-                    let log = ReplicaLog::from_u8(take_u8(&mut body)?)?;
-                    let present = take_u8(&mut body)?;
-                    let commit = take_u64(&mut body)?;
-                    // An absent offset still occupies the field, and it must be
-                    // zero: the encoder writes zero, so accepting anything else
-                    // lets two different frames decode to the same message.
-                    let commit = match present {
-                        0 if commit == 0 => None,
-                        1 => Some(commit),
-                        _ => return Err(Error::Incomplete),
-                    };
-                    (Some(log), commit)
-                } else if committed {
-                    let log = ReplicaLog::from_u8(take_u8(&mut body)?)?;
-                    (Some(log), Some(take_u64(&mut body)?))
-                } else {
-                    (None, None)
-                };
-                let generations = if labelled {
-                    let declared = take_u32(&mut body)? as usize;
-                    if declared > MAX_GENERATIONS || declared > body.remaining() / 16 {
-                        return Err(Error::Incomplete);
-                    }
-                    let mut generations = Vec::with_capacity(declared);
-                    for _ in 0..declared {
-                        generations.push(GenerationStart {
-                            generation: take_u64(&mut body)?,
-                            start_offset: take_u64(&mut body)?,
-                        });
-                    }
-                    Some(generations)
-                } else {
-                    None
-                };
-                let times = if timed {
-                    if body.remaining() / 8 < payloads.len() {
-                        return Err(Error::Incomplete);
-                    }
-                    Some((0..payloads.len()).map(|_| body.get_u64()).collect())
-                } else {
-                    None
-                };
-                let headers = if headered {
-                    // A stamped batch may hold no block; that reads as none.
-                    let blocks = take_blocks(&mut body, payloads.len(), !stamped)?;
-                    any_block(&blocks).then_some(blocks)
-                } else {
-                    None
-                };
-                let writers = if stamped {
-                    let declared = take_u32(&mut body)? as usize;
-                    if declared > MAX_GENERATIONS || declared > body.remaining() / 16 {
-                        return Err(Error::Incomplete);
-                    }
-                    let mut runs = Vec::with_capacity(declared);
-                    for _ in 0..declared {
-                        runs.push(GenerationStart {
-                            generation: take_u64(&mut body)?,
-                            start_offset: take_u64(&mut body)?,
-                        });
-                    }
-                    if !writers_well_formed(first_offset, payloads.len(), &runs) {
-                        return Err(Error::Incomplete);
-                    }
-                    Some(runs)
-                } else {
-                    None
-                };
-                expect_empty(&body)?;
-                // An unmarked batch has no marks, as the leader built it; the
-                // checksum covers marks only when there are any.
-                if (committed || !publishers.is_empty())
-                    && marks.iter().all(|mark| *mark == ProducerMark::None)
-                {
-                    marks.clear();
-                }
-
-                let message = ReplicateRecords {
-                    correlation_id,
-                    shard: ShardRef {
-                        tenant_id,
-                        namespace,
-                        stream,
-                        shard,
-                        generation,
-                        incarnation: None,
-                    },
-                    first_offset,
-                    checksum,
-                    payloads,
-                    marks,
-                    publishers,
-                    commit_offset,
-                    generations,
-                    times,
-                    headers,
-                    writers,
-                    set_generation: None,
-                };
-                if let Some(log) = log {
-                    return Ok(match log {
-                        ReplicaLog::Stream if message.marks.is_empty() => {
-                            Self::ReplicateRecords(message)
-                        }
-                        ReplicaLog::Stream => Self::ReplicateMarkedRecords(message),
-                        ReplicaLog::Cache => Self::ReplicateCacheRecords(message),
-                        ReplicaLog::GroupCursors => Self::ReplicateGroupRecords(message),
-                        ReplicaLog::GroupDeadLetters => Self::ReplicateDeadLetterRecords(message),
-                        ReplicaLog::Counters => Self::ReplicateCounterRecords(message),
-                    });
-                }
-                Ok(match kind {
-                    Kind::ReplicateCacheRecords => Self::ReplicateCacheRecords(message),
-                    Kind::ReplicateGroupRecords => Self::ReplicateGroupRecords(message),
-                    Kind::ReplicateDeadLetterRecords => Self::ReplicateDeadLetterRecords(message),
-                    Kind::ReplicateCounterRecords => Self::ReplicateCounterRecords(message),
-                    // Sent as marked only to carry its publishers.
-                    Kind::ReplicateMarkedRecords
-                        if message.marks.is_empty() && !message.publishers.is_empty() =>
-                    {
-                        Self::ReplicateRecords(message)
-                    }
-                    Kind::ReplicateMarkedRecords => Self::ReplicateMarkedRecords(message),
-                    _ => Self::ReplicateRecords(message),
-                })
-            }
-            Kind::ReplicateOk | Kind::ReplicateLearnerOk => {
-                let message = ReplicateOk {
-                    correlation_id: take_u64(&mut body)?,
-                    durable_offset: take_u64(&mut body)?,
-                    learner: kind == Kind::ReplicateLearnerOk,
-                };
-                expect_empty(&body)?;
-                Ok(Self::ReplicateOk(message))
-            }
             Kind::ReplicateError => {
                 let message = ReplicateError {
                     correlation_id: take_u64(&mut body)?,
@@ -1394,51 +664,6 @@ impl InternalMessage {
                 };
                 expect_empty(&body)?;
                 Ok(Self::ReplicateError(message))
-            }
-            Kind::ReplicateBootstrap
-            | Kind::ReplicateCacheBootstrap
-            | Kind::ReplicateGroupBootstrap
-            | Kind::ReplicateDeadLetterBootstrap
-            | Kind::ReplicateCounterBootstrap => {
-                let message = ReplicateBootstrap {
-                    correlation_id: take_u64(&mut body)?,
-                    shard: ShardRef {
-                        tenant_id: take_str(&mut body)?,
-                        namespace: take_str(&mut body)?,
-                        stream: take_str(&mut body)?,
-                        shard: take_u32(&mut body)?,
-                        generation: take_u64(&mut body)?,
-                        incarnation: None,
-                    },
-                    base_offset: take_u64(&mut body)?,
-                };
-                expect_empty(&body)?;
-                Ok(match kind {
-                    Kind::ReplicateCacheBootstrap => Self::ReplicateCacheBootstrap(message),
-                    Kind::ReplicateGroupBootstrap => Self::ReplicateGroupBootstrap(message),
-                    Kind::ReplicateDeadLetterBootstrap => {
-                        Self::ReplicateDeadLetterBootstrap(message)
-                    }
-                    Kind::ReplicateCounterBootstrap => Self::ReplicateCounterBootstrap(message),
-                    _ => Self::ReplicateBootstrap(message),
-                })
-            }
-            Kind::ReplicateRebuild => {
-                let message = ReplicateRebuild {
-                    correlation_id: take_u64(&mut body)?,
-                    shard: ShardRef {
-                        tenant_id: take_str(&mut body)?,
-                        namespace: take_str(&mut body)?,
-                        stream: take_str(&mut body)?,
-                        shard: take_u32(&mut body)?,
-                        generation: take_u64(&mut body)?,
-                        incarnation: None,
-                    },
-                    log: ReplicaLog::from_u8(take_u8(&mut body)?)?,
-                    base_offset: take_u64(&mut body)?,
-                };
-                expect_empty(&body)?;
-                Ok(Self::ReplicateRebuild(message))
             }
             kind @ (Kind::ForwardCacheOp
             | Kind::AuthorizedForwardCacheOp
@@ -1678,58 +903,6 @@ fn take_flag(buf: &mut Bytes) -> Result<bool> {
     }
 }
 
-/// generation(8) + count(2), then per member: node length(2), the node id,
-/// flags(1) and, when bit 0 is set, the storage id(16). The layout of the
-/// replica-set file. The caller has checked the set.
-fn put_set(buf: &mut BytesMut, set: &ReplicaSetView) {
-    buf.put_u64(set.generation);
-    buf.put_u16(set.members.len() as u16);
-    for member in &set.members {
-        buf.put_u16(member.node_id.len() as u16);
-        buf.extend_from_slice(member.node_id.as_bytes());
-        buf.put_u8(u8::from(member.storage_id.is_some()) | (u8::from(member.learner) << 1));
-        if let Some(id) = &member.storage_id {
-            buf.extend_from_slice(id);
-        }
-    }
-}
-
-fn take_set(buf: &mut Bytes) -> Result<ReplicaSetView> {
-    let generation = take_u64(buf)?;
-    let count = take_u16(buf)? as usize;
-    // Each member is at least a length and a flags byte.
-    if count > MAX_SET_MEMBERS || count > buf.remaining() / 3 {
-        return Err(Error::Incomplete);
-    }
-    let mut members = Vec::with_capacity(count);
-    for _ in 0..count {
-        let len = take_u16(buf)? as usize;
-        if len > MAX_SET_NODE_BYTES || len > buf.remaining() {
-            return Err(Error::Incomplete);
-        }
-        let node_id =
-            String::from_utf8(buf.split_to(len).to_vec()).map_err(|_| Error::InvalidUtf8)?;
-        let flags = take_u8(buf)?;
-        if flags & !3 != 0 {
-            return Err(Error::Incomplete);
-        }
-        let storage_id = if flags & 1 != 0 {
-            Some(take_identity(buf)?)
-        } else {
-            None
-        };
-        members.push(SetMember {
-            node_id,
-            storage_id,
-            learner: flags & 2 != 0,
-        });
-    }
-    Ok(ReplicaSetView {
-        generation,
-        members,
-    })
-}
-
 fn take_u8(buf: &mut Bytes) -> Result<u8> {
     if buf.remaining() < 1 {
         return Err(Error::Incomplete);
@@ -1756,38 +929,6 @@ fn take_u64(buf: &mut Bytes) -> Result<u64> {
         return Err(Error::Incomplete);
     }
     Ok(buf.get_u64())
-}
-
-/// A request from a named copy: the inner frame's body behind the copy id.
-/// Copies the inner body once, which only a seal leader's batches pay.
-fn encode_from_copy(m: &FromCopy) -> Result<Bytes> {
-    if matches!(
-        *m.message,
-        InternalMessage::FromCopy(_) | InternalMessage::ClientCertified(_)
-    ) {
-        return Err(Error::Incomplete);
-    }
-    let inner = m.message.encode()?;
-    let header = InternalHeader::decode(&inner)?;
-    let inner_body = &inner[InternalHeader::LEN..];
-    // The envelope's bytes count toward the frame limit, so a batch that
-    // fits alone can be too large once it names its copy.
-    if inner_body.len() > (MAX_BODY_BYTES - FROM_COPY_BYTES) as usize {
-        return Err(Error::FrameTooLarge);
-    }
-    let mut body = BytesMut::with_capacity(FROM_COPY_BYTES as usize + inner_body.len());
-    body.put_u64(m.message.correlation_id());
-    body.put_slice(&m.copy);
-    body.put_u16(header.kind as u16);
-    body.extend_from_slice(inner_body);
-    let mut frame = BytesMut::with_capacity(InternalHeader::LEN + body.len());
-    InternalHeader {
-        kind: Kind::FromCopy,
-        length: body.len() as u32,
-    }
-    .encode(&mut frame);
-    frame.extend_from_slice(&body);
-    Ok(frame.freeze())
 }
 
 /// A forward with its client's chain in front of the inner frame's body.

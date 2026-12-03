@@ -1,4 +1,4 @@
-//! The capability handshake and the fence's bodies.
+//! The capability handshake.
 
 use super::*;
 
@@ -30,7 +30,7 @@ fn a_hello_without_capabilities_is_the_original_frame() {
 
 #[test]
 fn capabilities_travel_on_their_own_kind() {
-    let capable = hello(Some(PeerCapabilities::FENCE));
+    let capable = hello(Some(PeerCapabilities::from_bits(1)));
     assert_eq!(capable.kind(), Kind::HelloCapable);
     let encoded = capable.encode().expect("encode");
     assert_eq!(
@@ -84,7 +84,7 @@ fn capable_ok_frame(bits: u64, trailing: &[u8]) -> Bytes {
 fn a_storage_identity_travels_after_the_bits() {
     let identity = [7; 16];
     let answer = capable_ok(
-        PeerCapabilities::FENCE.union(PeerCapabilities::STORAGE_IDENTITY),
+        PeerCapabilities::from_bits(1).union(PeerCapabilities::STORAGE_IDENTITY),
         Some(identity),
     );
     let encoded = answer.encode().expect("encode");
@@ -100,7 +100,7 @@ fn a_storage_identity_travels_after_the_bits() {
 /// caller that predates storage identities reads it as it always has.
 #[test]
 fn an_answer_without_the_identity_bit_is_unchanged() {
-    let answer = capable_ok(PeerCapabilities::FENCE, None);
+    let answer = capable_ok(PeerCapabilities::from_bits(1), None);
     assert_eq!(
         answer.encode().expect("encode"),
         capable_ok_frame(1 << 0, &[])
@@ -114,7 +114,7 @@ fn the_identity_bit_without_its_bytes_is_refused() {
         InternalMessage::decode(frame),
         Err(Error::Incomplete)
     ));
-    let frame = capable_ok_frame(PeerCapabilities::FENCE.bits(), &[1; 16]);
+    let frame = capable_ok_frame(PeerCapabilities::from_bits(1).bits(), &[1; 16]);
     assert!(
         matches!(InternalMessage::decode(frame), Err(Error::Incomplete)),
         "identity bytes without the bit are trailing garbage",
@@ -128,7 +128,7 @@ fn the_identity_bit_without_its_bytes_is_refused() {
 }
 
 fn incarnated_ok(identity: Option<[u8; 16]>, incarnation: Option<u64>) -> InternalMessage {
-    let mut capabilities = PeerCapabilities::FENCE.union(PeerCapabilities::NODE_INCARNATION);
+    let mut capabilities = PeerCapabilities::from_bits(1).union(PeerCapabilities::NODE_INCARNATION);
     if identity.is_some() {
         capabilities = capabilities.union(PeerCapabilities::STORAGE_IDENTITY);
     }
@@ -183,7 +183,7 @@ fn an_unregistered_responder_answers_with_no_incarnation() {
 fn an_answer_without_the_incarnation_bit_is_unchanged() {
     let identity = [7; 16];
     let answer = capable_ok(
-        PeerCapabilities::FENCE.union(PeerCapabilities::STORAGE_IDENTITY),
+        PeerCapabilities::from_bits(1).union(PeerCapabilities::STORAGE_IDENTITY),
         Some(identity),
     );
     assert_eq!(
@@ -206,7 +206,10 @@ fn a_malformed_incarnation_is_refused() {
     }
     assert!(
         matches!(
-            InternalMessage::decode(capable_ok_frame(PeerCapabilities::FENCE.bits(), &[0])),
+            InternalMessage::decode(capable_ok_frame(
+                PeerCapabilities::from_bits(1).bits(),
+                &[0]
+            )),
             Err(Error::Incomplete)
         ),
         "an incarnation byte without the bit is trailing garbage",
@@ -215,7 +218,7 @@ fn a_malformed_incarnation_is_refused() {
         InternalMessage::HelloOk(HelloOk {
             correlation_id: 42,
             node_id: "broker-b".to_string(),
-            capabilities: Some(PeerCapabilities::FENCE),
+            capabilities: Some(PeerCapabilities::from_bits(1)),
             identity: None,
             incarnation: Some(1),
             raft_layouts: None,
@@ -300,7 +303,7 @@ fn an_unknown_capability_bit_is_ignored() {
     body.put_u64(42);
     body.put_u32(8);
     body.put_slice(b"broker-a");
-    body.put_u64(PeerCapabilities::FENCE.bits() | 1 << 40);
+    body.put_u64(PeerCapabilities::from_bits(1).bits() | 1 << 40);
     let mut frame = BytesMut::new();
     InternalHeader {
         kind: Kind::HelloCapable,
@@ -318,264 +321,6 @@ fn an_unknown_capability_bit_is_ignored() {
     else {
         panic!("expected a capable Hello, got {decoded:?}");
     };
-    assert!(capabilities.contains(PeerCapabilities::FENCE));
+    assert!(capabilities.contains(PeerCapabilities::from_bits(1)));
     assert_eq!(decoded.encode().expect("encode"), frame);
-}
-
-#[test]
-fn the_fence_names_the_shard_its_generation_and_its_log() {
-    let fence = InternalMessage::Fence(Fence {
-        correlation_id: 42,
-        shard: shard(),
-        log: ReplicaLog::Cache,
-        election: None,
-    });
-    let encoded = fence.encode().expect("encode");
-    assert_eq!(InternalMessage::decode(encoded).expect("decode"), fence);
-}
-
-#[test]
-fn a_fence_naming_an_unknown_log_is_refused() {
-    let fence = InternalMessage::Fence(Fence {
-        correlation_id: 42,
-        shard: shard(),
-        log: ReplicaLog::Stream,
-        election: None,
-    });
-    let mut frame = BytesMut::from(&fence.encode().expect("encode")[..]);
-    let last = frame.len() - 1;
-    frame[last] = 99;
-
-    assert!(matches!(
-        InternalMessage::decode(frame.freeze()),
-        Err(Error::UnknownInternalReplicaLog(99))
-    ));
-}
-
-#[test]
-fn a_fence_answer_carries_where_the_replica_stands() {
-    let ok = InternalMessage::FenceOk(FenceOk {
-        correlation_id: 42,
-        log_end: 120,
-        commit_offset: 100,
-        last_generation: 6,
-        kept_ballot: false,
-        attestation: None,
-    });
-    let encoded = ok.encode().expect("encode");
-    assert_eq!(encoded.len(), InternalHeader::LEN + 32);
-    assert_eq!(InternalMessage::decode(encoded).expect("decode"), ok);
-}
-
-/// **An answer without the kept-ballot attestation is byte for byte the
-/// original.** An older leader reads only kind 30; the attestation goes as
-/// its own kind with the same body, so an old peer never reads one.
-#[test]
-fn a_kept_ballot_answer_is_its_own_kind_and_a_plain_one_is_unchanged() {
-    let plain = FenceOk {
-        correlation_id: 42,
-        log_end: 120,
-        commit_offset: 100,
-        last_generation: 6,
-        kept_ballot: false,
-        attestation: None,
-    };
-    let kept = FenceOk {
-        kept_ballot: true,
-        attestation: None,
-        ..plain
-    };
-    let plain_bytes = InternalMessage::FenceOk(plain).encode().expect("encode");
-    let kept_bytes = InternalMessage::FenceOk(kept).encode().expect("encode");
-
-    assert_eq!(Kind::FenceOk as u16, 30);
-    assert_eq!(Kind::FenceKeptOk as u16, 53);
-    assert_eq!(
-        InternalHeader::decode(&plain_bytes).expect("header").kind,
-        Kind::FenceOk
-    );
-    assert_eq!(
-        InternalHeader::decode(&kept_bytes).expect("header").kind,
-        Kind::FenceKeptOk
-    );
-    let header = InternalHeader::LEN;
-    assert_eq!(plain_bytes[header..], kept_bytes[header..], "same body");
-    let mut expected = BytesMut::new();
-    for value in [42u64, 120, 100, 6] {
-        expected.put_u64(value);
-    }
-    assert_eq!(&plain_bytes[header..], &expected[..]);
-
-    assert_eq!(
-        InternalMessage::decode(plain_bytes).expect("decode"),
-        InternalMessage::FenceOk(plain)
-    );
-    assert_eq!(
-        InternalMessage::decode(kept_bytes).expect("decode"),
-        InternalMessage::FenceOk(kept)
-    );
-}
-
-/// **An attested answer is its own kind, with the attestation after the
-/// original body.** An older leader refuses kind 54 rather than reading an
-/// answer whose meaning it does not know; the answer it can read is
-/// unchanged.
-#[test]
-fn an_attested_answer_is_its_own_kind_after_the_original_body() {
-    let plain = FenceOk {
-        correlation_id: 42,
-        log_end: 120,
-        commit_offset: 100,
-        last_generation: 6,
-        kept_ballot: false,
-        attestation: None,
-    };
-    let plain_bytes = InternalMessage::FenceOk(plain).encode().expect("encode");
-    let header = InternalHeader::LEN;
-    assert_eq!(Kind::FenceAttestedOk as u16, 54);
-
-    for (kept_ballot, trusted, by_record, flags) in [
-        (false, false, false, 0u8),
-        (false, true, false, 1),
-        (true, false, false, 2),
-        (true, true, false, 3),
-        (false, true, true, 5),
-        (true, true, true, 7),
-    ] {
-        let attested = FenceOk {
-            kept_ballot,
-            attestation: Some(FenceAttestation {
-                kept_from: 9,
-                trusted,
-                by_record,
-            }),
-            ..plain
-        };
-        let bytes = InternalMessage::FenceOk(attested).encode().expect("encode");
-        assert_eq!(
-            InternalHeader::decode(&bytes).expect("header").kind,
-            Kind::FenceAttestedOk
-        );
-        assert_eq!(bytes[header..header + 32], plain_bytes[header..]);
-        let mut tail = BytesMut::new();
-        tail.put_u64(9);
-        tail.put_u8(flags);
-        assert_eq!(&bytes[header + 32..], &tail[..]);
-        assert_eq!(
-            InternalMessage::decode(bytes).expect("decode"),
-            InternalMessage::FenceOk(attested)
-        );
-    }
-}
-
-fn attested_frame(tail: &[u8]) -> Bytes {
-    let mut body = BytesMut::new();
-    for value in [42u64, 120, 100, 6] {
-        body.put_u64(value);
-    }
-    body.put_slice(tail);
-    let mut frame = BytesMut::new();
-    InternalHeader {
-        kind: Kind::FenceAttestedOk,
-        length: body.len() as u32,
-    }
-    .encode(&mut frame);
-    frame.extend_from_slice(&body);
-    frame.freeze()
-}
-
-/// **An attestation flag this build does not know is refused, not dropped.**
-/// A later bit could narrow what `trusted` means; reading past it would
-/// count a copy the sender did not vouch for.
-#[test]
-fn an_unknown_attestation_flag_is_refused() {
-    let mut tail = 9u64.to_be_bytes().to_vec();
-    tail.push(7);
-    assert!(InternalMessage::decode(attested_frame(&tail)).is_ok());
-    for flags in [8u8, 0x80] {
-        let mut tail = 9u64.to_be_bytes().to_vec();
-        tail.push(flags);
-        assert!(InternalMessage::decode(attested_frame(&tail)).is_err());
-    }
-    // Short or long, the body is refused.
-    assert!(InternalMessage::decode(attested_frame(&9u64.to_be_bytes())).is_err());
-    let mut long = 9u64.to_be_bytes().to_vec();
-    long.extend_from_slice(&[1, 0]);
-    assert!(InternalMessage::decode(attested_frame(&long)).is_err());
-}
-
-fn fence(incarnation: Option<u64>) -> InternalMessage {
-    InternalMessage::Fence(Fence {
-        correlation_id: 9,
-        shard: ShardRef {
-            incarnation,
-            ..shard()
-        },
-        log: ReplicaLog::Stream,
-        election: None,
-    })
-}
-
-/// A request without an incarnation is its own kind, byte for byte; one with
-/// an incarnation travels in an `Incarnated` envelope around it.
-#[test]
-fn an_incarnation_travels_in_an_envelope_around_the_request() {
-    let plain = fence(None).encode().expect("encode");
-    assert_eq!(
-        InternalHeader::decode(&plain).expect("header").kind,
-        Kind::Fence
-    );
-
-    let incarnated = fence(Some(77));
-    let encoded = incarnated.encode().expect("encode");
-    assert_eq!(
-        InternalHeader::decode(&encoded).expect("header").kind,
-        Kind::Incarnated
-    );
-    let mut expected = BytesMut::new();
-    expected.put_u64(9);
-    expected.put_u64(77);
-    expected.put_u16(Kind::Fence as u16);
-    expected.extend_from_slice(&plain[InternalHeader::LEN..]);
-    assert_eq!(&encoded[InternalHeader::LEN..], &expected[..]);
-    assert_eq!(
-        InternalMessage::decode(encoded).expect("decode"),
-        incarnated
-    );
-}
-
-#[test]
-fn an_envelope_must_hold_one_replication_request_with_its_own_correlation() {
-    let wrap = |correlation: u64, kind: Kind, inner: &[u8]| {
-        let mut body = BytesMut::new();
-        body.put_u64(correlation);
-        body.put_u64(77);
-        body.put_u16(kind as u16);
-        body.extend_from_slice(inner);
-        let mut frame = BytesMut::new();
-        InternalHeader {
-            kind: Kind::Incarnated,
-            length: body.len() as u32,
-        }
-        .encode(&mut frame);
-        frame.extend_from_slice(&body);
-        frame.freeze()
-    };
-    let fence_body = fence(None)
-        .encode()
-        .expect("encode")
-        .slice(InternalHeader::LEN..);
-    let hello_body = hello(None)
-        .encode()
-        .expect("encode")
-        .slice(InternalHeader::LEN..);
-    let nested = fence(Some(5))
-        .encode()
-        .expect("encode")
-        .slice(InternalHeader::LEN..);
-
-    assert!(InternalMessage::decode(wrap(9, Kind::Fence, &fence_body)).is_ok());
-    assert!(InternalMessage::decode(wrap(8, Kind::Fence, &fence_body)).is_err());
-    assert!(InternalMessage::decode(wrap(42, Kind::Hello, &hello_body)).is_err());
-    assert!(InternalMessage::decode(wrap(9, Kind::Incarnated, &nested)).is_err());
 }

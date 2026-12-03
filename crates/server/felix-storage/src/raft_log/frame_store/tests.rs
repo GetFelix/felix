@@ -4,6 +4,7 @@
 
 #[cfg(feature = "sim")]
 mod crash_points;
+mod seal;
 
 use std::path::Path;
 use std::time::Duration;
@@ -25,6 +26,16 @@ type Raft = RaftLog<Types, Codec, FrameStore>;
 
 fn open_store(dir: &Path, mode: FsyncMode) -> FrameStore {
     FrameStore::open(dir, "t/ns/raft/0", frame_config(mode)).expect("open")
+}
+
+/// A store whose segments are too large to roll in a test. A flush held
+/// back holds back a seal too, and appends past a pending seal's ceiling
+/// wait for it, so a test that holds every flush while it appends uses
+/// this.
+fn open_store_unrolled(dir: &Path, mode: FsyncMode) -> FrameStore {
+    let mut config = frame_config(mode);
+    config.frames.segment_bytes = 1 << 20;
+    FrameStore::open(dir, "t/ns/raft/0", config).expect("open")
 }
 
 /// A frame log that counts written entries, on a root whose run rotates on
@@ -52,7 +63,9 @@ fn vote(term: u64, node: u64, committed: bool) -> VoteOf<Types> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_sync_answers_every_waiting_append() {
     let dir = tempdir().expect("dir");
-    let mut raft = open_frames(&dir);
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let mut raft = RaftLog::on_frames(store, Codec, crate::raft_log::TailBudget::process())
+        .expect("a Raft log");
     let store = raft.frame_store().clone();
     append_flushed(&mut raft, &[blank(1, 0)]).await;
 
@@ -193,7 +206,8 @@ async fn an_append_and_a_read_complete_while_an_fsync_is_held() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_fsync_that_spans_a_cut_raises_nothing() {
     let dir = tempdir().expect("dir");
-    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    // Unrolled: a roll's own flush could sync through 5 before the hold.
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
     put(&store, 0, 3).await;
     store.sync().await.expect("sync");
     put(&store, 3, 2).await;
@@ -272,10 +286,12 @@ async fn a_truncation_below_the_first_index_is_refused() {
 async fn a_roll_during_an_fsync_keeps_the_bound_at_what_it_covered() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
-    put(&store, 0, 2).await;
+    put(&store, 0, 1).await;
     store.sync().await.expect("sync");
-    put(&store, 2, 2).await;
-    let first_segments = segments(dir.path());
+    put(&store, 1, 1).await;
+    // A roll before the hold starts a flush of its own, which can sync
+    // through the tail first and leave the explicit sync nothing to fsync.
+    assert_eq!(store.seals(), 0, "rolled before the fsync was held");
 
     store.hold_fsyncs();
     let started = store.fsyncs_started();
@@ -284,10 +300,14 @@ async fn a_roll_during_an_fsync_keeps_the_bound_at_what_it_covered() {
         async move { store.sync().await }
     });
     let reached = until(|| store.fsyncs_started() > started).await;
-    for at in 4..30 {
-        put(&store, at, 1).await;
+    // One roll: a second would wait for the first one's seal, which the
+    // held fsync holds back.
+    let mut tail = 2;
+    while store.seals() == 0 && tail < 30 {
+        put(&store, tail, 1).await;
+        tail += 1;
     }
-    let rolled = segments(dir.path()) > first_segments;
+    let rolled = store.seals() > 0;
     store.pass_fsyncs(1);
     let answered = tokio::time::timeout(BOUND, syncing).await;
     let through = store.inner.durable.borrow().through;
@@ -295,20 +315,9 @@ async fn a_roll_during_an_fsync_keeps_the_bound_at_what_it_covered() {
     assert!(reached, "the sync never reached its fsync");
     assert!(rolled, "the appends did not roll a segment");
     answered.expect("synced").expect("task").expect("sync");
-    assert_eq!(through, 4, "the bound passed what the held fsync covered");
+    assert_eq!(through, 2, "the bound passed what the held fsync covered");
     store.sync().await.expect("sync");
-    assert_eq!(store.inner.durable.borrow().through, 30);
-}
-
-fn segments(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
-        .expect("dir")
-        .filter(|entry| {
-            entry
-                .as_ref()
-                .is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "frames"))
-        })
-        .count()
+    assert_eq!(store.inner.durable.borrow().through, tail);
 }
 
 /// Append `count` one-record entries at `first`, written by generation 1.
@@ -483,4 +492,74 @@ async fn the_vote_and_commit_id_survive_a_reopen() {
         "lowered to the log's end"
     );
     assert_eq!(all(&raft).await.expect("read").len(), 1);
+}
+
+/// **A close waits for a write already past its check.** Once the close
+/// returns, the store changes nothing in its directory: a purge's removal
+/// that outlived the close would unlink segments that a later open, or a
+/// copy of the closed log, holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the seal lock is held on purpose, to stop a purge part way"
+)]
+async fn nothing_reaches_the_directory_after_a_close() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 5).await;
+    store.sync().await.expect("sync");
+    let segments = {
+        let dir = dir.path().to_path_buf();
+        move || {
+            let mut names: Vec<_> = crate::fs::read_dir(&dir)
+                .expect("dir")
+                .map(|entry| entry.expect("entry").file_name())
+                .filter(|name| {
+                    crate::segment::frame::parse_frame_segment_file_name(
+                        name.to_str().expect("name"),
+                    )
+                    .is_some()
+                })
+                .collect();
+            names.sort();
+            names
+        }
+    };
+    let before = segments();
+
+    // The purge passes its check, then waits for the seal lock, which a
+    // close does not take.
+    let held = store.inner.seal.lock();
+    let purge = tokio::spawn({
+        let store = store.clone();
+        async move { store.trim_before(3).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let closing = tokio::spawn({
+        let store = store.clone();
+        let segments = segments.clone();
+        async move {
+            store.close().await.expect("close");
+            segments()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(held);
+    let at_close = tokio::time::timeout(BOUND, closing)
+        .await
+        .expect("closed")
+        .expect("task");
+    let _ = tokio::time::timeout(BOUND, purge)
+        .await
+        .expect("purged")
+        .expect("task");
+    assert_eq!(
+        segments(),
+        at_close,
+        "the store unlinked a segment after its close returned"
+    );
+    assert!(
+        at_close.len() < before.len(),
+        "the purge removed nothing: {before:?}"
+    );
 }

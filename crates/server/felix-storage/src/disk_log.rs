@@ -68,10 +68,10 @@ mod provider;
 mod recovery;
 pub(crate) mod replica_state;
 mod retention;
+mod retired;
 mod rewind;
 mod sealed;
 mod segments;
-mod set;
 mod sweeper;
 #[cfg(feature = "raft")]
 pub mod switch;
@@ -86,7 +86,6 @@ pub use producers::{ForgottenCuts, ProducerSequence, UnfinishedBatch};
 pub(crate) use producers::{forgotten_file_name, snapshot_file_name as producers_file_name};
 pub use provider::DiskLogProvider;
 pub use segments::RetentionOutcome;
-pub use set::{Member, Membership, ReplicaSet};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -187,17 +186,6 @@ pub enum GenerationCheck {
     /// The generation already accepted, from another leader. Two nodes claim
     /// one generation, and this replica answered the other.
     Promised { leader: String },
-}
-
-/// What [`DiskLog::accept_set`] found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SetCheck {
-    /// The set already kept.
-    Current,
-    /// Newer than the set kept before; it is now on disk.
-    Raised,
-    /// Older than the set kept, whose generation is `known`.
-    Stale { known: u64 },
 }
 
 /// A durable, segmented, append-only log for one shard.
@@ -1520,10 +1508,8 @@ impl DiskLog {
             replica.commit_offset = tail;
         }
         replica.hold_at_commit = hold;
-        let (kept_set, accepted) =
-            set::reconcile(&dir, &label, ballot::reconcile(&dir, &replica)?)?;
-        let (replica_set, wiped) = kept_set.map_or((None, None), |(set, wiped)| (Some(set), wiped));
-        let set_generation = replica_set.as_ref().map_or(0, |set| set.current.generation);
+        retired::remove(&dir)?;
+        let accepted = ballot::reconcile(&dir, &replica)?;
         let epochs_dir = dir.clone();
         let segments = SegmentSet::new(
             dir,
@@ -1629,13 +1615,6 @@ impl DiskLog {
             accepted_generation: AtomicU64::new(accepted.generation),
             led_generation: AtomicU64::new(0),
             ballot: RwLock::new(accepted),
-            #[cfg(feature = "raft")]
-            switch_seal: Mutex::new(switch::seal::load(&epochs_dir)?),
-            #[cfg(feature = "raft")]
-            seal_matched: Mutex::new(None),
-            set_generation: AtomicU64::new(set_generation),
-            replica_set: RwLock::new(replica_set),
-            wiped: RwLock::new(wiped),
             commit_offset: AtomicU64::new(replica.commit_offset),
             commit_persisted: AtomicU64::new(replica.commit_offset),
             committed_generation: Mutex::new(replica.committed_generation),
@@ -2532,22 +2511,6 @@ struct LogInner {
     /// replicated batch, so a raise is seen with its own leader. Written only
     /// under `replica_persisted`.
     ballot: RwLock<ballot::Accepted>,
-    #[cfg(feature = "raft")]
-    /// The switch seal this copy promised, as on disk. Held while the file
-    /// is written, so two promises cannot interleave.
-    switch_seal: Mutex<Option<switch::seal::SealPromise>>,
-    #[cfg(feature = "raft")]
-    /// The seal whose digest this process last found its records to match.
-    /// See [`DiskLog::ack_seal`].
-    seal_matched: Mutex<Option<switch::SwitchBase>>,
-    /// The generation of `replica_set`, zero for none, read without a lock on
-    /// every stamped batch. Raised only after the set is on disk.
-    set_generation: AtomicU64,
-    /// The replica set this log counts. Written only under `replica_persisted`.
-    replica_set: RwLock<Option<ReplicaSet>>,
-    /// This copy's wiped mark, kept with the set but apart from it. Written
-    /// only under `replica_persisted`.
-    wiped: RwLock<Option<set::WipedMark>>,
     /// One past the last record known committed. Raised in memory at once and
     /// written through or behind with the log's fsync mode; see
     /// [`DiskLog::advance_commit_offset`].
@@ -3093,7 +3056,7 @@ impl LogInner {
         if !self.config.raft_log {
             return None;
         }
-        // Held by a write in flight or a replica-set change; ask again soon
+        // Held by a write in flight or a vote; ask again soon
         // rather than wait out a whole interval.
         let last = match self.replica_persisted.try_lock() {
             Some(persisted) => persisted.1?,

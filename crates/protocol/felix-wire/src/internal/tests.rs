@@ -6,15 +6,14 @@
 mod byte_identity;
 mod client_certified;
 mod codec;
-mod election;
 mod error_code;
-mod fence;
 mod forward;
 mod framing;
 mod golden;
+mod handshake;
 mod raft;
 mod replicate;
-mod seal;
+mod retired;
 
 use bytes::{BufMut, Bytes, BytesMut};
 
@@ -94,7 +93,7 @@ fn every_message() -> Vec<InternalMessage> {
         InternalMessage::Hello(Hello {
             correlation_id: 42,
             node_id: "broker-a".to_string(),
-            capabilities: Some(PeerCapabilities::FENCE),
+            capabilities: Some(PeerCapabilities::from_bits(1)),
         }),
         InternalMessage::HelloOk(HelloOk {
             correlation_id: 42,
@@ -104,56 +103,14 @@ fn every_message() -> Vec<InternalMessage> {
             incarnation: None,
             raft_layouts: None,
         }),
-        InternalMessage::Fence(Fence {
-            correlation_id: 42,
-            shard: shard(),
-            log: ReplicaLog::Stream,
-            election: None,
-        }),
         InternalMessage::Ping(Ping { correlation_id: 42 }),
         InternalMessage::Pong(Pong { correlation_id: 42 }),
-        InternalMessage::FenceOk(FenceOk {
-            correlation_id: 42,
-            log_end: 120,
-            commit_offset: 100,
-            last_generation: 6,
-            kept_ballot: false,
-            attestation: None,
-        }),
-        InternalMessage::ReplicateFetch(ReplicateFetch {
-            timed: false,
-            headers: false,
-            writers: false,
-            correlation_id: 42,
-            shard: shard(),
-            log: ReplicaLog::Stream,
-            from_offset: 100,
-            max_bytes: 1 << 20,
-            labelled: false,
-        }),
-        replicate(),
-        InternalMessage::ReplicateOk(ReplicateOk {
-            correlation_id: 42,
-            durable_offset: 102,
-            learner: false,
-        }),
         InternalMessage::ReplicateError(ReplicateError {
             correlation_id: 42,
             code: ErrorCode::LogGap,
             expected_offset: 100,
             detail: "batch starts at 105, expected 100".to_string(),
             reason: None,
-        }),
-        InternalMessage::ReplicateBootstrap(ReplicateBootstrap {
-            correlation_id: 42,
-            shard: shard(),
-            base_offset: 5_000,
-        }),
-        InternalMessage::ReplicateRebuild(ReplicateRebuild {
-            correlation_id: 42,
-            shard: shard(),
-            log: ReplicaLog::Counters,
-            base_offset: 5_000,
         }),
         InternalMessage::ForwardCacheOp(ForwardCacheOp {
             correlation_id: 42,
@@ -200,180 +157,5 @@ fn every_message() -> Vec<InternalMessage> {
             code: ErrorCode::Unavailable,
             detail: "cache scope not found".to_string(),
         }),
-        InternalMessage::ReplicateCacheRecords(ReplicateRecords {
-            times: None,
-            correlation_id: 42,
-            shard: shard(),
-            first_offset: 100,
-            checksum: 0x0102_0304,
-            payloads: vec![Bytes::from_static(b"a"), Bytes::from_static(b"bb")],
-            marks: Vec::new(),
-            commit_offset: None,
-            generations: None,
-            publishers: Vec::new(),
-            headers: None,
-            writers: None,
-            set_generation: None,
-        }),
-        InternalMessage::ReplicateCacheBootstrap(ReplicateBootstrap {
-            correlation_id: 42,
-            shard: shard(),
-            base_offset: 5_000,
-        }),
-        InternalMessage::ReplicateGroupRecords(ReplicateRecords {
-            times: None,
-            correlation_id: 42,
-            shard: shard(),
-            first_offset: 100,
-            checksum: 0x0102_0304,
-            payloads: vec![Bytes::from_static(b"cursor")],
-            marks: Vec::new(),
-            commit_offset: None,
-            generations: None,
-            publishers: Vec::new(),
-            headers: None,
-            writers: None,
-            set_generation: None,
-        }),
-        InternalMessage::ReplicateGroupBootstrap(ReplicateBootstrap {
-            correlation_id: 42,
-            shard: shard(),
-            base_offset: 5_000,
-        }),
-        InternalMessage::ReplicateDeadLetterRecords(ReplicateRecords {
-            times: None,
-            correlation_id: 42,
-            shard: shard(),
-            first_offset: 100,
-            checksum: 0x0102_0304,
-            payloads: vec![Bytes::from_static(b"dead letter")],
-            marks: Vec::new(),
-            commit_offset: None,
-            generations: None,
-            publishers: Vec::new(),
-            headers: None,
-            writers: None,
-            set_generation: None,
-        }),
-        InternalMessage::ReplicateDeadLetterBootstrap(ReplicateBootstrap {
-            correlation_id: 42,
-            shard: shard(),
-            base_offset: 5_000,
-        }),
-        InternalMessage::ReplicateCounterRecords(ReplicateRecords {
-            times: None,
-            correlation_id: 42,
-            shard: shard(),
-            first_offset: 100,
-            checksum: 0x0102_0304,
-            payloads: vec![Bytes::from_static(b"delta")],
-            marks: Vec::new(),
-            commit_offset: None,
-            generations: None,
-            publishers: Vec::new(),
-            headers: None,
-            writers: None,
-            set_generation: None,
-        }),
-        InternalMessage::ReplicateCounterBootstrap(ReplicateBootstrap {
-            correlation_id: 42,
-            shard: shard(),
-            base_offset: 5_000,
-        }),
-        InternalMessage::ReplicateMarkedRecords(ReplicateRecords {
-            times: None,
-            correlation_id: 42,
-            shard: shard(),
-            first_offset: 100,
-            checksum: 0x0102_0304,
-            payloads: vec![
-                Bytes::from_static(b"plain"),
-                Bytes::from_static(b"first"),
-                Bytes::from_static(b"second"),
-            ],
-            marks: vec![
-                ProducerMark::None,
-                ProducerMark::Opens {
-                    producer_id: u64::MAX,
-                    sequence: 9,
-                    len: 2,
-                },
-                ProducerMark::Continues,
-            ],
-            commit_offset: None,
-            generations: None,
-            publishers: Vec::new(),
-            headers: None,
-            writers: None,
-            set_generation: None,
-        }),
-        InternalMessage::ReplicateRecords(ReplicateRecords {
-            times: None,
-            correlation_id: 42,
-            shard: shard(),
-            first_offset: 100,
-            checksum: 0x0102_0304,
-            payloads: vec![Bytes::from_static(b"a")],
-            marks: Vec::new(),
-            commit_offset: Some(90),
-            generations: None,
-            publishers: Vec::new(),
-            headers: None,
-            writers: None,
-            set_generation: None,
-        }),
-        InternalMessage::ReplicateMarkedRecords(ReplicateRecords {
-            times: None,
-            correlation_id: 42,
-            shard: shard(),
-            first_offset: 100,
-            checksum: 0x0102_0304,
-            payloads: vec![Bytes::from_static(b"first")],
-            marks: vec![ProducerMark::Opens {
-                producer_id: 3,
-                sequence: 1,
-                len: 1,
-            }],
-            commit_offset: Some(100),
-            generations: None,
-            publishers: Vec::new(),
-            headers: None,
-            writers: None,
-            set_generation: None,
-        }),
-        InternalMessage::ReplicateCacheRecords(ReplicateRecords {
-            times: None,
-            correlation_id: 42,
-            shard: shard(),
-            first_offset: 7,
-            checksum: 0x0102_0304,
-            payloads: vec![Bytes::from_static(b"put")],
-            marks: Vec::new(),
-            commit_offset: Some(0),
-            generations: None,
-            publishers: Vec::new(),
-            headers: None,
-            writers: None,
-            set_generation: None,
-        }),
     ]
-}
-
-fn replicate() -> InternalMessage {
-    let payloads = vec![Bytes::from_static(b"a"), Bytes::from_static(b"bb")];
-    InternalMessage::ReplicateRecords(ReplicateRecords {
-        times: None,
-        correlation_id: 42,
-        shard: shard(),
-        first_offset: 100,
-        checksum: 0x0102_0304,
-        payloads,
-        marks: Vec::new(),
-        commit_offset: None,
-        generations: None,
-        publishers: Vec::new(),
-        headers: None,
-        writers: None,
-        set_generation: None,
-    })
 }

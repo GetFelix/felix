@@ -207,7 +207,7 @@ async fn an_operator_rotation_does_not_re_form() {
     begin(root.path(), true, 1);
     let w = write(root.path(), PERIODIC).await;
     assert!(begin(root.path(), true, 2));
-    run_state::copy_trust::rotate_storage_id(root.path(), [0x77; 16]).expect("rotate");
+    run_state::rotate_storage_id(root.path(), [0x77; 16]).expect("rotate");
 
     let broker = broker_in(root.path(), PERIODIC).await;
     let (shards, _engine, stop) = standalone(&broker);
@@ -227,7 +227,7 @@ async fn a_crash_after_an_operator_rotation_does_not_re_form() {
     let root = tempfile::tempdir().expect("tempdir");
     begin(root.path(), true, 1);
     let w = write(root.path(), PERIODIC).await;
-    run_state::copy_trust::rotate_storage_id(root.path(), [0x77; 16]).expect("rotate");
+    run_state::rotate_storage_id(root.path(), [0x77; 16]).expect("rotate");
     assert!(begin(root.path(), true, 2), "a relaxed crash rotates");
     assert!(
         !run_state::reform_evidence(root.path())

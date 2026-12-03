@@ -319,24 +319,9 @@ async fn every_request_before_a_hello_is_refused() {
         body: bytes::Bytes::from_static(b"\x01\x02"),
     });
     let ping = InternalMessage::Ping(Ping { correlation_id: 9 });
-    let records = InternalMessage::ReplicateRecords(felix_wire::internal::ReplicateRecords {
-        times: None,
-        correlation_id: 9,
-        shard: shard(),
-        first_offset: 0,
-        checksum: 0,
-        payloads: Vec::new(),
-        marks: Vec::new(),
-        commit_offset: None,
-        generations: None,
-        publishers: Vec::new(),
-        headers: None,
-        writers: None,
-        set_generation: None,
-    });
     let handler = Arc::new(CountingHandler::default());
     let listener = Listener::start_on(PEER, Arc::clone(&handler) as _, config()).await;
-    for request in [ping, super::capabilities::fence(), raft, forward(), records] {
+    for request in [ping, raft, forward()] {
         let connection = super::lanes::connect(&listener).await;
         let (mut send, mut recv) = connection.open_bi().await.expect("open");
         crate::peer::codec::write_frame(&mut send, &request)
@@ -344,6 +329,14 @@ async fn every_request_before_a_hello_is_refused() {
             .expect("write");
         refused_and_closed(&connection, &mut recv, server::HELLO_REQUIRED_CLOSE_CODE).await;
     }
+    // A retired kind, which this build no longer decodes, is refused the
+    // same way it was when it did.
+    let connection = super::lanes::connect(&listener).await;
+    let (mut send, mut recv) = connection.open_bi().await.expect("open");
+    send.write_all(&super::capabilities::raw_frame(29, 9, b"fence"))
+        .await
+        .expect("write");
+    refused_and_closed(&connection, &mut recv, server::HELLO_REQUIRED_CLOSE_CODE).await;
     assert_eq!(
         handler.seen.load(Ordering::SeqCst),
         0,

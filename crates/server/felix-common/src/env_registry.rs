@@ -272,6 +272,10 @@ pub const KNOWN_VARS: &[&str] = &[
     "FELIX_RAFT_TLS_KEY",
     "FELIX_RAFT_TLS_REVOKED",
     "FELIX_RAFT_TLS_REVOKED_FILE",
+    // Read only by fault-injection builds (felix-replication's
+    // `raft/withhold.rs`), like `FELIX_PEER_PARTITION_FILE`.
+    #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+    "FELIX_RAFT_WITHHOLD_FILE",
     "FELIX_RAFT_WRITE_TIMEOUT_MS",
     "FELIX_READINESS_CACHE_TTL_MS",
     "FELIX_READINESS_TIMEOUT_MS",

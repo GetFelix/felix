@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::path::Path;
 
 use openraft::storage::{RaftLogReader, RaftLogStorage};
@@ -24,7 +23,10 @@ fn open(dir: &Path) -> Raft {
     RaftLog::on_frames(store, Codec, crate::raft_log::TailBudget::process()).expect("a Raft log")
 }
 
+/// Close `raft` once its purges have removed their segments, so the log on
+/// disk is the same every run.
 async fn close(raft: Raft) {
+    raft.drain_flushes().await.expect("drain");
     raft.frame_store().close().await.expect("close");
 }
 
@@ -113,20 +115,34 @@ async fn opened(dir: &Path) -> Opened {
     opened
 }
 
-/// Each frame segment of `source` is in `dest` with the same bytes.
+/// Each file of a log in `dir` that a copy carries, with its bytes.
+fn log_bytes(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    log_files(dir)
+        .expect("files")
+        .into_iter()
+        .map(|name| {
+            let bytes = crate::fs::read(dir.join(&name)).expect("read");
+            (name, bytes)
+        })
+        .collect()
+}
+
+/// `dest` holds exactly the files of `source` a copy carries, byte for
+/// byte, and no other.
 fn same_segments(source: &Path, dest: &Path) {
-    let segments: Vec<_> = crate::fs::read_dir(source)
-        .expect("source")
-        .map(|entry| entry.expect("entry").file_name())
-        .filter(|name| parse_frame_segment_file_name(name.to_str().expect("name")).is_some())
-        .collect();
-    assert!(segments.len() > 1, "one segment proves little");
-    for name in segments {
-        assert_eq!(
-            crate::fs::read(source.join(&name)).expect("source segment"),
-            crate::fs::read(dest.join(&name)).expect("copied segment"),
-            "{name:?}"
-        );
+    let want = log_bytes(source);
+    let segments = want
+        .iter()
+        .filter(|(name, _)| parse_frame_segment_file_name(name).is_some())
+        .count();
+    assert!(segments > 1, "one segment proves little");
+    let got = log_bytes(dest);
+    let names = |files: &[(String, Vec<u8>)]| -> Vec<String> {
+        files.iter().map(|(name, _)| name.clone()).collect()
+    };
+    assert_eq!(names(&got), names(&want), "the copy's files");
+    for ((name, got), (_, want)) in got.iter().zip(&want) {
+        assert!(got == want, "{name} differs from the source");
     }
 }
 
@@ -235,6 +251,8 @@ async fn an_adopted_base_is_copied_with_its_mark() {
 
 #[cfg(feature = "sim")]
 mod power_cuts {
+    use std::cell::Cell;
+
     use super::*;
     use crate::sim_fs;
 
@@ -265,22 +283,21 @@ mod power_cuts {
     /// is the whole copy. Once the copy has returned it is always there.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_power_cut_leaves_the_copy_whole_or_absent() {
-        let files = {
-            let sim = Sim::new(0, 0, false);
-            write_source(&sim.0.join("source")).await;
-            log_files(&sim.0.join("source")).expect("files").len()
-        };
         for (seed, stale) in (0..SEEDS).flat_map(|seed| [(seed, false), (seed, true)]) {
-            // A stale build adds a cut once it is cleared.
-            let steps = files + 2 + usize::from(stale);
-            for cut_at in 1..=steps + 1 {
-                let at =
-                    format!("seed {seed}, stale build {stale}, cut after step {cut_at} of {steps}");
+            for cut_at in 1.. {
                 let sim = Sim::new(seed, cut_at, stale);
                 let source = sim.0.join("source");
                 let dest = sim.0.join("dest");
                 write_source(&source).await;
                 let want = opened(&source).await;
+                let source_files = log_bytes(&source);
+                // A stale build adds a cut once it is cleared.
+                let steps = source_files.len() + 2 + usize::from(stale);
+                if cut_at > steps + 1 {
+                    break;
+                }
+                let at =
+                    format!("seed {seed}, stale build {stale}, cut after step {cut_at} of {steps}");
                 if stale {
                     let building = building_dir(&dest).expect("building");
                     crate::io::create_dir_all_durable(&building).expect("stale");
@@ -317,6 +334,10 @@ mod power_cuts {
                     "{at}"
                 );
                 assert_eq!(opened(&dest).await, want, "{at}");
+                assert!(
+                    log_bytes(&source) == source_files,
+                    "{at}: the source changed after it was closed"
+                );
             }
         }
     }
