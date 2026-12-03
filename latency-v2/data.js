@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796321172200,
+  "lastUpdate": 1796321854656,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -100254,6 +100254,72 @@ window.BENCHMARK_DATA = {
             "range": "420.10",
             "unit": "us",
             "extra": "trials: 5\nmedian: 521.00\nmean: 668.80\nstdev: 420.10\ncv: 62.81%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "df18b20eea12c68ef053f1ab86aa6bd730b1e4fb",
+          "message": "fix(raft): give the lease cache its own thread on 4 to 7 core hosts (#3577) (#3581)\n\n* fix(raft): cache groups get their own thread on 4 to 7 core brokers (#3577)\n\nThe lease canary's slow reads under coverage (2.1 to 2.7 s) are the #3470\nstarvation coming back. #3470 gave cache groups threads of their own, but\nonly where stream groups have group threads, and #3472 moved those to\neight cores and up. On the 4-core CI runner the lease cache was back on\nthe broker runtime with every stream group being opened. Per-PR scale\nruns show it: with the dedicated cache thread (1a4282e22) loaded reads\nhad p50 15-24 ms and max 60-570 ms; after the merge with #3472\n(184351805) p50 72-302 ms and max 0.5-2.0 s, slower than the renewals.\n\nThe canary's 2 s read bound is an absolute starvation guard, not derived\nfrom the lease, so it stays. Cache threads are now their own setting:\nas many as the stream group threads, and one from four cores up where\nstream groups get none. FELIX_TEST_RAFT_GROUP_THREADS still sets both.\n\nSpec-Unaffected: changes which thread runs a cache group's tasks; no change to what is written, acked or served.\n\n* docs(raft): the LogMarkMode::Batched citation follows runtime.rs (#3577)\n\nSpec-Unaffected: docs only\n\n* docs(raft): per-shard-raft.md back under its line ceiling after the merge (#3577)\n\nSpec-Unaffected: docs only",
+          "timestamp": "2026-12-03T18:08:35Z",
+          "tree_id": "6c2fc6308486d5f4d5d96392f32532cca35b35e1",
+          "url": "https://github.com/GetFelix/felix/commit/df18b20eea12c68ef053f1ab86aa6bd730b1e4fb"
+        },
+        "date": 1796321834179,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 141,
+            "range": "1.58",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 141.00\nmean: 141.00\nstdev: 1.58\ncv: 1.12%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 197,
+            "range": "3.90",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 197.00\nmean: 195.20\nstdev: 3.90\ncv: 2.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 269,
+            "range": "346.18",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 269.00\nmean: 414.60\nstdev: 346.18\ncv: 83.50%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 183,
+            "range": "2.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 183.00\nmean: 182.60\nstdev: 2.07\ncv: 1.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 372,
+            "range": "10.62",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 372.00\nmean: 376.20\nstdev: 10.62\ncv: 2.82%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 685,
+            "range": "281.77",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 685.00\nmean: 762.60\nstdev: 281.77\ncv: 36.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
