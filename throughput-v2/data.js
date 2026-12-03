@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796270289881,
+  "lastUpdate": 1796272996663,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -78104,6 +78104,58 @@ window.BENCHMARK_DATA = {
             "range": "6421.99",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 860160.79\nmean: 858209.01\nstdev: 6421.99\ncv: 0.75%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7fea3bdcd9b67cbc731c5966df0e664bfd310b0b",
+          "message": "tla(placement): model openraft's single-voter change and check it nightly (#3402) (#3427)\n\n* tla(placement): model openraft's direct change in the placement configs, bound DirectTerms (WIP measuring)\n\n* tla(placement): measure tighter DirectTerms scopes (WIP)\n\n* docs(placement): a voter set grows or shrinks by a single entry, a seat swap goes joint\n\n* tla(placement): bound DirectTerms to one candidate per term and check it nightly; Full stays joint\n\nTight and EarlyTargets scopes took 1 h 36 min and their NoBarrier twins\npassed, so they lose the barrier mutation; removed. DirectTerms with one\ncandidate per term passes (47.2M distinct, 4 h 49 min) and its NoBarrier\ntwin violates StateMachineSafety in 19 min. Full keeps Direct = FALSE: with\nthe direct change it did not finish in six hours.\n\n* docs(per-shard-raft): fit the direct-change wording under the line cap\n\n* wip: measure StaleWipeRewind with two calls (C2) and its SameInc twin\n\nSpec-Unaffected: model-check configurations and scripts only; no protocol or state-machine change.\n\n* wip: StaleWipeRewind leaves the pull-request tier; SameIncC2 does not violate, dropped\n\nSpec-Unaffected: model-check configurations and scripts only; no protocol or state-machine change.\n\n* ci(tla): the full StaleWipeRewind runs nightly on the self-hosted runner and is required by the release gate\n\nSpec-Unaffected: model-check configurations, workflow and docs only; no protocol or state-machine change.\n\n* ci(tla): skip the long nightly job when the self-hosted runners are off\n\nSpec-Unaffected: workflow and docs only; no protocol or state-machine change.\n\n* ci(tla): run the long StaleWipeRewind config on a GCP VM before each release\n\nDrop the exhaustive-long job, which the self-hosted runners being off\nwould always skip. scripts/tla-long-gcp.sh runs the full config on one\nc2d-standard-16 VM with a 12 h cap. A hosted attempt stopped at 39.9M of\nabout 47M distinct states after 6 h (run 46961334861).\n\nSpec-Unaffected: docs, CI and scripts only\n\n* ci(tla): tla-long-gcp.sh ships the jar and a JRE to a VM with no external address\n\nSpec-Unaffected: scripts only",
+          "timestamp": "2026-12-02T19:42:49-08:00",
+          "tree_id": "30404be19a6eb82a66b0503d36d1975638664915",
+          "url": "https://github.com/GetFelix/felix/commit/7fea3bdcd9b67cbc731c5966df0e664bfd310b0b"
+        },
+        "date": 1796272995868,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 501338.66,
+            "range": "40215.04",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 501338.66\nmean: 517165.20\nstdev: 40215.04\ncv: 7.78%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 501338.66,
+            "range": "40215.04",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 501338.66\nmean: 517165.20\nstdev: 40215.04\ncv: 7.78%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 127683.97,
+            "range": "2599.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 127683.97\nmean: 126942.85\nstdev: 2599.70\ncv: 2.05%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1276839.69,
+            "range": "25996.97",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1276839.69\nmean: 1269428.52\nstdev: 25996.97\ncv: 2.05%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
