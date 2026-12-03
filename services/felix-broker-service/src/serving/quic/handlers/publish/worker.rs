@@ -443,8 +443,11 @@ impl LaneWork {
         let broker = Arc::clone(&self.broker);
         let engine = Arc::clone(&self.engine);
         let quorum_timeout = self.quorum_timeout;
+        let ingress = self.ingress.clone();
         self.work.spawn(async move {
             let ClaimGroup { members, fences } = group;
+            // Every member entered the fence at the open generation, which
+            // is never below the first's, so the first's covers them all.
             super::direct::finish_claimed(
                 &broker,
                 &handle,
@@ -454,7 +457,11 @@ impl LaneWork {
                 generation,
                 &engine,
                 quorum_timeout,
-                |result| settle_group(members, shard.as_ref(), result),
+                |result| {
+                    let result =
+                        fence::answer(ingress.as_deref(), shard.as_ref(), generation, result);
+                    settle_group(members, shard.as_ref(), result);
+                },
             )
             .await;
             drop(slot);
