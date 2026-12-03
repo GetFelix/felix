@@ -29,6 +29,8 @@ use felix_storage::log::{
     AppendOnlyLog, AppendRecord, AppendResult, FsyncMode, LogConfig, LogRecord, Offset, ReadPage,
     ReadRange, RecordMark, ShardKey, conditional,
 };
+#[cfg(feature = "raft")]
+use felix_storage::raft_log::FrameStore;
 use felix_storage::{CommitSequencer, CommitTurn, DiskLogProvider};
 
 use crate::error::{BrokerError, Result};
@@ -224,7 +226,7 @@ impl DurableStorage {
             .provider
             .open_shard_at(&key, base_offset)
             .map_err(BrokerError::from)?;
-        Ok(StreamLog { log })
+        Ok(StreamLog::from_log(log))
     }
 
     /// [`DurableStorage::open_stream`], or [`DurableStorage::open_stream_at`]
@@ -250,7 +252,7 @@ impl DurableStorage {
             .provider
             .open_incarnation(&key, base_offset, incarnation)
             .map_err(BrokerError::from)?;
-        Ok(StreamLog { log })
+        Ok(StreamLog::from_log(log))
     }
 
     /// Mark the directory [`DurableStorage::open_stream_for`] would open as
@@ -334,7 +336,7 @@ impl DurableStorage {
             shard,
         };
         let log = self.provider.open_shard(&key).map_err(BrokerError::from)?;
-        Ok(StreamLog { log })
+        Ok(StreamLog::from_log(log))
     }
 
     /// [`DurableStorage::open_stream`], creating or recovering the log on the
@@ -384,7 +386,7 @@ impl DurableStorage {
             shard,
         };
         let log = self.provider.opened_shard(&key)?;
-        Some(StreamLog { log })
+        Some(StreamLog::from_log(log))
     }
 
     /// Whether the stream shard has a directory on disk, open or not. Never
@@ -417,7 +419,7 @@ impl DurableStorage {
             shard,
         };
         let log = self.provider.opened_incarnation(&key, incarnation)?;
-        Some(StreamLog { log })
+        Some(StreamLog::from_log(log))
     }
 
     /// Close one stream shard's log, for a shard this broker no longer holds.
@@ -450,9 +452,33 @@ impl DurableStorage {
 }
 
 /// One durable stream shard's log, as the broker uses it.
+///
+/// Either a record log the broker appends to, or a Raft group's frame log,
+/// which only its Raft log writes. Reads, tails, trims and producer lookups
+/// work on both. A call that writes, or that needs the record log's own
+/// generation or commit state, fails with `Unsupported` on a frame log; each
+/// says so below.
 #[derive(Debug, Clone)]
 pub struct StreamLog {
-    log: DiskLog,
+    log: Backend,
+}
+
+#[derive(Debug, Clone)]
+enum Backend {
+    Disk(DiskLog),
+    #[cfg(feature = "raft")]
+    Frames(FrameStore),
+}
+
+/// The same call on whichever log this is.
+macro_rules! on_log {
+    ($self:expr, $log:ident => $disk:expr, $frames:ident => $frame:expr) => {
+        match &$self.log {
+            Backend::Disk($log) => $disk,
+            #[cfg(feature = "raft")]
+            Backend::Frames($frames) => $frame,
+        }
+    };
 }
 
 impl StreamLog {
@@ -462,13 +488,40 @@ impl StreamLog {
     /// the stream provider. Everything replication does — tail, read, apply,
     /// divergence — is the same work on either, so it is the same type.
     pub fn from_log(log: DiskLog) -> Self {
-        Self { log }
+        Self {
+            log: Backend::Disk(log),
+        }
     }
 
-    /// The log underneath, for the switch's seal steps, which work on the
-    /// storage log directly.
-    pub fn disk_log(&self) -> &DiskLog {
-        &self.log
+    /// Wrap a Raft group's frame log. Offsets are Raft indexes.
+    #[cfg(feature = "raft")]
+    pub fn from_frames(frames: FrameStore) -> Self {
+        Self {
+            log: Backend::Frames(frames),
+        }
+    }
+
+    /// The record log underneath, for the switch's seal steps, which work
+    /// on the storage log directly. `None` over a frame log.
+    pub fn disk_log(&self) -> Option<&DiskLog> {
+        match &self.log {
+            Backend::Disk(log) => Some(log),
+            #[cfg(feature = "raft")]
+            Backend::Frames(_) => None,
+        }
+    }
+
+    fn fsync_mode(&self) -> FsyncMode {
+        on_log!(self, log => log.config().fsync_mode, frames => frames.fsync_mode())
+    }
+
+    /// The record log, for a call only it can serve.
+    fn disk(&self) -> Result<&DiskLog> {
+        self.disk_log().ok_or_else(|| {
+            BrokerError::from(felix_storage::StorageError::Unsupported(
+                "a Raft group's frame log is written and cut only through its Raft log",
+            ))
+        })
     }
 
     /// Write a publish batch and return its offsets *before* waiting for
@@ -511,7 +564,7 @@ impl StreamLog {
         order: &Arc<CommitSequencer>,
     ) -> Result<(PendingAppend, CommitTurn<'static>)> {
         let records = records(payloads, marks, publishers, headers, timestamp_micros)?;
-        self.log
+        self.disk()?
             .append_claimed(&records, order)
             .await
             .map_err(BrokerError::from)
@@ -534,7 +587,7 @@ impl StreamLog {
         order: &Arc<CommitSequencer>,
     ) -> Result<std::result::Result<(PendingAppend, CommitTurn<'static>), Offset>> {
         let records = records(payloads, marks, publishers, headers, timestamp_micros)?;
-        self.log
+        self.disk()?
             .append_claimed_at(expected, &records, order)
             .await
             .map_err(BrokerError::from)
@@ -563,7 +616,7 @@ impl StreamLog {
             publisher: None,
             headers: None,
         };
-        self.log
+        self.disk()?
             .append_claimed_at(expected, std::slice::from_ref(&record), order)
             .await
             .map_err(BrokerError::from)
@@ -595,7 +648,7 @@ impl StreamLog {
                 record.timestamp_micros = *time;
             }
         }
-        self.log
+        self.disk()?
             .append_pending_at(first_offset, records, writers)
             .await
             .map_err(BrokerError::from)
@@ -619,7 +672,7 @@ impl StreamLog {
     ) -> Result<Option<(PendingAppend, CommitTurn<'static>)>> {
         let marks = vec![RecordMark::Continues; payloads.len()];
         let records = records(payloads, &marks, publishers, headers, timestamp_micros)?;
-        self.log
+        self.disk()?
             .continue_claimed(producer_id, sequence, &records, order)
             .await
             .map_err(BrokerError::from)
@@ -627,45 +680,55 @@ impl StreamLog {
 
     /// Where an idempotent producer's batch stands in this log.
     pub fn producer_sequence(&self, producer_id: u64, sequence: u64) -> ProducerSequence {
-        self.log.producer_sequence(producer_id, sequence)
+        on_log!(self, log => log.producer_sequence(producer_id, sequence),
+            frames => frames.producer_sequence(producer_id, sequence))
     }
 
     /// An idempotent producer's batch this log holds part of and not all.
     pub fn producer_unfinished(&self, producer_id: u64, sequence: u64) -> Option<UnfinishedBatch> {
-        self.log.producer_unfinished(producer_id, sequence)
+        on_log!(self, log => log.producer_unfinished(producer_id, sequence),
+            frames => frames.producer_unfinished(producer_id, sequence))
     }
 
     /// The sequence an idempotent producer owes next in this log, or `None`
     /// when the log holds nothing from it.
     pub fn producer_next_sequence(&self, producer_id: u64) -> Option<u64> {
-        self.log.producer_next_sequence(producer_id)
+        on_log!(self, log => log.producer_next_sequence(producer_id),
+            frames => frames.producer_next_sequence(producer_id))
     }
 
     /// What a wrapping sequence from the producer is lifted toward: its next
     /// sequence, or one past its tombstone.
     pub fn producer_lift_basis(&self, producer_id: u64) -> Option<u64> {
-        self.log.producer_lift_basis(producer_id)
+        on_log!(self, log => log.producer_lift_basis(producer_id),
+            frames => frames.producer_lift_basis(producer_id))
     }
 
     /// The highest producer id in `ids` this log holds batches from, or a
     /// tombstone for.
     pub fn producer_highest_known(&self, ids: std::ops::RangeInclusive<u64>) -> Option<u64> {
-        self.log.producer_highest_known(ids)
+        on_log!(self, log => log.producer_highest_known(ids),
+            frames => frames.producer_highest_known(ids))
     }
 
     /// Wait until every record below `offset` is as durable as a commit would
     /// have made it.
     pub async fn wait_durable(&self, offset: Offset) -> Result<()> {
-        self.log
-            .wait_durable(offset)
-            .await
-            .map_err(BrokerError::from)
+        match &self.log {
+            Backend::Disk(log) => log.wait_durable(offset).await,
+            #[cfg(feature = "raft")]
+            Backend::Frames(frames) => frames.ensure_durable(offset).await,
+        }
+        .map_err(BrokerError::from)
     }
 
     /// Wait until a batch from [`StreamLog::begin_append`] satisfies the
     /// configured fsync policy.
     pub async fn commit(&self, pending: &PendingAppend) -> Result<()> {
-        self.log.commit(pending).await.map_err(BrokerError::from)
+        self.disk()?
+            .commit(pending)
+            .await
+            .map_err(BrokerError::from)
     }
 
     /// Persist a publish batch, returning the offsets it was assigned.
@@ -674,7 +737,10 @@ impl StreamLog {
     /// `FsyncMode::OnCommit` the bytes are on the device before this resolves.
     pub async fn append(&self, payloads: &[Bytes]) -> Result<AppendResult> {
         let records = records(payloads, &[], &[], None, append_time_now())?;
-        self.log.append(&records).await.map_err(BrokerError::from)
+        self.disk()?
+            .append(&records)
+            .await
+            .map_err(BrokerError::from)
     }
 
     /// Replay persisted records from `start`, bounded by `max_bytes`.
@@ -771,11 +837,12 @@ impl StreamLog {
     /// `log::conditional`.
     pub async fn read_log_from(&self, start: Offset, max_bytes: usize) -> Result<ReadPage> {
         let range = ReadRange { start, max_bytes };
-        let page = self
-            .log
-            .read_range(range.clone())
-            .await
-            .map_err(read_error)?;
+        let page = match &self.log {
+            Backend::Disk(log) => log.read_range(range.clone()).await,
+            #[cfg(feature = "raft")]
+            Backend::Frames(frames) => frames.read_range(range.clone()).await,
+        }
+        .map_err(read_error)?;
         // Only a Raft log holds pieces, and only a page with one needs the
         // rule, which may read past it.
         if !page
@@ -785,9 +852,12 @@ impl StreamLog {
         {
             return Ok(page);
         }
-        conditional::read_range(&self.log, range, u64::MAX)
-            .await
-            .map_err(read_error)
+        match &self.log {
+            Backend::Disk(log) => conditional::read_range(log, range, u64::MAX).await,
+            #[cfg(feature = "raft")]
+            Backend::Frames(frames) => conditional::read_range(frames, range, u64::MAX).await,
+        }
+        .map_err(read_error)
     }
 
     /// Every record the log holds, trim records included. For replication,
@@ -799,10 +869,13 @@ impl StreamLog {
         start: Offset,
         max_bytes: usize,
     ) -> Result<Vec<LogRecord>> {
-        self.log
-            .read_range_with_trims(ReadRange { start, max_bytes })
-            .await
-            .map_err(read_error)
+        let range = ReadRange { start, max_bytes };
+        match &self.log {
+            Backend::Disk(log) => log.read_range_with_trims(range).await,
+            #[cfg(feature = "raft")]
+            Backend::Frames(frames) => frames.read_range_with_trims(range).await,
+        }
+        .map_err(read_error)
     }
 
     /// Just past the last client record below `tail`, stepping back over the
@@ -837,7 +910,7 @@ impl StreamLog {
         records: &[AppendRecord],
         generation: u64,
     ) -> Result<AppendResult> {
-        self.log
+        self.disk()?
             .append_v9_for_tests(records, generation)
             .await
             .map_err(BrokerError::from)
@@ -857,26 +930,28 @@ impl StreamLog {
             publisher: None,
             headers: None,
         };
-        let appended = self
-            .log
+        let log = self.disk()?;
+        let appended = log
             .append(std::slice::from_ref(&record))
             .await
             .map_err(BrokerError::from)?;
-        self.log.note_stint_start(generation, appended.first_offset);
+        log.note_stint_start(generation, appended.first_offset);
         Ok(appended.first_offset)
     }
 
     /// Where the start record this broker last wrote for `generation` sits,
     /// while the log has stayed open. See `DiskLog::stint_start`.
     pub fn stint_start(&self, generation: u64) -> Option<Offset> {
-        self.log.stint_start(generation)
+        // A frame log keeps no stints: its generations are Raft terms.
+        self.disk_log()?.stint_start(generation)
     }
 
     /// Where readers must stop once the log is poisoned: its durable offset.
     /// Past it may be a batch whose publish failed, which no reader should
     /// see. `None` while the log is healthy.
     pub fn poisoned_read_end(&self) -> Option<Offset> {
-        self.log.is_poisoned().then(|| self.durable_offset())
+        let poisoned = on_log!(self, log => log.is_poisoned(), frames => frames.is_poisoned());
+        poisoned.then(|| self.durable_offset())
     }
 
     /// Whether `offset` is known to hold nothing a consumer group ever hands
@@ -909,7 +984,7 @@ impl StreamLog {
     /// stay. Under `FsyncMode::OnCommit` a publish completes only once its
     /// record is synced, so a record written but not synced is not one yet.
     pub fn readable_end(&self, tail: Offset) -> Offset {
-        match self.log.config().fsync_mode {
+        match self.fsync_mode() {
             FsyncMode::OnCommit => tail.min(self.durable_offset()),
             FsyncMode::None | FsyncMode::Periodic { .. } => tail,
         }
@@ -917,16 +992,25 @@ impl StreamLog {
 
     /// Offset the next published record will take.
     pub async fn tail_offset(&self) -> Result<Offset> {
-        self.log.tail_offset().await.map_err(BrokerError::from)
+        match &self.log {
+            Backend::Disk(log) => log.tail_offset().await,
+            #[cfg(feature = "raft")]
+            Backend::Frames(frames) => frames.tail_offset().await,
+        }
+        .map_err(BrokerError::from)
     }
 
     /// [`StreamLog::tail_offset`], after every append already started has
     /// landed, including one whose caller was cancelled.
     pub async fn settled_tail_offset(&self) -> Result<Offset> {
-        self.log
-            .settled_tail_offset()
-            .await
-            .map_err(BrokerError::from)
+        match &self.log {
+            Backend::Disk(log) => log.settled_tail_offset().await,
+            // The Raft log writes an entry before it answers, so nothing
+            // is in flight past the tail.
+            #[cfg(feature = "raft")]
+            Backend::Frames(frames) => frames.tail_offset().await,
+        }
+        .map_err(BrokerError::from)
     }
 
     /// Oldest offset still on disk.
@@ -940,7 +1024,10 @@ impl StreamLog {
     /// follower discards an uncommitted suffix left by a leader that is gone.
     /// Bounded by the generation history — see `docs/replication-design.md`.
     pub async fn truncate(&self, offset: Offset) -> Result<()> {
-        self.log.truncate(offset).await.map_err(BrokerError::from)
+        self.disk()?
+            .truncate(offset)
+            .await
+            .map_err(BrokerError::from)
     }
 
     /// The tail as far as every record below it has been acknowledged, or
@@ -952,7 +1039,7 @@ impl StreamLog {
     /// sync, so everything written is as committed as it will get here.
     pub(crate) async fn acknowledged_tail(&self) -> Result<Offset> {
         let tail = self.tail_offset().await?;
-        Ok(match self.log.config().fsync_mode {
+        Ok(match self.fsync_mode() {
             FsyncMode::OnCommit => tail.min(self.durable_offset()),
             _ => tail,
         })
@@ -962,7 +1049,10 @@ impl StreamLog {
     /// to put a copy back as it stood at a backup point. Offline only; see
     /// `DiskLog::restore_to`.
     pub async fn restore_to(&self, offset: Offset) -> Result<()> {
-        self.log.restore_to(offset).await.map_err(BrokerError::from)
+        self.disk()?
+            .restore_to(offset)
+            .await
+            .map_err(BrokerError::from)
     }
 
     /// Discard this log and start again, empty, at `base_offset`.
@@ -970,7 +1060,7 @@ impl StreamLog {
     /// For a follower rebuilding a diverged copy of a shard; see
     /// `DiskLog::reset_to`.
     pub async fn rebuild_at(&self, base_offset: Offset) -> Result<()> {
-        self.log
+        self.disk()?
             .reset_to(base_offset)
             .await
             .map_err(BrokerError::from)
@@ -978,7 +1068,7 @@ impl StreamLog {
 
     /// Note that `generation` begins at `start_offset`.
     pub fn record_generation(&self, generation: u64, start_offset: Offset) -> Result<bool> {
-        self.log
+        self.disk()?
             .record_generation(generation, start_offset)
             .map_err(BrokerError::from)
     }
@@ -986,17 +1076,21 @@ impl StreamLog {
     /// Note that this broker leads the log at `generation`. See
     /// `DiskLog::lead_at`.
     pub fn lead_at(&self, generation: u64) {
-        self.log.lead_at(generation);
+        // No leader state on a frame log: Raft keeps the vote.
+        if let Some(log) = self.disk_log() {
+            log.lead_at(generation);
+        }
     }
 
     /// The highest generation a leader of this shard was accepted at here.
     pub fn accepted_generation(&self) -> u64 {
-        self.log.accepted_generation()
+        // A frame log accepts no generation of its own; Raft keeps the vote.
+        self.disk_log().map_or(0, DiskLog::accepted_generation)
     }
 
     /// The leader that generation was accepted from, if one was named.
     pub fn accepted_leader(&self) -> Option<std::sync::Arc<str>> {
-        self.log.accepted_leader()
+        self.disk_log().and_then(DiskLog::accepted_leader)
     }
 
     /// Accept `leader` at `generation`; a raised one is on disk on return.
@@ -1006,7 +1100,7 @@ impl StreamLog {
         generation: u64,
         leader: Option<&str>,
     ) -> Result<felix_storage::disk_log::GenerationCheck> {
-        self.log
+        self.disk()?
             .accept_generation(generation, leader)
             .await
             .map_err(BrokerError::from)
@@ -1014,18 +1108,18 @@ impl StreamLog {
 
     /// Whether the accepted generation was given up. See `DiskLog::gave_up`.
     pub fn gave_up(&self) -> bool {
-        self.log.gave_up()
+        self.disk_log().is_some_and(DiskLog::gave_up)
     }
 
     /// One past the last record known committed; truncation and rebuild
     /// refuse to cut below it.
     pub fn commit_offset(&self) -> Offset {
-        self.log.commit_offset()
+        on_log!(self, log => log.commit_offset(), frames => frames.committed_offset())
     }
 
     /// Record that every record below `offset` is committed.
     pub async fn advance_commit_offset(&self, offset: Offset) -> Result<()> {
-        self.log
+        self.disk()?
             .advance_commit_offset(offset)
             .await
             .map_err(BrokerError::from)
@@ -1034,14 +1128,17 @@ impl StreamLog {
     /// Raise the commit offset in memory only; see
     /// `DiskLog::note_commit_offset`.
     pub fn note_commit_offset(&self, offset: Offset) {
-        self.log.note_commit_offset(offset);
+        // A frame log's commit id is the Raft log's to raise.
+        if let Some(log) = self.disk_log() {
+            log.note_commit_offset(offset);
+        }
     }
 
     /// Keep retention and compaction below the commit offset, for a log
     /// replicated under `Quorum`. Survives a restart. See
     /// `DiskLog::hold_retention_at_commit`.
     pub async fn hold_retention_at_commit(&self, hold: bool) -> Result<()> {
-        self.log
+        self.disk()?
             .hold_retention_at_commit(hold)
             .await
             .map_err(BrokerError::from)
@@ -1049,41 +1146,45 @@ impl StreamLog {
 
     /// Where each leadership generation began here, oldest first.
     pub fn generations(&self) -> Vec<felix_storage::log::Epoch> {
-        self.log.generations()
+        // A frame log's writers are in its frames, not in a history.
+        self.disk_log().map_or_else(Vec::new, DiskLog::generations)
     }
 
     /// Whether [`Self::generations`] labels every record in `first..=last`.
     /// See `DiskLog::labels_known`.
     pub fn labels_known(&self, first: Offset, last: Offset) -> bool {
-        self.log.labels_known(first, last)
+        self.disk_log()
+            .is_some_and(|log| log.labels_known(first, last))
     }
 
     /// Where the oldest segment starts. Replication ships from here; a
     /// reader starts at [`Self::readable_base`].
     pub fn physical_base(&self) -> Offset {
-        self.log.base_offset()
+        on_log!(self, log => log.base_offset(), frames => frames.base_offset())
     }
 
     /// The oldest offset a reader is served: the higher of
     /// [`Self::physical_base`] and the head floor trims set. A read below it
     /// is [`BrokerError::CursorTooOld`].
     pub fn readable_base(&self) -> Offset {
-        self.log.readable_base()
+        on_log!(self, log => log.readable_base(), frames => frames.readable_base())
     }
 
     /// The trim record that set the head floor, if one applies.
     pub fn head_trim(&self) -> Option<felix_storage::disk_log::HeadTrim> {
-        self.log.head_trim()
+        on_log!(self, log => log.head_trim(), frames => frames.head_trim())
     }
 
     /// The highest floor of trims a Raft log holds that its member has not
     /// seen committed. Their leader may already have answered them, so the
     /// floor is not yet the one readers below it must get.
     pub(crate) fn raft_pending_trim_floor(&self) -> Option<Offset> {
-        if !self.log.config().raft_log {
-            return None;
+        match &self.log {
+            Backend::Disk(log) if !log.config().raft_log => None,
+            Backend::Disk(log) => log.pending_trim_floor(),
+            #[cfg(feature = "raft")]
+            Backend::Frames(frames) => frames.pending_trim_floor(),
         }
-        self.log.pending_trim_floor()
     }
 
     /// [`BrokerError::CursorTooOld`] for a read from `requested`, below
@@ -1100,7 +1201,7 @@ impl StreamLog {
     /// Whether the shard was closed under this handle; see
     /// [`DurableStorage::close_stream`].
     pub(crate) fn is_closed(&self) -> bool {
-        self.log.is_closed()
+        on_log!(self, log => log.is_closed(), frames => frames.is_closed())
     }
 
     /// Run one retention pass now rather than waiting for the timer.
@@ -1109,7 +1210,8 @@ impl StreamLog {
     /// own schedule; this exists so an operator can reclaim space immediately,
     /// and so tests can observe a trim deterministically.
     pub async fn enforce_retention_now(&self) -> Result<usize> {
-        self.log
+        // A frame log's segments go only by a Raft purge.
+        self.disk()?
             .enforce_retention_now()
             .await
             .map(|outcome| outcome.segments_deleted)
@@ -1118,23 +1220,29 @@ impl StreamLog {
 
     /// Exclusive bound on offsets that survive a crash right now.
     pub fn durable_offset(&self) -> Offset {
-        self.log.durable_offset()
+        on_log!(self, log => log.durable_offset(), frames => frames.durable_offset())
     }
 
     /// Bytes written but not yet flushed to the device.
     pub fn unsynced_bytes(&self) -> u64 {
-        self.log.unsynced_bytes()
+        // A frame log does not count them.
+        self.disk_log().map_or(0, DiskLog::unsynced_bytes)
     }
 
     /// How many flushes this log has issued. Group commit shows up as far
     /// fewer flushes than appends when appends arrive together.
     pub fn flushes(&self) -> u64 {
-        self.log.flushes()
+        self.disk_log().map_or(0, DiskLog::flushes)
     }
 
     /// Force a flush regardless of the configured policy.
     pub async fn sync(&self) -> Result<()> {
-        self.log.sync().await.map_err(BrokerError::from)
+        match &self.log {
+            Backend::Disk(log) => log.sync().await,
+            #[cfg(feature = "raft")]
+            Backend::Frames(frames) => frames.sync().await,
+        }
+        .map_err(BrokerError::from)
     }
 }
 

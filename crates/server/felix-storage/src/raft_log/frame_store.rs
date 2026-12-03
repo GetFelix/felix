@@ -63,6 +63,14 @@ pub struct FrameStore {
     inner: Arc<Inner>,
 }
 
+impl std::fmt::Debug for FrameStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameStore")
+            .field("label", &self.inner.label)
+            .finish_non_exhaustive()
+    }
+}
+
 /// An append written and not yet known durable.
 #[derive(Debug, Clone, Copy)]
 pub struct FramePending {
@@ -390,6 +398,80 @@ impl FrameStore {
         head.carry(carried)?;
         self.inner.apply_head(&mut head);
         Ok(head.trim().expect("a floor was just carried"))
+    }
+}
+
+/// A frame log's state as a stream's log reports it. The same names as
+/// [`RaftStore`]'s, which is not exported, so a reader outside this crate
+/// can ask.
+impl FrameStore {
+    /// Where the oldest segment starts.
+    pub fn base_offset(&self) -> Offset {
+        RaftStore::base_offset(self)
+    }
+
+    /// Whether the log was closed.
+    pub fn is_closed(&self) -> bool {
+        RaftStore::is_closed(self)
+    }
+
+    /// Whether a failed write or sync stopped the log.
+    pub fn is_poisoned(&self) -> bool {
+        RaftStore::is_poisoned(self)
+    }
+
+    pub fn fsync_mode(&self) -> FsyncMode {
+        self.inner.config.fsync_mode
+    }
+
+    /// One past the committed index.
+    pub fn committed_offset(&self) -> Offset {
+        RaftStore::committed(self).0
+    }
+
+    /// Everything below this survives a crash.
+    pub fn durable_offset(&self) -> Offset {
+        self.inner.durable.borrow().through
+    }
+
+    /// Force a sync of everything written.
+    pub async fn sync(&self) -> Result<()> {
+        RaftStore::sync(self).await
+    }
+
+    /// Return once everything below `target` is as durable as an append
+    /// would have made it: at once unless every append waits for its sync.
+    pub async fn ensure_durable(&self, target: Offset) -> Result<()> {
+        if self.inner.written_commit() {
+            return Ok(());
+        }
+        self.sync_through(target).await
+    }
+}
+
+/// Writes a test needs to put records in a frame log without a Raft log.
+#[cfg(any(test, feature = "fault-injection"))]
+impl FrameStore {
+    /// Append `records` at `first`, written by `generation`. Not an API.
+    #[doc(hidden)]
+    pub async fn append_for_tests(
+        &self,
+        first: Offset,
+        records: Vec<AppendRecord>,
+        generation: u64,
+    ) -> Result<()> {
+        let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+            generation,
+            start_offset: first,
+        }]);
+        match self
+            .append_pending_at_timed(first, records, writers, None)
+            .await
+        {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(StorageError::Unsupported("append did not follow the log")),
+            Err(_) => Err(StorageError::Unsupported("append refused")),
+        }
     }
 }
 
