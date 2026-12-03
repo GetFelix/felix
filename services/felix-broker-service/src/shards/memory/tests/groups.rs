@@ -180,3 +180,49 @@ async fn the_next_generation_keeps_the_group() {
         .expect("served at the new generation");
     assert!(write(&served.engine, 5).await.is_err());
 }
+
+/// **A group that cannot carry on to the next generation closes the shard**,
+/// rather than leaving it served with nothing behind the fence, and the
+/// next pass opens a fresh group.
+#[tokio::test]
+async fn a_shard_whose_group_cannot_carry_on_reopens_next_pass() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let served = served(root.path()).await;
+    apply(&served.memory, &[assigned(LOCAL, 5)]).await;
+    // Lost behind the shard's back.
+    assert!(served.runtime.close(&key(0)).await);
+
+    apply(&served.memory, &[assigned(LOCAL, 6)]).await;
+    assert_eq!(
+        served.memory.servable().get(&key(0)),
+        None,
+        "served at the next generation with no memory group",
+    );
+    apply(&served.memory, &[assigned(LOCAL, 6)]).await;
+    assert_eq!(served.memory.servable().get(&key(0)), Some(&6));
+    assert_eq!(served.runtime.memory_generation(&key(0)), Some(6));
+    write(&served.engine, 6).await.expect("served again");
+}
+
+/// **A group opened by a pass that is dropped before it serves the shard is
+/// closed again**, so the slot is free for the next pass.
+#[tokio::test]
+async fn a_group_opened_by_a_dropped_pass_frees_its_slot() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let served = served(root.path()).await;
+    let opened = served.memory.open_group(&key(0), 5).await.expect("opened");
+    drop(opened);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while served.runtime.memory_generation(&key(0)).is_some()
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    apply(&served.memory, &[assigned(LOCAL, 5)]).await;
+    assert_eq!(
+        served.memory.servable().get(&key(0)),
+        Some(&5),
+        "the slot a dropped pass opened kept the shard from opening",
+    );
+}

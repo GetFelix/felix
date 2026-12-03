@@ -164,11 +164,16 @@ impl MemoryShards {
                 // The next generation on the same owner: nobody served in
                 // between, so it carries on with what it holds.
                 Some(served) if served.continues_to(wanted) => {
-                    self.continue_group(key, wanted.generation);
-                    self.fence.open(key, wanted.generation);
-                    self.fence
-                        .record_phase(key, Phase::Active, wanted.generation);
-                    self.served.lock().insert(key.clone(), wanted);
+                    if self.continue_group(key, wanted.generation) {
+                        self.fence.open(key, wanted.generation);
+                        self.fence
+                            .record_phase(key, Phase::Active, wanted.generation);
+                        self.served.lock().insert(key.clone(), wanted);
+                    } else {
+                        // No group to carry on: close the shard, and the
+                        // next pass opens it again from nothing served.
+                        closes.push((key.clone(), served, handoff(assignment, &self.local)));
+                    }
                 }
                 // A skipped generation may have had another owner: start
                 // empty, and tell every reader.
@@ -246,15 +251,16 @@ impl MemoryShards {
         // Before the fence opens, so no write is admitted that the group
         // cannot take. A shard whose group did not open is not served, and
         // the next pass tries again.
-        if !self.open_group(key, wanted.generation).await {
+        let Some(opened) = self.open_group(key, wanted.generation).await else {
             return;
-        }
+        };
         // A new owner starts empty; group state from an earlier term goes.
         self.readers.begin_term(key).await;
         self.fence.open(key, wanted.generation);
         self.fence
             .record_phase(key, Phase::Active, wanted.generation);
         self.served.lock().insert(key.clone(), wanted);
+        opened.keep();
         tracing::info!(
             stream = %key.stream,
             shard = key.shard,
@@ -295,9 +301,11 @@ impl MemoryShards {
         // A write still unanswered now is refused at its answer: the
         // successor may open as soon as this close is reported.
         self.fence.abandon(key, served.generation);
-        // Stops admitting and answering before it is dropped, so a write
-        // still inside it is not acknowledged either.
-        self.close_group(key).await;
+        // The group stops admitting and answering before the close first
+        // waits, so a write still inside it is not acknowledged even when
+        // the shared bound has already run out. Only freeing its slot can
+        // outlast the bound; a reopen that meets it tries again next pass.
+        let _ = tokio::time::timeout_at(deadline, self.close_group(key)).await;
         if let Err(err) = self.readers.close(key, Some(to)).await {
             tracing::warn!(
                 stream = %key.stream,
@@ -317,11 +325,12 @@ impl MemoryShards {
 
 #[cfg(feature = "raft")]
 impl MemoryShards {
-    /// Open `key`'s memory group at `generation`. True when there is
-    /// nothing to open: no Raft engine here.
-    async fn open_group(&self, key: &ShardKey, generation: u64) -> bool {
+    /// Open `key`'s memory group at `generation`. `None` if it did not
+    /// open. The group is closed again when the guard drops before
+    /// [`OpenedGroup::keep`], so a pass dropped halfway leaves no slot taken.
+    async fn open_group(&self, key: &ShardKey, generation: u64) -> Option<OpenedGroup> {
         let Some(groups) = &self.groups else {
-            return true;
+            return Some(OpenedGroup { armed: None });
         };
         let group = felix_replication::raft::GroupId::new(key.clone(), 0);
         match groups
@@ -329,7 +338,9 @@ impl MemoryShards {
             .open_memory(group, generation, GROUP_KEEPS, Arc::clone(&groups.lease))
             .await
         {
-            Ok(_) => true,
+            Ok(_) => Some(OpenedGroup {
+                armed: Some((groups.runtime.clone(), key.clone())),
+            }),
             Err(err) => {
                 tracing::warn!(
                     stream = %key.stream,
@@ -338,22 +349,27 @@ impl MemoryShards {
                     error = %err,
                     "could not open an in-memory shard's memory group",
                 );
-                false
+                None
             }
         }
     }
 
-    fn continue_group(&self, key: &ShardKey, generation: u64) {
-        if let Some(groups) = &self.groups
-            && !groups.runtime.continue_memory(key, generation)
-        {
+    /// Carry `key`'s memory group on at `generation`. False if there is no
+    /// group to carry on.
+    fn continue_group(&self, key: &ShardKey, generation: u64) -> bool {
+        let Some(groups) = &self.groups else {
+            return true;
+        };
+        let continued = groups.runtime.continue_memory(key, generation);
+        if !continued {
             tracing::warn!(
                 stream = %key.stream,
                 shard = key.shard,
                 generation,
-                "an in-memory shard carried on without its memory group",
+                "an in-memory shard has no memory group to carry on; closing it",
             );
         }
+        continued
     }
 
     async fn close_group(&self, key: &ShardKey) {
@@ -363,13 +379,40 @@ impl MemoryShards {
     }
 }
 
+/// A memory group [`MemoryShards::open_group`] opened, closed on drop
+/// unless kept.
+struct OpenedGroup {
+    #[cfg(feature = "raft")]
+    armed: Option<(felix_replication::raft::GroupRuntime, ShardKey)>,
+    #[cfg(not(feature = "raft"))]
+    armed: Option<std::convert::Infallible>,
+}
+
+impl OpenedGroup {
+    /// The shard is served now; its close closes the group.
+    fn keep(mut self) {
+        self.armed = None;
+    }
+}
+
+#[cfg(feature = "raft")]
+impl Drop for OpenedGroup {
+    fn drop(&mut self) {
+        if let Some((runtime, key)) = self.armed.take() {
+            tokio::spawn(async move { runtime.close(&key).await });
+        }
+    }
+}
+
 #[cfg(not(feature = "raft"))]
 impl MemoryShards {
-    async fn open_group(&self, _key: &ShardKey, _generation: u64) -> bool {
-        true
+    async fn open_group(&self, _key: &ShardKey, _generation: u64) -> Option<OpenedGroup> {
+        Some(OpenedGroup { armed: None })
     }
 
-    fn continue_group(&self, _key: &ShardKey, _generation: u64) {}
+    fn continue_group(&self, _key: &ShardKey, _generation: u64) -> bool {
+        true
+    }
 
     async fn close_group(&self, _key: &ShardKey) {}
 }

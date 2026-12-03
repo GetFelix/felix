@@ -787,7 +787,13 @@ where
                         lease: Arc::clone(lease) as Arc<dyn replication::raft::BrokerLease>,
                     })
                 }
-                _ => memory,
+                (Some(_), None) => {
+                    tracing::warn!(
+                        "Raft shards without a control-plane lease: in-memory shards run without memory groups"
+                    );
+                    memory
+                }
+                (None, _) => memory,
             };
             let memory = Arc::new(memory);
             ingress.set_memory(Arc::clone(&memory));
