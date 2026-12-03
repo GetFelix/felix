@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796314498157,
+  "lastUpdate": 1796315373144,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -78780,6 +78780,58 @@ window.BENCHMARK_DATA = {
             "range": "70300.66",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1291041.43\nmean: 1266910.54\nstdev: 70300.66\ncv: 5.55%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a2a946928b9ebb67ad0c1dcfe1f2e0323e8747e5",
+          "message": "security(internal): pin the refusal of hybrid requests and record the forward decision (#2920) (#3583)\n\nEvery hybrid replication, fence, seal and pre-vote kind, including SealFence,\nSealAck and FromCopy, is refused Unavailable from any sender by\nStreamEngine::handle without touching a log. The dispatch test now holds each\nkind to that refusal.\n\nForwards stay ungated by sender registration: the owner's broker list lags\nregistration, and a forward writes only what the client's verified credential\nallows. The threat model and internal protocol docs record the residual.\n\nSpec-Unaffected: no modelled behaviour changes; a test and docs only.",
+          "timestamp": "2026-12-03T08:14:44-08:00",
+          "tree_id": "a60c00a40d9d9b45e46a47fe6008c2fa368e9d77",
+          "url": "https://github.com/GetFelix/felix/commit/a2a946928b9ebb67ad0c1dcfe1f2e0323e8747e5"
+        },
+        "date": 1796315372309,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 359025.03,
+            "range": "16197.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 359025.03\nmean: 364149.52\nstdev: 16197.56\ncv: 4.45%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 359025.03,
+            "range": "16197.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 359025.03\nmean: 364149.52\nstdev: 16197.56\ncv: 4.45%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84833.95,
+            "range": "1286.00",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84833.95\nmean: 84210.17\nstdev: 1286.00\ncv: 1.53%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 848339.54,
+            "range": "12860.01",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 848339.54\nmean: 842101.68\nstdev: 12860.01\ncv: 1.53%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
