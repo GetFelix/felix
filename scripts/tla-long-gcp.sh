@@ -4,6 +4,12 @@
 # release gate runs it here before each tag (docs/release-gate.md).
 #
 #   scripts/tla-long-gcp.sh start [commit]   create the VM and start TLC (default: HEAD)
+#
+# The org policy forbids external IPs and there is no NAT, so the VM cannot
+# download anything. start copies the TLA+ tools jar and a Linux x64 Java 21
+# JRE tarball from this machine: TLA_JAR (default target/tla/tla2tools-*.jar,
+# fetched by scripts/check_tla.sh) and TLA_JRE (a Temurin 21 JRE .tar.gz,
+# required).
 #   scripts/tla-long-gcp.sh status           tail the log, show the distinct-state count
 #   scripts/tla-long-gcp.sh fetch [dir]      copy the log (and any trace) back
 #   scripts/tla-long-gcp.sh teardown         delete the VM and its disk
@@ -52,20 +58,25 @@ case "$cmd" in
       echo "a tla-long VM already exists; run teardown first" >&2
       exit 1
     fi
+    jar="${TLA_JAR:-$(ls target/tla/tla2tools-*.jar 2>/dev/null | head -n 1)}"
+    [ -f "${jar:-}" ] || { echo "no tla2tools jar; set TLA_JAR" >&2; exit 1; }
+    [ -f "${TLA_JRE:-}" ] || { echo "set TLA_JRE to a Temurin 21 linux x64 JRE .tar.gz" >&2; exit 1; }
     gcloud compute instances create "$NAME" --zone="$ZONE" --machine-type="$MACHINE" \
-      --provisioning-model=STANDARD --max-run-duration=12h --instance-termination-action=DELETE \
+      --provisioning-model=STANDARD --no-address --max-run-duration=12h --instance-termination-action=DELETE \
       --image-family=ubuntu-2404-lts-amd64 --image-project=ubuntu-os-cloud \
       --boot-disk-size=100GB --boot-disk-type=pd-ssd --labels=felix=tla-long
     tar="$(mktemp "${TMPDIR:-/tmp}/tla-long.XXXXXX")"
     git archive --format=tar.gz -o "$tar" "$commit" docs/formal scripts
     for _ in 1 2 3 4 5 6 7 8 9 10; do vm true && break; sleep 20; done
-    scp_retry "$tar" "$NAME:tla-src.tgz"
+    scp_retry "$tar" "$jar" "$TLA_JRE" "$NAME:"
+    jarname="$(basename "$jar")"; jrename="$(basename "$TLA_JRE")"
     rm -f "$tar"
     vm "set -e
-      (java -version 2>&1 | grep -q '\"21\.') || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openjdk-21-jre-headless; }
-      rm -rf felix && mkdir felix && tar xzf tla-src.tgz -C felix
+      rm -rf jre felix && mkdir jre felix && tar xzf $jrename -C jre --strip-components=1
+      tar xzf $(basename "$tar") -C felix
+      mkdir -p felix/target/tla && mv $jarname felix/target/tla/
       cd felix && echo $commit > COMMIT
-      nohup env TLC_WORKERS=\$(nproc) scripts/check_tla.sh $CONFIG > ~/tla-long.log 2>&1 &
+      setsid nohup env PATH=\$HOME/jre/bin:\$PATH TLC_WORKERS=\$(nproc) scripts/check_tla.sh $CONFIG > ~/tla-long.log 2>&1 < /dev/null &
       echo started"
     echo "started $CONFIG at $commit on $NAME; poll with: $0 status"
     ;;
