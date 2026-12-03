@@ -94,6 +94,22 @@ pub struct LastEntry {
     pub generation: u64,
 }
 
+/// See [`FrameLog::sync_point`].
+#[derive(Debug)]
+pub struct SyncPoint {
+    /// The active segment when the point was taken.
+    file: std::sync::Arc<crate::fs::File>,
+    size: u64,
+    last: Option<u64>,
+}
+
+impl SyncPoint {
+    /// Sync the segment's data.
+    pub fn sync(&self) -> std::io::Result<()> {
+        crate::io::sync_data(&self.file)
+    }
+}
+
 /// A directory of frame segments read and written as one Raft log.
 ///
 /// Calls are blocking. Appends, truncation and purges take `&mut self`, so
@@ -513,11 +529,48 @@ impl FrameLog {
         Ok(())
     }
 
+    /// Whether the log takes appends: nothing poisoned it or its active
+    /// segment. A write the disk refused leaves both usable.
+    pub fn writable(&self) -> bool {
+        self.check_usable().is_ok() && self.active.is_usable()
+    }
+
+    /// What a sync run without the log must cover: the active segment's file
+    /// and its written length, and the last entry written. Sealed segments
+    /// were synced when they were sealed.
+    pub fn sync_point(&self) -> Result<SyncPoint> {
+        self.check_usable()?;
+        let (file, size) = self.active.sync_point()?;
+        Ok(SyncPoint {
+            file,
+            size,
+            last: self.last.map(|last| last.index),
+        })
+    }
+
+    /// A sync of `point.file` returned. The caller makes sure nothing was cut
+    /// from the log since the point was taken.
+    pub fn synced_by(&mut self, point: &SyncPoint) {
+        if let Ok((active, _)) = self.active.sync_point()
+            && std::sync::Arc::ptr_eq(&active, &point.file)
+        {
+            self.active.synced_to(point.size);
+        }
+        self.synced = self.synced.max(point.last);
+    }
+
     /// Seal the active segment and start the next. The sealed one is synced
     /// first: a later segment on disk means every one before it is whole.
     fn roll(&mut self, start: LogStart) -> Result<()> {
         self.active.sync()?;
-        let next = create_segment(&self.dir, &self.config, start)?;
+        // A failed create may leave part of the new segment behind, which a
+        // second try would trip over, so it stops the log.
+        let next = create_segment(&self.dir, &self.config, start).inspect_err(|err| {
+            self.poisoned = Some(format!(
+                "creating the segment at index {} failed ({err})",
+                start.index
+            ));
+        })?;
         let old = std::mem::replace(&mut self.active, next);
         self.sealed.push(sealed_from(&old));
         self.next_offset = start.offset;

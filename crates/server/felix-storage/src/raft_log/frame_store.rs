@@ -82,6 +82,19 @@ struct Inner {
     /// Syncs that reached the disk.
     #[cfg(test)]
     syncs: AtomicU64,
+    /// Stops fsyncs just before they start, for a test.
+    #[cfg(test)]
+    fsync_gate: (parking_lot::Mutex<FsyncGate>, parking_lot::Condvar),
+    /// Fsyncs that reached the gate.
+    #[cfg(test)]
+    at_fsync: AtomicU64,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct FsyncGate {
+    held: bool,
+    passes: u64,
 }
 
 /// Everything below `through` is on disk. `stopped` is set once the log is
@@ -160,6 +173,10 @@ impl FrameStore {
             }),
             #[cfg(test)]
             syncs: AtomicU64::new(0),
+            #[cfg(test)]
+            fsync_gate: Default::default(),
+            #[cfg(test)]
+            at_fsync: AtomicU64::new(0),
         });
         if let FsyncMode::Periodic { interval } = config.fsync_mode {
             let handle = tokio::runtime::Handle::try_current().map_err(|_| {
@@ -250,9 +267,16 @@ impl Inner {
             Err(error) if is_refusal(&error) && log.next_index() == first => {
                 return Err(refusal(error, None));
             }
-            // A failed write may leave part of the append on disk, so the
-            // log stops rather than write over it. A full disk too: unlike a
-            // record log, a frame log does not cut a refused write back.
+            // A write the disk refused (full, or an I/O error) was cut back
+            // off, so the log is as it was and the append can be tried
+            // again, as a record log's is.
+            Err(error @ (StorageError::Full(_) | StorageError::Io(_)))
+                if log.next_index() == first && log.writable() =>
+            {
+                return Err(refusal(error, Some(records)));
+            }
+            // Anything else may have left part of the append on disk, so the
+            // log stops rather than write over it.
             Err(error) => {
                 self.poison(format!("an append at index {first} failed ({error})"));
                 return Err(refusal(error, None));
@@ -268,27 +292,52 @@ impl Inner {
         Ok(Some((pending, records)))
     }
 
-    /// Sync everything written. The durable bound rises to what the sync
-    /// covered once it returns, and the progress hook is told after.
+    /// Sync everything written. The fsync runs without the log's lock, so
+    /// appends and reads go on meanwhile; the durable bound then rises only
+    /// to the end noted before it, and only if no cut came in between (a cut
+    /// syncs what it keeps and may have let later appends reuse the ids).
+    /// The progress hook is told after.
     fn sync_now(&self) -> Result<()> {
         self.check_usable()?;
-        let through = {
-            let mut log = self.log.write();
-            let through = log.next_index();
-            self.poison_on("a sync", log.sync())?;
-            #[cfg(test)]
-            self.syncs.fetch_add(1, Ordering::Relaxed);
-            through
+        let (point, through, cuts) = {
+            let log = self.log.read();
+            let point = self.poison_on("a sync", log.sync_point())?;
+            (point, log.next_index(), self.cuts.load(Ordering::Acquire))
         };
-        self.durable.send_if_modified(|durable| {
-            let raised = through > durable.through;
-            durable.through = durable.through.max(through);
-            raised
-        });
+        #[cfg(test)]
+        self.hold_fsync();
+        if let Err(err) = point.sync() {
+            return self.poison_on("a sync", Err(StorageError::SyncFailed(err.to_string())));
+        }
+        #[cfg(test)]
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut log = self.log.write();
+            if self.cuts.load(Ordering::Acquire) != cuts {
+                return Ok(());
+            }
+            log.synced_by(&point);
+            self.durable.send_if_modified(|durable| {
+                let raised = through > durable.through;
+                durable.through = durable.through.max(through);
+                raised
+            });
+        }
         if let Some(progress) = self.progress.get() {
             progress();
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn hold_fsync(&self) {
+        let (gate, opened) = &self.fsync_gate;
+        let mut gate = gate.lock();
+        self.at_fsync.fetch_add(1, Ordering::AcqRel);
+        while gate.held && gate.passes == 0 {
+            opened.wait(&mut gate);
+        }
+        gate.passes = gate.passes.saturating_sub(1);
     }
 
     fn synced_now(&self, target: Offset) -> Option<Result<()>> {
@@ -349,6 +398,30 @@ impl FrameStore {
 
     pub(crate) fn syncs(&self) -> u64 {
         self.inner.syncs.load(Ordering::Relaxed)
+    }
+
+    /// Stop every fsync just before it starts, until [`Self::pass_fsyncs`]
+    /// or [`Self::release_fsyncs`].
+    pub(crate) fn hold_fsyncs(&self) {
+        self.inner.fsync_gate.0.lock().held = true;
+    }
+
+    /// Let `count` held fsyncs through.
+    pub(crate) fn pass_fsyncs(&self, count: u64) {
+        let (gate, opened) = &self.inner.fsync_gate;
+        gate.lock().passes += count;
+        opened.notify_all();
+    }
+
+    pub(crate) fn release_fsyncs(&self) {
+        let (gate, opened) = &self.inner.fsync_gate;
+        gate.lock().held = false;
+        opened.notify_all();
+    }
+
+    /// How many fsyncs have reached the point [`Self::hold_fsyncs`] stops at.
+    pub(crate) fn fsyncs_started(&self) -> u64 {
+        self.inner.at_fsync.load(Ordering::Acquire)
     }
 }
 

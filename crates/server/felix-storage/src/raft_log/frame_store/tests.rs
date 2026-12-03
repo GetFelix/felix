@@ -115,6 +115,152 @@ async fn a_callback_and_flushed_wait_for_the_sync() {
     );
 }
 
+/// **Appends and reads go on while an fsync runs, and the sync counts only
+/// what was written before it began.** The first fsync is held while entry
+/// 2 is appended and entry 1 read; once it returns, the durable bound is
+/// entry 1's end, and entry 2 waits for the next fsync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_append_and_a_read_complete_while_an_fsync_is_held() {
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    let store = raft.frame_store().clone();
+    append_flushed(&mut raft, &[blank(1, 0)]).await;
+
+    store.hold_fsyncs();
+    let started = store.fsyncs_started();
+    let mut first = append(&mut raft, &[normal(1, 1, "a")])
+        .await
+        .expect("append");
+    let reached = until(|| store.fsyncs_started() > started).await;
+    // Bounded, and the gate opened before any assert, so a regression fails
+    // here instead of hanging the runtime's blocking threads.
+    let second = tokio::time::timeout(
+        Duration::from_secs(2),
+        append(&mut raft, &[normal(1, 2, "b")]),
+    )
+    .await;
+    let mut reader = raft.get_log_reader().await;
+    let read = tokio::time::timeout(Duration::from_secs(2), reader.try_get_log_entries(1..2)).await;
+    if !(reached && second.is_ok() && read.is_ok()) {
+        store.release_fsyncs();
+    }
+    assert!(reached, "the first sync never reached its fsync");
+    let mut second = second
+        .expect("an append waited for an fsync")
+        .expect("append");
+    let read = read.expect("a read waited for an fsync").expect("read");
+    assert_eq!(
+        read.iter()
+            .map(|entry| entry.log_id.index)
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    assert!(
+        first.as_mut().now_or_never().is_none(),
+        "fired before its fsync"
+    );
+
+    // Let the first fsync through and stop the one entry 2 starts.
+    store.pass_fsyncs(1);
+    let answered = tokio::time::timeout(BOUND, first).await;
+    let next = until(|| store.fsyncs_started() > started + 1).await;
+    let through = store.inner.durable.borrow().through;
+    let early = second.as_mut().now_or_never().is_some();
+    store.release_fsyncs();
+    answered.expect("fires after its fsync").expect("flushed");
+    assert!(next, "entry 2 started no fsync of its own");
+    assert_eq!(
+        through, 2,
+        "the durable bound passed what the fsync covered"
+    );
+    assert!(
+        !early,
+        "entry 2 was answered by an fsync that began before it"
+    );
+    tokio::time::timeout(BOUND, second)
+        .await
+        .expect("fires after its fsync")
+        .expect("flushed");
+    assert_eq!(store.inner.durable.borrow().through, 3);
+}
+
+/// **A cut during an fsync keeps that fsync from vouching for the ids the
+/// cut freed.** Ids 1 and 2 are cut and a new id 1 written while an fsync
+/// that began before the cut is held; when it returns, the durable bound
+/// stays at the cut. Driven on the store, since a Raft log does not cut
+/// while it waits on a flush.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_fsync_that_spans_a_cut_raises_nothing() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 3).await;
+    store.sync().await.expect("sync");
+    put(&store, 3, 2).await;
+
+    store.hold_fsyncs();
+    let started = store.fsyncs_started();
+    let syncing = tokio::spawn({
+        let store = store.clone();
+        async move { store.sync().await }
+    });
+    let reached = until(|| store.fsyncs_started() > started).await;
+    let cut = tokio::time::timeout(Duration::from_secs(2), store.truncate(2)).await;
+    if cut.is_ok() {
+        put(&store, 2, 1).await;
+    }
+    store.release_fsyncs();
+    assert!(reached, "the sync never reached its fsync");
+    cut.expect("a cut waited for an fsync").expect("cut");
+    tokio::time::timeout(BOUND, syncing)
+        .await
+        .expect("synced")
+        .expect("task")
+        .expect("sync");
+    assert_eq!(
+        store.inner.durable.borrow().through,
+        2,
+        "an fsync from before the cut vouched for an id written after it"
+    );
+}
+
+/// Append `count` one-record entries at `first`, written by generation 1.
+async fn put(store: &FrameStore, first: u64, count: u64) {
+    let records = (0..count)
+        .map(|_| AppendRecord {
+            payload: bytes::Bytes::from_static(b"x"),
+            timestamp_micros: 0,
+            mark: RecordMark::None,
+            publisher: None,
+            headers: None,
+        })
+        .collect();
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    let appended = store
+        .append_pending_at_timed(first, records, writers, None)
+        .await
+        .map_err(|_| "refused")
+        .expect("append");
+    assert!(
+        appended.is_some(),
+        "an append at {first} did not follow the log"
+    );
+}
+
+/// Poll `done` for up to [`BOUND`].
+async fn until(done: impl Fn() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + BOUND;
+    while !done() {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    true
+}
+
 /// **Under written commit the callback fires at the write, and `flushed`
 /// waits for a sync.** Under `None` only an explicit sync comes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

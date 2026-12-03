@@ -20,13 +20,14 @@ use crate::{Result, StorageError};
 #[derive(Debug)]
 pub struct FrameWriter {
     path: PathBuf,
-    file: File,
+    /// Shared so a sync can run without the writer: see [`Self::sync_point`].
+    file: std::sync::Arc<File>,
     index_file: File,
     header: FrameSegmentHeader,
     index: FrameIndex,
     spacing: Spacing,
     /// Index entries not yet handed to the OS.
-    unwritten_index: Vec<u8>,
+    unwritten_index: Vec<FrameIndexEntry>,
     /// Where the next index entry goes, or `None` once a write to the index
     /// failed. After that the file may end inside an entry, so nothing more
     /// is added and the next open rebuilds it.
@@ -74,7 +75,7 @@ impl FrameWriter {
         write_at(&index_file, &FrameIndex::file_header(&header), 0)?;
         Ok(Self {
             path: path.to_path_buf(),
-            file,
+            file: std::sync::Arc::new(file),
             index_file,
             header,
             index,
@@ -107,7 +108,7 @@ impl FrameWriter {
             INDEX_HEADER_LEN + scan.index.entries().len() as u64 * FRAME_INDEX_ENTRY_LEN;
         Ok(Self {
             path: path.to_path_buf(),
-            file,
+            file: std::sync::Arc::new(file),
             index_file,
             header: scan.header,
             index: scan.index,
@@ -190,8 +191,21 @@ impl FrameWriter {
             let at = self.size + self.staging.len() as u64;
             positions.push((at, encode_frame(&mut self.staging, frame)));
         }
-        if let Err(err) = write_at(&self.file, &self.staging, self.size) {
-            self.poisoned = Some(format!("frame write failed: {err}"));
+        if let Err(err) = write_frames(&self.file, &self.staging, self.size) {
+            // Some of the bytes may have landed. Cut them back off, so the
+            // file ends at the last whole frame and a retry writes the batch
+            // once, as a record segment does. A rewind that fails leaves the
+            // file's shape unknown.
+            if let Err(rewind) = self.rewind() {
+                self.poisoned = Some(format!(
+                    "frame write failed ({err}) and could not be rewound to {}: {rewind}",
+                    self.size
+                ));
+                return Err(StorageError::Io(std::io::Error::other(format!(
+                    "frame append failed and the segment could not be rewound to {}: {rewind}",
+                    self.size
+                ))));
+            }
             return Err(err.into());
         }
         self.size += self.staging.len() as u64;
@@ -203,7 +217,7 @@ impl FrameWriter {
             };
             if let Some(entry) = self.spacing.observe(entry, len) {
                 self.index.push(entry);
-                self.unwritten_index.extend_from_slice(&entry.encode());
+                self.unwritten_index.push(entry);
             }
         }
         (self.next_index, self.next_offset, self.last_generation) = (index, offset, generation);
@@ -217,17 +231,54 @@ impl FrameWriter {
             self.poisoned = Some(format!("frame sync failed: {err}"));
             return Err(StorageError::SyncFailed(err.to_string()));
         }
-        self.synced = self.size;
-        // Handed to the OS, not synced: a lost entry costs a rebuild.
+        self.synced_to(self.size);
+        Ok(())
+    }
+
+    /// The file and how far it is written, for a sync that runs without the
+    /// writer: sync the file, then hand the size back to
+    /// [`Self::synced_to`]. Appends may go on meanwhile; the sync covers at
+    /// least the bytes written before this.
+    pub(crate) fn sync_point(&self) -> Result<(std::sync::Arc<File>, u64)> {
+        self.check_usable()?;
+        Ok((std::sync::Arc::clone(&self.file), self.size))
+    }
+
+    /// A sync from [`Self::sync_point`] covered the file up to `size`.
+    pub(crate) fn synced_to(&mut self, size: u64) {
+        self.synced = self.synced.max(size);
+        // Handed to the OS, not synced: a lost entry costs a rebuild. Only
+        // entries for synced frames, so none can name a frame a crash took.
+        let covered = self
+            .unwritten_index
+            .iter()
+            .take_while(|entry| entry.position < self.synced)
+            .count();
         if let Some(at) = self.index_end
-            && !self.unwritten_index.is_empty()
+            && covered > 0
         {
-            self.index_end = write_at(&self.index_file, &self.unwritten_index, at)
+            let bytes: Vec<u8> = self.unwritten_index[..covered]
+                .iter()
+                .flat_map(|entry| entry.encode())
+                .collect();
+            self.index_end = write_at(&self.index_file, &bytes, at)
                 .ok()
-                .map(|()| at + self.unwritten_index.len() as u64);
-            self.unwritten_index.clear();
+                .map(|()| at + bytes.len() as u64);
+        }
+        self.unwritten_index.drain(..covered);
+    }
+
+    fn rewind(&mut self) -> std::io::Result<()> {
+        self.file.set_len(self.size)?;
+        #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+        if let Some(err) = crate::fault::injected_rewind_failure() {
+            return Err(err);
         }
         Ok(())
+    }
+
+    pub(crate) fn is_usable(&self) -> bool {
+        self.poisoned.is_none()
     }
 
     fn check_usable(&self) -> Result<()> {
@@ -243,3 +294,18 @@ impl FrameWriter {
 
 #[cfg(test)]
 mod tests;
+
+/// Write a batch of frames at `at`. Takes the segment-write fault from
+/// `crate::fault`, as a record segment's append does: an injected failure
+/// writes half the batch first, like a disk that fills mid-batch.
+fn write_frames(file: &File, bytes: &[u8], at: u64) -> std::io::Result<()> {
+    #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+    {
+        crate::fault::refresh();
+        if let Some(err) = crate::fault::injected_write_failure(crate::io::WriteSite::Segment) {
+            write_at(file, &bytes[..bytes.len() / 2], at)?;
+            return Err(err);
+        }
+    }
+    write_at(file, bytes, at)
+}
