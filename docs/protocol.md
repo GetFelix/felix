@@ -1256,6 +1256,10 @@ What it does not say:
   is expected to run one policy. Nothing on the wire checks it.
 - `quorum` with `fsync: periodic` means a majority has the record written, not
   synced. Losing that majority to a machine crash inside the interval loses it.
+- `quorum` with `fsync: on_commit` means a majority synced the record, and
+  the leader that answers need not be one of them. If the leader's own fsync
+  fails after its followers have synced the record, the publish is acknowledged
+  and the leader's copy stops.
 - It is a view of the stream's settings, not a receipt. The ack of one publish
   can be stronger than reported (a publish this broker forwards to another
   owner is answered after the owner's write whatever `ack_at` says), never

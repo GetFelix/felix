@@ -407,7 +407,10 @@ shard follows from that one error:
   quorum. It cannot save a vote or a set either, so it promises nothing new.
 - **A leader stops leading.** It cannot append, so it acknowledges nothing
   more. It does not keep the role on the strength of what it holds in
-  memory: the records it acknowledged may no longer be on its disk.
+  memory: the records it acknowledged may no longer be on its disk. A
+  record it was flushing when the fsync failed is still acknowledged if a
+  majority of the other copies fsynced it first, since the commit counts
+  only copies that synced it.
 - **The broker says so.** `/ready` answers 503 and names each poisoned log
   with what stopped it. That is broker-wide for now. The decided behaviour is
   per shard ([#2300](https://github.com/GetFelix/felix/issues/2300)): the
