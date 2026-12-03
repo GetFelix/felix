@@ -493,3 +493,73 @@ async fn the_vote_and_commit_id_survive_a_reopen() {
     );
     assert_eq!(all(&raft).await.expect("read").len(), 1);
 }
+
+/// **A close waits for a write already past its check.** Once the close
+/// returns, the store changes nothing in its directory: a purge's removal
+/// that outlived the close would unlink segments that a later open, or a
+/// copy of the closed log, holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the seal lock is held on purpose, to stop a purge part way"
+)]
+async fn nothing_reaches_the_directory_after_a_close() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 5).await;
+    store.sync().await.expect("sync");
+    let segments = {
+        let dir = dir.path().to_path_buf();
+        move || {
+            let mut names: Vec<_> = crate::fs::read_dir(&dir)
+                .expect("dir")
+                .map(|entry| entry.expect("entry").file_name())
+                .filter(|name| {
+                    crate::segment::frame::parse_frame_segment_file_name(
+                        name.to_str().expect("name"),
+                    )
+                    .is_some()
+                })
+                .collect();
+            names.sort();
+            names
+        }
+    };
+    let before = segments();
+
+    // The purge passes its check, then waits for the seal lock, which a
+    // close does not take.
+    let held = store.inner.seal.lock();
+    let purge = tokio::spawn({
+        let store = store.clone();
+        async move { store.trim_before(3).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let closing = tokio::spawn({
+        let store = store.clone();
+        let segments = segments.clone();
+        async move {
+            store.close().await.expect("close");
+            segments()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(held);
+    let at_close = tokio::time::timeout(BOUND, closing)
+        .await
+        .expect("closed")
+        .expect("task");
+    let _ = tokio::time::timeout(BOUND, purge)
+        .await
+        .expect("purged")
+        .expect("task");
+    assert_eq!(
+        segments(),
+        at_close,
+        "the store unlinked a segment after its close returned"
+    );
+    assert!(
+        at_close.len() < before.len(),
+        "the purge removed nothing: {before:?}"
+    );
+}
