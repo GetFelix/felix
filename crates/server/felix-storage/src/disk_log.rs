@@ -52,6 +52,8 @@ pub mod layout;
 mod append;
 pub(crate) use append::Refused;
 mod ballot;
+#[cfg(feature = "raft")]
+pub(crate) use ballot::VoteFile;
 pub(crate) mod crash_point;
 pub(crate) mod dir_lock;
 pub(crate) mod durable_mark;

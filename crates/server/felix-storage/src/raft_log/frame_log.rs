@@ -290,6 +290,44 @@ impl FrameLog {
         Ok(())
     }
 
+    /// Begin `epoch`'s segment now, before its first entry arrives, with
+    /// `purged` as the purged id: the entry just before the epoch. The log
+    /// must end at the epoch's base. The base stays below the purged id,
+    /// and the next entry is the epoch's first.
+    ///
+    /// The epoch must be in the copy's `raft-epoch` file already, so an open
+    /// after a crash here names it too and accepts the new segment, empty or
+    /// not.
+    pub fn open_epoch(&mut self, epoch: EpochStart, purged: u64) -> Result<()> {
+        self.check_usable()?;
+        epoch.check().map_err(StorageError::Unsupported)?;
+        let next = LogStart {
+            index: self.next_index(),
+            offset: self.next_offset,
+        };
+        if epoch.after != next || epoch.first.index != purged.saturating_add(1) {
+            return Err(refused(format!(
+                "{}: an epoch from {:?} to {:?} with purged id {purged} does not start where the log ends, at {next:?}",
+                self.label, epoch.after, epoch.first
+            )));
+        }
+        self.add_epoch(epoch)?;
+        self.purged = Some(self.purged.map_or(purged, |held| held.max(purged)));
+        self.start_epoch(epoch.first)
+    }
+
+    /// Where the oldest segment starts, whatever the purged id.
+    pub fn oldest_index(&self) -> u64 {
+        self.sealed
+            .first()
+            .map_or(self.active.header().first_index, |s| s.header.first_index)
+    }
+
+    /// The last entry on disk, at or below the purged id too.
+    pub fn last_held(&self) -> Option<LastEntry> {
+        self.last
+    }
+
     /// The epoch whose first entry the log waits for: one whose base ends
     /// where the log does and which starts just after `purged`.
     fn waiting_epoch(&self, purged: u64) -> Option<EpochStart> {
@@ -305,10 +343,7 @@ impl FrameLog {
 
     /// The index of the first entry the log holds or will hold.
     pub fn first_index(&self) -> u64 {
-        let oldest = self
-            .sealed
-            .first()
-            .map_or(self.active.header().first_index, |s| s.header.first_index);
+        let oldest = self.oldest_index();
         match self.purged {
             Some(purged) => oldest.max(purged.saturating_add(1)),
             None => oldest,
@@ -658,8 +693,17 @@ impl FrameLog {
     /// The entries with indexes in `from..until`. Refused below the first
     /// index; empty at or past the log's end.
     pub fn read_range(&self, from: u64, until: u64) -> Result<Vec<Frame>> {
+        self.read_from(self.first_index(), from, until)
+    }
+
+    /// As [`Self::read_range`], below the purged id too: a re-formed copy
+    /// serves the base it keeps below its purged id.
+    pub fn read_held(&self, from: u64, until: u64) -> Result<Vec<Frame>> {
+        self.read_from(self.oldest_index(), from, until)
+    }
+
+    fn read_from(&self, first: u64, from: u64, until: u64) -> Result<Vec<Frame>> {
         self.check_usable()?;
-        let first = self.first_index();
         if from < first {
             return Err(StorageError::Trimmed {
                 requested: from,

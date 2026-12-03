@@ -30,7 +30,8 @@ use openraft::type_config::alias::{CommittedLeaderIdOf, LogIdOf};
 use tempfile::{TempDir, tempdir};
 
 use super::codec::{entry_from_record, record_from_entry};
-use super::{EntryCodec, RaftLog};
+use super::frame_log::FrameLogConfig;
+use super::{EntryCodec, FrameStore, FrameStoreConfig, RaftLog};
 use crate::DiskLog;
 use crate::disk_log::WriterAt;
 use crate::log::{
@@ -129,6 +130,42 @@ pub(super) type PagePause = (
 pub(super) fn open(dir: &TempDir) -> RaftLog<Types, Codec> {
     let log = DiskLog::open(dir.path(), "t/ns/raft/0", config()).expect("open");
     RaftLog::new(log, Codec).expect("a Raft log")
+}
+
+/// [`config`] as a frame log takes it.
+pub(super) fn frame_config(fsync_mode: FsyncMode) -> FrameStoreConfig {
+    FrameStoreConfig {
+        frames: FrameLogConfig {
+            segment_bytes: 200,
+            index_spacing_bytes: 48,
+            preallocate: false,
+            repair_checksum_tail: false,
+        },
+        fsync_mode,
+    }
+}
+
+pub(super) fn open_frames(dir: &TempDir) -> RaftLog<Types, Codec, FrameStore> {
+    let store = FrameStore::open(dir.path(), "t/ns/raft/0", frame_config(FsyncMode::OnCommit))
+        .expect("open");
+    RaftLog::on_frames(store, Codec, super::TailBudget::process()).expect("a Raft log")
+}
+
+/// A store a test suite runs over: each test runs once per store.
+pub(crate) trait Backend: super::RaftStore {
+    fn open_raft(dir: &TempDir) -> RaftLog<Types, Codec, Self>;
+}
+
+impl Backend for DiskLog {
+    fn open_raft(dir: &TempDir) -> RaftLog<Types, Codec, Self> {
+        open(dir)
+    }
+}
+
+impl Backend for FrameStore {
+    fn open_raft(dir: &TempDir) -> RaftLog<Types, Codec, Self> {
+        open_frames(dir)
+    }
 }
 
 pub(crate) fn log_id(term: u64, index: u64) -> LogIdOf<Types> {

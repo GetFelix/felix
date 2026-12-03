@@ -37,6 +37,7 @@ mod codec;
 pub mod entry_frame;
 mod flush_queue;
 pub mod frame_log;
+mod frame_store;
 pub(crate) mod held;
 mod hide;
 pub(crate) mod purged;
@@ -58,6 +59,7 @@ mod written;
 pub use crate::disk_log::CarriedFloor;
 pub use codec::EntryCodec;
 pub(crate) use codec::{LogEntry, record_from_entry};
+pub use frame_store::{FramePending, FrameStore, FrameStoreConfig};
 /// The leader id in a log id: for this log, the term. Named in the bounds
 /// of everything generic over [`LogTypes`].
 pub use openraft::type_config::alias::CommittedLeaderIdOf;
@@ -347,6 +349,24 @@ where
 
     /// The log underneath.
     pub fn disk_log(&self) -> &DiskLog {
+        &self.shared.log
+    }
+}
+
+impl<C, K> RaftLog<C, K, FrameStore>
+where
+    C: LogTypes,
+    CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
+    K: EntryCodec<C>,
+{
+    /// Use `store`, a log of batch frames, as a Raft log, with the rules
+    /// [`RaftLog::new`] states for a [`DiskLog`]. No group opens on one yet.
+    pub fn on_frames(store: FrameStore, codec: K, budget: Arc<TailBudget>) -> io::Result<Self> {
+        Self::over(store, codec, budget)
+    }
+
+    /// The frame log underneath.
+    pub fn frame_store(&self) -> &FrameStore {
         &self.shared.log
     }
 }
