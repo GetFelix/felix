@@ -956,7 +956,7 @@ openraft runs each group as its own task with its own timers. It has no
 built-in coalescing or hibernation, but it can be driven from outside: its
 config can turn off the internal heartbeat and election timers
 (`enable_heartbeat`, `enable_elect`, already used in
-`services/felix-controlplane-service/src/raft/handle.rs:161` `enable_elect`), and its trigger
+`services/felix-controlplane-service/src/raft/handle.rs:163` `enable_elect`), and its trigger
 handle starts a heartbeat or an election on demand. A per-broker driver
 (`raft/ticker.rs`) owns the timers for all groups and sends one coalesced
 heartbeat per peer (`raft/beats.rs`). The network layer accepts one batched
