@@ -118,14 +118,17 @@ The example does the control plane calls with `fetch` (Node 18 or later). The
 refresh token works once: every refresh returns a replacement, so the provider
 stores it before it returns. A 403 means the refresh token expired or was
 revoked: run the exchange again (fresh OIDC login) and connect a new client; the
-client keeps the last token until it expires.
+client keeps the last token until it expires. An issuer can turn refresh off for
+its tokens; the exchange then answers with no refresh token, and the provider
+exchanges a current IdP token each time instead.
 
 ```ts
 const CONTROLPLANE = "https://controlplane:8443/v1/tenants/t1";
 
 interface Minted {
   felix_token: string;
-  refresh_token: string;
+  // Absent when the issuer turned refresh off for its tokens.
+  refresh_token?: string;
 }
 
 async function mint(path: string, body: unknown, signal: AbortSignal, bearer?: string): Promise<Minted> {
@@ -142,12 +145,14 @@ async function mint(path: string, body: unknown, signal: AbortSignal, bearer?: s
   return (await res.json()) as Minted;
 }
 
-const exchanged = await mint(
-  "/token/exchange",
-  { requested: ["stream.publish"], resources: ["stream:t1/default/*"] },
-  AbortSignal.timeout(10_000),
-  oidcToken,
-);
+// getOidcToken returns a current IdP token. It is called again whenever the
+// last answer carried no refresh token.
+async function exchange(signal: AbortSignal): Promise<Minted> {
+  const body = { requested: ["stream.publish"], resources: ["stream:t1/default/*"] };
+  return mint("/token/exchange", body, signal, await getOidcToken());
+}
+
+const exchanged = await exchange(AbortSignal.timeout(10_000));
 
 // The client never runs the provider twice at once, so no lock is needed.
 let refreshToken = exchanged.refresh_token;
@@ -156,7 +161,9 @@ const client = await Client.connect("127.0.0.1:5000", "t1", {
   token: exchanged.felix_token,
   caFile,
   tokenProvider: async (signal) => {
-    const minted = await mint("/token/refresh", { refresh_token: refreshToken }, signal);
+    const minted = refreshToken
+      ? await mint("/token/refresh", { refresh_token: refreshToken }, signal)
+      : await exchange(signal);
     refreshToken = minted.refresh_token;
     return minted.felix_token;
   },

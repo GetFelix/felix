@@ -111,32 +111,23 @@ works once: every refresh returns a replacement, so the provider stores it befor
 it returns. A 403 means the refresh token expired or was revoked: run the exchange
 again (fresh OIDC login) and connect a new client; the client keeps the last token
 until it expires. `EnsureSuccessStatusCode` puts the status in the message the
-failing operation reports.
+failing operation reports. An issuer can turn refresh off for its tokens; the
+exchange then answers with no refresh token, and the provider exchanges a
+current IdP token each time instead.
 
 ```csharp
 using System.Net.Http.Json;
 using System.Text.Json.Serialization;
 using Felix;
 
-// Disposed after the client: the provider uses it for every refresh.
+// Disposed after the client: the provider uses it for every exchange and refresh.
 using var http = new HttpClient
 {
     BaseAddress = new Uri("https://controlplane:8443/v1/tenants/t1/"),
     Timeout = TimeSpan.FromSeconds(10),
 };
 
-using var exchange = new HttpRequestMessage(HttpMethod.Post, "token/exchange")
-{
-    Content = JsonContent.Create(new
-    {
-        requested = new[] { "stream.publish", "stream.subscribe" },
-        resources = new[] { "stream:t1/default/*" },
-    }),
-};
-exchange.Headers.Authorization = new("Bearer", oidcToken);
-using var response = await http.SendAsync(exchange);
-var minted = await response.EnsureSuccessStatusCode().Content.ReadFromJsonAsync<Minted>()
-    ?? throw new InvalidOperationException("the control plane returned no token");
+var minted = await ExchangeAsync(CancellationToken.None);
 var refreshToken = minted.RefreshToken;
 
 await using var client = await FelixClient.ConnectAsync(new FelixClientOptions
@@ -146,18 +137,44 @@ await using var client = await FelixClient.ConnectAsync(new FelixClientOptions
     Token = minted.FelixToken,
     TokenProvider = async ct =>
     {
-        using var refreshed = await http.PostAsJsonAsync("token/refresh", new { refresh_token = refreshToken }, ct);
-        var next = await refreshed.EnsureSuccessStatusCode().Content.ReadFromJsonAsync<Minted>(ct)
-            ?? throw new InvalidOperationException("the control plane returned no token");
+        var next = refreshToken is null
+            ? await ExchangeAsync(ct)
+            : await RefreshAsync(refreshToken, ct);
         refreshToken = next.RefreshToken;
         return next.FelixToken;
     },
 });
 
+// GetOidcTokenAsync returns a current IdP token. It is called again whenever
+// the last answer carried no refresh token.
+async Task<Minted> ExchangeAsync(CancellationToken ct)
+{
+    using var exchange = new HttpRequestMessage(HttpMethod.Post, "token/exchange")
+    {
+        Content = JsonContent.Create(new
+        {
+            requested = new[] { "stream.publish", "stream.subscribe" },
+            resources = new[] { "stream:t1/default/*" },
+        }),
+    };
+    exchange.Headers.Authorization = new("Bearer", await GetOidcTokenAsync(ct));
+    using var response = await http.SendAsync(exchange, ct);
+    return await response.EnsureSuccessStatusCode().Content.ReadFromJsonAsync<Minted>(ct)
+        ?? throw new InvalidOperationException("the control plane returned no token");
+}
+
+async Task<Minted> RefreshAsync(string token, CancellationToken ct)
+{
+    using var response = await http.PostAsJsonAsync("token/refresh", new { refresh_token = token }, ct);
+    return await response.EnsureSuccessStatusCode().Content.ReadFromJsonAsync<Minted>(ct)
+        ?? throw new InvalidOperationException("the control plane returned no token");
+}
+
 // Type declarations go after top-level statements.
 record Minted(
     [property: JsonPropertyName("felix_token")] string FelixToken,
-    [property: JsonPropertyName("refresh_token")] string RefreshToken);
+    // Absent when the issuer turned refresh off for its tokens.
+    [property: JsonPropertyName("refresh_token")] string? RefreshToken);
 ```
 
 ## Connect, publish, subscribe
