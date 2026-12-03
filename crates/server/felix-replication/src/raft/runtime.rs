@@ -128,6 +128,11 @@ pub struct RuntimeConfig {
     /// one per four cores, at most 8, and none under eight cores. See
     /// docs/per-shard-raft.md, "Group threads".
     pub group_threads: usize,
+    /// How many threads run cache groups, apart from the stream groups.
+    /// `0` places them as stream groups are placed. Defaults to as many as
+    /// `group_threads`, and one from four cores up where stream groups get
+    /// none.
+    pub cache_threads: usize,
     /// How long a leader holds an append that carries only a new commit
     /// index, for the next append to carry it instead. With no write after
     /// a commit, followers learn it this much later. Shorter than
@@ -167,6 +172,7 @@ impl Default for RuntimeConfig {
             placement: Placement::default(),
             max_elections_at_once: 64,
             group_threads: default_group_threads(),
+            cache_threads: default_cache_threads(),
             commit_hold: Duration::from_millis(1),
             beat_window: Duration::from_millis(1),
         }
@@ -227,17 +233,29 @@ fn start_group_threads(count: usize) -> Option<GroupThreads> {
         .ok()
 }
 
-/// Cache groups' own threads, as many as the stream groups have. Tenants
-/// size caches themselves, so they are not assumed few; separate pools keep
-/// a cache's core from queueing behind stream groups opened in bulk, which
-/// left lease reads waiting seconds (#3470). None when stream groups have
-/// none: every group then shares the work-stealing broker runtime, and a
-/// cache thread there would take back the cores the broker needs.
-fn start_cache_threads(group_threads: usize) -> Option<GroupThreads> {
-    if group_threads == 0 {
+pub(crate) fn default_cache_threads() -> usize {
+    cache_threads_for(std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
+}
+
+/// As many cache group threads as stream group threads, and one from four
+/// cores up where stream groups have none. Separate threads keep a cache's
+/// core from queueing behind stream groups opened in bulk, which left lease
+/// reads waiting seconds (#3470, #3577). Under four cores every group shares
+/// the broker runtime, which has too few workers to give one up.
+pub(crate) fn cache_threads_for(cores: usize) -> usize {
+    match group_threads_for(cores) {
+        0 if cores >= 4 => 1,
+        threads => threads,
+    }
+}
+
+/// Cache groups' own threads, or none when `count` is 0. Tenants size
+/// caches themselves, so they are not assumed few.
+fn start_cache_threads(count: usize) -> Option<GroupThreads> {
+    if count == 0 {
         return None;
     }
-    GroupThreads::start_named(group_threads, "felix-raft-group-cache")
+    GroupThreads::start_named(count, "felix-raft-group-cache")
         .inspect_err(|err| {
             tracing::warn!(error = %err, "could not start the Raft cache group threads, so cache groups share the stream groups' threads");
         })
@@ -777,7 +795,7 @@ impl GroupRuntime {
                 stands_after: OnceLock::new(),
                 placement: config.placement,
                 threads: start_group_threads(config.group_threads),
-                cache_threads: start_cache_threads(config.group_threads),
+                cache_threads: start_cache_threads(config.cache_threads),
                 home: tokio::runtime::Handle::try_current().ok(),
             }),
         })
