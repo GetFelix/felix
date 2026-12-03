@@ -316,6 +316,14 @@ impl FrameLog {
         self.start_epoch(epoch.first)
     }
 
+    /// Take `purged` as the purged id without removing or restarting
+    /// anything. For a caller that, like a Raft log on record segments,
+    /// keeps what is below its purged id until its next purge or append:
+    /// at open it cannot tell a re-form's base from a removal's leftovers.
+    pub fn hide_through(&mut self, purged: u64) {
+        self.purged = Some(self.purged.map_or(purged, |held| held.max(purged)));
+    }
+
     /// Where the oldest segment starts, whatever the purged id.
     pub fn oldest_index(&self) -> u64 {
         self.sealed

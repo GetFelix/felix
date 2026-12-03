@@ -107,9 +107,9 @@ impl FrameStore {
     /// Open the frame log in `dir`, recovering it.
     ///
     /// The purged id and the re-form epochs come from the files a Raft log
-    /// keeps beside its segments (`raft-purged`, `raft-epoch`), so the open
-    /// keeps an epoch's base below its purged id and accepts the jump to the
-    /// epoch's first entry. A saved commit id above the log's end is lowered
+    /// keeps beside its segments (`raft-purged`, `raft-epoch`). Nothing
+    /// below the purged id is removed at open, and the jump to an epoch's
+    /// first entry is accepted. A saved commit id above the log's end is lowered
     /// to it, and one whose entry is of another generation is dropped.
     ///
     /// Under [`FsyncMode::Periodic`] this starts the sync task, so it needs
@@ -123,7 +123,14 @@ impl FrameStore {
             index: start,
             offset: start,
         };
-        let log = FrameLog::open(dir, label, config.frames, start, purged, &epochs)?;
+        // Opened as if nothing were purged, so the open neither removes the
+        // segments below the purged id nor restarts past it: the Raft log
+        // above decides that on its next purge or append, as it does over
+        // a record log (see `removal.rs`).
+        let mut log = FrameLog::open(dir, label, config.frames, start, None, &epochs)?;
+        if let Some(purged) = purged {
+            log.hide_through(purged);
+        }
         let vote = VoteFile::open(dir)?;
         let committed = load_committed(dir, &log)?;
         let tail = log.next_index();

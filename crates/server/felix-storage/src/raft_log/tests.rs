@@ -1,6 +1,7 @@
 //! The read side against logs written the way the write side will write
 //! them: one v9 record per entry, stamped with the entry's term plus one.
 
+mod both;
 mod commit_save;
 #[cfg(feature = "sim")]
 mod crash_points;
@@ -154,17 +155,27 @@ pub(super) fn open_frames(dir: &TempDir) -> RaftLog<Types, Codec, FrameStore> {
 /// A store a test suite runs over: each test runs once per store.
 pub(crate) trait Backend: super::RaftStore {
     fn open_raft(dir: &TempDir) -> RaftLog<Types, Codec, Self>;
+    /// Close the store, so the directory can be opened again.
+    async fn close(raft: RaftLog<Types, Codec, Self>);
 }
 
 impl Backend for DiskLog {
     fn open_raft(dir: &TempDir) -> RaftLog<Types, Codec, Self> {
         open(dir)
     }
+
+    async fn close(raft: RaftLog<Types, Codec, Self>) {
+        raft.disk_log().close().await.expect("close");
+    }
 }
 
 impl Backend for FrameStore {
     fn open_raft(dir: &TempDir) -> RaftLog<Types, Codec, Self> {
         open_frames(dir)
+    }
+
+    async fn close(raft: RaftLog<Types, Codec, Self>) {
+        raft.frame_store().close().await.expect("close");
     }
 }
 
