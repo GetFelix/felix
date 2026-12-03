@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796304431722,
+  "lastUpdate": 1796305743953,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -99660,6 +99660,72 @@ window.BENCHMARK_DATA = {
             "range": "878.56",
             "unit": "us",
             "extra": "trials: 5\nmedian: 1043.00\nmean: 1291.00\nstdev: 878.56\ncv: 68.05%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c862e17c3318fbd14336a0ca1eefbd8448d8c36c",
+          "message": "spec(raft): FelixRaftReplace, moving a shard between brokers (#3361, PR 1) (#3569)\n\n* spec(raft): FelixRaftReplace, moving an in-memory shard between single-voter groups (#3361)\n\nOne shard, one group per placement, the broker lease with drift and\nsuspend, lossy and reordered heartbeats, a close of any length, and the\ncontrol plane's release and report-driven placement as #3526's fix builds\nthem. AtMostOneAdmitting and GenerationsRise pass; twins without the\nreport, the lease, the close's answer check, the lease at the answer, or a\nclock that counts suspend each violate AtMostOneAdmitting, and a witness\nshows a move completes.\n\n* spec(raft): FelixRaftReplace drops answers older than a refusal; smaller PR config\n\nThe heartbeat loop reads only the answer to its current request. Without\nthat, a stale answer confirmed a surrendered broker's routes before its\nshard was placed again, which the code cannot do. Drift and suspend move to\nFelixRaftReplaceDrift.\n\n* spec(raft): FelixRaftReplace measured; README rows, nightly run, Drift unregistered\n\nFelixRaftReplace passes in 1 h 10 min (186.7M distinct states), so it\nweighs 70 and runs nightly. FelixRaftReplaceDrift ran past six hours with\nno violation and is listed unregistered. Every twin violates as declared\nin seconds.",
+          "timestamp": "2026-12-03T13:39:18Z",
+          "tree_id": "b28b042b48767e86cfe33867eb83c0c713210073",
+          "url": "https://github.com/GetFelix/felix/commit/c862e17c3318fbd14336a0ca1eefbd8448d8c36c"
+        },
+        "date": 1796305707576,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 140,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 140.00\nmean: 140.20\nstdev: 0.45\ncv: 0.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 205,
+            "range": "10.70",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 205.00\nmean: 205.00\nstdev: 10.70\ncv: 5.22%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 387,
+            "range": "268.79",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 387.00\nmean: 454.40\nstdev: 268.79\ncv: 59.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 183,
+            "range": "9.65",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 183.00\nmean: 187.80\nstdev: 9.65\ncv: 5.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 384,
+            "range": "243.24",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 384.00\nmean: 483.40\nstdev: 243.24\ncv: 50.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 714,
+            "range": "693.25",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 714.00\nmean: 1007.40\nstdev: 693.25\ncv: 68.82%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
