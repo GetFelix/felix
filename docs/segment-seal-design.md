@@ -191,6 +191,11 @@ handle and a roll sequence number) and `cuts` under one `log.read()`
    sequence, that both syncs succeeded, and that the log is not poisoned.
    Under `log.write()`, rename `pending-<n>.frames` and `.fidx` to their
    real names, update the active path field and mark the slot renamed.
+   The poison check and the rename both run under the failure mutex, so a
+   poison either stops the rename or waits for it to finish. A crash test
+   poisons the store and reboots the simulated disk right away. Without
+   this, a flush that had passed the check could rename on the rebooted
+   disk a provisional segment whose header never arrived.
    Release `log` and the seal lock.
 4. `sync_dir`, with no lock held. It is a journal commit on ext4, and
    truncate and purge take the seal lock on the core path, so neither

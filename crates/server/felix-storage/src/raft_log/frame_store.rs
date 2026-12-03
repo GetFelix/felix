@@ -129,6 +129,9 @@ pub(crate) enum SealStep {
     BeforeRename,
     /// The seal lock is held; `log` is not yet taken.
     InRename,
+    /// The poison was checked and the rename has not run. The failure
+    /// mutex is held, so a poison waits.
+    PoisonChecked,
     /// The active segment was renamed; the directory is not yet synced.
     Renamed,
     /// The directory was synced; the durable bound has not risen.
@@ -288,10 +291,14 @@ impl FrameStore {
 
 impl Inner {
     fn check_usable(&self) -> Result<()> {
+        self.usable(&self.failed.lock())
+    }
+
+    fn usable(&self, failed: &Option<String>) -> Result<()> {
         if self.closed.load(Ordering::Acquire) {
             return Err(StorageError::Closed(self.label.clone()));
         }
-        match &*self.failed.lock() {
+        match failed {
             Some(reason) => Err(StorageError::Poisoned {
                 shard: self.label.clone(),
                 reason: reason.clone(),
@@ -538,9 +545,18 @@ impl Inner {
             let _seal = self.seal.lock();
             #[cfg(test)]
             self.park(SealStep::InRename);
-            self.check_usable()?;
             let mut log = self.log.write();
-            if !self.poison_on("a seal", log.rename_sealed(seal))? {
+            // Checked and renamed under the failure mutex, so a poison
+            // either stops the rename or waits for it. Once `poison` returns,
+            // nothing is renamed: a crash test reboots right after one.
+            let renamed = {
+                let failed = self.failed.lock();
+                self.usable(&failed)?;
+                #[cfg(test)]
+                self.park(SealStep::PoisonChecked);
+                log.rename_sealed(seal)
+            };
+            if !self.poison_on("a seal", renamed)? {
                 return Ok(false);
             }
         }

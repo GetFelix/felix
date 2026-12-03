@@ -549,6 +549,60 @@ async fn a_truncation_against_a_stopped_seal_keeps_exactly_what_it_kept() {
     }
 }
 
+/// **Once a poison returns, the flush renames nothing.** A cut test
+/// poisons the store and then reboots. A flush that checked the poison
+/// just before must not rename on the disk the reboot left, where the new
+/// segment's header may never have arrived: that file would take a live
+/// name and the next open would find interior corruption.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_poison_waits_for_a_rename_it_raced() {
+    for seed in 0..SEEDS {
+        let at = format!("seed {seed}");
+        let sim = Sim::new("poison-rename", seed);
+        let mut raft = sim.open(FsyncMode::OnCommit);
+        let store = raft.frame_store().clone();
+        let _release = Releasing(store.clone());
+        let written = entries(0..30);
+        append_flushed(&mut raft, &written[..20]).await;
+        append(&mut raft, &written[20..26])
+            .await
+            .expect("append")
+            .await
+            .expect("flush");
+        // This append rolls, and the cut tears its first frame, in the new
+        // segment. The roll's flush stops once it has checked the poison,
+        // after the append returns: from there a check of the log waits.
+        store.hold_fsyncs();
+        let landed = arm(&sim, seed);
+        let torn = append(&mut raft, &written[26..]).await.expect("append");
+        assert!(landed.lock().is_some(), "{at}: the cut never went off");
+        store.hold_seal(SealStep::PoisonChecked);
+        store.release_fsyncs();
+        until("the rename's poison check", || {
+            store.seal_reached(SealStep::PoisonChecked) > 0
+        })
+        .await;
+        let dying = store.clone();
+        let root = sim.0.clone();
+        let rebooted = std::thread::spawn(move || {
+            dying.poison("cut".to_owned());
+            sim_fs::reboot(&root).expect("reboot")
+        });
+        // Without a fence the poison and the reboot finish at once, and the
+        // rename released below lands on the rebooted disk.
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while !rebooted.is_finished() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        release(&store);
+        assert!(rebooted.join().expect("reboot"), "{at}: no cut");
+        drop((raft, store, torn));
+
+        let kept = recover(&sim, 26, &written, &at).await;
+        assert!(kept < 30, "{at}: the torn append came back whole");
+    }
+}
+
 /// **The ceiling waits without a lock or a blocking worker.** With one
 /// blocking thread and every flush held back, an append past the ceiling
 /// waits, syncs nothing itself, and finishes once the seal can run.
