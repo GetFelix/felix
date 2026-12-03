@@ -483,7 +483,7 @@ costs.
 
 An idle Raft member measures 115 KB on the pinned openraft, against a budget
 of 160 KiB, and that budget is what a 5,000-member-per-broker gate rests on
-(`raft_memory.rs:144-149` `MEMBER_BUDGET`):
+(`raft_memory.rs:150-155` `MEMBER_BUDGET`):
 
 > `an_idle_member_stays_within_the_designs_memory`: 40 groups on three
 > brokers, each member under the budget.

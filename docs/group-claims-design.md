@@ -344,7 +344,7 @@ term lasts**. Every place on `main` that drops a tracker or forgets it:
 | `delete`, `queue/raft.rs:692` `written` | always, even when the write failed | Unsafe on failure. Forget only once the delete applied; on a refusal or an unsettled write, keep the tracker as for a seek. |
 | `locked`, `queue/raft.rs:932` `locked` | new term, or the registry names another tracker | Safe only with the fold change below: today it compares the registry alone (`queue/raft.rs:451` `tracker`), and an applied seek or delete leaves the registry as it was. |
 | `ShardGroups::apply`, `queue/table.rs:480` `apply` | a dropped entry carried our token | Safe: the fold-dropped case, seen through `locked`. |
-| `ShardGroups::reset`, `raft/machine.rs:141` `reset`, `:1253` `reset` | open, snapshot install | A leader must not reset its live table mid-term. Open precedes leading; a stream member refuses installs today. Assert it. |
+| `ShardGroups::reset`, `raft/machine.rs:141` `reset`, `:1265` `reset` | open, snapshot install | A leader must not reset its live table mid-term. Open precedes leading; a stream member refuses installs today. Assert it. |
 | `ShardGroups::end_term`, `queue/table.rs:509` `end_term` | no caller outside tests | Keep it that way or call it only from `deposed`. |
 | `step_down` from `deposed`, `shards/raft.rs:2672` `step_down` | term over | Safe. |
 | `saw_term`, `queue/raft.rs:1116` `saw_term` | trackers of an older term | Safe. |
@@ -365,7 +365,7 @@ registry. `seek` re-tracks its new incarnation after its own write applies,
 as it does today.
 
 `release` (`queue/raft.rs:1150` `release`) drops only a slot whose tracker is already
-gone. The snapshot-build fold at `raft/machine.rs:823` `reset` resets a private
+gone. The snapshot-build fold at `raft/machine.rs:832` `reset` resets a private
 `ShardGroups`, not the live one. Any new drop site needs the same review, and
 the model's `KeepTrackerInTerm` knob covers all three unsafe rows.
 
@@ -518,7 +518,7 @@ so group entries stop using up stream offsets. Three consequences here:
 2. **Format.** `Configure` and `Attempts` ops, table version 4,
    round-trip and fold tests. Every group still writes
    claims, so no behaviour changes. Tests include the snapshot-build fold
-   (`raft/machine.rs:747` `build_snapshot`): a snapshot built over `Configure` and `Attempts`
+   (`raft/machine.rs:756` `build_snapshot`): a snapshot built over `Configure` and `Attempts`
    entries decodes with the same `settings` and `attempts`. Docs:
    `storage-format.md` "Group records", `per-shard-raft.md` "Consumer
    groups".

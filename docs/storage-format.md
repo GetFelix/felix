@@ -677,7 +677,8 @@ but cannot yet ship membership, counter and group records (see above).
 ### Records as Raft entries
 
 The `raft_log` module of `felix-storage` (cargo feature `raft`) reads a log
-as an openraft log. It adds no bytes to the format. It reads what version 9
+as an openraft log. Over a record log, which only the control plane's
+metadata log is now, it adds no bytes to the format. It reads what version 9
 already stores:
 
 | Raft | Record |
@@ -1037,7 +1038,9 @@ rewritten.
 
 `raft_log::frame_log` keeps a Raft log as a directory of frame segments,
 named `<first index, 20 digits>.frames` with the index beside it as
-`.fidx`. The Raft log does not use it yet; it still writes records.
+`.fidx`. Every stream and cache Raft group keeps its log here. Only the
+control plane's metadata log still stores entries as records (see
+[Records as Raft entries](#records-as-raft-entries)).
 
 - **Every base offset is derived.** An entry's base offset is the previous
   entry's base plus its record count, or plus one when it holds no record,

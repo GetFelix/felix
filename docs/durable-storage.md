@@ -460,9 +460,9 @@ graph LR
 Rules that recovery depends on:
 
 - Offsets are contiguous **within** a segment and **across** the boundary. A gap
-  is corruption, not a shrug. A Raft group's log is a frame log, not a record
-  log, and keeps a re-form's jump in its epoch file instead
-  (`docs/storage-format.md`, "A Raft log of frames").
+  is corruption, not a shrug. A Raft group's log is a frame log, which keeps
+  a re-form's jump in its epoch file (`docs/storage-format.md`, "A Raft log of
+  frames").
 - A batch is never split across segments. Rollover is decided before the write,
   from the projected size, so one append is always one `write` call.
 - A record larger than `segment_size_bytes` gets a segment to itself rather than
@@ -995,16 +995,16 @@ generations from falling survives a roll, a reopen and a truncation. See
 
 ### Batch frames
 
-A Raft log will store each entry as one batch frame (`docs/storage-format.md`,
-"Batch frames"). The format, its scan and a log of frame segments
-(`docs/storage-format.md`, "A Raft log of frames") are built, and so is a
-frame store the Raft log can run on, with its own group commit: one sync
+Every stream and cache Raft group stores each entry as one batch frame
+(`docs/storage-format.md`, "Batch frames"), in a log of frame segments
+(`docs/storage-format.md`, "A Raft log of frames"). Only the control plane's
+metadata log is still a record log. The frame store has its own group commit: one sync
 answers every append waiting when it starts, and an append counts as durable
 only once a sync that began after its write has returned. The fsync runs
 without the log's lock, so appends and reads go on during it, and it counts
 only what was written before it began, unless a truncation came in between.
 A frame write the disk refuses is cut back off and tried again, as a record
-write is. No group opens on it yet.
+write is.
 Recovery treats a frame the way it treats a record above, so the unit it
 keeps or drops is a whole batch. A cut anywhere inside a frame drops that
 frame and everything after it, and the log ends at the previous whole frame.

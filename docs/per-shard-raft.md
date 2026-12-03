@@ -718,8 +718,8 @@ refused, so the group does not form again.
 A kept directory that holds records is deleted once the copy now in the
 shard directory shows all four of these in its own log:
 
-- its saved committed index, the commit offset in the log's replica state
-  on disk, is at or above the kept log's last index. A snapshot install does
+- its saved committed index, the commit the frame log keeps in
+  `raft-committed` on disk, is at or above the kept log's last index. A snapshot install does
   not move it, and the state machine's applied index, which an install
   publishes early, is not used. Neither is the commit offset in memory, which
   is saved behind the call that raises it: after a power cut the copy comes
@@ -1422,8 +1422,9 @@ copied in under a temporary name and synced, then renamed into place. So
 are the kept log's forgotten batches (`producers.forgotten`) and carried
 floor (`raft-floor`), which no record holds; the voter's own are removed
 first, since they describe the log being replaced. Without that a re-send
-of a batch the kept log forgot would be taken as new. A start or restore refuses a frame log, kept or its
-own, until it reads the commit a frame log keeps in `raft-committed`. The kept directory is only read, and
+of a batch the kept log forgot would be taken as new. A start or restore reads a copy's commit, kept or its
+own, from `raft-committed`, and writes it only there, even into a directory it
+has just emptied. The kept directory is only read, and
 read whole before the voter's own log is touched, so a missing or damaged one fails the start with that log intact. A voter holding records past the base cuts
 them. When its saved commit covers any of them (for a copy rebuilt from a kept
 directory, the higher of its own and the kept one's), those records were acknowledged, and
@@ -1700,9 +1701,8 @@ is mostly dead, the group is marked and the plan names the voter set.
 What the implementation stores for this:
 
 - **Each copy keeps its commit index on disk.** It is the log id openraft
-  passes to `save_committed`, kept in the shard's Raft log next to the
-  records (the segment store's commit offset, with the term of the entry
-  there). It is written behind the call and is not fsynced before the
+  passes to `save_committed`, kept in the shard's frame log as
+  `raft-committed`, with the term of the entry there. It is written behind the call and is not fsynced before the
   commit or the client's acknowledgement: after a crash it can read back
   older, never newer, and a stale one only cuts a base shorter. It never
   names an entry the log does not hold: an open lowers a saved id whose
@@ -8334,8 +8334,8 @@ not a weaker flush.
   an unsynced entry. A truncation, a purge and a cache log's admit sync
   first, since under `none` nothing else would.
 - A snapshot, of either shard kind, syncs the log before it is stored.
-- The frame store (`raft_log::frame_store`, no group opens on it yet)
-  keeps these rules: `flushed` rises only after a sync, to the end it noted before it began.
+- The frame store (`raft_log::frame_store`), which every stream and cache
+  group opens on, keeps these rules: `flushed` rises only after a sync, to the end it noted before it began.
 - A failed fsync, the periodic tick's included, wakes every flush waiting
   on the log, and `flushed` stays behind.
 - A crash under `periodic` restarted on `on_commit` rotates, and the
@@ -8427,7 +8427,7 @@ before `save_vote` returns in every mode.
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:253` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |
 | A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:96` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`), read by `felix_replication::raft::reform_report` | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
-| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:771` `sync` | a snapshot never covers an entry above `flushed` |
+| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:780` `sync` | a snapshot never covers an entry above `flushed` |
 | The periodic flusher's failure poisons a Raft log and rotates the copy | `felix-storage/src/disk_log/sync.rs:279` `PeriodicSyncer` | a failed tick rotates, as a failed commit flush does |
 | The re-form reads every reservation and pads above the highest (with the re-form command) | `raft_copy/vouch.rs` (`ReformPlan::first_index`), used by the re-form command | `raft_shards/reform.rs`: `a_relaxed_leader_and_follower_lose_power_and_the_re_form_keeps_every_ack` gives out no offset again |
 | Docs: this page's commit, read-bound and floor claims, `docs/durable-storage.md`, the status table | `docs/` | |
