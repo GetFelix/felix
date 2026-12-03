@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796307657970,
+  "lastUpdate": 1796308971259,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -78676,6 +78676,58 @@ window.BENCHMARK_DATA = {
             "range": "11863.50",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1293146.51\nmean: 1292789.12\nstdev: 11863.50\ncv: 0.92%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e2d7b6bd3de93b7476ce46199393c2dae2ff015f",
+          "message": "fix(storage): the frame writer names io::IoSite after the rename (#3571) (#3582)\n\nMain did not compile after #3574 renamed io::WriteSite to io::IoSite: the frame-log writer merged in between and still named the old type.\n\nSpec-Unaffected: rename only",
+          "timestamp": "2026-12-03T06:34:51-08:00",
+          "tree_id": "9dbbfc540010b2c1002c3ccacb8e3e850f92ee36",
+          "url": "https://github.com/GetFelix/felix/commit/e2d7b6bd3de93b7476ce46199393c2dae2ff015f"
+        },
+        "date": 1796308970352,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 588223.88,
+            "range": "43765.23",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 588223.88\nmean: 571554.06\nstdev: 43765.23\ncv: 7.66%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 588223.88,
+            "range": "43765.23",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 588223.88\nmean: 571554.06\nstdev: 43765.23\ncv: 7.66%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 128102.97,
+            "range": "9882.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 128102.97\nmean: 124174.81\nstdev: 9882.56\ncv: 7.96%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1281029.68,
+            "range": "98825.65",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1281029.68\nmean: 1241748.13\nstdev: 98825.65\ncv: 7.96%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
