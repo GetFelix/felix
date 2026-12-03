@@ -38,6 +38,7 @@ mod idempotent;
 mod identity;
 mod lease;
 mod membership;
+mod pipeline;
 mod propose;
 mod purge;
 mod quiet_log;
@@ -213,6 +214,19 @@ struct Net {
     /// Every vote and pre-vote request that reached the network's far end,
     /// with how it was answered.
     votes: parking_lot::Mutex<Vec<VoteSeen>>,
+    /// While set, appends that carry entries take a turn as the listener
+    /// gives them (`peer/order.rs`), in the order they are handed over.
+    in_turn: std::sync::atomic::AtomicBool,
+    order: Arc<crate::peer::Order>,
+    /// While set, every other append that carries entries to a broker is held
+    /// until the one after it has been handled, or 50 ms, so the later one
+    /// gets there first unless it waits for its turn.
+    swap_pairs: std::sync::atomic::AtomicBool,
+    /// Appends that carry entries handed over, by broker, while swapping,
+    /// and what the held one waits on.
+    swapped: parking_lot::Mutex<HashMap<String, (u64, Arc<tokio::sync::Notify>)>>,
+    /// Appends refused for a missing previous entry, while `swap_pairs` is set.
+    refusals: std::sync::atomic::AtomicU64,
 }
 
 /// A vote or pre-vote request and its answer.
@@ -277,6 +291,27 @@ fn sender(request: &Request) -> Option<&str> {
 impl RaftTransport for Net {
     async fn send(&self, mut request: RaftRequest) -> Result<RaftReply, Refused> {
         use std::sync::atomic::Ordering::Relaxed;
+        // Before anything waits: the order sends start in is the order sent.
+        let entries = matches!(&request.body, Request::Append(rpc) if !rpc.entries.is_empty());
+        let turn = (entries && self.in_turn.load(Relaxed)).then(|| {
+            use std::hash::{Hash, Hasher};
+            let mut key = std::collections::hash_map::DefaultHasher::new();
+            (&request.group, request.to()).hash(&mut key);
+            self.order.take(key.finish())
+        });
+        let swapping = entries && self.swap_pairs.load(Relaxed);
+        let swap = swapping.then(|| {
+            let mut swapped = self.swapped.lock();
+            let (nth, handled) = swapped.entry(request.to().broker.to_string()).or_default();
+            *nth += 1;
+            (*nth % 2 == 1, Arc::clone(handled))
+        });
+        if let Some((true, handled)) = &swap {
+            let next = handled.notified();
+            tokio::pin!(next);
+            next.as_mut().enable();
+            let _ = tokio::time::timeout(Duration::from_millis(50), next).await;
+        }
         self.sent.fetch_add(1, Relaxed);
         if request.beat.alone {
             self.alone_beats.fetch_add(1, Relaxed);
@@ -406,9 +441,22 @@ impl RaftTransport for Net {
             matches!(request.body, Request::PreVote(_)) && self.late_pre_vote_grants.load(Relaxed);
         let vote_to = asker.map(|asker| (asker.clone(), request.to().clone()));
         let answer = match runtime {
-            Some(runtime) => runtime.handle_unchecked(request).await,
+            Some(runtime) => runtime.handle_unchecked_in_turn(request, turn).await,
             None => Err(Refused::Unreachable(format!("{broker} is down"))),
         };
+        if let Some((false, handled)) = &swap {
+            handled.notify_waiters();
+        }
+        if swapping
+            && matches!(
+                &answer,
+                Ok(RaftReply(super::network::Reply::Append(Err(
+                    openraft::raft::AppendError::Conflict { .. }
+                ))))
+            )
+        {
+            self.refusals.fetch_add(1, Relaxed);
+        }
         if let Some((from, to)) = vote_to {
             let answer = match &answer {
                 Ok(RaftReply(super::network::Reply::Vote(vote))) if vote.vote_granted => {
@@ -1618,6 +1666,136 @@ async fn a_slow_answer_does_not_make_openraft_back_off() {
     assert!(
         matches!(error, RPCError::Network(_)),
         "a slow answer must rank low, got {error:?}"
+    );
+}
+
+/// A requester to a broker that answers nothing: a call sent while `hang` is
+/// set never returns, and every other call finds this broker's in-flight
+/// budget full.
+struct HungThenBusy(Arc<std::sync::atomic::AtomicBool>);
+
+impl crate::peer::PeerRequester for HungThenBusy {
+    async fn request(
+        &self,
+        node_id: &str,
+        _addr: std::net::SocketAddr,
+        _message: felix_wire::internal::InternalMessage,
+    ) -> Result<felix_wire::internal::InternalMessage, crate::peer::PeerError> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Err(crate::peer::PeerError::Busy {
+            node_id: node_id.into(),
+            detail: "full".into(),
+        })
+    }
+
+    async fn capabilities(
+        &self,
+        _node_id: &str,
+        _addr: std::net::SocketAddr,
+    ) -> Result<felix_wire::internal::PeerCapabilities, crate::peer::PeerError> {
+        Ok(felix_wire::internal::PeerCapabilities::RAFT)
+    }
+
+    async fn raft_offer(
+        &self,
+        _node_id: &str,
+        _addr: std::net::SocketAddr,
+    ) -> Result<crate::peer::RaftOffer, crate::peer::PeerError> {
+        Ok(crate::peer::RaftOffer {
+            capabilities: felix_wire::internal::PeerCapabilities::RAFT,
+            layouts: Some(super::wire::LAYOUTS),
+        })
+    }
+}
+
+/// A black-holed broker fills this broker's budget, so later appends are
+/// never sent. Those must not count as answers, or the timeouts of the
+/// appends stuck in flight never add up to the broker being down.
+#[tokio::test(start_paused = true)]
+async fn a_full_local_budget_does_not_hide_a_hung_peer_from_the_down_count() {
+    use openraft::errors::RPCError;
+    use openraft::network::RPCOption;
+    use openraft::raft::AppendEntriesRequest;
+    use openraft_multi::GroupRouter;
+    let (pace, _) = pace();
+    let hang = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let reach = Arc::new(super::reach::Reach::new(
+        tokio::time::Instant::now(),
+        Duration::from_secs(1),
+    ));
+    let addresses: Arc<dyn super::peer::PeerAddresses> =
+        Arc::new(|_: &str| Some("127.0.0.1:1".parse().expect("addr")));
+    let router = Arc::new(super::network::Router::new(
+        Arc::new(super::peer::PeerTransport::new(
+            HungThenBusy(Arc::clone(&hang)),
+            addresses,
+        )),
+        Arc::new(pace),
+        Arc::new(super::lease::Lease::new(Duration::from_secs(1))),
+        Arc::new(super::written::Reports::new()),
+        Arc::clone(&reach),
+        Arc::new(super::reach::Refusals::new(group(0))),
+        0,
+        Arc::new(self::timers().raft(ShardKind::Stream).expect("timers")),
+        Arc::default(),
+    ));
+    let append = |router: Arc<super::network::Router>| {
+        tokio::spawn(async move {
+            let vote = <VoteOf<ShardTypes> as RaftVote>::from_leader_id(
+                LeaderIdOf::<ShardTypes>::new(2, MemberId::new("a", 1)),
+                true,
+            );
+            let append = AppendEntriesRequest {
+                vote,
+                prev_log_id: None,
+                entries: Vec::new(),
+                leader_commit: None,
+            };
+            router
+                .append_entries(
+                    MemberId::new("b", 1),
+                    group(0),
+                    append,
+                    RPCOption::new(Duration::from_secs(1)),
+                )
+                .await
+        })
+    };
+    // One append in flight at the start and one sent later, each hanging
+    // until its deadline, with unsent appends between them every 100 ms.
+    let first = append(Arc::clone(&router));
+    tokio::task::yield_now().await;
+    hang.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut later = None;
+    for tick in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if tick == 11 {
+            hang.store(true, std::sync::atomic::Ordering::SeqCst);
+            later = Some(append(Arc::clone(&router)));
+            tokio::task::yield_now().await;
+            hang.store(false, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            let error = append(Arc::clone(&router))
+                .await
+                .expect("join")
+                .expect_err("not sent");
+            assert!(
+                matches!(error, RPCError::Network(_)),
+                "an unsent append must not back openraft off, got {error:?}"
+            );
+        }
+    }
+    first.await.expect("join").expect_err("timed out");
+    later
+        .expect("sent")
+        .await
+        .expect("join")
+        .expect_err("timed out");
+    assert!(
+        reach.down("b"),
+        "unsent appends kept resetting the failures of a peer that answers nothing"
     );
 }
 

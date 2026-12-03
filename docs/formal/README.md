@@ -116,6 +116,20 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftElectLive.cfg` | `FelixRaftElect.tla`: three voters, one crash or cut, one timeout while a round is open, five terms, under weak fairness (`LiveSpec`, no symmetry) | pass `ElectionSettles` and `EventuallyServes` (33k distinct states, seconds) |
 | `FelixRaftElectLiveFaults.cfg` | the same with two faults and eight terms. At six it fails on the bound: a pre-vote that passed before a new leader's heartbeat arrived stands anyway, deposes that leader, and the last term goes to a candidate with the shorter log | pass the same and `TermsLeft` (587k distinct states, about a minute) |
 | `FelixRaftElectLiveSlack.cfg` | `FelixRaftElectLive.cfg` with six terms | pass the same and `TermsLeft`, no member reaches the sixth term (the same 33k states) |
+| `FelixRaftPipeline.cfg` | `FelixRaftPipeline.tla`: three brokers, two terms, one write, two appends in flight per lane, three sends, a network that loses, duplicates and reorders | pass `OneLeaderPerTerm`, `LogMatching`, `LeaderCompleteness`, `StateMachineSafety`, `AckedSurvive`, `MatchTrue`, `ConflictAboveMatch` (157M distinct, 3 h 25 min on a CI runner; checked nightly, not on pull requests) |
+| `FelixRaftPipelineSmall.cfg` | the same with two sends | pass the same |
+| `FelixRaftPipelineSmallAcceptGap.cfg` | `FelixRaftPipelineSmall.cfg` with a follower that takes an append it cannot place | violate `LogMatching` |
+| `FelixRaftPipelineSmallEveryConflict.cfg` | `FelixRaftPipelineSmall.cfg` with a client that passes every refusal on | violate `ConflictAboveMatch` |
+| `FelixRaftPipelineWide.cfg` | the same with three in flight | pass the same (165M distinct, 3 h 37 min on a CI runner); checked nightly, not on pull requests |
+| `FelixRaftPipelineAcceptGap.cfg` | a follower takes an append whose previous entry it does not hold | violate `LogMatching` |
+| `FelixRaftPipelineEveryConflict.cfg` | the client passes on a refusal behind an acknowledgement | violate `ConflictAboveMatch` |
+| `FelixRaftPipelineReachTwo.cfg` | reachability: two appends in flight on one lane | violate `NeverTwoInFlight` |
+| `FelixRaftPipelineReachQuiet.cfg` | reachability: a session ends on a refusal that openraft is not given | violate `NeverQuietEnd` |
+| `FelixRaftPipelineCrash.cfg` | three sends and one crash that drops a broker's unsynced entries and the answers waiting on them | no violation in five hours, 460M distinct, unfinished; CI checks the two below instead |
+| `FelixRaftPipelineCrashSmall.cfg` | the crash configuration with one term | pass the same (7.8M distinct, 10 minutes) |
+| `FelixRaftPipelineCrashBlank.cfg` | the crash configuration with no client write | pass the same (103M distinct, 1 h 12 min on a CI runner); checked nightly, not on pull requests |
+| `FelixRaftPipelineCrashSmallAckUnsynced.cfg` | `FelixRaftPipelineCrashSmall.cfg` with a follower that answers before its sync | violate `AckedSurvive` |
+| `FelixRaftPipelineCrashAckUnsynced.cfg` | a follower answers an append before its sync, and a crash drops the entry | violate `AckedSurvive` |
 | `FelixRaftElectLiveFaultsSlack.cfg` | `FelixRaftElectLiveFaults.cfg` with nine terms | pass the same and `TermsLeft` (the same 587k states) |
 | `FelixRaftElectLiveSplits.cfg` | no faults, three terms, timeouts not staggered (`Staggered = FALSE`) | violate `ElectionSettles` (7k distinct states): all three pass their pre-vote before any stands, stand in one term, and do it again until no term is left |
 | `FelixRaftElectLiveNoOpen.cfg` | no faults, two terms, the commit of the blank entry not owed (`NoOpenSpec`) | violate `EventuallyServes` (535 distinct states): a leader is elected and never opens |
@@ -1191,6 +1205,40 @@ What the model shows about the restore time line:
   `Apart` below what that skew needs and `...SkewStep.cfg` raises `Step`, the
   offsets a relaxed re-form skips, and both reuse an offset. That is the
   bound `E > 2D + 2B/R` in the design.
+
+### Appends in flight to a follower
+
+`FelixRaftPipeline.tla` models the client of `raft/network/client.rs`: up to
+`Window` appends in flight to each follower, answered to openraft in the order
+they went out, over a network that loses, duplicates and reorders every
+message. The follower is openraft's: it takes an append only when it holds the
+entry before it, and cuts its log only where an entry's term differs. The
+first answer of a session reaches openraft whatever it is; a refusal behind an
+acknowledgement ends the session without reaching it, and openraft resends
+from what was acknowledged. Elections are one step. A follower answers an
+append once its entries are synced, and a crash keeps only the synced prefix
+and the term, so a window's later appends can reach a follower that has lost
+the earlier ones (`FelixRaftPipelineCrash.cfg`). A follower that answers
+before its sync loses an acknowledged entry
+(`FelixRaftPipelineCrashAckUnsynced.cfg`). Both checked crash configurations
+reach the case the window adds: a follower crashes with two appends in
+flight to it, and the leader then resends an entry the crash dropped. A
+temporary invariant saying this never happens failed at three sends and held
+over the whole state space at two (run 47072518129), so both use three.
+The model's follower may take an
+append while earlier answers wait on a sync, in any delivery order. Felix's
+follower takes a leader's next append only after openraft has answered the
+one before, which is one of the behaviours the model checks.
+`docs/per-shard-raft.md`, "Appends in flight to a follower", has the design.
+
+`MatchTrue` says a leader never counts a follower of its term as holding more
+than it does, which is what keeps a reordered append from forming a false
+majority. `ConflictAboveMatch` is openraft's own assertion: it never hears of a
+refusal at an entry it already counts as held.
+
+Not modelled: a follower here answers only after its fsync, so the early
+acknowledgement of a `Quorum` write on a written majority (`FelixRaftWritten.tla`)
+is not checked with appends in flight (#3566).
 
 ### Raft election liveness
 
