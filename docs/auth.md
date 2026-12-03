@@ -273,7 +273,11 @@ Example:
    narrows each one separately, so one token can subscribe to one stream and
    publish to another. See [Narrowing by pairs](#narrowing-by-pairs).
 7) A Felix access token is minted for the requested `audience`, along with a
-   refresh token, and both are returned.
+   refresh token, and both are returned. The access token expires
+   `FELIX_EXCHANGE_TOKEN_TTL_SECONDS` from now or at the upstream token's
+   `exp`, whichever is sooner, so a 60-second IdP token gives a Felix token
+   good for at most 60 seconds. How long the refresh token lasts, and whether
+   there is one, is in [Refresh lifetime](#refresh-lifetime).
 
 If no permissions remain, the exchange returns `403`. The one exception is a
 delegating gateway's connection-only token; see
@@ -417,6 +421,38 @@ every record, so there is no grace period for them.
 `FELIX_REFRESH_TOKEN_TTL_SECONDS` (default 30 days) bounds a refresh token that
 is stolen and *never used*; one that is used produces a replay, which ends the
 chain immediately.
+
+### Refresh lifetime
+
+A refresh chain's end is fixed when the exchange starts it. Each refresh hands
+back a replacement that expires when the chain's first token did, so
+`refresh_expires_in` counts down across rotations and a chain that refreshes
+every few minutes still ends on schedule. Once it ends, the holder exchanges a
+new IdP token.
+
+The exchange picks the chain's length as the shortest of:
+
+- `FELIX_REFRESH_TOKEN_TTL_SECONDS`, the global default;
+- the issuer's `refresh_ttl_seconds`, if set (see
+  [Admin API](#admin-api-preferred));
+- the IdP token's `felix_refresh_ttl` claim, if present: a non-negative
+  integer number of seconds.
+
+So an issuer can shorten the chain for one token, or for all of its tokens,
+but never lengthen it past the global setting. A `felix_refresh_ttl` that is
+not a non-negative integer (a string, a negative or fractional number, `null`)
+refuses the exchange with `401`. Ignoring it would hand out the longer default
+the issuer asked to avoid.
+
+If the result is 0, the exchange issues no refresh token: the response leaves
+out `refresh_token` and `refresh_expires_in`, and the caller exchanges a fresh
+IdP token when the access token runs out. This suits short-lived agent
+credentials, where an IdP token meant to last five minutes should not become a
+month of Felix access. A client that requires `refresh_token` in every
+exchange answer must be updated before its issuer is set to 0.
+
+An issuer without `refresh_ttl_seconds`, whose tokens carry no
+`felix_refresh_ttl`, gets the global default, as before.
 
 To cut off a principal without waiting out any token's expiry, revoke it.
 Every refresh chain it holds ends at once, and so does every broker stream its
@@ -1442,6 +1478,14 @@ Notes:
 - A tenant trusts at most 16 issuers: adding a seventeenth, or bootstrapping with more, is refused with `400`. A tenant already over the bound keeps working and can edit its issuers.
 - `max_token_lifetime_seconds` (1 to 86400, default unset) refuses a token
   whose `exp - iat` is larger.
+- `refresh_ttl_seconds` (default unset) caps the refresh chain an exchange of
+  this issuer's tokens starts; `0` issues no refresh token. It never raises the
+  chain past `FELIX_REFRESH_TOKEN_TTL_SECONDS`. See
+  [Refresh lifetime](#refresh-lifetime). A tenant admin can change it without
+  `tenant.manage:cluster:*`, since it changes how long Felix tokens last, not
+  which IdP tokens are accepted. On the Raft metadata store a write that sets
+  it, to 0 included, needs every member at metadata level 59 and is refused
+  with `409` until then. Existing chains keep the length they started with.
 - A cluster that runs on the Raft metadata store applies `jwks`,
   `single_use_jti` and `max_token_lifetime_seconds` from metadata level 43, so
   an older member cannot drop them; a write that sets one waits until every
@@ -1534,6 +1578,10 @@ Response:
 }
 ```
 
+`expires_in` is shorter than the access TTL when the IdP token expires
+sooner. `refresh_token` and `refresh_expires_in` are absent when the refresh
+lifetime comes to 0; see [Refresh lifetime](#refresh-lifetime).
+
 ### Token Refresh
 
 ```
@@ -1563,6 +1611,9 @@ Response:
   "refresh_expires_in": 2592000
 }
 ```
+
+`refresh_expires_in` is the time left on the chain. Rotation never moves the
+chain's end.
 
 **Store the replacement before using the new access token.** The token you
 presented is already spent; losing the replacement means re-exchanging.

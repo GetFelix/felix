@@ -111,9 +111,18 @@ Content-Type: application/json
 ```
 
 The answer has the same shape as the exchange's. A refresh token works once;
-each refresh returns its replacement. It lasts `FELIX_REFRESH_TOKEN_TTL_SECONDS`
-(30 days by default). The token keeps the audience its exchange chose, and
-naming a different `audience` is a `400`.
+each refresh returns its replacement. The chain lasts
+`FELIX_REFRESH_TOKEN_TTL_SECONDS` (30 days by default) from the exchange, and a
+replacement expires when the chain does, so `refresh_expires_in` counts down.
+The token keeps the audience its exchange chose, and naming a different
+`audience` is a `400`.
+
+The exchange's `expires_in` is shorter than the access TTL when the IdP token
+expires sooner, since the Felix token never outlives it. The issuer's
+`refresh_ttl_seconds` and the IdP token's `felix_refresh_ttl` claim (seconds)
+can shorten the chain but never lengthen it. When the shortest of the three is
+0, the exchange answers without `refresh_token` and `refresh_expires_in`. A
+malformed `felix_refresh_ttl` refuses the exchange with `401`.
 
 ### POST /v1/tenants/{tenant_id}/token/delegate
 
@@ -170,6 +179,10 @@ Required fields:
   as a JWKS document, so the control plane never fetches for the issuer)
 - optional `single_use_jti` (accept each token's `jti` once) and
   `max_token_lifetime_seconds` (refuse a token whose `exp - iat` is larger)
+- optional `refresh_ttl_seconds`: the longest refresh chain an exchange of this
+  issuer's tokens starts, never past `FELIX_REFRESH_TOKEN_TTL_SECONDS`. `0`
+  issues no refresh token. Setting it needs every control plane member at
+  metadata level 59 (`409` until then)
 
 ### Admin API: IdP Issuers
 

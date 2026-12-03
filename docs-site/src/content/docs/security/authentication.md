@@ -257,9 +257,21 @@ Response:
 {
   "felix_token": "<jwt>",
   "expires_in": 900,
-  "token_type": "Bearer"
+  "token_type": "Bearer",
+  "refresh_token": "<opaque>",
+  "refresh_expires_in": 2592000
 }
 ```
+
+The Felix token never outlives the OIDC token it came from: it expires after
+`FELIX_EXCHANGE_TOKEN_TTL_SECONDS` or at the OIDC token's `exp`, whichever
+comes first. The refresh chain lasts `FELIX_REFRESH_TOKEN_TTL_SECONDS` (30
+days by default) from the exchange, and refreshing never moves that end. An
+issuer can shorten it with `refresh_ttl_seconds` in its config, and one token
+can shorten it further with a `felix_refresh_ttl` claim, in seconds. Neither
+can lengthen it. At 0 there is no refresh token and both refresh fields are
+left out of the response. A `felix_refresh_ttl` that is not a non-negative
+integer refuses the exchange with `401`.
 
 The request body can only narrow the permissions RBAC grants. It cannot widen
 them. `requested` keeps the listed actions and `resources` the listed objects,
