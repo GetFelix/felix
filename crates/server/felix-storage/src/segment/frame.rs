@@ -16,6 +16,17 @@ use crate::segment::format::{
 };
 use crate::{Corruption, CorruptionKind};
 
+/// One past the offsets of a frame at `base_offset` holding `count`
+/// records: the base offset the frame after it must carry in the same
+/// segment. `None` past `u64::MAX`.
+///
+/// Every frame takes at least one offset, records or not, so a Raft log's
+/// offsets still equal its indexes. Frames that hold no record stop taking
+/// one in a later change, and this is the one place it changes.
+pub fn offset_after(base_offset: Offset, count: u32) -> Option<Offset> {
+    base_offset.checked_add(u64::from(count.max(1)))
+}
+
 pub mod index;
 pub mod reader;
 pub mod scan;

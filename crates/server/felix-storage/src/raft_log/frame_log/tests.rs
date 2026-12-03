@@ -34,11 +34,11 @@ const START: LogStart = LogStart {
 };
 
 fn open(dir: &Path, purged: Option<u64>) -> Result<FrameLog> {
-    FrameLog::open(dir, LABEL, config(), START, purged)
+    FrameLog::open(dir, LABEL, config(), START, purged, &[])
 }
 
 fn open_at(dir: &Path, purged: Option<u64>, start: LogStart) -> Result<FrameLog> {
-    FrameLog::open(dir, LABEL, config(), start, purged)
+    FrameLog::open(dir, LABEL, config(), start, purged, &[])
 }
 
 /// A segment at `first` as a crash during its creation leaves it.
@@ -630,3 +630,5 @@ fn a_sync_covers_what_was_appended_before_it() {
 
 #[cfg(feature = "sim")]
 mod crash_points;
+
+mod epochs;
