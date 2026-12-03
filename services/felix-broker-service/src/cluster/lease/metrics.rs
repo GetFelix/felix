@@ -17,8 +17,8 @@ pub const LEASE_REFUSALS_TOTAL: &str = "felix_broker_lease_refusals_total";
 
 pub const BOUNDARY_ADMISSION: &str = "admission";
 pub const BOUNDARY_COMMIT: &str = "commit";
-/// A `Quorum` write a majority held, not acknowledged because the lease
-/// lapsed while it waited.
+/// A write already in the log, or a state read, not answered because the
+/// lease lapsed before the answer went out.
 pub const BOUNDARY_ACK: &str = "ack";
 /// A read of a shard this broker leads, refused because another broker may
 /// be leading it by now.

@@ -20,6 +20,7 @@
 //! ask. See "Leases" in `docs/replication-design.md`.
 
 use felix_common::random::HashMap;
+use felix_replication::engine::CommitError;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 
@@ -211,6 +212,20 @@ impl ShardFence {
             .is_none_or(|gate| generation >= gate.abandoned_below.load(SeqCst))
     }
 
+    /// Refuse to acknowledge a write once the lease has lapsed, read against
+    /// the clock. The write may already be in the log, so the refusal
+    /// reports its outcome as unknown.
+    pub(crate) fn answer_lease(&self) -> Result<(), CommitError> {
+        if self.lease_valid() {
+            return Ok(());
+        }
+        lease_metrics::record_refusal(lease_metrics::BOUNDARY_ACK);
+        Err(CommitError::LeadershipLost {
+            what: "write",
+            detail: "this broker's control-plane lease lapsed",
+        })
+    }
+
     /// Whether `key` is closed with no write in flight, so its log cannot grow
     /// until it is opened again. True for a shard that was never opened here.
     pub fn quiesced(&self, key: &ShardKey) -> bool {
@@ -258,21 +273,28 @@ pub fn enter(
 }
 
 /// Refuse a successful `result` for a write admitted to `key` at `generation`
-/// if the shard was closed and abandoned since (see [`ShardFence::abandon`]).
+/// if the shard was closed and abandoned since (see [`ShardFence::abandon`]),
+/// or if the lease lapsed since the claim (see [`ShardFence::answer_lease`]).
 /// Called right before the answer goes out. Nothing to check on a
 /// single-node broker.
-pub fn answer<T, E: From<Fenced>>(
+pub fn answer<T, E: From<Fenced> + From<CommitError>>(
     ingress: Option<&IngressRouter>,
     key: Option<&ShardKey>,
     generation: u64,
     result: Result<T, E>,
 ) -> Result<T, E> {
-    match (ingress, key, &result) {
-        (Some(ingress), Some(key), Ok(_)) if !ingress.fence().answerable(key, generation) => {
-            Err(Fenced::NotServing.into())
-        }
-        _ => result,
+    let (Some(ingress), Some(key), Ok(_)) = (ingress, key, &result) else {
+        return result;
+    };
+    let fence = ingress.fence();
+    if !fence.answerable(key, generation) {
+        return Err(Fenced::NotServing.into());
     }
+    // The claim checked the lease, but the write can take any time to become
+    // durable. A broker that lost the lease meanwhile may already have been
+    // replaced, and the new owner's history does not hold this write.
+    fence.answer_lease()?;
+    result
 }
 
 /// [`enter`], for a write that may already hold a guard from admission.

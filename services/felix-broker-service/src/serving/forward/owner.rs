@@ -292,6 +292,17 @@ impl ForwardingHandler {
                         .await
                         .into_publish_answer(correlation_id);
                 }
+                // The lease lapsed after the claim: a successor may own the
+                // shard without this write, so its outcome is unknown.
+                if let Err(err) = self.ingress.fence().answer_lease() {
+                    metrics::record_served(metrics::OUTCOME_ERROR);
+                    let code = if publish.producer.is_some() {
+                        ErrorCode::LeadershipLost
+                    } else {
+                        ErrorCode::StorageFailed
+                    };
+                    return error(correlation_id, code, err.to_string());
+                }
                 metrics::record_served(metrics::OUTCOME_OK);
                 InternalMessage::ForwardPublishOk(ForwardPublishOk::new(
                     correlation_id,
