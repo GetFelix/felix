@@ -234,8 +234,8 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftGroupsReachSecondRound.cfg` | witness: in `LeaderClaimsRounds`' scope a redriven record's retry writes its count again | violate `NeverSecondRound` |
 | `FelixRaftGroupsTransferOps.cfg` | `leader`, two records, two attempts, one switch, one planned transfer and seeks, six entries | not registered: no violation in six hours on a CI runner (263M distinct states, queue still growing) |
 | `FelixRaftGroupsTransferOpsSmall.cfg` | the same over one record and five entries | pass the same (501,393 distinct states, 23 seconds) |
-| `FelixRaftGroupsTransferOpsTwoChanges.cfg` | `TransferOpsSmall` with two changes of leader, so a switch, a planned transfer and an unplanned change meet in one run | pass the same (STATS_TWO) |
-| `FelixRaftGroupsTransferOpsTwoChangesRefusals.cfg` | the same with one refused proposal | pass the same (STATS_REF) |
+| `FelixRaftGroupsTransferOpsTwoChanges.cfg` | `TransferOpsSmall` with two changes of leader, so a switch, a planned transfer and an unplanned change meet in one run | pass the same (3,147,706 distinct states, 9.2M generated, 3 minutes on a four-core CI runner) |
+| `FelixRaftGroupsTransferOpsTwoChangesRefusals.cfg` | the same with one refused proposal | pass the same (65,433,557 distinct states, 228.0M generated, 72 minutes on a four-core CI runner) |
 | `FelixRaftGroupsAckRefusedSettled.cfg` | a refused ack leaves the tracker settled | violate `AckedStaysSettled`: a redriven record below the cursor is acked and refused, the retry has nothing to write and is answered, and the next leader hands the record out again |
 | `FelixRaftGroupsDurableFirstCountLost.cfg` | a `durable` hydrate ignores a claim's count of 1 | violate `DeliveriesBounded`: the next leader delivers a first delivery as attempt 1 again although its claim was committed |
 | `FelixRaftGroupsStaleAckFinishesRedrive.cfg` | an ack of a redriven record not delivered since the redrive is taken | violate `RedriveDelivered`: an ack from before the dead letter finishes the redrive |
