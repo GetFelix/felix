@@ -1292,9 +1292,16 @@ different points after a failover.
    a majority within the lease period steps down and closes its write fence.
    Followers do not start or grant an election until an election timeout
    longer than the lease plus a clock-drift margin has passed. The
-   control-plane lease no longer decides whether a `Leader` write is
-   acknowledged. `FELIX_QUORUM_READS` picks no read path any more; it only
-   changes the fleet feature a broker reports
+   control-plane lease is not what acknowledges a `Leader` write: the Raft
+   lease does. It is still there as a second gate. It is the time since the
+   broker's last accepted control-plane heartbeat (`cluster/lease.rs`), and a
+   write is refused with `LeaseLapsed` when it has lapsed
+   (`shards/lifecycle/fence.rs:85` `lease_valid`). The same check refuses a
+   replicated shard's read bound (`shards/engine/local.rs:116`
+   `committed_bound`), `confirm_read` (`shards/engine/local.rs:136`), cache and
+   counter gets (`serving/cache_routing.rs:561` `refuse_read_on_lapse`) and
+   forwarded reads (`serving/forward/owner.rs:610`). `FELIX_QUORUM_READS`
+   picks no read path; it only changes the fleet feature a broker reports
    (`services/felix-broker-service/src/config/env.rs:637`
    `quorum_reads_by_lease`).
 2. **One delivery rule.** Readers receive only committed records, on
@@ -1382,9 +1389,10 @@ renew it. Lease and election timeout together set
 the failover time, which the gate's failover cells measure.
 
 **Safety.** Offset jumps stay an exact drop signal, because no subscriber is
-ever given a record that a failover can take back. The control-plane lease
-goes, and with it the class of bug where a broker that has not heard the
-control plane confirms a `Quorum` read by its lease (issue #2161). A clock
+ever given a record that a failover can take back. A broker's control-plane
+lease still gates its reads and writes (see part 1), but a `Quorum` write is
+acknowledged on the commit index and the Raft lease, not on that lease
+(issue #2161). A clock
 assumption stays, but only between members of one group: bounded drift
 between the lease and the election timeout, as Raft leader leases assume. It
 is stated next to the lease in the code and in the TLA+ model. `Leader`

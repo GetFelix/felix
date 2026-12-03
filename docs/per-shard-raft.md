@@ -1453,6 +1453,12 @@ finishes, and a start that cannot keep them fails (#2640):
 - a voter's saved commit is at or above the base's end, which the gap
   clause of the vouch rule relies on.
 
+`check_started` makes both checks (`crates/server/felix-storage/src/raft_copy/start.rs:596`
+`check_started`), after the steps that save the commit and the reservation,
+and before the `reform-building` marker goes. A start opens a `DiskLog`
+only; the frame log of the batch-entries work is not opened by any start
+yet (#3359).
+
 The first index also stays above the shard record's `offset_floor`, the
 highest index any leader of the incarnation reported committed.
 
@@ -1946,7 +1952,11 @@ same entries:
   fsync has finished, on every stream and whatever its policy (issue
   #2248). Votes, a follower's answer to an append and the commit index
   rest on this one. A power cut cannot shorten what a peer counted from
-  this signal.
+  this signal. The exception is a relaxed broker once the fleet has
+  finalized `raft_written_commit`: its adapter calls the callback when
+  the records are written, and the commit index moves on a written
+  majority (see "Proposal: commit on a written majority on relaxed
+  brokers").
 - **Written at index.** As soon as the records are written to the log,
   before the fsync, the adapter publishes the shard's written position:
   the index and term of the last record. `client_write` cannot give a
