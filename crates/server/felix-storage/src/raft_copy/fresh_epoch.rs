@@ -192,6 +192,13 @@ fn holds_something(dir: &Path, index_spacing_bytes: u64) -> io::Result<Option<&'
             .unwrap_or("");
         if super::start::is_segment(name) {
             segments = true;
+        } else if crate::segment::frame::parse_provisional_file_name(name).is_some()
+            && crate::raft_log::frame_log::provisional_header(&path)
+                .map_err(io::Error::other)?
+                .is_none()
+        {
+            // An open copy's spare, or one a crash left: no header, so no
+            // entry, and the next open removes it.
         } else if !(identity.contains(&path)
             || engine_marker::is_marker(dir, &path)
             || name.ends_with(".index")

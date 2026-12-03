@@ -338,13 +338,17 @@ impl FrameLog {
                 cause = %tail.cause,
                 "cutting a torn tail off a Raft frame log"
             );
+            crate::fs::note_torn_tail(&segment_path(dir, last_first));
         }
         last = scan.last_header.or(last);
-        let active = FrameWriter::reopen(
-            &segment_path(dir, last_first),
-            &index_path(dir, last_first),
-            scan,
-        )?;
+        let active = reserving(
+            FrameWriter::reopen(
+                &segment_path(dir, last_first),
+                &index_path(dir, last_first),
+                scan,
+            )?,
+            &config,
+        );
         let mut log = Self::with(dir, label, config, sealed, active, purged);
         log.epochs = epochs.to_vec();
         log.last = last.map(last_entry);
@@ -764,6 +768,7 @@ impl FrameLog {
             .and_then(|blank| {
                 let index = blank.path().with_extension(&INDEX_SUFFIX[1..]);
                 FrameWriter::activate(blank, &index, header, self.config.index_spacing_bytes)
+                    .map(|writer| reserving(writer, &self.config))
             })
             .inspect_err(|err| {
                 self.poisoned = Some(format!(
@@ -806,6 +811,11 @@ impl FrameLog {
     }
 
     /// The first index of the active segment.
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> &FrameWriter {
+        &self.active
+    }
+
     pub(crate) fn active_first(&self) -> u64 {
         self.active.header().first_index
     }
@@ -936,12 +946,9 @@ impl FrameLog {
         self.spare.take()
     }
 
+    /// What a new segment reserves before it holds a frame.
     fn reserve(&self) -> u64 {
-        if self.config.preallocate {
-            self.config.segment_bytes
-        } else {
-            0
-        }
+        initial_reserve(&self.config)
     }
 
     /// Remove every entry after `last_kept`, or every entry when it is
@@ -1027,7 +1034,10 @@ impl FrameLog {
         }
         let header = scan.last_header;
         let base = scan.header.base_offset;
-        self.active = FrameWriter::reopen(&path, &index_path(&self.dir, target), scan)?;
+        self.active = reserving(
+            FrameWriter::reopen(&path, &index_path(&self.dir, target), scan)?,
+            &self.config,
+        );
         self.sealed.truncate(segments.len() - 1);
         self.last = header.map(last_entry).or_else(|| self.sealed_last_header());
         self.next_offset = match header {
@@ -1581,18 +1591,34 @@ fn create_segment(dir: &Path, config: &FrameLogConfig, start: LogStart) -> Resul
         first_index: start.index,
         created_at_micros: now_micros(),
     };
-    let reserve = if config.preallocate {
-        config.segment_bytes
-    } else {
-        0
-    };
-    FrameWriter::create(
+    let writer = FrameWriter::create(
         &segment_path(dir, start.index),
         &index_path(dir, start.index),
         header,
-        reserve,
+        initial_reserve(config),
         config.index_spacing_bytes,
-    )
+    )?;
+    Ok(reserving(writer, config))
+}
+
+/// The blocks a new segment reserves: a megabyte or less, grown as it
+/// fills. A whole segment for each shard's active segment and its spare
+/// would fill a disk long before the shards held anything.
+fn initial_reserve(config: &FrameLogConfig) -> u64 {
+    if config.preallocate {
+        crate::segment::reservation::Reservation::initial_bytes(config.segment_bytes)
+    } else {
+        0
+    }
+}
+
+/// `writer`, reserving up to its segment's size as frames fill it.
+fn reserving(writer: FrameWriter, config: &FrameLogConfig) -> FrameWriter {
+    writer.reserve_up_to(if config.preallocate {
+        config.segment_bytes
+    } else {
+        0
+    })
 }
 
 /// Remove a segment and its index, the removal synced.
@@ -1692,7 +1718,7 @@ fn settle_provisional(dir: &Path, label: &str, config: &FrameLogConfig) -> Resul
 /// is gone, too short to hold one, or holds one that does not decode. Any
 /// other read error fails the open: removing a file this run could not read
 /// may lose written entries.
-fn provisional_header(path: &Path) -> Result<Option<FrameSegmentHeader>> {
+pub(crate) fn provisional_header(path: &Path) -> Result<Option<FrameSegmentHeader>> {
     // A closed store's spare build may remove its file after the listing.
     let file = match OpenOptions::new().read(true).open(path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),

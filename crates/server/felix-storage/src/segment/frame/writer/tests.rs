@@ -30,6 +30,37 @@ fn a_new_segment_reserves_blocks_without_growing_the_file() {
     assert_eq!(writer.synced_bytes(), FRAME_SEGMENT_HEADER_LEN);
 }
 
+/// **A segment reserves a little at first and more as it fills**, as a
+/// record segment does, so a broker with many quiet shards does not hold a
+/// whole segment of blocks for each.
+#[test]
+fn a_reservation_doubles_as_the_frames_pass_half_of_it() {
+    let dir = tempdir().expect("dir");
+    let mut writer = FrameWriter::create(
+        &dir.path().join("a.log"),
+        &dir.path().join("a.index"),
+        segment_header(1, 0),
+        64,
+        64,
+    )
+    .expect("create")
+    .reserve_up_to(1024);
+    assert_eq!(writer.reserved, 64);
+    let mut index = 1;
+    while writer.reserved < 1024 {
+        let before = writer.reserved;
+        writer.append(&[data(index, index - 1, 1)]).expect("append");
+        index += 1;
+        let written = writer.size_bytes() - FRAME_SEGMENT_HEADER_LEN;
+        if written > before / 2 {
+            assert!(writer.reserved > before, "{written} of {before} reserved");
+        } else {
+            assert_eq!(writer.reserved, before);
+        }
+    }
+    assert_eq!(writer.reserved, 1024, "never past the limit");
+}
+
 #[test]
 fn a_frame_that_does_not_follow_is_refused_and_nothing_is_written() {
     let dir = tempdir().expect("dir");

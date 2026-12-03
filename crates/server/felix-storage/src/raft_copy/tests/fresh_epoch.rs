@@ -375,3 +375,25 @@ async fn an_abandon_start_cut_at_any_step_finishes_when_run_again() {
     }
     assert!(cut_at > 3, "the start has steps to cut");
 }
+
+/// **An empty spare segment is not log state.** An open copy builds one
+/// ahead of its first roll, and a crash can leave it behind. It holds no
+/// header and no entry, so the blank copy still starts.
+#[tokio::test]
+async fn an_empty_spare_does_not_stop_an_abandon_start() {
+    let root = Root::new();
+    let (dir, copy) = blank_abandoned(&root).await;
+    let spare = dir.join(crate::segment::frame::provisional_file_name(7));
+    crate::segment::frame::writer::BlankSegment::create(&spare, 4096, true).expect("spare");
+    assert!(
+        abandon_start_due(
+            &dir,
+            INCARNATION,
+            &abandoned(),
+            copy,
+            config().index_spacing_bytes
+        )
+        .expect("due")
+    );
+    assert!(start_abandoned(&root, &dir, copy).await.expect("start"));
+}

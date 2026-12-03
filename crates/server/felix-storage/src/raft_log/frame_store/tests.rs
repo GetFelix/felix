@@ -749,3 +749,136 @@ async fn nothing_reaches_the_directory_after_a_close() {
         "the purge removed nothing: {before:?}"
     );
 }
+
+/// What a flush records, by metric name: histogram samples and counter
+/// totals.
+#[derive(Default)]
+struct Flushes(std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, Vec<f64>>>>);
+
+struct Sample(
+    String,
+    std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, Vec<f64>>>>,
+);
+
+impl metrics::HistogramFn for Sample {
+    fn record(&self, value: f64) {
+        self.1.lock().entry(self.0.clone()).or_default().push(value);
+    }
+}
+
+impl metrics::CounterFn for Sample {
+    fn increment(&self, value: u64) {
+        self.1
+            .lock()
+            .entry(self.0.clone())
+            .or_default()
+            .push(value as f64);
+    }
+
+    fn absolute(&self, _: u64) {}
+}
+
+impl metrics::Recorder for Flushes {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        let sample = Sample(key.name().to_string(), std::sync::Arc::clone(&self.0));
+        metrics::Counter::from_arc(std::sync::Arc::new(sample))
+    }
+
+    fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        metrics::Gauge::noop()
+    }
+
+    fn register_histogram(
+        &self,
+        key: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        let sample = Sample(key.name().to_string(), std::sync::Arc::clone(&self.0));
+        metrics::Histogram::from_arc(std::sync::Arc::new(sample))
+    }
+}
+
+/// **A flush is counted as a record log counts one**, so a broker on frame
+/// logs reports its device flushes and the group-commit fan-in.
+#[test]
+fn a_flush_records_the_storage_flush_metrics() {
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    runtime.block_on(put(&store, 0, 3));
+    let flushes = Flushes::default();
+    metrics::with_local_recorder(&flushes, || store.inner.sync_now().expect("sync"));
+    let seen = flushes.0.lock();
+    assert_eq!(seen.get(crate::metrics_names::SYNC_TOTAL), Some(&vec![1.0]));
+    assert_eq!(
+        seen.get(crate::metrics_names::SYNC_BATCH_APPENDS),
+        Some(&vec![3.0]),
+        "the fan-in counts the entries the flush made durable"
+    );
+    assert!(seen.contains_key(crate::metrics_names::SYNC_DURATION_SECONDS));
+}
+
+/// **A new segment and its spare start with a small reservation**, not a
+/// whole segment's blocks, which hundreds of shards on one disk would run
+/// out of.
+#[test]
+fn a_new_segment_reserves_a_megabyte_at_most() {
+    let mut config = frame_config(FsyncMode::OnCommit);
+    config.frames.segment_bytes = 256 << 20;
+    config.frames.preallocate = true;
+    let dir = tempdir().expect("dir");
+    let store = FrameStore::open(dir.path(), "t/ns/raft/0", config).expect("open");
+    let log = store.inner.log.read();
+    assert_eq!(log.active().reserved_bytes(), 1 << 20);
+}
+
+/// **A poisoned log still serves reads**, as a record log does, so a
+/// member stopped by a failed flush can still be read for what it holds.
+/// A closed one refuses them.
+#[tokio::test]
+async fn a_poisoned_log_serves_reads_and_a_closed_one_refuses_them() {
+    use crate::log::AppendOnlyLog;
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 3).await;
+    store.inner.poison("a test".to_string());
+    let range = ReadRange {
+        start: 0,
+        max_bytes: 1 << 20,
+    };
+    let page = AppendOnlyLog::read_range(&store, range.clone())
+        .await
+        .expect("a poisoned log reads");
+    assert_eq!(page.records.len(), 3);
+    store
+        .close()
+        .await
+        .expect_err("a poisoned close reports the poison");
+    AppendOnlyLog::read_range(&store, range)
+        .await
+        .expect_err("a closed log refuses reads");
+}

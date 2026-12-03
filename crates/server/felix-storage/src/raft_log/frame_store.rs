@@ -47,7 +47,7 @@ use crate::log::{
 use crate::segment::TrimRecords;
 use crate::segment::frame::writer::BlankSegment;
 use crate::segment::frame::{FrameRef, WriteFrame};
-use crate::{Result, StorageError};
+use crate::{Result, StorageError, metrics_names};
 
 /// The most records one client read returns: a record log's default.
 const MAX_RECORDS_PER_READ: usize = 10_000;
@@ -604,7 +604,8 @@ impl FrameStore {
     pub async fn remember_forgotten_cuts(&self, base: Offset, cuts: ForgottenCuts) -> Result<()> {
         self.blocking(move |inner| {
             let _fence = inner.fenced()?;
-            inner.producers.lock().install(base, cuts)
+            let installed = inner.producers.lock().install(base, cuts);
+            inner.poison_on_sync_failure("the forgotten cuts", installed)
         })
         .await
     }
@@ -687,7 +688,9 @@ impl FrameStore {
     pub fn carry_floor(&self, carried: CarriedFloor) -> Result<HeadTrim> {
         let _fence = self.inner.fenced()?;
         let mut head = self.inner.head.lock();
-        head.carry(carried)?;
+        let carried = head.carry(carried);
+        self.inner
+            .poison_on_sync_failure("the carried floor", carried)?;
         self.inner.apply_head(&mut head);
         Ok(head.trim().expect("a floor was just carried"))
     }
@@ -866,8 +869,21 @@ impl Inner {
         let mut committed = self.committed.lock();
         let now = (committed.offset, committed.generation);
         if committed.on_disk != now {
-            store_committed(&self.dir, now.0, now.1)?;
+            self.poison_on_sync_failure(
+                "the commit file",
+                store_committed(&self.dir, now.0, now.1),
+            )?;
             committed.on_disk = now;
+        }
+        Ok(())
+    }
+
+    /// Refuses a closed log. A poisoned one still serves reads, as a
+    /// record log does: what it wrote is still there, and a reader checks
+    /// every frame.
+    fn check_open(&self) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(StorageError::Closed(self.label.clone()));
         }
         Ok(())
     }
@@ -989,6 +1005,19 @@ impl Inner {
     /// Poison the log on an error that may have left disk and memory apart.
     fn poison_on<T>(&self, what: &str, result: Result<T>) -> Result<T> {
         result.inspect_err(|err| self.poison(format!("{what} failed ({err})")))
+    }
+
+    /// Poison the log if `result` is a flush that failed, as a record log
+    /// does for its small state files: the file on disk may be the new one,
+    /// the old one or neither, and a retry could report success for pages
+    /// the kernel dropped.
+    fn poison_on_sync_failure<T>(&self, what: &str, result: Result<T>) -> Result<T> {
+        if let Err(err) = &result
+            && err.is_sync_failure()
+        {
+            self.poison(format!("a flush of {what} failed ({err})"));
+        }
+        result
     }
 
     fn moved(&self, log: &FrameLog) {
@@ -1234,6 +1263,7 @@ impl Inner {
         };
         #[cfg(test)]
         self.hold_fsync();
+        let started = std::time::Instant::now();
         let syncing = self.syncing.read();
         let sealed = point.sync_sealed();
         #[cfg(test)]
@@ -1245,6 +1275,7 @@ impl Inner {
         if let Err(err) = sealed {
             #[cfg(test)]
             self.park(SealStep::SealSyncFailed);
+            metrics::counter!(metrics_names::SYNC_FAILURES_TOTAL).increment(1);
             // Linux reports a writeback error once, so a later sync of the
             // same file could pass without its data on disk.
             return self.poison_on("a seal", Err(StorageError::SyncFailed(err.to_string())));
@@ -1271,9 +1302,13 @@ impl Inner {
         } else {
             point.sync()
         } {
+            metrics::counter!(metrics_names::SYNC_FAILURES_TOTAL).increment(1);
             return self.poison_on("a sync", Err(StorageError::SyncFailed(err.to_string())));
         }
         self.syncs.fetch_add(1, Ordering::Relaxed);
+        metrics::counter!(metrics_names::SYNC_TOTAL).increment(1);
+        metrics::histogram!(metrics_names::SYNC_DURATION_SECONDS)
+            .record(started.elapsed().as_secs_f64());
         #[cfg(test)]
         if point.seal().is_none() {
             self.park(SealStep::Synced);
@@ -1294,11 +1329,17 @@ impl Inner {
                 self.moved(&log);
             }
             log.synced_by(&point);
+            let mut covered = 0;
             self.durable.send_if_modified(|durable| {
-                let raised = through > durable.through;
+                covered = through.saturating_sub(durable.through);
                 durable.through = durable.through.max(through);
-                raised
+                covered > 0
             });
+            // The group-commit fan-in, as a record log counts it: entries
+            // this flush made durable, when appends wait for it.
+            if covered > 0 && self.config.fsync_mode == FsyncMode::OnCommit {
+                metrics::histogram!(metrics_names::SYNC_BATCH_APPENDS).record(covered as f64);
+            }
         }
         if let Some(progress) = self.progress.get() {
             progress();
@@ -1830,7 +1871,7 @@ impl RaftStore for FrameStore {
         range: ReadRange,
     ) -> impl Future<Output = Result<Vec<LogRecord>>> + Send {
         self.blocking(move |inner| {
-            inner.check_usable()?;
+            inner.check_open()?;
             inner
                 .read_records(range, TrimRecords::Include)
                 .map(|(records, _)| records)
@@ -2066,7 +2107,8 @@ impl RaftStore for FrameStore {
         self.blocking(move |inner| {
             let _fence = inner.fenced()?;
             let mut vote = inner.vote.lock();
-            vote.save(&inner.dir, &inner.label, generation, &leader, committed)
+            let saved = vote.save(&inner.dir, &inner.label, generation, &leader, committed);
+            inner.poison_on_sync_failure("the vote", saved)
         })
     }
 
@@ -2117,7 +2159,7 @@ impl crate::log::AppendOnlyLog for FrameStore {
     fn read_range(&self, range: ReadRange) -> BoxFuture<'_, Result<ReadPage>> {
         let start = range.start;
         let read = self.blocking(move |inner| {
-            inner.check_usable()?;
+            inner.check_open()?;
             inner.read_records(range, TrimRecords::Skip)
         });
         Box::pin(async move {
@@ -2230,7 +2272,11 @@ fn build_spare(inner: &Arc<Inner>) {
         };
         let _build = inner.spare_build.lock();
         let built = match inner.fenced() {
-            Ok(_fence) => BlankSegment::create(&path, reserve, true)
+            // A failed directory flush puts the directory's other entries in
+            // doubt too, so it stops the log; anything else only costs the
+            // spare.
+            Ok(_fence) => inner
+                .poison_on_sync_failure("a spare segment", BlankSegment::create(&path, reserve, true))
                 .inspect_err(|err| tracing::warn!(path = %path.display(), %err, "could not make a spare frame segment"))
                 .ok(),
             Err(_) => None,

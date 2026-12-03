@@ -39,6 +39,10 @@ pub struct FrameWriter {
     last_generation: Option<u64>,
     poisoned: Option<String>,
     staging: Vec<u8>,
+    /// Bytes reserved after the header, grown toward `reserve_limit` as
+    /// frames fill them, as a record segment's reservation grows.
+    reserved: u64,
+    reserve_limit: u64,
 }
 
 /// A segment file made ahead of a roll: preallocated, with no header yet.
@@ -46,6 +50,7 @@ pub struct FrameWriter {
 #[derive(Debug)]
 pub struct BlankSegment {
     path: PathBuf,
+    reserved: u64,
     file: File,
 }
 
@@ -66,6 +71,7 @@ impl BlankSegment {
         }
         Ok(Self {
             path: path.to_path_buf(),
+            reserved: reserve_bytes,
             file,
         })
     }
@@ -123,6 +129,8 @@ impl FrameWriter {
             last_generation: None,
             poisoned: None,
             staging: Vec::new(),
+            reserved: reserve_bytes,
+            reserve_limit: reserve_bytes,
         })
     }
 
@@ -158,6 +166,8 @@ impl FrameWriter {
             last_generation: None,
             poisoned: None,
             staging: Vec::new(),
+            reserved: blank.reserved,
+            reserve_limit: blank.reserved,
         })
     }
 
@@ -191,7 +201,44 @@ impl FrameWriter {
             last_generation: scan.last_generation,
             poisoned: None,
             staging: Vec::new(),
+            // Whatever the file had reserved is unknown: count from the
+            // frames, so the first append past them reserves ahead again.
+            reserved: scan.valid_bytes.saturating_sub(FRAME_SEGMENT_HEADER_LEN),
+            reserve_limit: 0,
         })
+    }
+
+    /// Grow the reservation toward `limit` bytes after the header as frames
+    /// fill it, doubling it each time they pass half.
+    #[cfg(feature = "raft")]
+    pub(crate) fn reserve_up_to(mut self, limit: u64) -> Self {
+        self.reserve_limit = limit;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        self.reserved
+    }
+
+    /// Reserve more once the frames pass half of what is reserved. Best
+    /// effort: one that fails only means later writes allocate as they go.
+    fn extend_reservation(&mut self) {
+        let written = self.size.saturating_sub(FRAME_SEGMENT_HEADER_LEN);
+        if self.reserved >= self.reserve_limit || written <= self.reserved / 2 {
+            return;
+        }
+        let to = self
+            .reserved
+            .max(written)
+            .saturating_mul(2)
+            .min(self.reserve_limit);
+        let _ = preallocate(
+            &self.file,
+            FRAME_SEGMENT_HEADER_LEN + self.reserved,
+            to - self.reserved,
+        );
+        self.reserved = to;
     }
 
     pub fn path(&self) -> &Path {
@@ -292,6 +339,7 @@ impl FrameWriter {
             return Err(err.into());
         }
         self.size += self.staging.len() as u64;
+        self.extend_reservation();
         for (frame, (position, len)) in frames.iter().zip(positions) {
             let entry = FrameIndexEntry {
                 index: frame.index(),
