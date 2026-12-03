@@ -82,6 +82,8 @@ pub(crate) use append::WriteClock;
 pub use carried_floor::CarriedFloor;
 pub use dir_lock::RootLock;
 #[cfg(feature = "raft")]
+pub(crate) use head::frames::FrameHead;
+#[cfg(feature = "raft")]
 pub(crate) use producers::frames::FrameProducers;
 pub use producers::{ForgottenCuts, ProducerSequence, UnfinishedBatch};
 #[cfg(feature = "raft")]

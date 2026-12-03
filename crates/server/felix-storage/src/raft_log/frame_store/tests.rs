@@ -4,6 +4,7 @@
 
 #[cfg(feature = "sim")]
 mod crash_points;
+mod head;
 mod producers;
 
 use std::path::Path;

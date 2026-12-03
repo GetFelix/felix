@@ -14,6 +14,10 @@
 //! and the commit id in `raft-committed`, written at most once per
 //! [`COMMIT_PERSIST_INTERVAL`].
 //!
+//! The head trims follow a record log's rules too. A trim's floor applies
+//! once its entry is durable and committed, so a crash or a later leader
+//! can never take back a floor a read was refused under.
+//!
 //! [`DiskLog::save_vote`]: crate::DiskLog::save_vote
 
 use std::future::Future;
@@ -30,8 +34,8 @@ use super::frame_log::{EpochStart, FrameLog, FrameLogConfig, LogStart, offset_af
 use super::purged;
 use super::store::{Appended, RaftStore};
 use crate::disk_log::{
-    COMMIT_PERSIST_INTERVAL, ForgottenCuts, FrameProducers, ProducerSequence, Refused,
-    UnfinishedBatch, VoteFile, WriteClock, WriterAt,
+    COMMIT_PERSIST_INTERVAL, CarriedFloor, ForgottenCuts, FrameHead, FrameProducers, HeadTrim,
+    ProducerSequence, Refused, UnfinishedBatch, VoteFile, WriteClock, WriterAt,
 };
 use crate::log::{
     AppendRecord, FsyncMode, LogRecord, Offset, ReadRange, RecordMark, UNKNOWN_WRITER, WrittenBy,
@@ -84,6 +88,12 @@ struct Inner {
     committed: parking_lot::Mutex<Committed>,
     /// Taken under `log`, so it changes in the log's order.
     producers: parking_lot::Mutex<FrameProducers>,
+    /// The trims, taken under `log` when they change. `head_floor` and
+    /// `head_pending` copy it out, so a read checks the floor without the
+    /// lock while no trim waits to apply.
+    head: parking_lot::Mutex<FrameHead>,
+    head_floor: AtomicU64,
+    head_pending: AtomicBool,
     /// Syncs that reached the disk.
     #[cfg(test)]
     syncs: AtomicU64,
@@ -151,7 +161,7 @@ impl FrameStore {
         }
         let vote = VoteFile::open(dir)?;
         let committed = load_committed(dir, &log)?;
-        let producers = producers_of(dir, &log)?;
+        let (producers, head) = tables_of(dir, &log)?;
         let tail = log.next_index();
         let inner = Arc::new(Inner {
             label: label.to_owned(),
@@ -178,6 +188,10 @@ impl FrameStore {
                 on_disk: committed,
             }),
             producers: parking_lot::Mutex::new(producers),
+            head: parking_lot::Mutex::new(head),
+            head_floor: AtomicU64::new(0),
+            // Applied at the first read.
+            head_pending: AtomicBool::new(true),
             #[cfg(test)]
             syncs: AtomicU64::new(0),
             #[cfg(test)]
@@ -289,6 +303,50 @@ impl FrameStore {
     }
 }
 
+/// The head trims, with a record log's rules: see the methods of the same
+/// names on [`DiskLog`](crate::DiskLog). A trim's floor applies once its
+/// entry is durable and committed.
+impl FrameStore {
+    /// The oldest index a read is served from: the log's base, or the head
+    /// floor when that is higher.
+    pub fn readable_base(&self) -> Offset {
+        self.base_offset().max(self.inner.head_floor())
+    }
+
+    pub fn head_trim(&self) -> Option<HeadTrim> {
+        let mut head = self.inner.head.lock();
+        self.inner.apply_head(&mut head);
+        head.trim()
+    }
+
+    pub fn pending_trim_floor(&self) -> Option<Offset> {
+        if !self.inner.head_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut head = self.inner.head.lock();
+        self.inner.apply_head(&mut head);
+        head.pending_floor()
+    }
+
+    pub fn floor_as_of(&self, index: Offset) -> Offset {
+        self.inner.head.lock().floor_as_of(index)
+    }
+
+    pub fn carried_floor(&self) -> Option<CarriedFloor> {
+        self.inner.head.lock().carried()
+    }
+
+    pub fn carry_floor(&self, carried: CarriedFloor) -> Result<HeadTrim> {
+        // Held so a close cannot land between the check and the write.
+        let _log = self.inner.log.read();
+        self.inner.check_usable()?;
+        let mut head = self.inner.head.lock();
+        head.carry(carried)?;
+        self.inner.apply_head(&mut head);
+        Ok(head.trim().expect("a floor was just carried"))
+    }
+}
+
 impl Inner {
     fn check_usable(&self) -> Result<()> {
         if self.closed.load(Ordering::Acquire) {
@@ -379,12 +437,17 @@ impl Inner {
         self.producers
             .lock()
             .observe(first_offset, &records, &digests);
+        let holds_trim = records
+            .iter()
+            .any(|record| matches!(record.mark, RecordMark::Trim { .. }));
+        if holds_trim {
+            self.head.lock().observe(first_offset, &records);
+            self.head_pending.store(true, Ordering::Release);
+        }
         self.moved(&log);
         let pending = FramePending {
             target: log.next_index(),
-            holds_trim: records
-                .iter()
-                .any(|record| matches!(record.mark, RecordMark::Trim { .. })),
+            holds_trim,
         };
         Ok(Some((pending, records)))
     }
@@ -442,6 +505,36 @@ impl Inner {
             return Some(Ok(()));
         }
         self.check_usable().err().map(Err)
+    }
+
+    /// Keep the trims of what `log` still holds.
+    fn keep_head(&self, log: &FrameLog) {
+        let mut head = self.head.lock();
+        head.keep(log.oldest_index(), log.next_index());
+        self.apply_head(&mut head);
+    }
+
+    /// Where a trim's floor starts to apply: below the durable bound and
+    /// the commit. An entry above either can still be lost to a crash or
+    /// cut by a later leader, and its floor would hide records nobody asked
+    /// to hide.
+    fn head_apply_bound(&self) -> Offset {
+        let durable = self.durable.borrow().through;
+        durable.min(self.committed.lock().offset)
+    }
+
+    fn apply_head(&self, head: &mut FrameHead) {
+        let pending = head.apply(self.head_apply_bound());
+        self.head_floor.store(head.floor(), Ordering::Release);
+        self.head_pending.store(pending, Ordering::Release);
+    }
+
+    fn head_floor(&self) -> Offset {
+        if self.head_pending.load(Ordering::Acquire) {
+            let mut head = self.head.lock();
+            self.apply_head(&mut head);
+        }
+        self.head_floor.load(Ordering::Acquire)
     }
 
     fn written_commit(&self) -> bool {
@@ -714,6 +807,7 @@ impl RaftStore for FrameStore {
             let kept = (offset > log.first_index()).then(|| offset - 1);
             inner.poison_on("a truncation", log.truncate_after(kept))?;
             inner.cut(&log);
+            inner.keep_head(&log);
             let producers = inner.poison_on("a truncation", producers_of(&inner.dir, &log))?;
             *inner.producers.lock() = producers;
             Ok(())
@@ -740,6 +834,7 @@ impl RaftStore for FrameStore {
             inner.poison_on("a reset", log.restart_at(start))?;
             inner.cut(&log);
             inner.poison_on("a reset", inner.producers.lock().reset_done())?;
+            inner.keep_head(&log);
             let producers = inner.poison_on("a reset", producers_of(&inner.dir, &log))?;
             *inner.producers.lock() = producers;
             // Nothing below the new start is held, so nothing is owed.
@@ -790,6 +885,7 @@ impl RaftStore for FrameStore {
                 .prune(log.oldest_after_purge(purged))?;
             inner.poison_on("a purge", log.purge_through(purged))?;
             inner.moved(&log);
+            inner.keep_head(&log);
             Ok(())
         })
     }
@@ -962,6 +1058,31 @@ pub(crate) fn saved_committed(dir: &Path) -> Result<(Offset, u64)> {
     let offset = u64::from_be_bytes(body[..8].try_into().expect("eight bytes"));
     let generation = u64::from_be_bytes(body[8..].try_into().expect("eight bytes"));
     Ok((offset, generation))
+}
+
+/// The producer table and the head of `log`, read from every record it
+/// holds in one pass.
+fn tables_of(dir: &Path, log: &FrameLog) -> Result<(FrameProducers, FrameHead)> {
+    let mut trims = Vec::new();
+    let mut from = log.oldest_index();
+    let producers = FrameProducers::rebuild(dir, log.oldest_index(), log.next_offset(), || {
+        let frames = held_frames(log, from)?;
+        if let Some(last) = frames.last() {
+            from = last.index + 1;
+        }
+        let records = frames
+            .into_iter()
+            .map(|frame| record_from_frame(frame).map_err(StorageError::Io))
+            .collect::<Result<Vec<_>>>()?;
+        trims.extend(
+            records
+                .iter()
+                .filter(|record| record.mark.is_trim())
+                .cloned(),
+        );
+        Ok(records)
+    })?;
+    Ok((producers, FrameHead::rebuild(dir, &trims)?))
 }
 
 /// The producer table of `log`, read from every record it holds.
