@@ -126,8 +126,12 @@ pub enum FsyncFault {
     Fail,
     /// The next flush fails with `EIO` and later ones succeed, the way Linux
     /// reports a writeback error once. What catches code that retries a
-    /// failed fsync and trusts the retry.
+    /// failed fsync and trusts the retry. Which flush takes it, a segment's,
+    /// a mark's or another file's, is down to timing.
     FailOnce,
+    /// As [`Self::FailOnce`], but only the flush that makes segment appends
+    /// durable takes it; every other flush goes through.
+    SegmentFailOnce,
 }
 
 /// How a broker's disk refuses a write.

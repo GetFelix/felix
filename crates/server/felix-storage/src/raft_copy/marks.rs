@@ -914,11 +914,9 @@ impl MarkLog {
                 still_under(&root, id)
                     .and_then(|()| step())
                     .and_then(|()| io::Seek::seek(&mut &file, io::SeekFrom::Start(at)))
-                    .and_then(|_| {
-                        crate::io::write_all_at(crate::io::WriteSite::Mark, &file, &frame)
-                    })
+                    .and_then(|_| crate::io::write_all_at(crate::io::IoSite::Mark, &file, &frame))
                     .and_then(|()| step())
-                    .and_then(|()| crate::io::sync_data(&file))
+                    .and_then(|()| crate::io::sync_data_at(crate::io::IoSite::Mark, &file))
             };
             if result.is_ok() {
                 // After the sync and before any writer returns.

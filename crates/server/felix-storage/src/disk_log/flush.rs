@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 
 use super::LogInner;
 use crate::fs::File;
-use crate::io::{OnFailure, sync_data};
+use crate::io::{IoSite, OnFailure, sync_data_at};
 use crate::log::Offset;
 use crate::{Result, StorageError, metrics_names};
 
@@ -131,9 +131,9 @@ impl LogInner {
                         let synced = (|| {
                             // The retired segment first, for the same reason.
                             if let Some(retired) = retired {
-                                sync_data(&retired)?;
+                                sync_data_at(IoSite::Segment, &retired)?;
                             }
-                            sync_data(&handle)?;
+                            sync_data_at(IoSite::Segment, &handle)?;
                             injected_failure()
                         })();
                         match synced {

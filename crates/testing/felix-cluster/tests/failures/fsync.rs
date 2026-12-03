@@ -92,10 +92,18 @@ async fn a_failed_fsync_fails_the_publish() {
     cluster.shutdown().await;
 }
 
-/// **A flush that succeeds after one that failed proves nothing.** One flush
-/// fails and the next would succeed, which is how Linux behaves after a lost
-/// writeback. The log that saw the failure must stay stopped rather than
-/// acknowledge on the strength of the retry.
+/// **A flush that succeeds after one that failed proves nothing.** One
+/// segment flush fails and the next would succeed, which is how Linux behaves
+/// after a lost writeback. The log that saw the failure must stay stopped
+/// rather than acknowledge on the strength of the retry.
+///
+/// The fault is aimed at segment flushes. A failed Raft mark flush is a
+/// different case: the member stops, the mark log is rewritten from the
+/// marks it last synced without reading the failed file back, and the member
+/// opens again from a log whose own flushes all succeeded. Its later
+/// acknowledgements are sound, so a mark flush that took the fault would
+/// fail this test for no defect (see `docs/per-shard-raft.md`, "A member that
+/// stops on a storage error").
 #[serial]
 #[tokio::test]
 async fn a_retry_after_a_failed_fsync_is_not_trusted() {
@@ -106,12 +114,12 @@ async fn a_retry_after_a_failed_fsync_is_not_trusted() {
 
     let fault = Fault::Fsync {
         node: owner.clone(),
-        fault: FsyncFault::FailOnce,
+        fault: FsyncFault::SegmentFailOnce,
     };
-    // The one-shot fault is process-wide: the first flush of any file on
-    // `owner` takes it, and the control-plane view writer flushes on its own
-    // tick. If that flush wins, this publish is rightly acknowledged and the
-    // fault is gone, so arm it again until a stream flush takes it.
+    // The one-shot fault is process-wide: the first segment flush on `owner`
+    // takes it, and that can be another log's, such as the cache's or the
+    // counters'. If that flush wins, this publish is rightly acknowledged and
+    // the fault is gone, so arm it again until the stream's flush takes it.
     let mut failed = false;
     for attempt in 0..8 {
         cluster.inject(&fault).await.expect("inject");
@@ -126,8 +134,8 @@ async fn a_retry_after_a_failed_fsync_is_not_trusted() {
             failed = true;
             break;
         }
-        // Acked: either the control-plane flush took the fault, and a
-        // second publish succeeds, or the stream's flush took it and the
+        // Acked: either another log's flush took the fault, and a second
+        // publish succeeds, or the stream's flush took it and the
         // log must have refused the ack.
         assert!(
             cluster

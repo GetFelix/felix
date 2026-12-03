@@ -99,7 +99,7 @@ impl Cluster {
                     let disk = injected.disks.entry(node.clone()).or_default();
                     match fault {
                         FsyncFault::Delay(delay) => disk.delay = *delay,
-                        FsyncFault::Fail | FsyncFault::FailOnce => {
+                        FsyncFault::Fail | FsyncFault::FailOnce | FsyncFault::SegmentFailOnce => {
                             disk.failure = Some(*fault);
                             disk.generation = generation;
                         }
@@ -193,7 +193,9 @@ impl Cluster {
                     let disk = injected.disks.entry(node.clone()).or_default();
                     match fault {
                         FsyncFault::Delay(_) => disk.delay = Duration::ZERO,
-                        FsyncFault::Fail | FsyncFault::FailOnce => disk.failure = None,
+                        FsyncFault::Fail | FsyncFault::FailOnce | FsyncFault::SegmentFailOnce => {
+                            disk.failure = None
+                        }
                     }
                     self.write_disk(node, disk)?;
                 }
@@ -642,10 +644,11 @@ impl Cluster {
         if disk.delay.is_zero() && disk.failure.is_none() && disk.write.is_none() {
             return remove_if_present(&path);
         }
-        let failure = match disk.failure {
-            Some(FsyncFault::Fail) => "fail",
-            Some(FsyncFault::FailOnce) => "fail_once",
-            _ => "ok",
+        let (failure, fsync_to) = match disk.failure {
+            Some(FsyncFault::Fail) => ("fail", "any"),
+            Some(FsyncFault::FailOnce) => ("fail_once", "any"),
+            Some(FsyncFault::SegmentFailOnce) => ("fail_once", "segments"),
+            _ => ("ok", "any"),
         };
         let (write, write_to) = match disk.write {
             Some(WriteFault::NoSpace) => ("enospc", "any"),
@@ -656,7 +659,7 @@ impl Cluster {
             None => ("ok", "any"),
         };
         let body = format!(
-            "fsync_delay_ms={}\nfsync={failure}\ngeneration={}\n\
+            "fsync_delay_ms={}\nfsync={failure}\nfsync_to={fsync_to}\ngeneration={}\n\
              write={write}\nwrite_to={write_to}\nwrite_generation={}\n",
             disk.delay.as_millis(),
             disk.generation,

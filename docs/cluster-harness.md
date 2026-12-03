@@ -311,7 +311,7 @@ cluster.heal_all().await?;
 | `Refuse { node, peers }` | `node`'s own requests to `peers` fail at once | Partition file |
 | `Suspend { node }` | `SIGSTOP`: alive, silent, holding its lease | Signal |
 | `Clock { process, fault }` | Time stepped (`StepMillis`, forward only on a broker) or running at a `Rate` | Clock fault file |
-| `Fsync { node, fault }` | Flushes slow (`Delay`), failing with `EIO` (`Fail`), or failing once (`FailOnce`) | Storage fault file |
+| `Fsync { node, fault }` | Flushes slow (`Delay`), failing with `EIO` (`Fail`), or failing once: the next flush of any file (`FailOnce`) or the next segment flush (`SegmentFailOnce`) | Storage fault file |
 | `Write { node, fault }` | Segment and Raft mark writes failing with `ENOSPC` (`NoSpace`) or `EIO` (`Io`), or failing once with `EIO`: the next write of either kind (`IoOnce`), the next segment append (`SegmentIoOnce`) or the next mark write (`MarkIoOnce`) | Storage fault file |
 
 An endpoint is a broker (`Endpoint::node(id)`) or the control plane. A fault
@@ -432,12 +432,16 @@ alike:
 ```text
 fsync_delay_ms=300   # each flush waits first
 fsync=fail           # every flush fails with EIO; or fail_once for the next one only
+fsync_to=segments    # only the flushes that make segment appends durable fail; or marks; any by default
 generation=1         # a new value arms fail_once again
 ```
 
 A failure is reported instead of flushing; the dirty pages are not dropped.
-The fault is process-wide: `fail_once` fails whichever flush on that broker
-comes next, on any of its logs.
+The fault is process-wide: without `fsync_to`, `fail_once` fails whichever
+flush on that broker comes next, on any of its logs. A failed Raft mark flush
+stops the member, and it opens again once the mark file is rewritten from the
+marks it last synced, so its later acknowledgements are sound. A test that
+means to fail a log's own flush sets `fsync_to=segments` (`SegmentFailOnce`).
 
 The same file fails segment writes, the one `write` each appended batch
 makes, whether the broker leads the log or follows it, and Raft mark writes:
