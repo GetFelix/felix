@@ -290,9 +290,12 @@ async fn a_truncation_below_the_first_index_is_refused() {
 async fn a_roll_during_an_fsync_keeps_the_bound_at_what_it_covered() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
-    put(&store, 0, 2).await;
+    put(&store, 0, 1).await;
     store.sync().await.expect("sync");
-    put(&store, 2, 2).await;
+    put(&store, 1, 1).await;
+    // A roll before the hold starts a flush of its own, which can sync
+    // through the tail first and leave the explicit sync nothing to fsync.
+    assert_eq!(store.seals(), 0, "rolled before the fsync was held");
 
     store.hold_fsyncs();
     let started = store.fsyncs_started();
@@ -303,7 +306,7 @@ async fn a_roll_during_an_fsync_keeps_the_bound_at_what_it_covered() {
     let reached = until(|| store.fsyncs_started() > started).await;
     // One roll: a second would wait for the first one's seal, which the
     // held fsync holds back.
-    let mut tail = 4;
+    let mut tail = 2;
     while store.seals() == 0 && tail < 30 {
         put(&store, tail, 1).await;
         tail += 1;
@@ -316,7 +319,7 @@ async fn a_roll_during_an_fsync_keeps_the_bound_at_what_it_covered() {
     assert!(reached, "the sync never reached its fsync");
     assert!(rolled, "the appends did not roll a segment");
     answered.expect("synced").expect("task").expect("sync");
-    assert_eq!(through, 4, "the bound passed what the held fsync covered");
+    assert_eq!(through, 2, "the bound passed what the held fsync covered");
     store.sync().await.expect("sync");
     assert_eq!(store.inner.durable.borrow().through, tail);
 }
@@ -675,4 +678,74 @@ async fn a_small_append_is_written_inline_and_the_rest_on_the_pool() {
         "an append that finds the producers taken goes to the pool"
     );
     assert_eq!(store.inner.log.read().next_index(), 7);
+}
+
+/// **A close waits for a write already past its check.** Once the close
+/// returns, the store changes nothing in its directory: a purge's removal
+/// that outlived the close would unlink segments that a later open, or a
+/// copy of the closed log, holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the seal lock is held on purpose, to stop a purge part way"
+)]
+async fn nothing_reaches_the_directory_after_a_close() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 5).await;
+    store.sync().await.expect("sync");
+    let segments = {
+        let dir = dir.path().to_path_buf();
+        move || {
+            let mut names: Vec<_> = crate::fs::read_dir(&dir)
+                .expect("dir")
+                .map(|entry| entry.expect("entry").file_name())
+                .filter(|name| {
+                    crate::segment::frame::parse_frame_segment_file_name(
+                        name.to_str().expect("name"),
+                    )
+                    .is_some()
+                })
+                .collect();
+            names.sort();
+            names
+        }
+    };
+    let before = segments();
+
+    // The purge passes its check, then waits for the seal lock, which a
+    // close does not take.
+    let held = store.inner.seal.lock();
+    let purge = tokio::spawn({
+        let store = store.clone();
+        async move { store.trim_before(3).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let closing = tokio::spawn({
+        let store = store.clone();
+        let segments = segments.clone();
+        async move {
+            store.close().await.expect("close");
+            segments()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(held);
+    let at_close = tokio::time::timeout(BOUND, closing)
+        .await
+        .expect("closed")
+        .expect("task");
+    let _ = tokio::time::timeout(BOUND, purge)
+        .await
+        .expect("purged")
+        .expect("task");
+    assert_eq!(
+        segments(),
+        at_close,
+        "the store unlinked a segment after its close returned"
+    );
+    assert!(
+        at_close.len() < before.len(),
+        "the purge removed nothing: {before:?}"
+    );
 }
