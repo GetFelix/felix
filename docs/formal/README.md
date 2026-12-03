@@ -1212,6 +1212,10 @@ than it does, which is what keeps a reordered append from forming a false
 majority. `ConflictAboveMatch` is openraft's own assertion: it never hears of a
 refusal at an entry it already counts as held.
 
+Not modelled: a follower here answers only after its fsync, so the early
+acknowledgement of a `Quorum` write on a written majority (`FelixRaftWritten.tla`)
+is not checked with appends in flight (#3566).
+
 ### Raft election liveness
 
 `FelixRaft.tla` checks liveness only on states where nothing more can happen
