@@ -2508,8 +2508,9 @@ async fn a_conditional_batch_on_a_raft_shard_is_read_whole_or_not_at_all() {
             Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
         }
     };
+    // A refused batch appends nothing, so the tail is right after `kept`.
     let refused = publish_if(batch("stale", 2), kept).await.expect("answered");
-    assert_eq!(refused, ConditionalWrite::Refused { tail: kept + 5 });
+    assert_eq!(refused, ConditionalWrite::Refused { tail: kept + 3 });
 
     // Batches go to the leader back to back, each at the tail the last left,
     // and the leader is killed once a few have landed, so one is very likely
@@ -2520,7 +2521,7 @@ async fn a_conditional_batch_on_a_raft_shard_is_read_whole_or_not_at_all() {
         let (direct, tenant, namespace) = (direct.clone(), tenant.clone(), namespace.clone());
         tokio::spawn(async move {
             let mut answers = Vec::new();
-            let mut at = kept + 5;
+            let mut at = kept + 3;
             for k in 0u32.. {
                 let pieces = (0..4)
                     .map(|i| format!("flight{k}-{i}").into_bytes())
