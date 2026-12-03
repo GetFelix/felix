@@ -534,10 +534,7 @@ async fn a_committed_vote_is_saved_in_ballot_format_v2() {
     log.accept_generation(2, Some(LEADER))
         .await
         .expect("accept");
-    assert_eq!(
-        log.commit_vote(2, LEADER).await.expect("commit"),
-        GenerationCheck::Current
-    );
+    log.save_vote(2, LEADER, true).await.expect("commit");
     assert!(log.accepted_vote_committed());
     let ballot = std::fs::read(dir.path().join("ballot")).expect("ballot");
     assert_eq!(u16::from_be_bytes([ballot[4], ballot[5]]), 2);

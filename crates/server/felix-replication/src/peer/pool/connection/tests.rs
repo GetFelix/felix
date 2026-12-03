@@ -21,33 +21,10 @@ mod correlation {
             InternalMessage::NotLeader(m) => m.correlation_id,
             InternalMessage::Hello(m) => m.correlation_id,
             InternalMessage::HelloOk(m) => m.correlation_id,
-            InternalMessage::ReplicateRecords(m)
-            | InternalMessage::ReplicateCacheRecords(m)
-            | InternalMessage::ReplicateGroupRecords(m)
-            | InternalMessage::ReplicateDeadLetterRecords(m)
-            | InternalMessage::ReplicateCounterRecords(m)
-            | InternalMessage::ReplicateMarkedRecords(m) => m.correlation_id,
-            InternalMessage::ReplicateOk(m) => m.correlation_id,
             InternalMessage::ReplicateError(m) => m.correlation_id,
-            InternalMessage::ReplicateBootstrap(m)
-            | InternalMessage::ReplicateCacheBootstrap(m)
-            | InternalMessage::ReplicateGroupBootstrap(m)
-            | InternalMessage::ReplicateDeadLetterBootstrap(m)
-            | InternalMessage::ReplicateCounterBootstrap(m) => m.correlation_id,
-            InternalMessage::ReplicateRebuild(m) => m.correlation_id,
-            InternalMessage::Fence(m) => m.correlation_id,
-            InternalMessage::FenceOk(m) => m.correlation_id,
-            InternalMessage::SealFence(m) => m.fence.correlation_id,
-            InternalMessage::SealFenceOk(m) => m.ok.correlation_id,
-            InternalMessage::SealAck(m) => m.correlation_id,
-            InternalMessage::SealAckOk(m) => m.correlation_id,
-            InternalMessage::FromCopy(m) => correlation_of(&m.message),
             InternalMessage::ClientCertified(m) => correlation_of(&m.message),
-            InternalMessage::ReplicateFetch(m) => m.correlation_id,
             InternalMessage::Ping(m) => m.correlation_id,
             InternalMessage::Pong(m) => m.correlation_id,
-            InternalMessage::PreVote(m) => m.correlation_id,
-            InternalMessage::PreVoteAnswer(m) => m.correlation_id,
             InternalMessage::LeaseForwardCacheOp(m) => m.correlation_id,
             InternalMessage::LeaseForwardCacheOk(m) => m.correlation_id,
             InternalMessage::Raft(m) => m.correlation_id,
@@ -83,18 +60,6 @@ mod correlation {
             }),
             InternalMessage::Ping(Ping { correlation_id: 7 }),
             InternalMessage::Pong(Pong { correlation_id: 7 }),
-            InternalMessage::PreVote(PreVote {
-                correlation_id: 7,
-                shard: shard(),
-                log: ReplicaLog::Stream,
-                last_generation: 3,
-                log_end: 9,
-                set_generation: 2,
-            }),
-            InternalMessage::PreVoteAnswer(PreVoteAnswer {
-                correlation_id: 7,
-                refusal: None,
-            }),
             InternalMessage::LeaseForwardCacheOp(ForwardCacheOp {
                 correlation_id: 7,
                 shard: shard(),
@@ -151,83 +116,12 @@ mod correlation {
                 incarnation: None,
                 raft_layouts: None,
             }),
-            InternalMessage::ReplicateRecords(ReplicateRecords {
-                writers: None,
-                times: None,
-                correlation_id: 7,
-                shard: shard(),
-                first_offset: 12,
-                checksum: 0xabcd,
-                payloads: vec![Bytes::from_static(b"hello")],
-                marks: Vec::new(),
-                commit_offset: None,
-                generations: None,
-                publishers: Vec::new(),
-                headers: None,
-                set_generation: None,
-            }),
-            InternalMessage::ReplicateOk(ReplicateOk {
-                correlation_id: 7,
-                durable_offset: 13,
-                learner: false,
-            }),
             InternalMessage::ReplicateError(ReplicateError {
                 correlation_id: 7,
                 code: ErrorCode::LogGap,
                 expected_offset: 9,
                 detail: "behind".to_string(),
                 reason: None,
-            }),
-            InternalMessage::ReplicateBootstrap(ReplicateBootstrap {
-                correlation_id: 7,
-                shard: shard(),
-                base_offset: 5_000,
-            }),
-            InternalMessage::ReplicateRebuild(ReplicateRebuild {
-                correlation_id: 7,
-                shard: shard(),
-                log: ReplicaLog::Stream,
-                base_offset: 5_000,
-            }),
-            InternalMessage::Fence(Fence {
-                correlation_id: 7,
-                shard: shard(),
-                log: ReplicaLog::Stream,
-                election: None,
-            }),
-            InternalMessage::FenceOk(FenceOk {
-                correlation_id: 7,
-                log_end: 1,
-                commit_offset: 1,
-                last_generation: 1,
-                kept_ballot: false,
-                attestation: None,
-            }),
-            InternalMessage::ReplicateFetch(ReplicateFetch {
-                writers: false,
-                timed: false,
-                headers: false,
-                correlation_id: 7,
-                shard: shard(),
-                log: ReplicaLog::Stream,
-                from_offset: 3,
-                max_bytes: 64,
-                labelled: false,
-            }),
-            InternalMessage::ReplicateMarkedRecords(ReplicateRecords {
-                writers: None,
-                times: None,
-                correlation_id: 7,
-                shard: shard(),
-                first_offset: 12,
-                checksum: 0xabcd,
-                payloads: vec![Bytes::from_static(b"hello")],
-                marks: vec![felix_wire::internal::ProducerMark::Continues],
-                commit_offset: None,
-                generations: None,
-                publishers: Vec::new(),
-                headers: None,
-                set_generation: None,
             }),
             InternalMessage::ClientCertified(ClientCertified {
                 client_chain: vec![Bytes::from_static(b"leaf")],
@@ -296,11 +190,7 @@ mod correlation {
                 | InternalMessage::ClientCertified(_) => {
                     assert_eq!(class, LaneClass::Forward, "{:?}", message.kind())
                 }
-                InternalMessage::Hello(_)
-                | InternalMessage::Fence(_)
-                | InternalMessage::PreVote(_)
-                | InternalMessage::ReplicateFetch(_)
-                | InternalMessage::Ping(_) => {
+                InternalMessage::Hello(_) | InternalMessage::Ping(_) => {
                     assert_eq!(class, LaneClass::Control, "{:?}", message.kind())
                 }
                 // An append with entries goes with the records; anything else

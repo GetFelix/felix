@@ -3,9 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use felix_broker::{ConsistencyLevel, ReadBound};
 use felix_replication::engine::{CommitError, Unreadable};
-use felix_wire::internal::{ErrorCode, InternalMessage};
 
-use super::{Local, Serves, refuse_replication};
+use super::{Local, Serves};
 use crate::shards::{ShardKey, ShardKind};
 
 /// How this broker serves the one shard the tests ask about.
@@ -167,27 +166,4 @@ fn a_replicated_shard_is_never_acknowledged() {
     assert_eq!(local.committed_bound(&key), ReadBound::Settling);
     serving.lease.store(false, Ordering::SeqCst);
     assert_eq!(local.committed_bound(&key), ReadBound::Refused);
-}
-
-/// **A peer's replication request is refused as unavailable**: shards
-/// replicate over Raft, on a path of their own.
-#[test]
-fn a_replication_request_is_refused() {
-    let request = InternalMessage::ReplicateBootstrap(felix_wire::internal::ReplicateBootstrap {
-        correlation_id: 12,
-        shard: felix_wire::internal::ShardRef {
-            tenant_id: "t".to_string(),
-            namespace: "ns".to_string(),
-            stream: "orders".to_string(),
-            shard: 0,
-            generation: 0,
-            incarnation: None,
-        },
-        base_offset: 0,
-    });
-    let InternalMessage::ForwardPublishError(error) = refuse_replication(&request) else {
-        panic!("not an error");
-    };
-    assert_eq!(error.code, ErrorCode::Unavailable);
-    assert_eq!(error.correlation_id, request.correlation_id());
 }

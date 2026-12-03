@@ -3,25 +3,17 @@
 
 use std::sync::OnceLock;
 
-use felix_wire::internal::{ForwardPublishError, ReplicateOk, ReplicateRecords};
+use felix_wire::internal::ForwardPublishError;
 
 use super::*;
 
+/// Stands for the replication a forward waits on: a message on the
+/// replication lane, answered in turn, which the handler acknowledges.
 fn replicate() -> InternalMessage {
-    InternalMessage::ReplicateRecords(ReplicateRecords {
-        writers: None,
-        times: None,
+    InternalMessage::ForwardPublishOk(ForwardPublishOk {
         correlation_id: 0,
-        shard: shard(),
         first_offset: 0,
-        checksum: 0,
-        payloads: vec![bytes::Bytes::from_static(b"record")],
-        marks: Vec::new(),
-        commit_offset: None,
-        generations: None,
-        publishers: Vec::new(),
-        headers: None,
-        set_generation: None,
+        last_offset: 0,
     })
 }
 
@@ -41,7 +33,7 @@ impl PeerRequestHandler for QuorumOwner {
             InternalMessage::ForwardPublish(_) => {
                 let (pool, node, addr) = self.other.get().expect("wired");
                 match pool.request(node, *addr, replicate()).await {
-                    Ok(InternalMessage::ReplicateOk(_)) => {
+                    Ok(InternalMessage::ForwardPublishOk(_)) => {
                         InternalMessage::ForwardPublishOk(ForwardPublishOk {
                             correlation_id,
                             first_offset: 0,
@@ -57,10 +49,10 @@ impl PeerRequestHandler for QuorumOwner {
             }
             _ => {
                 self.replicated.fetch_add(1, Ordering::SeqCst);
-                InternalMessage::ReplicateOk(ReplicateOk {
+                InternalMessage::ForwardPublishOk(ForwardPublishOk {
                     correlation_id,
-                    durable_offset: 1,
-                    learner: false,
+                    first_offset: 1,
+                    last_offset: 1,
                 })
             }
         }
@@ -188,119 +180,6 @@ async fn forwards_at_their_limit_do_not_shed_replication() {
     for task in held {
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
-    listener.stop().await;
-}
-
-/// A forward that waits until a record replicates, and the record.
-#[derive(Default)]
-struct WaitsForRecord {
-    replicated: tokio::sync::Notify,
-}
-
-#[async_trait::async_trait]
-impl PeerRequestHandler for WaitsForRecord {
-    async fn handle(&self, request: InternalMessage) -> InternalMessage {
-        let correlation_id = request.correlation_id();
-        match request {
-            InternalMessage::ForwardPublish(_) => {
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(5), self.replicated.notified()).await;
-                InternalMessage::ForwardPublishOk(ForwardPublishOk {
-                    correlation_id,
-                    first_offset: 0,
-                    last_offset: 0,
-                })
-            }
-            _ => {
-                self.replicated.notify_one();
-                InternalMessage::ReplicateOk(ReplicateOk {
-                    correlation_id,
-                    durable_offset: 1,
-                    learner: false,
-                })
-            }
-        }
-    }
-}
-
-/// A requester that predates lane classes puts replication on the same
-/// stream as its forwards. The listener answers forwards as they finish, so a
-/// record behind a forward that waits on it is still served, and each answer
-/// carries its own correlation id.
-#[tokio::test]
-async fn a_record_behind_a_waiting_forward_on_one_stream_is_served() {
-    use felix_transport::{QuicClient, TransportConfig};
-    use felix_wire::internal::Hello;
-
-    use crate::peer::codec::{Incoming, read_frame, write_frame};
-
-    let listener = Listener::start(PEER, Arc::new(WaitsForRecord::default())).await;
-    let client = QuicClient::bind(
-        "127.0.0.1:0".parse().expect("addr"),
-        crate::peer::tls::client_config(None).expect("client config"),
-        TransportConfig::default(),
-    )
-    .expect("bind");
-    let connection = client
-        .connect(listener.addr, crate::peer::tls::INTERNAL_SERVER_NAME)
-        .await
-        .expect("connect");
-    let (mut send, mut recv) = connection.open_bi().await.expect("open");
-    let hello = InternalMessage::Hello(Hello {
-        correlation_id: 1,
-        node_id: "broker-old".to_string(),
-        capabilities: None,
-    });
-    write_frame(&mut send, &hello).await.expect("hello");
-    assert!(matches!(
-        read_frame(&mut recv).await,
-        Ok(Incoming::Message(InternalMessage::HelloOk(_)))
-    ));
-
-    let forward = match forward() {
-        InternalMessage::ForwardPublish(publish) => {
-            InternalMessage::ForwardPublish(ForwardPublish {
-                correlation_id: 2,
-                ..publish
-            })
-        }
-        _ => unreachable!(),
-    };
-    let record = match replicate() {
-        InternalMessage::ReplicateRecords(records) => {
-            InternalMessage::ReplicateRecords(ReplicateRecords {
-                correlation_id: 3,
-                ..records
-            })
-        }
-        _ => unreachable!(),
-    };
-    write_frame(&mut send, &forward).await.expect("forward");
-    write_frame(&mut send, &record).await.expect("record");
-
-    let mut answered = Vec::new();
-    for _ in 0..2 {
-        let frame = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut recv))
-            .await
-            .expect("the record queued behind the forward waiting on it");
-        match frame {
-            Ok(Incoming::Message(message)) => answered.push(message),
-            _ => panic!("stream ended"),
-        }
-    }
-    // The forward is answered only once the record was, so either may be
-    // written first.
-    answered.sort_by_key(InternalMessage::correlation_id);
-    assert!(
-        matches!(&answered[0], InternalMessage::ForwardPublishOk(ok) if ok.correlation_id == 2),
-        "{answered:?}"
-    );
-    assert!(
-        matches!(&answered[1], InternalMessage::ReplicateOk(ok) if ok.correlation_id == 3),
-        "{answered:?}"
-    );
-
-    connection.close(0u32.into(), b"done");
     listener.stop().await;
 }
 

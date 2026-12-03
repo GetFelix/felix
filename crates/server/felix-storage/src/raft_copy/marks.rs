@@ -35,7 +35,7 @@ use crate::raft_log::{LogPoint, LogPositions, state_file};
 use crate::run_state::witness;
 use crate::{StorageId, metrics_names};
 
-pub(crate) const FILE_NAME: &str = crate::run_state::copy_trust::RAFT_MARKS;
+pub(crate) const FILE_NAME: &str = crate::run_state::rotation::RAFT_MARKS;
 /// `"FLMK"`.
 const MAGIC: u32 = 0x464C_4D4B;
 const VERSION: u16 = 1;
@@ -1413,7 +1413,7 @@ impl<'a> Cursor<'a> {
 /// when a crash stopped that rotation part way. `None` without either, or
 /// for one that does not read, which is no evidence.
 pub(crate) fn sequence_before(root: &Path, id: StorageId) -> Option<u64> {
-    let before = crate::run_state::copy_trust::raft_marks_before(id);
+    let before = crate::run_state::rotation::raft_marks_before(id);
     let bytes = match state_file::load(root, FILE_NAME) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => state_file::load(root, &before).ok()??,
@@ -1427,7 +1427,7 @@ pub(crate) fn sequence_before(root: &Path, id: StorageId) -> Option<u64> {
 /// when they do not read, so a copy minted under that id judges as any
 /// copy of another id does.
 pub(crate) fn marks_before(root: &Path) -> Option<(StorageId, HashMap<Arc<str>, ShardMarks>)> {
-    let prefix = crate::run_state::copy_trust::RAFT_MARKS_BEFORE;
+    let prefix = crate::run_state::rotation::RAFT_MARKS_BEFORE;
     let mut found = None;
     for entry in crate::fs::read_dir(root).ok()? {
         let name = entry.ok()?.file_name();
@@ -1441,7 +1441,7 @@ pub(crate) fn marks_before(root: &Path) -> Option<(StorageId, HashMap<Arc<str>, 
         found = Some(StorageId::from_hex(hex)?);
     }
     let id = found?;
-    let name = crate::run_state::copy_trust::raft_marks_before(id);
+    let name = crate::run_state::rotation::raft_marks_before(id);
     let read = match state_file::load(root, &name) {
         Ok(Some(bytes)) => read(&bytes),
         Ok(None) => return None,

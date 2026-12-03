@@ -28,7 +28,7 @@ use std::sync::atomic::Ordering;
 
 use super::crash_point;
 use super::replica_state::{self, ReplicaState};
-use super::{DiskLog, GenerationCheck, ReplicaSet};
+use super::{DiskLog, GenerationCheck};
 use crate::io::sync_dir;
 use crate::{Result, StorageError};
 
@@ -199,25 +199,7 @@ impl DiskLog {
         generation: u64,
         leader: Option<&str>,
     ) -> Result<GenerationCheck> {
-        let raised = self
-            .raise_ballot(generation, leader, false, None, false)
-            .await?;
-        Ok(raised.expect("no set to check"))
-    }
-
-    /// [`Self::accept_generation`] for a candidate that read `kept` before
-    /// standing: the ballot is raised only while the kept set is still
-    /// `kept`, checked under the writer's lock that every set raise takes,
-    /// so no set lands between the check and the ballot. `None`, with
-    /// nothing written, when the set moved.
-    pub async fn accept_generation_on_set(
-        &self,
-        generation: u64,
-        leader: &str,
-        kept: ReplicaSet,
-    ) -> Result<Option<GenerationCheck>> {
-        self.raise_ballot(generation, Some(leader), false, Some(kept), false)
-            .await
+        self.raise_ballot(generation, leader, false, false).await
     }
 
     /// `committed` marks the vote committed; it needs a leader, or `store`
@@ -232,9 +214,8 @@ impl DiskLog {
         generation: u64,
         leader: Option<&str>,
         committed: bool,
-        kept: Option<ReplicaSet>,
         vote: bool,
-    ) -> Result<Option<GenerationCheck>> {
+    ) -> Result<GenerationCheck> {
         let adopt = vote && committed;
         let check = move |accepted: &Accepted, leader: Option<&str>| {
             if adopt && leader.is_some_and(|leader| adopts(accepted, generation, leader)) {
@@ -242,10 +223,8 @@ impl DiskLog {
             }
             check(accepted, generation, leader, committed)
         };
-        if kept.is_none()
-            && let Some(found) = check(&self.inner.ballot.read(), leader)
-        {
-            return Ok(Some(found));
+        if let Some(found) = check(&self.inner.ballot.read(), leader) {
+            return Ok(found);
         }
         let inner = Arc::clone(&self.inner);
         let leader: Option<Arc<str>> = leader.map(Arc::from);
@@ -255,15 +234,10 @@ impl DiskLog {
             // directory may already be another log's.
             inner.check_open()?;
             inner.check_not_poisoned()?;
-            if let Some(kept) = &kept
-                && inner.replica_set.read().as_ref() != Some(kept)
-            {
-                return Ok(None);
-            }
             // Re-checked under the writer's lock: a concurrent request may
             // have raised it, or named its leader, while this waited.
             if let Some(found) = check(&inner.ballot.read(), leader.as_deref()) {
-                return Ok(Some(found));
+                return Ok(found);
             }
             // Before `replica`, so a crash between the two leaves a ballot
             // the open takes the generation from, never a raised generation
@@ -309,25 +283,20 @@ impl DiskLog {
             inner
                 .accepted_generation
                 .store(generation, Ordering::Release);
-            Ok(Some(if raised {
+            Ok(if raised {
                 GenerationCheck::Raised
             } else {
                 GenerationCheck::Current
-            }))
+            })
         })
         .await
         .map_err(|err| StorageError::Io(std::io::Error::other(err)))?
     }
 
-    /// Give up the generation this log accepted: no leader is accepted at it
-    /// from here on, this broker included. A newer generation still is, and
-    /// its ballot replaces this one. On disk before this returns.
-    ///
-    /// For a broker that led that generation and restarted after a crash that
-    /// may have cost it records it acknowledged (#1295). Kept as a ballot
-    /// naming no leader, so it survives restarts and an older build refuses
-    /// to lead the generation too.
-    pub async fn give_up_generation(&self) -> Result<u64> {
+    /// Write the ballot naming no leader that an older release kept for a
+    /// generation it gave up, for tests of how such a ballot reads.
+    #[cfg(test)]
+    pub(crate) async fn give_up_generation(&self) -> Result<u64> {
         let inner = Arc::clone(&self.inner);
         felix_common::blocking::spawn(move || {
             // The writer's lock, so a raise cannot land between the read and
@@ -356,16 +325,6 @@ impl DiskLog {
         })
         .await
         .map_err(|err| StorageError::Io(std::io::Error::other(err)))?
-    }
-
-    /// Mark the vote for `leader` at `generation` committed (openraft's
-    /// `Vote::committed`), accepting it first if it is new. The ballot is
-    /// then written in format v2.
-    pub async fn commit_vote(&self, generation: u64, leader: &str) -> Result<GenerationCheck> {
-        let raised = self
-            .raise_ballot(generation, Some(leader), true, None, false)
-            .await?;
-        Ok(raised.expect("no set to check"))
     }
 
     /// Save the vote for `leader` at `generation`, committed or not, for a
@@ -403,9 +362,8 @@ impl DiskLog {
             }
         }
         match self
-            .raise_ballot(generation, Some(leader), committed, None, true)
+            .raise_ballot(generation, Some(leader), committed, true)
             .await?
-            .expect("no set to check")
         {
             GenerationCheck::Raised | GenerationCheck::Current => Ok(()),
             GenerationCheck::Superseded { accepted } => refused(format!(
@@ -418,7 +376,8 @@ impl DiskLog {
     }
 
     /// Whether this log gave up its accepted generation and has accepted no
-    /// newer one since. See [`Self::give_up_generation`].
+    /// newer one since: its ballot names no leader, as a ballot an older
+    /// release gave up is kept.
     pub fn gave_up(&self) -> bool {
         self.inner.ballot.read().leader.as_deref() == Some("")
     }

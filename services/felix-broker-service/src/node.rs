@@ -196,14 +196,6 @@ where
     if let Some(membership) = config.membership.as_mut() {
         membership.durable_storage = durable_config.is_some();
     }
-    // A broker in memory loses every ballot and record at a restart, so it
-    // has nothing to attest: it fences and answers as one that predates
-    // counting by attestation.
-    if durable_config.is_none()
-        && let Some(peer) = config.peer_transport.as_mut()
-    {
-        peer.unified_fence = false;
-    }
     // Before anything opens: there is no engine but Raft to fall back on.
     crate::config::refuse_retired_shard_engine()?;
     let raft_prerequisites = crate::config::RaftPrerequisites {
@@ -216,12 +208,12 @@ where
     let shard_raft = crate::config::shard_raft_settings()?;
     // Before storage opens, so nothing is claimed on a root Raft cannot use.
     #[cfg(feature = "raft")]
-    if let Some(durable) = &durable_config
-        && config.membership.is_none()
-        && shard_engine == crate::config::ShardEngine::Raft
-    {
-        startup::refuse_hybrid_data(&durable.root)?;
-    }
+    startup::refuse_unservable_root(
+        durable_config
+            .as_ref()
+            .map(|durable| durable.root.as_path()),
+        shard_engine,
+    )?;
     log_shard_engine(shard_engine, durable_config.is_some());
     // Only a broker that registers shares shards, so only its engine has to
     // be the cluster's.
@@ -567,8 +559,9 @@ where
                 root: root.clone(),
                 witness: witnesses.clone(),
                 restore_checked: restore_checked.clone(),
-                votes_unchecked: membership::votes_unchecked(&config, view.is_some())
-                    .then(|| clients.clone()),
+                // Only a broker without durable storage could vote before
+                // its restore check, and it has no Raft root to open.
+                votes_unchecked: None,
                 from_view: view.is_some(),
                 link: link.clone(),
                 node_id: membership.node_id.clone(),
