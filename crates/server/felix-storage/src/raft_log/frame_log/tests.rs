@@ -631,4 +631,4 @@ fn a_sync_covers_what_was_appended_before_it() {
 #[cfg(feature = "sim")]
 mod crash_points;
 
-mod epochs;
+mod epoch_start;

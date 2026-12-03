@@ -1085,9 +1085,9 @@ named `<first index, 20 digits>.frames` with the index beside it as
   epoch, which is how a re-form's start leaves a copy. It begins a new
   segment, and the base stays below the purged id. The open accepts a
   segment past the one before it only for the same pair, so an append and a
-  reopen agree on what is a jump. No header flag marks the segment: the
-  epoch file is the record of it. This replaces gap segments for Raft logs
-  of frames.
+  reopen agree on what is a jump. The segment header carries no flag for
+  it, since the epoch file records the jump, and a Raft log of frames has
+  no gap segments.
 - **A segment is synced before the next is created.** So only the newest
   segment can have a torn tail. A sealed segment with one fails the open.
 - **Sealed segments open by their tail.** Their index is loaded and only
