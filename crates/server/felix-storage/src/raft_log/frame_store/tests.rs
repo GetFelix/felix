@@ -441,6 +441,44 @@ async fn a_poisoned_store_fails_its_waiters() {
     assert!(store.synced_now(1).expect("stopped").is_err());
 }
 
+/// **A saved commit at or below the purged id survives a reopen.** A
+/// re-form start saves the commit there for the vouch rule (#2640); held as
+/// 0, the next save would write a lower one over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_at_the_purged_id_is_kept_at_open() {
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    append_flushed(
+        &mut raft,
+        &[
+            blank(1, 0),
+            normal(1, 1, "a"),
+            normal(1, 2, "b"),
+            normal(1, 3, "c"),
+        ],
+    )
+    .await;
+    raft.save_committed(Some(log_id(1, 2)))
+        .await
+        .expect("committed");
+    raft.purge(log_id(1, 2)).await.expect("purge");
+    let saved = saved_committed(dir.path()).expect("saved");
+    assert_eq!(saved.0, 3);
+    drop(raft);
+
+    let mut raft = open_frames(&dir);
+    assert_eq!(raft.frame_store().committed(), saved);
+    assert_eq!(
+        raft.read_committed().await.expect("committed"),
+        Some(log_id(1, 2)),
+        "read back as the purged id"
+    );
+    raft.save_committed(Some(log_id(1, 1)))
+        .await
+        .expect("committed");
+    assert_eq!(saved_committed(dir.path()).expect("saved"), saved);
+}
+
 /// The vote and the commit id come back after a reopen, and a commit id
 /// above what the log kept is lowered to its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

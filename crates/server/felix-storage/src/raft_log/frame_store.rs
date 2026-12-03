@@ -856,8 +856,18 @@ pub(crate) fn saved_committed(dir: &Path) -> Result<(Offset, u64)> {
 /// The saved commit id, checked against `log`: lowered to the log's end when
 /// a crash took entries it named, dropped when its entry is of another
 /// generation. A file that does not decode fails the open.
+///
+/// One at or below the purged id is kept as saved. Only committed entries
+/// are purged, so it is true, and a re-form start saves it there for the
+/// vouch rule (#2640): held as 0 in memory, the next save could write a
+/// lower commit over it.
 fn load_committed(dir: &Path, log: &FrameLog) -> Result<(Offset, u64)> {
     let (offset, generation) = saved_committed(dir)?;
+    if let Some(index) = offset.checked_sub(1)
+        && purged::load(dir)?.is_some_and(|purged| index <= purged.index)
+    {
+        return Ok((offset, generation));
+    }
     let Some(last) = log.last_held() else {
         return Ok((0, 0));
     };
