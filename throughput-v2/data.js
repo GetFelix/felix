@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796257250154,
+  "lastUpdate": 1796262561839,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -77844,6 +77844,58 @@ window.BENCHMARK_DATA = {
             "range": "62976.29",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 846622.80\nmean: 822639.15\nstdev: 62976.29\ncv: 7.66%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5ccecf108233aca3afdce46a81980f2572d6d370",
+          "message": "ci(gate): groups gate takes baseline_engine and rounds so a Raft ref can be paired against another (#3507) (#3529)\n\nSpec-Unaffected: CI harness only, no protocol or model change",
+          "timestamp": "2026-12-03T01:41:34Z",
+          "tree_id": "807d2ecfba9719fc65d5f12fe363436717a0b5d9",
+          "url": "https://github.com/GetFelix/felix/commit/5ccecf108233aca3afdce46a81980f2572d6d370"
+        },
+        "date": 1796262561329,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 491070.51,
+            "range": "12862.00",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 491070.51\nmean: 491126.80\nstdev: 12862.00\ncv: 2.62%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 491070.51,
+            "range": "12862.00",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 491070.51\nmean: 491126.80\nstdev: 12862.00\ncv: 2.62%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 121536.53,
+            "range": "1590.62",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 121536.53\nmean: 121623.90\nstdev: 1590.62\ncv: 1.31%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1215365.28,
+            "range": "15906.25",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1215365.28\nmean: 1216238.95\nstdev: 15906.25\ncv: 1.31%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
