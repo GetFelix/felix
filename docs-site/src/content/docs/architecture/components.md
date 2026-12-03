@@ -8,8 +8,8 @@ either. This page walks through each component and what it owns.
 
 ## Overview
 
-Together they serve **streams, caches and queues**. These are three readings of
-one append-only log rather than three subsystems, as
+Together they serve streams, caches and queues. These are three readings of
+one append-only log, not three subsystems, as
 [Projections](/architecture/projections/) explains.
 
 ```mermaid
@@ -38,15 +38,15 @@ graph TB
 
 ## felix-wire: Protocol Layer
 
-The `felix-wire` crate defines the language-neutral wire protocol that all Felix clients and brokers must implement. It provides the foundation for interoperability and forward compatibility.
+The `felix-wire` crate defines the language-neutral wire protocol that every Felix client and broker must implement.
 
 ### Responsibilities
 
-- **Frame encoding/decoding**: Fixed header format with magic number, version, flags, and length
-- **Message serialization**: JSON control messages with typed variants
-- **Binary optimizations**: Binary layouts, selected by flag bits, for publish batches, publish acks and event batches
-- **Capability negotiation**: Flag and feature bits exchanged on `auth`, with the version fixed at 1
-- **Conformance testing**: Test vectors for validating implementations
+- Encodes and decodes frames, which have a fixed header with magic number, version, flags and length.
+- Serializes control messages as JSON with typed variants.
+- Provides binary layouts, selected by flag bits, for publish batches, publish acks and event batches.
+- Negotiates capabilities with flag and feature bits exchanged on `auth`. The version stays fixed at 1.
+- Ships test vectors so you can check an implementation against them.
 
 ### Frame Structure
 
@@ -88,12 +88,12 @@ Every Felix message is wrapped in a fixed 12-byte header:
  </g>
 </svg>
 
-- **Magic**: `0x464C5831` ("FLX1") for protocol identification
-- **Version**: Protocol version (currently 1)
-- **Flags**: Selects the payload layout: binary publish batch, binary event batch,
+- Magic: `0x464C5831` ("FLX1"), which identifies the protocol.
+- Version: the protocol version (currently 1).
+- Flags: select the payload layout: binary publish batch, binary event batch,
   acked publish, publish ack. See
   [Wire Protocol](/architecture/wire-protocol/) for the full table.
-- **Length**: Payload size in bytes (up to 4 GiB)
+- Length: payload size in bytes (up to 4 GiB).
 
 ### Design Decisions
 
@@ -102,17 +102,17 @@ easy to debug, and the hot paths (publish batches, acks and event batches) use
 binary layouts that a peer only sends once the other side has advertised them.
 
 :::note[Binary Mode Performance]
-Binary publish batches reduce parsing overhead and can achieve 30-40% higher throughput for large batches.
+Binary publish batches cut parsing overhead and can reach 30-40% higher throughput for large batches.
 :::
 ## felix-transport: QUIC Abstraction
 
-The transport layer wraps QUIC. It handles connection management, stream lifecycle and flow control, and exposes Felix-specific semantics on top.
+The transport layer wraps QUIC. It manages connections, stream lifecycle and flow control, and adds Felix-specific semantics on top.
 
 ### Core Abstractions
 
 #### Connection Pooling
 
-Felix maintains pools of QUIC connections to achieve parallelism without contention:
+Felix keeps pools of QUIC connections so work runs in parallel without contention:
 
 ```rust
 // Simplified conceptual API
@@ -127,28 +127,28 @@ impl ConnectionPool {
 }
 ```
 
-Connection pools are configured separately for different workload types:
-- **Event connections**: For pub/sub control streams and subscriptions
-- **Cache connections**: For cache request/response operations
-- **Publish connections**: For publishing operations
+Each workload type has its own pool configuration:
+- Event connections carry pub/sub control streams and subscriptions.
+- Cache connections carry cache request/response operations.
+- Publish connections carry publishing.
 
 #### Stream Management
 
-QUIC supports two stream types, each serving specific purposes in Felix:
+QUIC supports two stream types, and Felix uses each for different work:
 
-**Bidirectional Streams**:
+Bidirectional streams:
 - Control plane operations (publish, subscribe, cache requests)
 - Request/response patterns
 - Multiplexed cache operations over pooled streams
 
-**Unidirectional Streams**:
+Unidirectional streams:
 - Event delivery (broker → subscriber)
 - One stream per subscription for isolation
-- Enables independent flow control per subscriber
+- Gives each subscriber independent flow control
 
 ### Flow Control Architecture
 
-Felix uses QUIC's built-in flow control at multiple levels:
+Felix uses QUIC's built-in flow control at several levels:
 
 ```mermaid
 graph TB
@@ -166,7 +166,7 @@ graph TB
     style Data fill:#e8f5e9,stroke:#334155,color:#111827
 ```
 
-**Configuration Parameters**:
+Configuration parameters:
 
 - `FELIX_EVENT_CONN_RECV_WINDOW`: Per-connection receive window (default: 256 MiB)
 - `FELIX_EVENT_STREAM_RECV_WINDOW`: Per-stream receive window (default: 64 MiB)
@@ -174,20 +174,20 @@ graph TB
 - `FELIX_BROKER_PUB_CONN_RECV_WINDOW` and `FELIX_BROKER_PUB_STREAM_RECV_WINDOW`: the broker's receive windows on its client listeners (default: the 16 MiB per-connection publish budget for the connection, a quarter of that for each stream)
 
 :::caution[Memory Implications]
-Window sizes multiply with pool sizes. An event connection pool of 8 with 256 MiB windows can commit up to 2 GiB of receive buffers under burst load. Tune carefully for your workload.
+Window sizes multiply with pool sizes. An event connection pool of 8 with 256 MiB windows can commit up to 2 GiB of receive buffers under burst load. Tune them for your workload.
 :::
 ### TLS and Security
 
-The transport layer enforces encryption by default:
+The transport layer encrypts everything by default:
 
-- **TLS 1.3** for all connections
-- **mTLS** for broker-to-broker communication, when `FELIX_INTERNAL_TLS_CERT`, `_KEY` and `_CA` are set
-- **Certificate validation** with configurable policies
-- **Cipher suite configuration** for compliance requirements
+- TLS 1.3 on all connections.
+- mTLS for broker-to-broker communication, when `FELIX_INTERNAL_TLS_CERT`, `_KEY` and `_CA` are set.
+- Certificate validation with configurable policies.
+- Configurable cipher suites, for compliance requirements.
 
 ## felix-broker: Core Logic
 
-The broker implements pub/sub fanout, cache operations, consumer groups, stream routing and backpressure.
+The broker handles pub/sub fanout, cache operations, consumer groups, stream routing and backpressure.
 
 ### Architecture Layers
 
@@ -219,29 +219,27 @@ graph TB
 
 ### Stream Routing
 
-When a client opens a stream to the broker, the first message determines stream behavior:
+When a client opens a stream to the broker, the first message decides how the stream behaves:
 
-1. **Control stream** (bidirectional): Publish, subscribe setup, acknowledgements
-2. **Event stream** (unidirectional): Server-opened for event delivery
-3. **Cache stream** (bidirectional): Cache request/response multiplexing
+1. Control stream (bidirectional): publish, subscribe setup, acknowledgements.
+2. Event stream (unidirectional): opened by the server for event delivery.
+3. Cache stream (bidirectional): cache request/response multiplexing.
 
-Consumer-group requests share the control stream rather than having one of their
-own: a poll is a request/response exchange, and it has to be ordered against the
+Consumer-group requests share the control stream and have none of their
+own. A poll is a request/response exchange, and it has to be ordered against the
 acknowledgements that settle what it handed out.
 
 ### Publish Pipeline
 
-The publish pipeline is optimized for both latency and throughput:
+The publish pipeline is tuned for both latency and throughput. It runs in these stages:
 
-**Stages**:
+1. Ingestion: receive the publish frame from the client stream
+2. Stream resolution: resolve `(tenant, namespace, stream)` to a dense `StreamHandle` (cached)
+3. Admission: byte-budget and queue-depth backpressure before the job is queued; an acked publish that finds no room is answered with a retryable `overloaded`
+4. Scheduling: one ordered lane per stream shard, fed by a per-tenant fair queue (deficit round robin); a small process-wide set of executors claims offsets lane by lane, while flushes, forwards and quorum waits run off the lane
+5. Fanout: one shared, `Arc`-wrapped envelope handed to every active subscriber
 
-1. **Ingestion**: Receive publish frame from client stream
-2. **Stream resolution**: Resolve `(tenant, namespace, stream)` to a dense `StreamHandle` (cached)
-3. **Admission**: Byte-budget and queue-depth backpressure before the job is queued; an acked publish that finds no room is answered with a retryable `overloaded`
-4. **Scheduling**: One ordered lane per stream shard, fed by a per-tenant fair queue (deficit round robin); a small process-wide set of executors claims offsets lane by lane, while flushes, forwards and quorum waits run off the lane
-5. **Fanout**: One shared, `Arc`-wrapped envelope handed to every active subscriber
-
-**Configuration**:
+Configuration:
 
 ```yaml
 pub_workers_per_conn: 4      # Publish executors (per core shard when core_shards > 0)
@@ -250,12 +248,12 @@ pub_inflight_bytes: 67108864  # Bounded queue size (bytes, independent budget)
 ```
 
 :::tip[Executor Sizing]
-Each stream shard runs one publish at a time, so executors beyond the number of active publish shards only add contention. For single-stream publishers, 1-2 is enough.
+Each stream shard runs one publish at a time, so executors beyond the number of active publish shards only add contention. A single-stream publisher needs only 1-2.
 :::
 :::note[Want the real code path?]
-This section is a conceptual overview. For an accurate, function-by-function
-walkthrough with file references, including exactly how admission,
-stream resolution, and fanout work, see
+This section is a conceptual overview. For a function-by-function
+walkthrough with file references, including how admission,
+stream resolution and fanout work, see
 [Internals: The Publish Path](/development/internals-publish/).
 :::
 ### Subscription Management
@@ -266,9 +264,9 @@ See [Internals: Subscribe & Fanout](/development/internals-subscribe/)
 for the exact types (`SubscriptionReceiver`, `WriterLaneManager`,
 `run_lane_feeder`) and handshake sequence.
 
-**Isolation guarantees**:
+Isolation guarantees:
 
-- Slow subscribers never block fast subscribers *by default* (`drop_new` queue policy; see [backpressure internals](/development/internals-concurrency/) for the opt-in `block` mode and why it inverts this guarantee)
+- Slow subscribers never block fast subscribers by default (`drop_new` queue policy; see [backpressure internals](/development/internals-concurrency/) for the opt-in `block` mode and why it inverts this guarantee)
 - Per-subscription buffering with configurable depth (`subscriber_queue_capacity`)
 - Independent flow control per subscription stream
 - Dropped events are counted in `felix_subscribe_dropped_total`
@@ -276,7 +274,7 @@ for the exact types (`SubscriptionReceiver`, `WriterLaneManager`,
 ### Fanout Architecture
 
 When a message is published, the broker fans it out to all subscribers. The
-event frame is encoded **once per publish batch**. Every subscriber's feeder
+event frame is encoded once per publish batch. Every subscriber's feeder
 gets a clone of the same `Arc`-wrapped, lazily-encoded frame.
 
 ```mermaid
@@ -302,7 +300,7 @@ sequenceDiagram
     S3->>S3: shared_event_frame() (cache hit, no re-encode)
 ```
 
-**Batching behavior**:
+Batching behavior:
 
 - A batch takes the events already queued for the subscriber and flushes when none are left, so a lone event is sent at once
 - Up to `event_batch_max_events` (default: 64) or `event_batch_max_bytes` (default: 64 KB)
@@ -316,16 +314,16 @@ actual QUIC writes.
 :::
 ### Cache Engine
 
-The cache provides low-latency key-value operations with TTL:
+The cache gives you low-latency key-value operations with TTL:
 
-**Operations**:
-- `cache_put(tenant, namespace, cache, key, value, ttl_ms)`: Store with optional expiration
-- `cache_get(tenant, namespace, cache, key)`: Retrieve value or null if missing/expired
-- `cache_delete(tenant, namespace, cache, key)`: Explicit deletion, answering
+Operations:
+- `cache_put(tenant, namespace, cache, key, value, ttl_ms)`: store with optional expiration
+- `cache_get(tenant, namespace, cache, key)`: return the value, or null if missing or expired
+- `cache_delete(tenant, namespace, cache, key)`: delete explicitly, answering
   with the value it removed, or `null` if the key was not there, so a caller
   can tell a delete that did something from one that did not
 
-**Implementation characteristics**:
+Implementation characteristics:
 
 - Scoped to `(tenant_id, namespace, cache_name, key)`
 - Lazy expiration on access, against an absolute expiry that survives a restart
@@ -337,7 +335,7 @@ The cache provides low-latency key-value operations with TTL:
 - Sharded and routed, so exactly one broker owns each key, and replicated with
   the machinery that replicates a stream
 
-**Performance profile** (localhost, concurrency=32):
+Performance profile (localhost, concurrency=32):
 
 | Payload Size | put p50 | get_hit p50 | get_miss p50 |
 |--------------|---------|-------------|--------------|
@@ -348,10 +346,10 @@ The cache provides low-latency key-value operations with TTL:
 ### Consumer Groups
 
 A queue is the same log read through a cursor a group of consumers shares.
-Records are **pulled** rather than pushed, because only a consumer knows when it
+Consumers pull records instead of having them pushed, because only a consumer knows when it
 has capacity for more work.
 
-**Operations**:
+Operations:
 
 - `group_poll(tenant, namespace, stream, shard, group, max_records, wait_ms)`:
   claim up to `max_records`, optionally waiting for work rather than spinning on
@@ -368,27 +366,27 @@ has capacity for more work.
   create a group at a chosen position or move it, read its cursor and what it
   has in flight, or delete it
 
-They travel on the **control stream**, like publish and subscribe setup.
+They travel on the control stream, like publish and subscribe setup.
 
-**Implementation characteristics**:
+Implementation characteristics:
 
-- **Durable storage is required.** A group's position lives in a log, so a
+- Durable storage is required. A group's position lives in a log, so a
   broker started without `FELIX_DURABLE_STORAGE_DIR` serves no groups and does
   not advertise `FEATURE_CONSUMER_GROUP`. A group that forgot its position on
   restart would redeliver everything it had already finished
 - The cursor is a key → latest-value projection over its own log under
   `<root>/groups`, monotonic, so a late acknowledgement cannot rewind it
-- It advances only over a **contiguous run** of acknowledgements: offset 4 being
+- It advances only over a contiguous run of acknowledgements: offset 4 being
   finished while 3 is still in flight leaves the cursor at 3, which is what
   makes it safe to restart from
 - In-flight claims are held in memory with a visibility timeout
   (`FELIX_GROUP_VISIBILITY_TIMEOUT_MS`, 30s). A consumer that stops answering
   does not hold a record for ever
-- Past `FELIX_GROUP_MAX_ATTEMPTS` (5) a record is **dead-lettered** to a log
+- Past `FELIX_GROUP_MAX_ATTEMPTS` (5) a record is dead-lettered to a log
   under `<root>/dead-letters`, so one poison record cannot stall the queue
-  behind it. A dead letter is a **pointer**: the record stays in the stream's
+  behind it. A dead letter is a pointer: the record stays in the stream's
   log at that offset, readable by an ordinary replay
-- **Only the shard's leader serves its group**, and a poll is refused rather
+- Only the shard's leader serves its group, and a poll is refused rather
   than forwarded. Relaying would put the claim and the acknowledgement on
   different brokers, and a queue's whole promise is that one consumer holds a
   record at a time
@@ -407,13 +405,13 @@ The storage layer has backends for different durability and performance needs.
 
 #### Ephemeral Storage (the default)
 
-Fully in-memory storage optimized for latency:
+Fully in-memory storage, tuned for latency:
 
-- **Ring buffers** for stream data
-- **Hash maps** for cache entries
-- **TTL indexes** for expiration
-- **No disk I/O** on hot path
-- **At-most-once** delivery semantics
+- Ring buffers for stream data
+- Hash maps for cache entries
+- TTL indexes for expiration
+- No disk I/O on the hot path
+- At-most-once delivery semantics
 
 Use cases: real-time signals, transient caching, development
 
@@ -421,20 +419,20 @@ Use cases: real-time signals, transient caching, development
 
 Persistent storage with configurable durability:
 
-- **Log-structured segment store**, not a write-ahead log: the log *is* the
+- Log-structured segment store, not a write-ahead log: the log *is* the
   data, and a record is never rewritten. That is what lets recovery trust
   "valid bytes end at EOF"
-- **Torn-tail repair** on startup; interior corruption fails startup loudly
+- Torn-tail repair on startup; interior corruption fails startup loudly
   rather than discarding acknowledged records
-- **Sparse indexes** for offset lookups, rebuilt from the segment they describe
+- Sparse indexes for offset lookups, rebuilt from the segment they describe
   whenever they are missing, short, or stale, so an index is never trusted
-- **Configurable fsync** policies, with group commit so one flush serves many
+- Configurable fsync policies, with group commit so one flush serves many
   waiters
-- **At-least-once** delivery when replayed from a checkpointed offset
+- At-least-once delivery when replayed from a checkpointed offset
 
 ### Retention Policies
 
-Retention is enforced **per broker, not per stream**, and is off unless it is
+Retention is set per broker, not per stream, and is off unless it is
 configured:
 
 ```bash
@@ -445,8 +443,7 @@ export FELIX_DURABLE_RETENTION_INTERVAL_SECONDS=60  # how often it is checked
 
 Unset, nothing deletes segments and a durable log grows without bound. Once set,
 the oldest segments are discarded, and a subscription resuming below the oldest
-retained offset is answered with a typed error naming that offset rather than
-silently restarting at the tail.
+retained offset gets a typed error naming that offset. It does not silently restart at the tail.
 
 A stream's own `RetentionPolicy` in the control plane (`max_age_seconds`,
 `max_size_bytes`) overrides those bounds for that stream's logs, one bound at a
@@ -477,17 +474,17 @@ or the pings that tell followers their leader is alive. The rules are in
 
 ## Control Plane: Metadata Management
 
-The control plane is a separate service that manages cluster metadata, placement, and configuration.
+The control plane is a separate service that manages cluster metadata, placement and configuration.
 
 ### Metadata Scope
 
-The control plane stores authoritative information about:
+The control plane is the source of truth for:
 
-- **Stream definitions**: Tenant, namespace, stream names, retention policies
-- **Shard placement**: Which brokers own which shards
-- **Node membership**: Broker health and availability
-- **Configuration**: Cluster-wide settings and feature flags
-- **Bridges**: Cross-region replication configuration
+- Stream definitions: tenant, namespace, stream names, retention policies
+- Shard placement: which brokers own which shards
+- Node membership: broker health and availability
+- Configuration: cluster-wide settings and feature flags
+- Bridges: cross-region replication configuration
 
 ### Consistency Model
 
@@ -506,8 +503,8 @@ planned from has moved, so instances need not agree on one snapshot.
 
 ### Broker Synchronization
 
-Brokers do not participate in control-plane state at all. They consume metadata
-via:
+Brokers take no part in control-plane state. They consume metadata
+like this:
 
 ```mermaid
 sequenceDiagram
@@ -527,7 +524,7 @@ sequenceDiagram
     B->>CONTROLPLANE: POST /v1/nodes/:id/heartbeat
 ```
 
-**Routes**, all REST over HTTP:
+Routes, all REST over HTTP:
 
 - `/v1/{tenants,namespaces,streams,caches,shard-assignments}/snapshot`: the
   full state of one kind, with the sequence it was taken at
@@ -549,11 +546,11 @@ When a control-plane instance fails:
    broker already holds, so publishes and reads continue while the control plane
    is entirely unreachable
 
-What *does* stop is anything needing a decision: no shard is placed and no
+What does stop is anything that needs a decision: no shard is placed and no
 failover happens until an instance is reachable again.
 
 :::note[Data Plane Independence]
-Brokers cache all necessary metadata to continue serving reads and writes during control plane unavailability. Only administrative operations and new stream creation are affected.
+Brokers cache the metadata they need, so they keep serving reads and writes while the control plane is down. Only administrative operations and new stream creation are affected.
 :::
 ## Component Interactions
 
@@ -625,16 +622,16 @@ visibility timeout lapses, by whichever consumer polls next.
 
 ## Component Configuration
 
-Each component exposes its own configuration surface:
+Each component has its own configuration:
 
 | Component | Configuration Scope |
 |-----------|---------------------|
-| **felix-wire** | Protocol version and frame limits |
-| **felix-transport** | Connection pools, window sizes, TLS settings |
-| **felix-broker** | Queue depths, worker counts, batching parameters |
-| **felix-storage** | Retention policies, cache sizes, durability modes |
-| **felix-replication** | Peer transport, quorum publish timeout, replica rebuild concurrency and rate |
-| **Control Plane** | Storage backend (Raft group or memory), readiness probe timings, reconcile interval |
+| felix-wire | Protocol version and frame limits |
+| felix-transport | Connection pools, window sizes, TLS settings |
+| felix-broker | Queue depths, worker counts, batching parameters |
+| felix-storage | Retention policies, cache sizes, durability modes |
+| felix-replication | Peer transport, quorum publish timeout, replica rebuild concurrency and rate |
+| Control Plane | Storage backend (Raft group or memory), readiness probe timings, reconcile interval |
 
 See the [Performance Tuning](/features/performance/) guide for detailed configuration examples.
 
@@ -642,13 +639,13 @@ See the [Performance Tuning](/features/performance/) guide for detailed configur
 
 The components follow these principles:
 
-1. **Clear boundaries**: Each component has a well-defined responsibility
-2. **Testability**: Components can be tested in isolation with mock implementations
-3. **Composability**: Components can be combined in different ways (in-process, networked, clustered)
-4. **Observability**: Each component exposes metrics and structured logs
-5. **Performance**: Hot paths avoid unnecessary allocations and copies
-6. **Explicitness**: Configuration is explicit, not hidden behind auto-tuning
+1. Clear boundaries: each component has one job.
+2. Testability: you can test components in isolation with mock implementations.
+3. Composability: components combine in different ways (in-process, networked, clustered).
+4. Observability: each component exposes metrics and structured logs.
+5. Performance: hot paths avoid unnecessary allocations and copies.
+6. Explicitness: configuration is explicit, with no hidden auto-tuning.
 
 :::tip[Understanding Performance]
-When debugging performance, work out which component the bottleneck is in: wire encoding, transport flow control, broker queueing or storage I/O. Each has its own tuning knobs and scales differently.
+When debugging performance, first find which component holds the bottleneck: wire encoding, transport flow control, broker queueing or storage I/O. Each has its own tuning knobs and scales differently.
 :::

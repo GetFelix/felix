@@ -40,7 +40,7 @@ are. The details are in
 
 ## Bootstrap Mode (Day-0)
 
-New tenants need IdP issuers, signing keys, and initial RBAC before any admin tokens exist. Felix provides a **one-time bootstrap mode** for operators:
+A new tenant needs IdP issuers, signing keys, and initial RBAC before any admin token exists. Bootstrap mode is a one-time setup path for operators:
 
 1. Enable bootstrap on the control plane (disabled by default):
 
@@ -53,16 +53,16 @@ FELIX_BOOTSTRAP_TOKEN=<random secret>
 Two optional hardening layers, independent of each other:
 
 - **Token rotation without an outage.** `FELIX_BOOTSTRAP_TOKEN_PREVIOUS`
-  holds the token being retired; both are accepted (each compared in constant
-  time) while a rolling deploy replaces one with the other. Setting only the
-  previous token fails startup, because it means the rotation removed the
-  wrong half.
-- **mTLS on the bootstrap listener.** `FELIX_BOOTSTRAP_TLS_CERT`,
-  `FELIX_BOOTSTRAP_TLS_KEY`, and `FELIX_BOOTSTRAP_TLS_CLIENT_CA` (all three,
-  or startup fails rather than coming up half-secured) make the listener
-  terminate TLS itself and refuse, at the handshake, any client without a
+  holds the token being retired. Both tokens are accepted (each compared in
+  constant time) while a rolling deploy replaces one with the other. Setting
+  only the previous token fails startup, since that means the rotation
+  removed the wrong half.
+- **mTLS on the bootstrap listener.** Set `FELIX_BOOTSTRAP_TLS_CERT`,
+  `FELIX_BOOTSTRAP_TLS_KEY`, and `FELIX_BOOTSTRAP_TLS_CLIENT_CA`, all three,
+  or startup fails instead of coming up half-secured. The listener then
+  terminates TLS itself and refuses, at the handshake, any client without a
   certificate signed by that CA. An unauthenticated caller never reaches the
-  endpoint, so the token never even gets read.
+  endpoint, so the token is never read.
 
 2. Call the internal endpoint (bound to the bootstrap address):
 
@@ -91,12 +91,12 @@ Content-Type: application/json
 
 3. Disable bootstrap after the initial setup.
 
-Initialization is **atomic and exactly-once per tenant**: the signing keys,
+Initialization is atomic and happens exactly once per tenant: the signing keys,
 issuers, RBAC seed, and the bootstrapped flag commit as one store operation,
-serialized on the tenant row. Racing the call against itself, including
-through different control-plane instances behind one load balancer, produces
-one winner and `409 already_initialized` for everyone else, and a failure
-part-way leaves the tenant retryable rather than half-initialized. The token
+serialized on the tenant row. If the call races against itself, including
+through different control-plane instances behind one load balancer, one call
+wins and the rest get `409 already_initialized`. A failure part-way leaves
+the tenant retryable, never half-initialized. The token
 itself is a static shared secret, valid while bootstrap is enabled. The full
 threat model, replay rules, rotation procedure, and recovery steps are in
 [`docs/security/bootstrap.md`](https://github.com/GetFelix/felix/blob/main/docs/security/bootstrap.md).
@@ -190,9 +190,9 @@ flowchart TB
     CL x-.-x|"never contains"| T
 ```
 
-A permission is only writable when its object already sits inside the writer's
-own scope. Because no arrow runs between the two scopes, a tenant admin cannot write themselves `cluster:*`, and
-cluster scope cannot read tenant data.
+You can only write a permission whose object already sits inside your own
+scope. Because no arrow runs between the two scopes, a tenant admin cannot
+write themselves `cluster:*`, and cluster scope cannot read tenant data.
 
 No tenant scope contains `cluster:*`, and the bootstrap seed does not grant it
 either. In the other direction, `cluster:*` contains no tenant object.
@@ -200,8 +200,8 @@ either. In the other direction, `cluster:*` contains no tenant object.
 Reads require `node.view:cluster:*`. Writes (register, heartbeat, drain,
 deregister) require `node.manage` over the node being changed, held either as
 `node:{node_id}` by that broker or as `cluster:*` by an operator. A node is an
-RBAC object rather than a field the caller asserts, which is what stops one
-broker acting for another.
+RBAC object, not a field the caller asserts, and that stops one broker
+acting for another.
 
 Cluster scope reaches a token only through bootstrap: initialize an operator
 tenant whose policies grant the cluster actions to a role, assign the operator
@@ -210,7 +210,7 @@ principal to it, and exchange. The same route gives a broker its
 
 ## Supported Identity Providers
 
-Felix supports any OIDC-compliant IdP that exposes a JWKS endpoint (via discovery or direct JWKS URL) and uses an allowed upstream OIDC signing algorithm.
+Felix works with any OIDC-compliant IdP that exposes a JWKS endpoint (via discovery or direct JWKS URL) and signs with an allowed upstream OIDC algorithm.
 
 Supported upstream OIDC JWT signing algorithms:
 - `ES256` and `RS256` (the default)
@@ -226,7 +226,7 @@ Auth0, Google, and Apple.
 
 ## Allowing Upstream IdPs Per Tenant
 
-IdP trust is configured per tenant in the control plane store. Each tenant has an allowlist of issuers and audiences, plus optional claim mappings.
+You configure IdP trust per tenant in the control plane store. Each tenant has an allowlist of issuers and audiences, plus optional claim mappings.
 
 The control plane validates:
 - `iss` matches an allowed issuer for the tenant
@@ -309,7 +309,7 @@ Felix tokens are JWTs minted by the control plane and validated by brokers.
 
 ## RBAC Model (Casbin)
 
-Casbin is used with domains for tenant scoping. Policies and groupings are stored per tenant.
+Felix uses Casbin with domains for tenant scoping, and stores policies and groupings per tenant.
 
 **Objects**:
 - `tenant:{tenant_id}`
@@ -396,11 +396,11 @@ groups) and adds a transient grouping edge for evaluation:
 g, <principal_id>, group:<issuer>#<name>, <tenant>
 ```
 
-This enables role assignment by group without per-user policy writes.
+That lets you assign roles by group without writing per-user policies.
 
 ## Broker Enforcement
 
-Brokers validate Felix tokens (signature + claims) using tenant JWKS published by the control plane and enforce permissions locally using wildcard matching (`keyMatch2` semantics).
+Brokers validate Felix tokens (signature and claims) against the tenant JWKS the control plane publishes, and enforce permissions locally with wildcard matching (`keyMatch2` semantics).
 
 ```mermaid
 sequenceDiagram
@@ -510,7 +510,7 @@ Cutoffs and token issue times come from the control-plane members' clocks.
 Cutoffs are read on the Raft leader, so the only window is clock skew between
 members: keep those clocks in sync.
 
-Revocation ends sessions rather than narrowing them in place. A client whose
+Revocation ends sessions; it does not narrow them in place. A client whose
 rights were only reduced gets a token minted under the current rules from its
 next refresh and opens its streams again. Tokens for the control plane's own
 API are not revoked; they expire with the access TTL. See

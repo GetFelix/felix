@@ -30,7 +30,7 @@ Felix needs Rust 1.97 or later. The repository pins 1.100.0 in `rust-toolchain.t
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-Follow the prompts to complete installation. Then verify:
+Follow the prompts, then check the install:
 
 ```bash
 rustc --version
@@ -74,7 +74,7 @@ cargo build --workspace --release
 Binaries will be in `target/release/`.
 
 :::caution[Performance Difference]
-Release builds are **significantly faster** than debug builds. Always use `--release` for any performance testing or benchmarking.
+Release builds are much faster than debug builds. Use `--release` for any performance testing or benchmarking.
 :::
 ### Build Specific Crates
 
@@ -94,7 +94,7 @@ cargo build -p felix-client --release
 
 ### Run Tests
 
-Verify everything is working:
+Check that everything works:
 
 ```bash
 task test
@@ -113,7 +113,7 @@ cargo test --workspace
 
 ### Run the Conformance Suite
 
-Felix includes a wire protocol conformance runner to validate correct framing and message encoding:
+Felix includes a wire protocol conformance runner that checks framing and message encoding:
 
 ```bash
 cargo run -p felix-conformance
@@ -164,7 +164,7 @@ publish and subscribe against it; running brokers yourself is covered there too.
 
 ### Run a Demo
 
-Verify end-to-end functionality with a self-contained demo (no separate broker required):
+This self-contained demo runs end to end with no separate broker:
 
 ```bash
 cargo run --release -p felix-broker-service --features demo --bin pubsub-demo-simple

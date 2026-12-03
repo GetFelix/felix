@@ -23,7 +23,7 @@ A client certificate and its key go in as two PEM files, and you give both or ne
 
 ## Tokens that expire
 
-A token lasts 15 minutes by default, and the broker checks it each time a stream authenticates, including the streams a reconnect opens. A process that outlives one token passes a provider instead of a fixed token. The client calls it when it needs a token:
+A token lasts 15 minutes by default, and the broker checks it each time a stream authenticates, including the streams a reconnect opens. A process that outlives one token should pass a provider instead of a fixed token. The client calls it when it needs a token:
 
 - when it holds none,
 - when the one it holds is past two thirds of its life, or
@@ -51,7 +51,7 @@ The language pages show the TLS options in context:
 
 ## Presenting a client certificate
 
-A broker started with `FELIX_TLS_CLIENT_CA` requires every client to present a certificate issued by that CA, on top of the token. Without one the handshake is refused and the connect fails. Pass the certificate and its key as PEM files, next to the CA file. The certificate file holds the leaf first and then any intermediates, and the key file holds one PKCS#8, PKCS#1 or SEC1 key.
+A broker started with `FELIX_TLS_CLIENT_CA` requires every client to present a certificate issued by that CA, on top of the token. Without one the handshake is refused and the connect fails. Pass the certificate and its key as PEM files, alongside the CA file. The certificate file holds the leaf first and then any intermediates, and the key file holds one PKCS#8, PKCS#1 or SEC1 key.
 
 The option is the same in every client, apart from its spelling. This is the Python form:
 
@@ -69,7 +69,7 @@ with felix.Client(
     client.publish("t1", "app", "events", b"hello")
 ```
 
-A missing file, a file that is not PEM, a key that does not match the certificate, or only one of the two is reported as an invalid argument before anything is sent, and the message names the file. The language pages show the form for their client: [Rust](/clients/rust/#tls-and-alpn), [Python](/clients/python/#connecting), [TypeScript](/clients/typescript/#connecting), [C#](/clients/csharp/) and [C](/clients/c/).
+If a file is missing, a file is not PEM, the key does not match the certificate, or you give only one of the two, the client reports an invalid argument before sending anything, and the message names the file. The language pages show the form for their client: [Rust](/clients/rust/#tls-and-alpn), [Python](/clients/python/#connecting), [TypeScript](/clients/typescript/#connecting), [C#](/clients/csharp/) and [C](/clients/c/).
 
 ## What the broker checks
 

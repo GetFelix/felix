@@ -27,7 +27,7 @@ All three are good at their job. Kafka holds years of history and replays it.
 Redis answers in microseconds and has data structures Felix does not have.
 JetStream and RabbitMQ have routing and delivery features built over a decade of
 people needing them. The rest of this section is about the cost of running all
-three together, not about any one of them being bad.
+three together.
 
 ![The usual arrangement: one application wired to three separate systems: an event log such as Kafka or Redpanda, a cache such as Redis, and a work queue such as NATS JetStream or RabbitMQ. Each carries its own replication, its own logins and permissions, and its own behaviour when it fails. A write travels from the application into the event log and is recorded as order 42 paid, and the same fact then has to be sent separately to the cache by the application's own glue code. A second write records order 42 as refunded in the log, but the matching write to the cache fails partway across, and the two systems are left disagreeing with nothing but the application able to notice. The closing frame counts what is being operated: three replication models, three security models, three failure models, and the glue code holding them together.](/diagrams/three-stack.svg)
 
@@ -83,7 +83,7 @@ record I am looking at.
   someone says a record is finished. That is why it trails behind the stream:
   it tracks what has been done rather than what has been written.
 
-Two limits are worth knowing before you picture this working at scale. A
+Two limits to know before you picture this at scale. A
 subscriber that falls too far behind has records dropped rather than buffered
 for ever, and it is not told. On a durable stream the gap in the offsets shows
 it. That suits a live feed and is wrong for anything that must see every
@@ -129,8 +129,8 @@ listener, and a durable stream then looks like a Kafka topic: partitions are
 shards and offsets are Felix's own. Existing Kafka producers write to it,
 idempotent ones included, and a consumer that assigns its own partitions reads
 from it, so `kcat` and librdkafka programs can be pointed at Felix one at a
-time while the rest of a system moves over. (The Java client is not tested yet.) What it does not speak is
-anything built on consumer groups or transactions; that limit is spelled out
+time while the rest of a system moves over. (The Java client is not tested yet.)
+It does not speak anything built on consumer groups or transactions; that limit is spelled out
 under [When not to use Felix](#when-not-to-use-felix), and the details are in
 [Kafka compatibility](/features/kafka/).
 
@@ -146,10 +146,10 @@ under [When not to use Felix](#when-not-to-use-felix), and the details are in
   or transactions, and Felix refuses both on purpose. If you need those tools,
   use something that speaks the whole protocol.
 
-  This is deliberate. Building a group
-  coordinator means building a rebalance protocol Felix deliberately does not
-  have and owning its behaviour across Kafka versions. Instead, Felix answers a group
-  consumer with an error that says so, rather than leave it hanging in "waiting for group rebalance". The details, including what other
+  This is deliberate. A group coordinator means building a rebalance protocol
+  Felix does not have and owning its behaviour across Kafka versions. Instead,
+  Felix answers a group consumer with an error that says so, so it does not hang
+  in "waiting for group rebalance". The details, including what other
   Kafka-compatible systems had to build, are in
   [`docs/kafka-compatibility.md`](https://github.com/GetFelix/felix/blob/main/docs/kafka-compatibility.md).
 - **You need AMQP.** Exchanges, bindings, topic routing, per-message TTL, priority

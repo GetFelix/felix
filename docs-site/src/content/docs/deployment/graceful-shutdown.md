@@ -2,8 +2,8 @@
 title: "Process lifecycle and graceful shutdown"
 ---
 
-Covers how the broker and control plane start, and mostly how they stop.
-Implemented in `crates/server/felix-common/src/lifecycle.rs`, which both services share.
+This page covers how the broker and control plane start, and mostly how they
+stop. Both services share the code in `crates/server/felix-common/src/lifecycle.rs`.
 
 ## Termination signals
 
@@ -18,12 +18,12 @@ writes.
 
 ## Shutdown order
 
-The order matters more than the individual steps.
+The steps run in this order, and the order is what keeps clients safe.
 
 1. **Readiness goes false.** `/ready` starts returning `503 draining`. Load
    balancers and the Kubernetes endpoints controller stop routing new traffic here
-   while the process can still serve it, so clients are steered away from a healthy
-   instance rather than discovering a broken one.
+   while the process can still serve it, so clients move away from a healthy
+   instance before it breaks.
 2. **A clustered broker hands its shards off.** See
    [Handing shards off](#handing-shards-off) below. It keeps accepting and
    serving throughout.
@@ -60,7 +60,7 @@ only chance an operator has to see what the process was doing while it stopped.
 
 ## Handing shards off
 
-A broker that simply stopped would leave every shard it leads to fail over:
+A broker that just stopped would leave every shard it leads to fail over:
 publishes to those shards are refused until the control plane notices and
 promotes a follower, and a shard with no follower waits for the broker to come
 back. So a clustered broker first gives its shards away, the same way

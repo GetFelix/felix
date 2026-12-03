@@ -49,7 +49,7 @@ High availability has these parts:
 
 ## What a failover looks like from Felix
 
-No Felix-side action is required at any point. That is the design.
+You do not need to do anything on the Felix side at any point.
 
 1. The leader's instance dies. The other two stop hearing its heartbeats.
 2. After an election timeout one of them wins an election. Writes pause for

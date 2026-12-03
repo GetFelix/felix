@@ -3,10 +3,10 @@ title: "Queues and Consumer Groups"
 description: "Distribute work across consumers with acknowledgements, redelivery, and dead letters."
 ---
 
-A **consumer group** reads a stream as work rather than as a broadcast. Where
-every subscriber to a stream sees every record, the members of a group divide
-the records between them: one consumer holds a record at a time, and the record
-is not finished until someone says so.
+A **consumer group** reads a stream as work. Every subscriber to a stream sees
+every record, but the members of a group divide the records between them: one
+consumer holds a record at a time, and the record is not finished until someone
+says so.
 
 It is the same log underneath (see
 [Projections](/architecture/projections/)), read through a cursor the
@@ -16,11 +16,10 @@ group shares instead of a cursor per subscriber.
 
 In the middle of the diagram, offset 4 is acknowledged while offset 3 is still
 held, and the cursor stops at 3 anyway. It only advances over a contiguous run
-of finished records, which makes the cursor safe to restart from: everything below it is genuinely done, so a broker
-that restarts redelivers offset 3 and nothing before it.
-
-Moving the cursor to the highest acknowledged offset would be simpler, and
-would silently drop offset 3 on the next restart.
+of finished records, so it is safe to restart from: everything below it is done,
+and a broker that restarts redelivers offset 3 and nothing before it. Moving the
+cursor to the highest acknowledged offset would be simpler, but it would
+silently drop offset 3 on the next restart.
 
 ## The loop
 
@@ -63,19 +62,19 @@ acknowledged record to commit before it answers, even with no wait asked for.
 
 ## What the broker guarantees
 
-**A record is held by one consumer at a time.** While a claim stands, no other
-poll receives that record.
+One consumer holds a record at a time. While a claim stands, no other poll
+receives that record.
 
-**A claim expires.** A consumer that stops answering does not hold a record for
+A claim expires. A consumer that stops answering does not hold a record for
 ever: after `FELIX_GROUP_VISIBILITY_TIMEOUT_MS` the record is owed again and
-goes to whoever polls next. This is why the loop above must be able to see the
+goes to whoever polls next. That is why the loop above must be able to see the
 same record twice.
 
-**The cursor moves only over a contiguous run of acknowledgements.** If you
-finish offset 6 while 5 is still outstanding, the group's saved position stays
-below 5. Acknowledging out of order is fine; the position simply waits.
+The cursor moves only over a contiguous run of acknowledgements. If you finish
+offset 6 while 5 is still outstanding, the group's saved position stays below 5.
+You can acknowledge out of order, and the position waits.
 
-**Owed records go out before new ones**, so a redelivery is not starved behind a
+Owed records go out before new ones, so a redelivery is not starved behind a
 fast producer.
 
 > `an_offset_in_flight_is_not_handed_out_again`,
@@ -167,8 +166,7 @@ A dead letter is a pointer to the record, not a copy. The record stays in the
 stream's log at that offset, readable by an ordinary replay.
 
 A redrive resets the record's attempt count and makes it owed again. It does
-**not** move the group's cursor backwards, so everything already finished stays
-finished. The redrive is durable: it is written to the dead-letter log before
+**not** move the group's cursor backwards, so finished records stay finished. The redrive is durable: it is written to the dead-letter log before
 the broker answers, so a leader lost before the record is finished leaves the
 next leader owing it. It stays owed until a consumer acknowledges it, or until
 it fails its attempts again and goes back on the list.
@@ -246,12 +244,12 @@ stateDiagram-v2
     Finished --> [*]
 ```
 
-**Claim for longer, or shorter, from the start.** `GroupPollOptions::visibility`
-sets how long that poll's claims stand, instead of
+To claim for longer or shorter from the start, set `GroupPollOptions::visibility`.
+It sets how long that poll's claims stand, instead of
 `FELIX_GROUP_VISIBILITY_TIMEOUT_MS`.
 
-**Extend a claim you are still working on.** A worker calling a slow downstream
-heartbeats instead of letting the claim lapse:
+To extend a claim you are still working on, call `group_extend`. A worker
+calling a slow downstream can heartbeat instead of letting the claim lapse:
 
 ```rust
 use std::time::Duration;
@@ -267,8 +265,8 @@ again, it is refused with `stale_claim`, even if this worker is still running.
 The record belongs to the group by then, and extending someone else's claim
 would keep it from the group if that consumer died.
 
-**Back off before a retry.** `group_nack_after` hands the record back to be
-owed again only once the delay has passed:
+To back off before a retry, use `group_nack_after`. It hands the record back to
+be owed again only once the delay has passed:
 
 ```rust
 client
@@ -287,11 +285,11 @@ a group cannot park more than that. Nobody holds it, so it cannot be extended,
 and a member that restarts does not reclaim it. Its redelivery counts as an
 attempt as usual.
 
-**Give up yourself.** When the consumer knows a record will never succeed,
-`group_dead_letter` lists it as a dead letter of the group and finishes it,
-exactly as the broker does at `FELIX_GROUP_MAX_ATTEMPTS`: written to the
-dead-letter log first, so a crash in between leaves it listed and owed rather
-than gone. `group_redrive` and `group_discard` work on it as on any other.
+To give up yourself, call `group_dead_letter` when the consumer knows a record
+will never succeed. It lists the record as a dead letter of the group and
+finishes it, exactly as the broker does at `FELIX_GROUP_MAX_ATTEMPTS`. It is
+written to the dead-letter log first, so a crash in between leaves it listed and
+owed rather than gone. `group_redrive` and `group_discard` work on it as on any other.
 A record already finished is refused and not listed.
 
 All three need `group.consume`, like an ack, and like an ack they are taken for
@@ -306,9 +304,9 @@ The broker caps visibility, extensions and delays at
 `FELIX_GROUP_MAX_VISIBILITY_MS`. The same calls are on `Client` and on
 `ShardedGroup` (`extend`, `nack_after`, `dead_letter`).
 
-The client refuses a delay or a visibility to a broker without the feature bit,
-rather than sending it: an older broker ignores both fields, and would nack at
-once or claim for its own timeout without a word.
+The client refuses to send a delay or a visibility to a broker without the
+feature bit. An older broker ignores both fields, and would nack at once or
+claim for its own timeout without a word.
 
 > `an_extended_claim_outlasts_the_visibility_timeout`,
 > `an_extend_after_the_record_was_handed_out_again_is_refused`,
@@ -366,20 +364,19 @@ broker that advertises `FEATURE_GROUP_ADMIN`.
 
 ## What a queue does not promise
 
-**Order.** A shared cursor gives it up the moment two consumers hold adjacent
-records, and a redelivery reorders regardless of how many consumers there are. A
-queue preserves the order records are *handed out* in and says nothing about the
+Order. A shared cursor gives it up the moment two consumers hold adjacent
+records, and a redelivery reorders regardless of how many consumers there are.
+A queue keeps the order records are *handed out* in and says nothing about the
 order they are finished in. If you need per-key ordering, use a stream with a
 routing key so related records land on one shard.
 
-**Exactly-once.** A record can arrive twice: after a claim lapses, after a
-leader is lost, after an idle group is rebuilt, or after a redrive. Handlers must tolerate seeing the same
-record again.
+Exactly-once. A record can arrive twice: after a claim lapses, after a leader is
+lost, after an idle group is rebuilt, or after a redrive. Handlers must
+tolerate seeing the same record again.
 
-**A consumer per group member.** A group is bound to the shard you name, and
-nothing assigns shards across a group's consumers. Running one consumer per
-shard is the application's job today; there is no coordinator handing shards
-out.
+A consumer per group member. A group is bound to the shard you name, and nothing
+assigns shards across a group's consumers. Running one consumer per shard is
+the application's job today, because no coordinator hands shards out.
 
 ## Configuration
 

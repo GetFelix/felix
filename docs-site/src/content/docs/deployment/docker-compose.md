@@ -3,7 +3,7 @@ title: "Docker Compose Deployment"
 description: "Run the control plane and a broker under Docker Compose, with the credential, storage and metrics a broker needs."
 ---
 
-Running Felix under Docker Compose, for local development and testing.
+This page runs Felix under Docker Compose, for local development and testing.
 With Podman, run the same files with `podman compose`; see
 [Docker or Podman](/getting-started/containers/) for the provider it needs and the few places the two
 differ.

@@ -175,9 +175,9 @@ keyed read of "what is order 42 right now" without building a table from the
 topic yourself.
 
 Event sourcing by hand puts the state in the log: append events, derive state by
-folding them. The write is atomic because there is only one. The reads are the
-problem. Every service builds and maintains its own projection, and a read of
-current state waits on the projection catching up.
+folding them. The write is atomic because there is only one. Reads are harder:
+every service builds and maintains its own projection, and a read of current
+state waits on the projection catching up.
 
 ### How Felix differs
 
@@ -221,8 +221,8 @@ built, so any write to the shard, including a plain publish, refuses it. Retry
 from a fresh read.
 
 **Setup.** Ephemeral streams refuse commits, and in a cluster an operator must
-finalize the `atomic_commit` fleet feature first. Atomic commits are marked
-partial on the status page for the limits above.
+finalize the `atomic_commit` fleet feature first. The status page marks atomic
+commits partial because of the limits above.
 
 ## Related
 

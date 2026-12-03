@@ -4,9 +4,8 @@ description: "Let MQTT devices connect to a Felix broker with a Felix token, mou
 ---
 
 A Felix broker can accept MQTT connections from devices, over MQTT 3.1.1 and
-5.0. The goal is to let a device publish to a Felix stream with a stock MQTT
-client and read from it, with Felix's acknowledgements and durability behind
-every `PUBACK`.
+5.0. A device can publish to a Felix stream with a stock MQTT client and read from
+it, with Felix's acknowledgements and durability behind every `PUBACK`.
 
 **Status: connections, mounts, publishing and subscribing.** Today a device can connect with
 a Felix token, publish at QoS 0 and 1 to a stream mounted at a topic prefix, and
@@ -72,8 +71,8 @@ does with `409` and names the other stream. Changing or clearing a mount moves n
 records, and deleting the stream frees its prefix. A topic under a mount must
 still fit the listener's topic limits (`FELIX_MQTT_MAX_TOPIC_BYTES`, 1024 bytes
 by default, and 16 levels), so a very long or deep mount leaves little room or
-none. The
-[control plane API](/api/control-plane-api/) has the exact rules.
+none. The exact rules are in the
+[control plane API](/api/control-plane-api/).
 
 A connection with no credentials is refused unless the broker was started with
 `FELIX_MQTT_ANONYMOUS_TENANT=<tenant>`, which is for development only: such a
@@ -123,7 +122,7 @@ gets a `PUBACK` with reason 0x90 or 0x87 and keeps its connection, a 3.1.1
 client's connection closes (3.1.1 cannot refuse one message). Each refusal is
 counted in `felix_mqtt_refused_total{reason}`.
 
-Three limits to know:
+Three limits apply:
 
 - **Any broker in the cluster.** A device can connect to any broker. A message
   for a shard another broker owns is forwarded there, and the `PUBACK` waits for
@@ -191,7 +190,7 @@ way, but some libraries do send one (the Python `paho-mqtt` client does): list
 the origin it sends or use `*`. Write each origin the way a browser does,
 `scheme://host[:port]` with no path, trailing slash or default port; the broker
 refuses to start on an entry that could never match. The `Origin` check keeps other websites from using a visitor's browser to
-reach a broker on a private network; it is not authentication, the token is.
+reach a broker on a private network. The token does the authenticating.
 
 The upgrade request is read with a size limit (`FELIX_MQTT_WS_MAX_HEADER_BYTES`)
 and a time limit (`FELIX_MQTT_WS_UPGRADE_TIMEOUT_MS`), and a request that is

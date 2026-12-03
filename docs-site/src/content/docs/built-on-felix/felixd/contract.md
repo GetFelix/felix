@@ -241,11 +241,11 @@ seconds, so the same code on the same input uses the same fuel on any machine.
 
 felixd meters fuel for two reasons.
 
-- **Determinism.** A wall-clock timeout would fail a step on a slow node and let
+- Determinism. A wall-clock timeout would fail a step on a slow node and let
   it pass on a fast one, and a replay would disagree with the live run. Fuel runs
   out at the same instruction everywhere, so every node fails the workload at the
   same step.
-- **Bounding a step.** A call runs on a blocking thread and can run for as long as
+- Bounding a step. A call runs on a blocking thread and can run for as long as
   its fuel allows. A loop that never ends is stopped when the fuel is gone instead
   of holding the thread forever.
 
