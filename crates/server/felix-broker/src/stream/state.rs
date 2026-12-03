@@ -15,11 +15,12 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use super::budget::{QueueBytes, SubscriberBytes};
+use super::catch_up::CatchUp;
 use super::committed::{CommitHold, ProposalOrder, ReadBound};
 use super::delivery::{QueuedDelivery, SubQueuePolicy, queue_metrics};
 use super::producers::ProducerTable;
 use super::ring::{LogEntry, Ring, RingBytes};
-use super::subscription::SubscriptionReceiver;
+use super::subscription::{Lag, SubscriptionReceiver};
 use crate::ConsistencyLevel;
 use crate::broker::RingRecord;
 use crate::commit::{StateEntry, StateOp, StateView};
@@ -113,6 +114,12 @@ pub(crate) struct StreamState {
     /// Reads of the log a pass over an engine's log made, for a test to count.
     #[cfg(test)]
     pub(crate) pass_reads: AtomicU64,
+    /// Holds a pass between a batch's ring append and its offer.
+    #[cfg(test)]
+    pub(crate) stall_pass_offer: Stall,
+    /// Holds a subscriber's catch-up before it looks at the tail.
+    #[cfg(test)]
+    pub(crate) stall_catch_up: Stall,
     /// What this broker knows about atomic commits in the log, for refusing
     /// a head trim on a stream that holds one. See [`CommitScan`].
     pub(crate) commits: CommitScan,
@@ -222,6 +229,7 @@ impl StreamState {
                 generation_start_run: None,
                 jumped: false,
                 state_view: None,
+                resets: 0,
             }),
             subscriber_queue_capacity,
             subscriber_queue_policy,
@@ -250,6 +258,10 @@ impl StreamState {
             stall_trim_scan: Stall::default(),
             #[cfg(test)]
             pass_reads: AtomicU64::new(0),
+            #[cfg(test)]
+            stall_pass_offer: Stall::default(),
+            #[cfg(test)]
+            stall_catch_up: Stall::default(),
             commits: CommitScan::default(),
         }
     }
@@ -408,6 +420,38 @@ impl StreamState {
         state.senders.len()
     }
 
+    /// How many times the sequence was rebuilt, for a catch-up to notice one.
+    pub(crate) fn resets(&self) -> u64 {
+        self.log_state.lock().resets
+    }
+
+    /// Put a catching-up subscriber back on the pass if `cursor` has reached
+    /// the sequence. Under the ring lock, where every batch takes its
+    /// offsets: one appended before this is below the sequence, so the
+    /// catch-up covered it, and one after is the pass's.
+    pub(crate) fn rejoin(&self, catch_up: &CatchUp, cursor: u64, resets: u64) -> Rejoin {
+        let state = self.log_state.lock();
+        if state.resets != resets {
+            return Rejoin::Reset;
+        }
+        if cursor < state.next_seq {
+            return Rejoin::Behind(state.next_seq);
+        }
+        catch_up.rejoin_at(state.next_seq);
+        Rejoin::Joined
+    }
+
+    /// End a catch-up that fell too far behind: the subscriber's queue
+    /// dropped everything from `cursor` to the sequence, and the pass serves
+    /// it again from there, as a leader serves a subscriber after a drop.
+    /// Returns how many offsets it passed over.
+    pub(crate) fn give_up_catch_up(&self, catch_up: &CatchUp, lag: &Lag, cursor: u64) -> u64 {
+        let state = self.log_state.lock();
+        lag.dropped(cursor);
+        catch_up.rejoin_at(state.next_seq);
+        state.next_seq.saturating_sub(cursor)
+    }
+
     /// Refill the replay ring from a recovered durable log, and start the
     /// sequence at `next_seq`.
     ///
@@ -532,6 +576,7 @@ impl StreamState {
         state.next_seq = next_seq;
         state.generation_start_run = None;
         state.state_view = None;
+        state.resets += 1;
         self.held.discard();
         self.commits.reset();
         // Under the ring lock, as in `advance_to`.
@@ -883,6 +928,7 @@ impl StreamState {
                 bytes: self.subscriber_queue_bytes.for_subscriber(),
                 lag: Arc::clone(&lag),
                 stats: Arc::clone(&stats),
+                catch_up: Arc::default(),
             },
         );
         self.rebuild_subscriber_snapshot(&state);
@@ -1073,6 +1119,14 @@ impl StreamState {
             }
             None => {}
         }
+        // A subscriber catching up was not queued everything below
+        // `next_seq`, so it resumes where its catch-up stands. A lag
+        // outranks a move for its reader.
+        for registered in state.senders.values() {
+            if registered.catch_up.catching_up() {
+                registered.lag.dropped(registered.catch_up.cursor());
+            }
+        }
         state.senders.clear();
         self.rebuild_subscriber_snapshot(&state);
         // Offset readers registered on `appended` (an MQTT session's) look
@@ -1129,6 +1183,7 @@ impl StreamState {
                 bytes: registered.bytes.clone(),
                 lag: Arc::clone(&registered.lag),
                 stats: Arc::clone(&registered.stats),
+                catch_up: Arc::clone(&registered.catch_up),
             });
         }
         // The fanout reads this in order and a HashMap does not have one.
@@ -1148,6 +1203,7 @@ pub(crate) struct SubscriberEntry {
     /// Told where this subscriber's queue first dropped a batch.
     pub(crate) lag: Arc<super::subscription::Lag>,
     pub(crate) stats: Arc<super::stats::SubscriberStats>,
+    pub(crate) catch_up: Arc<CatchUp>,
 }
 
 /// A live subscriber as the registry holds it.
@@ -1157,6 +1213,26 @@ pub(crate) struct RegisteredSubscriber {
     pub(crate) bytes: SubscriberBytes,
     pub(crate) lag: Arc<super::subscription::Lag>,
     pub(crate) stats: Arc<super::stats::SubscriberStats>,
+    pub(crate) catch_up: Arc<CatchUp>,
+}
+
+impl Drop for RegisteredSubscriber {
+    /// However it leaves, a subscriber's catch-up stops waiting on a queue
+    /// nothing will end while the catch-up holds its sender.
+    fn drop(&mut self) {
+        self.catch_up.leave();
+    }
+}
+
+/// What a catch-up found when it looked at the tail.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Rejoin {
+    /// The subscriber is back on the pass.
+    Joined,
+    /// Records below this are still to read.
+    Behind(u64),
+    /// The sequence was rebuilt since the catch-up started.
+    Reset,
 }
 
 /// The stream's live subscribers, keyed by an id that is never reused.
@@ -1195,6 +1271,9 @@ pub(crate) struct LogState {
     /// The keyed state of every commit below `next_seq`, once built. `None`
     /// until a reader asks, and again whenever the ring is reset.
     pub(crate) state_view: Option<StateView>,
+    /// Times [`StreamState::reset_to`] rebuilt the sequence. A catch-up
+    /// that started before a reset read a log that is gone.
+    pub(crate) resets: u64,
 }
 
 impl LogState {

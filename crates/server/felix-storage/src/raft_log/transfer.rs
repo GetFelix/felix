@@ -3,7 +3,8 @@
 //! install slot and the timeouts. A group's transport moves the bytes and
 //! decides what goes in the head; the rest is here so every group behaves
 //! the same. The design is in `docs/replication-engine.md`, "Sending a
-//! snapshot".
+//! snapshot". A snapshot is a file kept beside the log, so nothing here
+//! depends on whether the log is records or frames.
 //!
 //! A body is:
 //!

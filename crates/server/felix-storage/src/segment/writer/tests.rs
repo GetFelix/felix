@@ -669,3 +669,32 @@ fn an_append_without_a_generation_is_an_unknown_writer() {
     writer.sync().expect("sync");
     assert_eq!(scan(&dir).last_generation, Some(2));
 }
+
+fn take_sync_sites() -> Vec<crate::io::IoSite> {
+    crate::io::SYNC_SITES.with(|sites| std::mem::take(&mut *sites.borrow_mut()))
+}
+
+/// A segment's data flushes are the ones `fsync_to=segments` fails, so the
+/// cluster test that aims a one-off failure at them hits the flush that makes
+/// acknowledged records durable.
+#[test]
+fn a_segment_data_flush_is_tagged_as_a_segment_flush() {
+    let dir = tempdir().expect("dir");
+    let mut writer = new_writer(&dir, 0);
+    writer.append(&[record("a")]).expect("append");
+    take_sync_sites();
+    writer.sync().expect("sync");
+    assert_eq!(take_sync_sites(), [crate::io::IoSite::Segment]);
+    writer.append(&[record("b")]).expect("append");
+    take_sync_sites();
+    writer.seal().expect("seal");
+    let sites = take_sync_sites();
+    assert_eq!(
+        sites
+            .iter()
+            .filter(|site| **site == crate::io::IoSite::Segment)
+            .count(),
+        2,
+        "the sync before the seal and the one after the trim: {sites:?}"
+    );
+}

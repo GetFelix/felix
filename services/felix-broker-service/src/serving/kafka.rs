@@ -322,8 +322,10 @@ impl Cluster for BrokerCluster {
         if self.replication.on_raft(&Self::key(shard)) {
             return Ok(());
         }
-        let key = self.replication.serving().map(|_| Self::key(shard));
-        self.replication
+        let serving = self.replication.serving();
+        let key = serving.map(|_| Self::key(shard));
+        let committed = self
+            .replication
             .await_commit(
                 handle,
                 key.as_ref(),
@@ -331,11 +333,17 @@ impl Cluster for BrokerCluster {
                 generation,
                 self.quorum_timeout,
             )
-            .await
-            .map_err(|err| match err.downcast_ref::<CommitError>() {
-                Some(CommitError::TimedOut { .. }) => WriteError::QuorumTimeout,
-                _ => WriteError::LeadershipLost,
-            })
+            .await;
+        fence::answer(
+            serving.map(|ingress| &**ingress),
+            key.as_ref(),
+            generation,
+            committed,
+        )
+        .map_err(|err| match err.downcast_ref::<CommitError>() {
+            Some(CommitError::TimedOut { .. }) => WriteError::QuorumTimeout,
+            _ => WriteError::LeadershipLost,
+        })
     }
 
     fn committed_until(

@@ -417,6 +417,18 @@ frame under `FLAG_BINARY_PUBLISH_KEYED` (`0x0040`), negotiated on the handshake.
 - **A slow subscriber is dropped from, not blocked on.** Each subscriber has a
   bounded queue with an explicit overflow policy, `DropNew` by default. A
   publisher never waits for a subscriber.
+
+  On a broker that follows a Raft shard, a full queue is not a drop yet. A
+  follower that lagged hands its subscribers a whole backlog at once, so the
+  subscriber whose queue overflows reads the rest from the log at its own
+  pace and rejoins live delivery at the tail. No other subscriber waits for
+  it. It is dropped, and ends with `subscription_lagged`, only after its
+  queue has had no room for 5 s. See "Delivering committed records" in
+  [per-shard-raft.md](per-shard-raft.md#delivering-committed-records).
+
+  > `a_follower_catching_up_gives_a_reader_that_keeps_up_every_record`,
+  > `a_stuck_subscriber_does_not_delay_another`,
+  > `a_subscriber_stuck_past_its_bound_ends_where_it_stopped`.
 - **A drop is detectable.** Delivered events on durable streams carry log
   offsets, so a gap in offsets is a drop. The one gap that is not is a
   new leader's generation-start record, which takes an offset and is never

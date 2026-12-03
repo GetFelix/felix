@@ -21,6 +21,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
+use felix_storage::log::LogRecord;
 
 use super::{ClaimedDurable, ClaimedPublish, PublishOutcome};
 use crate::broker::AppendedShards;
@@ -78,6 +79,9 @@ struct Delivery {
     /// by index into `senders`. They are waited on once everyone with room
     /// has the batch.
     full: Vec<usize>,
+    /// A full `DropNew` or `DropOld` subscriber catches up from the log
+    /// instead of losing the batch. Only a pass over an engine's log sets it.
+    catch_up: bool,
     sent: usize,
     closed: Vec<u64>,
 }
@@ -267,7 +271,16 @@ impl Completion {
     /// caller waits to lead the shard here, or a deposal waits to end the
     /// deposed term's subscribers, a `Block` subscriber still full is ended,
     /// with the batch counted as its drop, instead of waited on.
+    ///
+    /// A full `DropNew` or `DropOld` subscriber is not dropped from nor
+    /// waited on: it reads what it missed from the log on a task of its
+    /// own (see `catch_up`). A follower that lagged hands a whole backlog
+    /// over at once, and a reader that keeps up with the stream should not
+    /// lose records to that.
     async fn deliver_unless_led(&mut self) {
+        if let Some(delivery) = self.delivery.as_mut() {
+            delivery.catch_up = self.handle.state.subscriber_queue_policy != SubQueuePolicy::Block;
+        }
         // Outside the race below: cut short at a budget check, the offer
         // would leave subscribers neither sent the batch nor counted full.
         self.offer().await;
@@ -403,6 +416,7 @@ impl Completion {
             first_offset,
             next: 0,
             full: Vec::new(),
+            catch_up: false,
             sent: 0,
             closed: Vec::new(),
         });
@@ -450,7 +464,7 @@ impl Completion {
 const OFFER_RUN: usize = 64;
 
 /// Offer the batch to the next [`OFFER_RUN`] subscribers.
-fn offer_run(stream_state: &StreamState, delivery: &mut Delivery) {
+fn offer_run(stream_state: &Arc<StreamState>, delivery: &mut Delivery) {
     let item_count = delivery.envelope.len();
     let bytes = delivery.envelope.record_bytes();
     let end = delivery.senders.len().min(delivery.next + OFFER_RUN);
@@ -463,6 +477,11 @@ fn offer_run(stream_state: &StreamState, delivery: &mut Delivery) {
     let sent_before = delivery.sent;
     while delivery.next < end {
         let subscriber = &delivery.senders[delivery.next];
+        // Catching up, it reads this batch from the log itself.
+        if !subscriber.catch_up.takes(delivery.first_offset) {
+            delivery.next += 1;
+            continue;
+        }
         match stream_state.subscriber_queue_policy {
             SubQueuePolicy::Block => match subscriber.sender.try_reserve() {
                 Ok(permit) => match subscriber.bytes.try_hold(bytes) {
@@ -487,6 +506,13 @@ fn offer_run(stream_state: &StreamState, delivery: &mut Delivery) {
                             delivery.sent += item_count;
                         }
                         // Dropping the permit gives the entry back.
+                        Err(_)
+                            if delivery.catch_up
+                                && catch_up::start(
+                                    stream_state,
+                                    subscriber,
+                                    &delivery.envelope,
+                                ) => {}
                         Err(bound) => {
                             metrics::counter!(
                                 "felix_sub_queue_byte_dropped_total",
@@ -497,7 +523,11 @@ fn offer_run(stream_state: &StreamState, delivery: &mut Delivery) {
                         }
                     },
                     Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                        record_drop(stream_state, subscriber, &delivery.envelope);
+                        if !(delivery.catch_up
+                            && catch_up::start(stream_state, subscriber, &delivery.envelope))
+                        {
+                            record_drop(stream_state, subscriber, &delivery.envelope);
+                        }
                     }
                     Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                         delivery.closed.push(subscriber.id);
@@ -833,78 +863,98 @@ pub(crate) async fn deliver_from_log(handle: &StreamHandle) -> Result<LogDeliver
     while next < bound {
         #[cfg(test)]
         state.pass_reads.fetch_add(1, Ordering::Relaxed);
-        let mut records = log
+        let page: Vec<LogRecord> = log
             .read_data_from(next, LOG_PAGE_BYTES)
             .await?
             .into_iter()
             .take_while(|record| record.offset < bound)
-            .peekable();
-        if records.peek().is_none() {
+            .collect();
+        if page.is_empty() {
             break;
         }
-        while let Some(first) = records.next() {
-            let timestamp_micros = first.timestamp_micros;
-            let mut headers = vec![first.headers.map(|headers| *headers)];
-            // A commit's event goes to readers and its state updates to the
-            // state view, at its offset, as on the broker that wrote it.
-            // One that does not decode goes out as it is, as
-            // `client_record` returns it.
-            let is_commit = first.mark.is_commit();
+        for LogBatch { batch, is_commit } in group_records(page, &mut skip_from) {
             // Committed, so it cannot be cut: a trim may rely on it.
             if is_commit {
                 state.commits.seen.store(true, Ordering::Release);
             }
-            let decoded = is_commit
-                .then(|| CommitRecord::decode(&first.payload).ok())
-                .flatten();
-            let (payload, commit) = match decoded {
-                Some(record) => (record.event, Some(Arc::from(record.ops))),
-                None => (first.payload, None),
-            };
-            let mut batch = HeldBatch {
-                payloads: vec![payload],
-                publisher: first.publisher,
-                record_headers: None,
-                timestamp_micros: Some(timestamp_micros),
-                first_offset: first.offset,
-                commit,
-                trim: None,
-                ring_applied: None,
-                skipped_before: first.offset.saturating_sub(skip_from),
-                gap: false,
-                gap_end: None,
-                blanks: 0,
-                refused: false,
-            };
-            next = first.offset + 1;
-            // A batch names one publisher, so a record of another starts
-            // the next. A commit is a batch of its own: its state updates
-            // apply at the batch's first offset.
-            while let Some(more) = records.next_if(|more| {
-                !is_commit
-                    && !more.mark.is_commit()
-                    && more.offset == next
-                    && more.timestamp_micros == timestamp_micros
-                    && more.publisher == batch.publisher
-            }) {
-                batch.payloads.push(more.payload);
-                headers.push(more.headers.map(|headers| *headers));
-                next += 1;
-            }
-            if headers.iter().any(Option::is_some) {
-                batch.record_headers = Some(headers.into());
-            }
-            skip_from = next;
+            next = batch.first_offset + batch.payloads.len() as u64;
             let mut completion = Completion::released(handle.clone(), batch, log_capacity);
             if completion.append().is_ok() {
                 if std::mem::take(&mut jumped) {
                     state.clear_jumped();
                 }
+                #[cfg(test)]
+                state.stall_pass_offer.wait().await;
                 completion.deliver_unless_led().await;
             }
         }
     }
     Ok(LogDelivery::CaughtUp)
+}
+
+/// A run of records one publish wrote, as a pass or a catch-up hands it to
+/// readers.
+struct LogBatch {
+    batch: HeldBatch,
+    is_commit: bool,
+}
+
+/// Group a page of an engine's log into the batches their publishes wrote:
+/// contiguous records with one append time and one publisher. A commit is a
+/// batch of its own, its event going to readers (one that does not decode
+/// goes out as it is, as `client_record` returns it). Each batch reports the
+/// offsets from `skip_from` up to it as holding no record, and `skip_from`
+/// ends past the last.
+fn group_records(page: Vec<LogRecord>, skip_from: &mut u64) -> Vec<LogBatch> {
+    let mut batches = Vec::new();
+    let mut records = page.into_iter().peekable();
+    while let Some(first) = records.next() {
+        let timestamp_micros = first.timestamp_micros;
+        let mut headers = vec![first.headers.map(|headers| *headers)];
+        let is_commit = first.mark.is_commit();
+        let decoded = is_commit
+            .then(|| CommitRecord::decode(&first.payload).ok())
+            .flatten();
+        let (payload, commit) = match decoded {
+            Some(record) => (record.event, Some(Arc::from(record.ops))),
+            None => (first.payload, None),
+        };
+        let mut batch = HeldBatch {
+            payloads: vec![payload],
+            publisher: first.publisher,
+            record_headers: None,
+            timestamp_micros: Some(timestamp_micros),
+            first_offset: first.offset,
+            commit,
+            trim: None,
+            ring_applied: None,
+            skipped_before: first.offset.saturating_sub(*skip_from),
+            gap: false,
+            gap_end: None,
+            blanks: 0,
+            refused: false,
+        };
+        let mut next = first.offset + 1;
+        // A batch names one publisher, so a record of another starts the
+        // next. A commit's state updates apply at its batch's first offset.
+        while let Some(more) = records.next_if(|more| {
+            !is_commit
+                && !more.mark.is_commit()
+                && more.offset == next
+                && more.timestamp_micros == timestamp_micros
+                && more.publisher == batch.publisher
+        }) {
+            batch.payloads.push(more.payload);
+            headers.push(more.headers.map(|headers| *headers));
+            next += 1;
+        }
+        if headers.iter().any(Option::is_some) {
+            batch.record_headers = Some(headers.into());
+        }
+        *skip_from = next;
+        batches.push(LogBatch { batch, is_commit });
+    }
+    batches
 }
 
 /// Holds a [`Completion`] while its caller drives it, and finishes it on a
@@ -972,5 +1022,6 @@ impl Drop for Finisher {
     }
 }
 
+mod catch_up;
 #[cfg(test)]
 mod tests;

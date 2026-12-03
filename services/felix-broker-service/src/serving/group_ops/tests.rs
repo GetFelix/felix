@@ -174,6 +174,32 @@ async fn an_ack_after_the_lease_lapses_is_refused() {
     assert_eq!(committed(&leader).await, Some(1), "renewed, the ack lands");
 }
 
+/// An ack that moved the cursor under the lease, whose lease lapsed before
+/// the answer, may be missing from a successor's copy of the group: its
+/// outcome is unknown, and it is not acknowledged.
+#[tokio::test]
+async fn an_ack_whose_lease_lapses_before_the_answer_is_not_acknowledged() {
+    let (leader, publish_ctx) = claimed_one().await;
+    let _lease = leader.hold_lease();
+    leader.ingress.fence().lapse_lease_at_answer();
+
+    let unknown = settle(
+        &leader.broker,
+        &publish_ctx,
+        None,
+        TENANT,
+        NAMESPACE,
+        DURABLE,
+        0,
+        GROUP,
+        0,
+        Settle::Ack,
+    )
+    .await
+    .expect_err("acknowledged after the lease lapsed");
+    assert_eq!(unknown.code(), &felix_wire::ErrorCode::LeadershipLost);
+}
+
 /// **A claim made before the shard moved here is still settled.** The
 /// tracker is in memory and does not move with the shard, so the new leader
 /// never saw the claim; every claim its predecessor made is below the tail it

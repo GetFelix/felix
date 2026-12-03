@@ -1412,9 +1412,9 @@ copied in under a temporary name and synced, then renamed into place. So
 are the kept log's forgotten batches (`producers.forgotten`) and carried
 floor (`raft-floor`), which no record holds; the voter's own are removed
 first, since they describe the log being replaced. Without that a re-send
-of a batch the kept log forgot would be taken as new. The
-kept directory is only read, and read whole before the voter's own log is
-touched, so a missing or damaged one fails the start with that log intact. A voter holding records past the base cuts
+of a batch the kept log forgot would be taken as new. A start or restore refuses a frame log, kept or its
+own, until it reads the commit a frame log keeps in `raft-committed`. The kept directory is only read, and
+read whole before the voter's own log is touched, so a missing or damaged one fails the start with that log intact. A voter holding records past the base cuts
 them. When its saved commit covers any of them (for a copy rebuilt from a kept
 directory, the higher of its own and the kept one's), those records were acknowledged, and
 only a re-form that accepts the loss may cut them. Either way the log must
@@ -3336,9 +3336,7 @@ checks the leader's lease is never younger than the wait.
 Right after a leader commits, openraft sends each follower an AppendEntries
 with no entries whose only news is the new commit index. When writes come
 one at a time, that is one extra message and one extra answer per follower
-per write. And openraft
-sends one append at a time to a follower, so the next write's append waited
-for the answer to it.
+per write.
 
 Felix's client to each follower (`raft/network/client.rs`) holds such an
 append for up to `RuntimeConfig::commit_hold`, 1 ms by default and always
@@ -3371,16 +3369,17 @@ What waits on it. A follower learns a commit up to the hold later when no
 write follows it; tokio's timer fires on whole milliseconds, so the default
 hold lasts 1 to 2 ms. Applying on a follower, delivering to a follower's subscribers
 and serving a read on a follower wait for that. Under load the next append
-follows at once, and it no longer waits behind a commit-only append's round
-trip. A write that comes just after the hold ends does wait: the held append
-has gone out, and openraft sends one append at a time, so that write can
-take up to one follower round trip longer than without the hold. The leader's acknowledgement to a publisher, written reports, lease
-reads, elections and heartbeats do not wait on it, and heartbeats do not go
-through this path. No member applies or decides anything differently:
-followers apply what the leader committed, only later, and Raft's safety
-never rests on how soon they hear of it. The models agree: in
-`docs/formal/FelixRaft.tla` a follower learns the commit in a step of its
-own that may come at any time.
+follows at once. The leader's acknowledgement to a publisher, written
+reports, lease reads, elections and heartbeats do not wait on it. Raft's
+safety never rests on how soon followers hear of a commit: in
+`docs/formal/FelixRaft.tla` a follower learns it in a step of its own.
+
+## Appends in flight to a follower
+
+The client to each follower keeps up to three appends in flight, answered to
+openraft in send order, and the follower takes them in that order. One that
+still arrives early is refused, never taken out of place, and resent.
+[Raft appends in flight](raft-appends-in-flight.md) has the rules.
 
 ## Write fence, leases and read bound under Raft
 
@@ -4184,6 +4183,36 @@ been had it waited for the write.
   a term asks to open, or after a deposal asks for the lock, the pass stops waiting for it: the subscriber is
   ended, with the batch counted as its drop, so it knows where to resume. A slow reader never holds up a new term's
   writes.
+- The pass never waits on a `DropNew` or `DropOld` subscriber, and does not
+  drop for one either. After the member lagged (a slow disk, a cut, a busy
+  runtime: under `Quorum` the leader commits with the other follower), a
+  pass hands over the whole backlog at once, and a queue overflows even for
+  a reader that drains faster than the stream grows. So a subscriber whose
+  queue is full leaves the pass at that batch and catches up on a task of
+  its own: it reads the member's log from the offset it missed and queues
+  what it reads, waiting only on its own queue. It never reads past the
+  stream's sequence, which only the pass moves, so it delivers only what is
+  committed and holds up neither the pass nor a history reader.
+- Each subscriber has a `live_from` offset: the pass offers it a batch only
+  from there on. Leaving the pass sets it to the top; the catch-up sets it
+  back to the sequence once it has queued everything below, under the ring
+  lock every batch takes its offsets under. A batch appended before the
+  rejoin is below it and was the catch-up's, even when the pass offers it
+  after; one appended later is the pass's. Each offset reaches the
+  subscriber once, in order.
+- A catch-up that finds no room for one batch for 5 s (`CATCH_UP_STALL`)
+  gives up: the subscriber's queue dropped everything from where it stood,
+  so it ends with `subscription_lagged` there, and the pass serves it again
+  from the sequence. The bound is time without progress, measured on that
+  subscriber alone. Distance would end a fast reader after a long lag, and a
+  reader that keeps taking records costs one page of the log however far
+  behind it is. A catch-up below the log's base (a trim or a snapshot), or
+  across a rebuild of the log, gives up the same way. A subscriber that
+  moves or is ended while catching up resumes where its catch-up stood, not
+  at the sequence (#2946).
+- A leader's subscribers do not catch up this way. Its batches reach them
+  as publishes commit rather than as a backlog, and a full queue there
+  drops the batch, as on any stream.
 - A pass that keeps failing (a read error on the member's log) backs off,
   and on the fifth failure in a row ends the stream's subscribers so they
   resubscribe instead of waiting.
@@ -4198,8 +4227,13 @@ been had it waited for the write.
 > `crates/server/felix-broker/src/broker/shards/tests.rs`,
 > `a_follower_with_no_subscriber_reads_nothing_back`,
 > `a_subscriber_joining_mid_stream_gets_every_offset_once`,
-> `a_jump_past_a_generation_start_still_reports_it_skipped` and
-> `leading_after_a_jump_reports_the_generation_start_run`;
+> `a_jump_past_a_generation_start_still_reports_it_skipped`,
+> `leading_after_a_jump_reports_the_generation_start_run`,
+> `a_follower_catching_up_gives_a_reader_that_keeps_up_every_record`,
+> `a_stuck_subscriber_does_not_delay_another`,
+> `a_subscriber_switching_back_to_the_pass_sees_each_offset_once`,
+> `a_subscriber_stuck_past_its_bound_ends_where_it_stopped` and
+> `a_move_during_a_catch_up_resumes_where_it_stood`;
 > `crates/server/felix-replication/src/raft/tests/deliver.rs`,
 > `a_record_a_later_leader_replaced_reaches_no_subscriber`,
 > `a_record_is_delivered_only_once_a_majority_holds_it`,
@@ -5576,7 +5610,11 @@ move from an older control plane added:
   voters that keep a majority of the next set. Only that shard's leader
   balance stops; the rest of the pass goes on.
 - A balance pass gives a seat to a live broker outside the set when it
-  leads two fewer than the shard's leader and no member does (#3113). A
+  leads two fewer than the shard's leader and no member does (#3113).
+  Either way a broker gives leaders only down to its even share and takes
+  them only up to it, so balance never moves a leader back, and totals end
+  within one of their share (#3434). `docs/control-plane.md`, "Raft
+  shards", has the rule. A
   broker a drain swapped out of every set, then restarted, is that broker:
   renaming within sets would never give it a shard again. One write swaps
   a follower for it and names it leader, under the same checks as a
@@ -8086,7 +8124,7 @@ before `save_vote` returns in every mode.
 
 | Change | Where | Test |
 |---|---|---|
-| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:395` `rotates_on_crash`, `run_state.rs:186` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
+| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:400` `rotates_on_crash`, `run_state.rs:186` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
 | Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:147` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
 | Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:162` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:531` `mark_batched` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:13` `store`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |
