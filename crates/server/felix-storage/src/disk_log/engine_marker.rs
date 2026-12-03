@@ -34,7 +34,7 @@ const RAFT: &[u8] = b"raft\n";
 pub fn claim_for_raft(dir: &Path, label: &str) -> Result<()> {
     crate::fs::create_dir_all(dir).map_err(StorageError::Io)?;
     if marked_raft(dir, label)? {
-        return Ok(());
+        return refuse_record_raft_log(dir);
     }
     let lock = super::dir_lock::DirLock::take(dir).map_err(StorageError::Io)?;
     claim_for_raft_holding(dir, label, &lock)
@@ -47,7 +47,7 @@ pub(crate) fn claim_for_raft_holding(
     _held: &super::dir_lock::DirLock,
 ) -> Result<()> {
     if marked_raft(dir, label)? {
-        return Ok(());
+        return refuse_record_raft_log(dir);
     }
     if !discover_segment_ids(dir)?.is_empty() {
         return Err(refused(format!(
@@ -57,6 +57,37 @@ pub(crate) fn claim_for_raft_holding(
         )));
     }
     write(dir, RAFT)
+}
+
+/// Refuse `dir` when a build that kept Raft logs as records wrote it
+/// (0.8.0-preview.2 and older): it holds record segments or a `replica`
+/// file. This build reads a Raft copy's log from frames only, so it would
+/// open that copy empty, with its vote and copy id kept and its records
+/// gone. A directory the switch started passes: it keeps the hybrid's
+/// records below its base on purpose, and no released build ran the switch.
+pub(crate) fn refuse_record_raft_log(dir: &Path) -> Result<()> {
+    let label = dir.display().to_string();
+    if switched_base(dir, &label)?.is_some() {
+        return Ok(());
+    }
+    let segments = match discover_segment_ids(dir) {
+        Ok(ids) => !ids.is_empty(),
+        Err(StorageError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    if !segments && !crate::fs::try_exists(super::replica_state::path_in(dir))? {
+        return Ok(());
+    }
+    Err(refused(format!(
+        "{label}: holds record segments or a `replica` file, which only the hybrid engine and \
+         Raft copies written by 0.8.0-preview.2 or older leave. This build reads a Raft log \
+         from frame segments only and would open this one empty, so it refuses. There is no \
+         in-place upgrade: run the release that wrote the directory, or move the data \
+         directory aside and start this build on an empty one (see \"Upgrading from \
+         0.8.0-preview.2\" in docs/durable-storage.md)"
+    )))
 }
 
 /// Mark `dir`, which the hybrid wrote, as a Raft member's log that starts

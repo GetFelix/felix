@@ -1020,6 +1020,16 @@ fsync) can lose its last frames to a power cut. The scan drops them whole,
 and the Raft layer's reservations keep their offsets from being given out
 again (`docs/raft-batch-entries-design.md`).
 
+**Upgrading from 0.8.0-preview.2.** That release and older ones kept a Raft
+shard's log in record segments, with its commit in a `replica` file. This
+release reads a Raft shard's log only from frame segments, and there is no
+in-place upgrade. A broker refuses to open a Raft copy directory that holds
+record segments or a `replica` file, and names the directory, instead of
+opening it as an empty log. The copy file, the vote and the purged id would
+survive such an open, and the records would not. To upgrade, start this
+release on empty data directories. Copy out anything you need with the
+release that wrote the data first.
+
 ### What is validated at startup
 
 Fully checksumming every segment is `O(bytes on disk)`: minutes for a large

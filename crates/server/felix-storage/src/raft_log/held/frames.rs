@@ -28,6 +28,8 @@ pub(super) struct FrameSegments<'a> {
 
 impl<'a> FrameSegments<'a> {
     pub(super) fn list(dir: &Path, label: &'a str, index_spacing_bytes: u64) -> io::Result<Self> {
+        // Read as frames, a record log would look empty.
+        crate::disk_log::engine_marker::refuse_record_raft_log(dir).map_err(io::Error::other)?;
         let mut firsts = segment_firsts(dir).map_err(io::Error::other)?;
         if let Some(&newest) = firsts.last()
             && unfinished(dir, newest).map_err(io::Error::other)?

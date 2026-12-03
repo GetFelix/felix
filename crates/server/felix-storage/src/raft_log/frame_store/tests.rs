@@ -6,6 +6,7 @@
 mod crash_points;
 mod head;
 mod producers;
+mod purge;
 mod reads;
 
 use std::path::Path;

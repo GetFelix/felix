@@ -715,8 +715,19 @@ impl FrameLog {
     /// before the next, so frames at or below `index` can stay in a segment
     /// that also holds later ones. The active segment is never removed.
     pub fn purge_through(&mut self, index: u64) -> Result<()> {
+        let dropped = self.drop_through(index)?;
+        remove_segments(&self.dir, &dropped)
+    }
+
+    /// [`Self::purge_through`], leaving the files on disk: the first index
+    /// of each sealed segment it took off the list, oldest first, for the
+    /// caller to pass to [`remove_segments`] once it lets the log go. Until
+    /// then they hold only entries at or below the purged id, so an open
+    /// after a crash hides them and the next purge removes them.
+    pub(crate) fn drop_through(&mut self, index: u64) -> Result<Vec<u64>> {
         self.check_usable()?;
         self.purged = Some(self.purged.map_or(index, |purged| purged.max(index)));
+        let mut dropped = Vec::new();
         while let Some(oldest) = self.sealed.first() {
             let next_first = self
                 .sealed
@@ -725,10 +736,10 @@ impl FrameLog {
             if next_first > index.saturating_add(1) {
                 break;
             }
-            remove_segment(&self.dir, oldest.header.first_index)?;
+            dropped.push(oldest.header.first_index);
             self.sealed.remove(0);
         }
-        Ok(())
+        Ok(dropped)
     }
 
     /// Start the log again at `start`, after a purge past its last entry:
@@ -1206,6 +1217,15 @@ fn remove_segment(dir: &Path, first: u64) -> Result<()> {
         _ => {}
     }
     sync_dir(dir)?;
+    Ok(())
+}
+
+/// Remove the segments starting at `firsts`, oldest first, each removal
+/// synced before the next, so a crash leaves a longer log and never a gap.
+pub(crate) fn remove_segments(dir: &Path, firsts: &[u64]) -> Result<()> {
+    for &first in firsts {
+        remove_segment(dir, first)?;
+    }
     Ok(())
 }
 

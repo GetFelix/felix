@@ -7,6 +7,7 @@ mod gate;
 mod judge;
 mod marks;
 mod placement_ack;
+mod pre_frame;
 mod reclaim;
 mod reform;
 mod report;

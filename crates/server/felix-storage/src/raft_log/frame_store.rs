@@ -30,7 +30,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use super::entry_frame::{frame_from_record, record_from_frame};
-use super::frame_log::{EpochStart, FrameLog, FrameLogConfig, LogStart, offset_after};
+use super::frame_log::{
+    EpochStart, FrameLog, FrameLogConfig, LogStart, offset_after, remove_segments,
+};
 use super::purged;
 use super::store::{Appended, RaftStore};
 use crate::disk_log::dir_lock::DirLock;
@@ -111,6 +113,10 @@ struct Inner {
     /// Taken by each sync, so waiters that arrive during one are covered by
     /// the next instead of each starting its own.
     sync_turn: tokio::sync::Mutex<()>,
+    /// Taken by each purge's trim until its segments are unlinked, and by a
+    /// close, so trims unlink in the order asked and none after the
+    /// directory is handed on.
+    trims: Arc<tokio::sync::Mutex<()>>,
     failed: parking_lot::Mutex<Option<String>>,
     closed: AtomicBool,
     /// Fails the next sync, for a test.
@@ -143,6 +149,12 @@ struct Inner {
     /// Fsyncs that reached the gate.
     #[cfg(test)]
     at_fsync: AtomicU64,
+    /// Stops a trim's unlinks just before they start, for a test.
+    #[cfg(test)]
+    unlink_gate: (parking_lot::Mutex<bool>, parking_lot::Condvar),
+    /// Trims that reached the gate.
+    #[cfg(test)]
+    at_unlink: AtomicU64,
 }
 
 #[cfg(test)]
@@ -200,6 +212,7 @@ impl FrameStore {
         config: FrameStoreConfig,
         lock: DirLock,
     ) -> Result<Self> {
+        crate::disk_log::engine_marker::refuse_record_raft_log(dir)?;
         // A peer may have counted entries past what the failed sync left,
         // so the copy must not come back under its id: the copy root
         // rotates it before the log opens.
@@ -245,6 +258,7 @@ impl FrameStore {
                 stopped: false,
             }),
             sync_turn: tokio::sync::Mutex::new(()),
+            trims: Arc::default(),
             failed: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
             fail_next_sync: AtomicBool::new(false),
@@ -270,6 +284,10 @@ impl FrameStore {
             fsync_gate: Default::default(),
             #[cfg(test)]
             at_fsync: AtomicU64::new(0),
+            #[cfg(test)]
+            unlink_gate: Default::default(),
+            #[cfg(test)]
+            at_unlink: AtomicU64::new(0),
         });
         if let FsyncMode::Periodic { interval } = config.fsync_mode {
             let handle = tokio::runtime::Handle::try_current().map_err(|_| {
@@ -300,6 +318,9 @@ impl FrameStore {
         } else {
             RaftStore::sync(self).await
         };
+        // A trim still unlinking finishes first, so no unlink lands in the
+        // directory once it is handed on.
+        let _trims = self.inner.trims.lock().await;
         // Under the log's lock, so no write through a stale handle lands
         // after the lock is given up.
         let (lock, saved) = {
@@ -622,6 +643,13 @@ impl FrameStore {
         self.inner.sync_turn.lock().await
     }
 
+    /// Hold every head trim of this log, a purge's included, until the
+    /// guard is dropped. For tests, in this crate and outside.
+    #[doc(hidden)]
+    pub async fn hold_head_trims(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.trims.lock().await
+    }
+
     /// Fail the first sync that would make the entry at `index` durable, as
     /// [`Self::fail_next_flush`] does. Syncs of earlier entries pass.
     pub fn fail_flush_past(&self, index: Offset) {
@@ -902,6 +930,16 @@ impl Inner {
     }
 
     #[cfg(test)]
+    fn hold_unlink(&self) {
+        let (held, opened) = &self.unlink_gate;
+        let mut held = held.lock();
+        self.at_unlink.fetch_add(1, Ordering::AcqRel);
+        while *held {
+            opened.wait(&mut held);
+        }
+    }
+
+    #[cfg(test)]
     fn hold_fsync(&self) {
         let (gate, opened) = &self.fsync_gate;
         let mut gate = gate.lock();
@@ -1156,6 +1194,23 @@ impl FrameStore {
     pub(crate) fn fsyncs_started(&self) -> u64 {
         self.inner.at_fsync.load(Ordering::Acquire)
     }
+
+    /// Stop every purge's unlinks just before they start, after the log's
+    /// lock is let go, until [`Self::release_unlinks`].
+    pub(crate) fn hold_unlinks(&self) {
+        *self.inner.unlink_gate.0.lock() = true;
+    }
+
+    pub(crate) fn release_unlinks(&self) {
+        let (held, opened) = &self.inner.unlink_gate;
+        *held.lock() = false;
+        opened.notify_all();
+    }
+
+    /// How many purges have reached the point [`Self::hold_unlinks`] stops at.
+    pub(crate) fn unlinks_started(&self) -> u64 {
+        self.inner.at_unlink.load(Ordering::Acquire)
+    }
 }
 
 impl RaftStore for FrameStore {
@@ -1384,23 +1439,39 @@ impl RaftStore for FrameStore {
     }
 
     fn trim_before(&self, before: Offset) -> impl Future<Output = Result<()>> + Send {
-        self.blocking(move |inner| {
-            inner.check_usable()?;
-            let Some(purged) = before.checked_sub(1) else {
-                return Ok(());
-            };
-            let mut log = inner.log.write();
-            // The forgotten batches are saved first: once the segments go,
-            // no record holds them.
-            inner
-                .producers
-                .lock()
-                .prune(log.oldest_after_purge(purged))?;
-            inner.poison_on("a purge", log.purge_through(purged))?;
-            inner.moved(&log);
-            inner.keep_head(&log);
-            Ok(())
-        })
+        let store = self.clone();
+        async move {
+            let turn = Arc::clone(&store.inner.trims).lock_owned().await;
+            store
+                .blocking(move |inner| {
+                    let _turn = turn;
+                    inner.check_usable()?;
+                    let Some(purged) = before.checked_sub(1) else {
+                        return Ok(());
+                    };
+                    let dropped = {
+                        let mut log = inner.log.write();
+                        // The forgotten batches are saved first: once the
+                        // segments go, no record holds them.
+                        inner
+                            .producers
+                            .lock()
+                            .prune(log.oldest_after_purge(purged))?;
+                        let dropped = inner.poison_on("a purge", log.drop_through(purged))?;
+                        inner.moved(&log);
+                        inner.keep_head(&log);
+                        dropped
+                    };
+                    // Unlinked and synced off the log's lock, so appends and
+                    // reads never wait on the device for a purge (#3263).
+                    #[cfg(test)]
+                    inner.hold_unlink();
+                    // A failure stops the log: the segments are off its list,
+                    // and a later reset would leave them beside its new base.
+                    inner.poison_on("a purge", remove_segments(&inner.dir, &dropped))
+                })
+                .await
+        }
     }
 
     fn accepted_vote(&self) -> (u64, Option<Arc<str>>, bool) {

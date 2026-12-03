@@ -471,6 +471,9 @@ fn judge_dir(
     config: LogConfig,
     lock: DirLock,
 ) -> io::Result<Judged> {
+    // Before any rotation, which would move the records aside as a copy
+    // to replace.
+    engine_marker::refuse_record_raft_log(dir).map_err(io::Error::other)?;
     // A re-form start that did not finish has to be run again first.
     if super::start::building(dir)? {
         return Err(io::Error::other(format!(
