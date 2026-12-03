@@ -304,7 +304,7 @@ fn write_frames(file: &File, bytes: &[u8], at: u64) -> std::io::Result<()> {
     #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
     {
         crate::fault::refresh();
-        if let Some(err) = crate::fault::injected_write_failure(crate::io::WriteSite::Segment) {
+        if let Some(err) = crate::fault::injected_write_failure(crate::io::IoSite::Segment) {
             write_at(file, &bytes[..bytes.len() / 2], at)?;
             return Err(err);
         }
