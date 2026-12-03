@@ -444,6 +444,33 @@ async fn a_poisoned_store_fails_its_waiters() {
     assert!(store.synced_now(1).expect("stopped").is_err());
 }
 
+/// **A poisoned frame log forgets the boot,** as a record log's poison does: a
+/// crash after it may have lost entries the log acknowledged, so the next
+/// start must not keep the storage id.
+#[test]
+fn a_poisoned_store_forgets_the_boot() {
+    let root = tempdir().expect("root");
+    let begun = crate::run_state::begin(
+        root.path(),
+        true,
+        None,
+        Some(crate::run_state::BootId::from_bytes([1; 16])),
+        || false,
+        || [7; 16],
+    )
+    .expect("begin");
+    crate::run_state::watch_poison(root.path());
+    let store = open_store(&root.path().join("shard"), FsyncMode::None);
+    store.poison("test".to_owned());
+    assert_eq!(
+        crate::run_state::read(root.path(), begun.id).expect("read"),
+        crate::run_state::LastRun::Crashed {
+            relaxed: true,
+            boot: None
+        }
+    );
+}
+
 /// **A saved commit at or below the purged id survives a reopen.** A
 /// re-form start saves the commit there for the vouch rule (#2640); held as
 /// 0, the next save would write a lower one over it.

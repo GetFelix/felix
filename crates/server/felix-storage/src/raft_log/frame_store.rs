@@ -761,6 +761,11 @@ impl Inner {
             let _ = crate::fs::File::create(self.dir.join(marker));
         }
         self.stop();
+        // A process crash from here on may have lost what this log
+        // acknowledged, so the next start must not keep the storage id.
+        if first {
+            crate::run_state::forget_watched(&self.dir);
+        }
     }
 
     /// Wake every waiter, to find the log stopped.
