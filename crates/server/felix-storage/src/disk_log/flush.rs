@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 
 use super::LogInner;
 use crate::fs::File;
-use crate::io::{OnFailure, sync_data};
+use crate::io::{IoSite, OnFailure, sync_data_at};
 use crate::log::Offset;
 use crate::{Result, StorageError, metrics_names};
 
@@ -31,8 +31,8 @@ impl LogInner {
         // lost bytes.
         self.check_healthy()?;
         let capturer = Arc::clone(&self);
-        // Hybrid logs keep the hand-off: taking the capture inline moves the
-        // simulator's schedule, and hybrid is frozen until it is removed.
+        // A log that is not a Raft member's keeps the hand-off: taking the
+        // capture inline would move the simulator's schedule.
         let inline = self.config.raft_log;
         let (handle, segment_id, synced_bytes, durable_upto, written) = self
             .appender
@@ -131,9 +131,9 @@ impl LogInner {
                         let synced = (|| {
                             // The retired segment first, for the same reason.
                             if let Some(retired) = retired {
-                                sync_data(&retired)?;
+                                sync_data_at(IoSite::Segment, &retired)?;
                             }
-                            sync_data(&handle)?;
+                            sync_data_at(IoSite::Segment, &handle)?;
                             injected_failure()
                         })();
                         match synced {

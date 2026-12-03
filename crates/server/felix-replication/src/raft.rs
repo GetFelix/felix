@@ -81,6 +81,7 @@ pub use runtime::{
 };
 #[cfg(any(test, feature = "testing"))]
 pub use testing::UncheckedRecord;
+pub(crate) use wire::order_key;
 
 /// The name `shard`'s marks go by at its data root.
 pub fn mark_name(shard: &crate::ShardKey) -> String {

@@ -202,8 +202,8 @@ fn health_router(
 
 /// What `/ready` answers. A poisoned log refuses writes until it is
 /// reopened, so the body names each one's tenant and what stopped it. One
-/// poisoned hybrid log fails the whole broker's probe for now: see "A failed
-/// fsync poisons the log" in `docs/durable-storage.md`. A poisoned Raft log
+/// poisoned log outside the Raft groups fails the whole broker's probe for
+/// now: see "A failed fsync poisons the log" in `docs/durable-storage.md`. A poisoned Raft log
 /// does not: its group stops that copy alone, the broker reopens it, and the
 /// shard is reported in metrics and `shard_inspect`. A node record whose
 /// sync failed stops the node's records, and the body names it.

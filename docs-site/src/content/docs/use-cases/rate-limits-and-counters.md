@@ -78,8 +78,7 @@ counter log replicates with its cache shard, and the promoted replica keeps
 counting from the true sum). The cache's `Leader` or `Quorum` level applies
 to counter adds as to puts: on `Quorum` an add is acknowledged once a majority
 of the shard's replicas hold it, and a counter get waits for a majority and
-for the owner to confirm it still leads, by lease or, once `lease_free_reads` is
-finalized, by a round of fences. Counters need a durable broker
+for the owner to confirm it still leads with a round of confirmations. Counters need a durable broker
 (`FELIX_DURABLE_STORAGE_DIR`).
 
 A window is a key. A fixed-window limiter uses one counter per principal per

@@ -514,8 +514,8 @@ It turns true once the catalog is applied, every durable stream is recovered,
 and every listener is bound. A broker that cannot bind a port exits without
 ever reporting ready, so whatever started it sees a failed start and not a crash.
 
-`/ready` also turns false when a hybrid log is poisoned, which happens when
-a disk flush (an fsync) fails on it. The body has one line per poisoned log, with
+`/ready` also turns false when a log that no Raft group runs is poisoned, which
+happens when a disk flush (an fsync) fails on it. The body has one line per poisoned log, with
 its tenant and what stopped it:
 
 ```text
@@ -537,8 +537,8 @@ restarts on the same boot cuts a poisoned `OnCommit` log back to its last
 synced point and writes its state files again, but the reboot is still the
 safe path.
 
-For now one poisoned hybrid log makes the whole broker not ready, healthy
-shards included.
+For now one poisoned log outside the Raft groups makes the whole broker not
+ready, healthy shards included.
 
 A poisoned Raft shard log stops only that shard's copy, and `/ready` stays
 200. Another copy takes over if this one led, the broker reopens the copy,

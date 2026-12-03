@@ -46,6 +46,7 @@ use super::types::{GroupId, MemberId, ShardTypes};
 use super::written::Reports;
 use crate::ShardKind;
 use crate::engine::{CommitError, EngineHost, Written};
+use crate::peer::Turn;
 use placed::Placement;
 
 pub(crate) mod driver;
@@ -1553,6 +1554,7 @@ impl Group {
         body: Request,
         beat: Beat,
         report: Ask,
+        turn: Option<Turn>,
     ) -> Result<Reply, Refused> {
         let group = Arc::clone(self);
         // A granted pre-vote promises nothing, so it leaves the pace alone.
@@ -1562,7 +1564,7 @@ impl Group {
                 Request::Append(rpc) => Some(term_of(&rpc.vote)),
                 _ => None,
             };
-            let reply = group.answer(body, report).await?;
+            let reply = group.answer(body, report, turn).await?;
             match (&reply, term) {
                 (Reply::Append(Ok(_)), Some(term)) => {
                     group.pace.took(term, beat.gap, beat.seq);
@@ -1585,7 +1587,12 @@ impl Group {
     /// more, and the report is dropped. A written-commit log answers at the
     /// write, so its answer is the report and nothing else is sent: the
     /// leader counts it ([`Reports::answered`]).
-    async fn answer(self: &Arc<Self>, body: Request, report: Ask) -> Result<Reply, Refused> {
+    async fn answer(
+        self: &Arc<Self>,
+        body: Request,
+        report: Ask,
+        turn: Option<Turn>,
+    ) -> Result<Reply, Refused> {
         use openraft::entry::RaftEntry;
         use openraft::vote::RaftLeaderId;
         let asked = match &body {
@@ -1600,9 +1607,9 @@ impl Group {
             _ => None,
         };
         let Some((leader, last)) = asked.filter(|_| !self.log.written_commit()) else {
-            return self.dispatch(body).await;
+            return self.dispatch(body, turn).await;
         };
-        let answer = self.dispatch(body);
+        let answer = self.dispatch(body, turn);
         let tell = self.tell_written(leader, last);
         tokio::pin!(answer, tell);
         let mut told = false;
@@ -1655,7 +1662,9 @@ impl Group {
         let _ = tokio::time::timeout(deadline, self.transport.send(request)).await;
     }
 
-    async fn dispatch(&self, body: Request) -> Result<Reply, Refused> {
+    /// `turn`, on an append that carries entries, is its place among its
+    /// leader's: it goes to openraft once the ones before it are answered.
+    async fn dispatch(&self, body: Request, turn: Option<Turn>) -> Result<Reply, Refused> {
         let stopped = |reason: String| {
             let member = Addressee {
                 group: self.id.clone(),
@@ -1717,7 +1726,14 @@ impl Group {
             Request::Append(rpc) => {
                 self.lease.named(term_of(&rpc.vote));
                 let entries = !rpc.entries.is_empty();
+                // The turn is held until openraft answers, so the next
+                // append from this leader reaches openraft after this one.
+                // A slow follower's flushes then run one after another.
+                if let Some(turn) = &turn {
+                    turn.wait().await;
+                }
                 let answer = self.raft.append_entries(rpc).await;
+                drop(turn);
                 // A member that took entries is no longer blank: a base it
                 // pulled must not replace them.
                 if entries && matches!(answer, Ok(Ok(_))) {
