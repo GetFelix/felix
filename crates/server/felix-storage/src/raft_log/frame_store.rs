@@ -473,9 +473,11 @@ impl Inner {
             // same file could pass without its data on disk.
             return self.poison_on("a seal", Err(StorageError::SyncFailed(err.to_string())));
         }
-        // Only the retired segment's sync needs covering: a rename after a
-        // lost sync of the new one leaves a torn newest segment, which the
-        // open repairs.
+        // Covers only the retired segment, the one the live-name rule needs.
+        // A flush whose caller went away can still take the new segment's
+        // one-time EIO while this one's sync passes and raises `durable`, so
+        // a power cut can lose acknowledged entries: the overlapping-flush
+        // case `sync_turn` prevents except after a dropped future (#3578).
         drop(syncing);
         #[cfg(test)]
         if point.seal().is_some() {

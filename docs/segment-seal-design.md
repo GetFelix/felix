@@ -169,8 +169,12 @@ Lock order, everywhere: `sync_turn`, then `syncing`, then the seal lock,
 then `log`. A flush holds `syncing` shared across its sync of N, until a
 failure has poisoned the log, and the rename takes it exclusively before
 the seal lock, so truncation and purges never wait out another flush's
-fsyncs. Only N's sync needs covering: a rename after a lost sync of N+1
-leaves a torn newest segment, which the open repairs. The exceptions finish a seal themselves: a truncation at or past
+fsyncs. It covers only N's sync, which the live-name rule needs. N+1's
+sync is not covered: a flush whose caller went away can take N+1's
+one-time EIO while another flush's sync passes and raises `durable`, and a
+power cut then loses acknowledged entries. That is the overlapping-flush
+case `sync_turn` prevents except after a dropped future, tracked in
+#3578. The exceptions finish a seal themselves: a truncation at or past
 N+1's first entry and an epoch start take `syncing` exclusively too,
 before the seal lock, and check the poison under it.
 Nothing takes the seal lock while holding `log`, and nothing takes
