@@ -203,6 +203,32 @@
 (*                          placement names (FelixRaftPlacementPlaced.cfg, *)
 (*                          FelixRaftPlacementReachPlaced.cfg).            *)
 (*                                                                         *)
+(* A stale process. With Ghosts a whole wipe may leave the old process     *)
+(* running beside its successor, in the spare slot GhostSlot: it keeps the *)
+(* old log, term, vote and role, and speaks for the same member id. That   *)
+(* is two histories under one id, and without IncCheck it loses a          *)
+(* committed write (FelixRaftPlacementSameIdGhostUnchecked.cfg).           *)
+(*                                                                         *)
+(*   IncCheck = TRUE -- the metadata group's member incarnation (#2911).   *)
+(*                      A wipe gives the directory a new incarnation, the  *)
+(*                      copy number here. A request names the target's    *)
+(*                      incarnation from the sender's membership and only  *)
+(*                      that process answers it; a receiver refuses a      *)
+(*                      sender whose incarnation its membership retired.   *)
+(*                      The new process claims its slot from a leader at   *)
+(*                      or above its floor, which writes one entry with    *)
+(*                      the same voters and the slot's incarnation         *)
+(*                      replaced (`ChangeMembers::SetNodes`), and keeps    *)
+(*                      its progress for the slot, as openraft does. The   *)
+(*                      claimant answers no leader until the leader has    *)
+(*                      committed that entry. A deposed leader's entry may *)
+(*                      be cut, and the claimant claims again.             *)
+(*   ClaimCounts     -- IncCheck only: the claimant answers appends before *)
+(*                      its claim is committed, so the entry can commit on *)
+(*                      the claimant while a member that missed it still   *)
+(*                      counts the old process                             *)
+(*                      (FelixRaftPlacementSameIdGhostClaimCounts.cfg).    *)
+(*                                                                         *)
 (* FelixRaftMembership.tla has the twins for a change before the last one  *)
 (* is committed and for a learner that counts.                             *)
 (*                                                                         *)
@@ -259,7 +285,11 @@ CONSTANTS
     NoIncAck,       \* targets and dooms go out before every broker has the incarnation
     DoomOnCommitted,\* a doom reads the committed history, not reports, and a learner entry takes the target's version
     PlacedLeaders,  \* a settled leader may hand its leadership to any caught-up voter, as placement asks
-    LogWipes        \* a wipe may take the log and vote alone, keeping the rest
+    LogWipes,       \* a wipe may take the log and vote alone, keeping the rest
+    Ghosts,         \* a whole wipe may leave the old process running in GhostSlot
+    GhostSlot,      \* the broker slot a stale process runs in, or Nobody
+    IncCheck,       \* requests name the member incarnation, and a rejoin claims a new one
+    ClaimCounts     \* the claimant answers appends before its claim commits
 
 ASSUME FirstBoot => Forming
 ASSUME FormRecord => Forming
@@ -267,6 +297,9 @@ ASSUME FormReached => FormRecord
 ASSUME LogWipes => Forming /\ ~Rotate
 ASSUME Absent # {} => FirstBoot
 ASSUME Waived \subseteq InitBrokers /\ Absent \subseteq InitBrokers
+ASSUME Ghosts => ~Rotate /\ GhostSlot \in Brokers \ InitBrokers
+ASSUME IncCheck => ~Rotate
+ASSUME ClaimCounts => IncCheck
 
 VARIABLES
     role,       \* "follower", "candidate" or "leader"
@@ -284,6 +317,8 @@ VARIABLES
     mark,       \* the directory holds this member's own mark that it set out to form
     rec,        \* the members this directory records as having set out to form
     reached,    \* the directory records that this member reached the vote
+    who,        \* the broker a process speaks for: itself, a stale process its old broker, or Nobody
+    claimed,    \* IncCheck: a leader has committed the membership naming this incarnation
     target,     \* control plane: the member ids the group should have
     known,      \* control plane: the copy id each broker last reported
     past,       \* history: targets the control plane replaced
@@ -300,7 +335,7 @@ VARIABLES
 
 election == <<role, term, votedFor, granted, elected, xfer>>
 raft == <<log, commitIdx, match, committed>>
-ident == <<copy, hold, floor, mark, rec, reached>>
+ident == <<copy, hold, floor, mark, rec, reached, who, claimed>>
 plane == <<target, known, past, doomed, tver, inc, named, ack, told, rep>>
 vars == <<election, raft, ident, plane, delivered, used>>
 
@@ -315,7 +350,7 @@ Min(a, b) == IF a <= b THEN a ELSE b
 Max(a, b) == IF a >= b THEN a ELSE b
 MaxOf(S) == CHOOSE x \in S : \A y \in S : y <= x
 
-Me(s) == <<s, copy[s]>>
+Me(s) == <<who[s], copy[s]>>
 BrokersOf(S) == {m[1] : m \in S}
 
 \* A version is <<incarnation, counter>>, compared in that order.
@@ -345,7 +380,11 @@ Majority(Q, V) == 2 * Cardinality(Q \cap V) > Cardinality(V)
 Quorum(Q, c) == Majority(Q, c.old) /\ Majority(Q, c.new)
 
 \* Broker s answers a request sent to member id m.
-Is(s, m) == m[1] = s /\ (m[2] = copy[s] \/ (AnswerAnyId /\ m[2] <= copy[s]))
+Is(s, m) == m[1] = who[s] /\ (m[2] = copy[s] \/ (AnswerAnyId /\ m[2] <= copy[s]))
+
+\* IncCheck: s's membership names a newer incarnation of m's broker, so s
+\* refuses what m sends.
+Retired(s, m) == IncCheck /\ \E k \in 0..MaxCopy : k > m[2] /\ <<m[1], k>> \in Members(Cfg(s))
 
 UpToDate(c, s) ==
     \/ LastTerm(c) > LastTerm(s)
@@ -397,6 +436,8 @@ Init ==
     /\ rec = [s \in Brokers |->
                 IF FormRecord /\ ~FirstBoot /\ s \in InitBrokers THEN InitBrokers \ {s} ELSE {}]
     /\ reached = [s \in Brokers |-> FormReached /\ ~FirstBoot /\ s \in InitBrokers]
+    /\ who = [s \in Brokers |-> IF s = GhostSlot THEN Nobody ELSE s]
+    /\ claimed = [s \in Brokers |-> TRUE]
     /\ target = InitBrokers \X {0}
     /\ known = [s \in Brokers |-> 0]
     /\ past = {}
@@ -435,6 +476,7 @@ GrantVote(s, c) ==
     /\ hold[s] = 0
     /\ term[s] < term[c]
     /\ UpToDate(c, s)
+    /\ ~Retired(s, Me(c))
     /\ \E m \in Voters(Cfg(c)) :
         /\ Is(s, m)
         /\ granted' = [granted EXCEPT ![c] = @ \cup {m}, ![s] = {}]
@@ -447,14 +489,19 @@ BecomeLeader(c) ==
     /\ role[c] = "candidate"
     /\ Quorum(granted[c], Cfg(c))
     /\ role' = [role EXCEPT ![c] = "leader"]
-    /\ elected' = elected \cup {<<term[c], Me(c)>>}
+    /\ elected' = elected \cup {<<term[c], Me(c), c>>}
     /\ log' = [log EXCEPT ![c] = Append(@, Blank(term[c]))]
     /\ match' = [match EXCEPT ![c] = [m \in Ids |-> 0]]
     /\ UNCHANGED <<term, votedFor, granted, xfer, commitIdx, committed, ident, plane, delivered, used>>
 
 \* Whether j answers leader i. With Floor, a member whose vote is withheld
 \* answers only a leader at or above the floor it learned.
-Serves(i, j) == ~Floor \/ hold[j] = 0 \/ (floor[j] >= 0 /\ term[i] >= floor[j])
+\* With IncCheck the receiver also refuses a leader its membership retired,
+\* and a claimant answers nothing until its claim is committed.
+Serves(i, j) ==
+    /\ ~Floor \/ hold[j] = 0 \/ (floor[j] >= 0 /\ term[i] >= floor[j])
+    /\ ~Retired(j, Me(i))
+    /\ claimed[j] \/ ClaimCounts
 
 \* A heartbeat: the receiver adopts the leader's term. A member whose vote
 \* is withheld still follows.
@@ -728,6 +775,7 @@ CpRemove(x) ==
 \* A broker reports the copy id it holds. A seat on it follows the id, which
 \* is a target write.
 CpReport(s) ==
+    /\ Rotate
     /\ known[s] # copy[s]
     /\ s \notin BrokersOf(target) \/ AllAcked
     /\ known' = [known EXCEPT ![s] = copy[s]]
@@ -811,6 +859,7 @@ DoomGuard(s) ==
 \* The control plane tells a broker to delete a copy the target dropped. The
 \* word carries the incarnation it was given in.
 CpDoom(s) ==
+    /\ ~IncCheck
     /\ Me(s) \notin doomed
     /\ DoomGuard(s)
     /\ doomed' = doomed \cup {Me(s)}
@@ -843,27 +892,37 @@ AckInc(s) ==
 ----------------------------------------------------------------------------
 \* Losing a directory.
 
+\* s's value set to v, and the stale process g, if any, given s's old one.
+Moved(f, s, g, v) == [x \in DOMAIN f |-> IF x = s THEN v ELSE IF x = g THEN f[s] ELSE f[x]]
+
 \* whole: the directory goes. Otherwise only the log and the vote in it.
-Emptied(s, whole) ==
-    /\ log' = [log EXCEPT ![s] = <<>>]
-    /\ commitIdx' = [commitIdx EXCEPT ![s] = 0]
-    /\ term' = [term EXCEPT ![s] = 0]
-    /\ votedFor' = [votedFor EXCEPT ![s] = Nobody]
-    /\ granted' = [granted EXCEPT ![s] = {}]
-    /\ Deposed({s})
-    /\ copy' = [copy EXCEPT ![s] = IF Rotate THEN @ + 1 ELSE @]
-    /\ hold' = [hold EXCEPT ![s] = IF Rotate \/ NoWithhold THEN 0 ELSE 1]
-    /\ floor' = [floor EXCEPT ![s] = -1]
-    /\ mark' = [mark EXCEPT ![s] = @ /\ ~whole]
-    /\ rec' = [rec EXCEPT ![s] = IF whole THEN {} ELSE @]
-    /\ reached' = [reached EXCEPT ![s] = @ /\ ~whole]
-    /\ UNCHANGED <<elected, match, committed, delivered>>
+\* g: Nobody, or the slot where the old process keeps running.
+Emptied(s, whole, g) ==
+    /\ log' = Moved(log, s, g, <<>>)
+    /\ commitIdx' = Moved(commitIdx, s, g, 0)
+    /\ term' = Moved(term, s, g, 0)
+    /\ votedFor' = Moved(votedFor, s, g, Nobody)
+    /\ granted' = Moved(granted, s, g, {})
+    /\ role' = Moved(role, s, g, "follower")
+    /\ xfer' = Moved(xfer, s, g, Nobody)
+    /\ match' = Moved(match, s, g, match[s])
+    /\ copy' = Moved(copy, s, g, IF Rotate \/ IncCheck THEN copy[s] + 1 ELSE copy[s])
+    /\ hold' = Moved(hold, s, g, IF Rotate \/ NoWithhold THEN 0 ELSE 1)
+    /\ floor' = Moved(floor, s, g, -1)
+    /\ mark' = Moved(mark, s, g, mark[s] /\ ~whole)
+    /\ rec' = Moved(rec, s, g, IF whole THEN {} ELSE rec[s])
+    /\ reached' = Moved(reached, s, g, reached[s] /\ ~whole)
+    /\ who' = Moved(who, s, g, s)
+    /\ claimed' = Moved(claimed, s, g, ~IncCheck)
+    /\ UNCHANGED <<elected, committed, delivered>>
 
 Wipe(s, whole) ==
     /\ used.wipes < MaxWipes
     /\ EarlyWipes \/ committed # <<>>
     /\ whole \/ LogWipes
-    /\ Emptied(s, whole)
+    /\ who[s] = s
+    /\ \E g \in {Nobody} \cup (IF Ghosts /\ whole /\ who[GhostSlot] = Nobody THEN {GhostSlot} ELSE {}) :
+        Emptied(s, whole, g)
     /\ used' = [used EXCEPT !.wipes = @ + 1, !.wiped = s,
                              !.early = @ \/ (Forming /\ committed = <<>>),
                              !.logOnly = ~whole]
@@ -873,7 +932,7 @@ Wipe(s, whole) ==
 Delete(s) ==
     /\ \E k \in 0..MaxRewinds : <<Me(s), k>> \in told /\ k >= Seen(s)
     /\ LastIdx(s) > 0 \/ term[s] > 0
-    /\ Emptied(s, TRUE)
+    /\ Emptied(s, TRUE, Nobody)
     /\ used' = [used EXCEPT !.deleted = TRUE]
     /\ UNCHANGED plane
 
@@ -889,7 +948,8 @@ AskTarget(s, i) ==
     /\ s # i
     /\ Confirmed(i)
     /\ hold' = [hold EXCEPT ![s] = LastIdx(i) + 2]
-    /\ UNCHANGED <<election, raft, copy, floor, mark, rec, reached, plane, delivered, used>>
+    /\ UNCHANGED <<election, raft, copy, floor, mark, rec, reached, who, claimed, plane, delivered,
+                   used>>
 
 \* Every majority holding s holds a member that holds its vote, so the
 \* terms s promised are held by someone that reports one.
@@ -909,16 +969,62 @@ LearnFloor(s) ==
     /\ floor' = [floor EXCEPT ![s] =
                     MaxOf({0} \cup {term[k] : k \in {t \in InitBrokers \ {s} :
                                                     hold[t] = 0 \/ ~FloorVotersOnly}})]
-    /\ UNCHANGED <<election, raft, copy, hold, mark, rec, reached, plane, delivered, used>>
+    /\ UNCHANGED <<election, raft, copy, hold, mark, rec, reached, who, claimed, plane, delivered,
+                   used>>
 
 \* The member votes again once it has applied that far, with the reached
 \* flag written first.
 VoteAgain(s) ==
     /\ hold[s] >= 2
     /\ commitIdx[s] >= hold[s] - 2
+    /\ ~IncCheck \/ (claimed[s] /\ Me(s) \in Voters(ComCfg(s)))
     /\ hold' = [hold EXCEPT ![s] = 0]
     /\ reached' = [reached EXCEPT ![s] = @ \/ FormReached]
-    /\ UNCHANGED <<election, raft, copy, floor, mark, rec, plane, delivered, used>>
+    /\ UNCHANGED <<election, raft, copy, floor, mark, rec, who, claimed, plane, delivered, used>>
+
+\* IncCheck: the new process claims its slot from leader i, at or above its
+\* floor. The leader writes one entry with the same voters and the slot's
+\* incarnation replaced, and its progress for the slot carries over to the
+\* new incarnation, as openraft keeps progress by node id. The leader
+\* refuses a claim that is not newer than the incarnation it holds, and one
+\* for its own slot.
+Swap(S, old, new) == IF old \in S THEN (S \ {old}) \cup {new} ELSE S
+
+Claim(s, i) ==
+    /\ IncCheck
+    /\ s # i
+    /\ who[s] = s
+    /\ who[i] # s
+    /\ hold[s] # 0
+    /\ ~claimed[s]
+    /\ Settled(i)
+    /\ xfer[i] = Nobody
+    /\ ~Floor \/ (floor[s] >= 0 /\ term[i] >= floor[s])
+    /\ \E k \in 0..MaxCopy :
+        /\ k < copy[s]
+        /\ <<s, k>> \in Members(Cfg(i))
+        /\ LET c == Cfg(i)
+               old == <<s, k>>
+           IN /\ log' = [log EXCEPT ![i] = Append(@, Member(term[i],
+                            [old |-> Swap(c.old, old, Me(s)), new |-> Swap(c.new, old, Me(s)),
+                             learners |-> Swap(c.learners, old, Me(s)), ver |-> c.ver]))]
+              /\ match' = [match EXCEPT ![i][Me(s)] = match[i][old]]
+    /\ UNCHANGED <<election, commitIdx, committed, ident, plane, delivered, used>>
+
+\* The claim's answer: a leader at or above the floor has committed a
+\* membership naming this incarnation. A claim sent again to a later leader
+\* that already holds such a membership is answered the same way.
+Claimed(s, i) ==
+    /\ IncCheck
+    /\ s # i
+    /\ who[s] = s
+    /\ ~claimed[s]
+    /\ role[i] = "leader"
+    /\ ~Floor \/ hold[s] = 0 \/ (floor[s] >= 0 /\ term[i] >= floor[s])
+    /\ Me(s) \in Members(ComCfg(i))
+    /\ claimed' = [claimed EXCEPT ![s] = TRUE]
+    /\ UNCHANGED <<election, raft, copy, hold, floor, mark, rec, reached, who, plane, delivered,
+                   used>>
 
 \* First start. A is the set of members that answer, and it holds every
 \* waived member that is up. Every other member answers, bar those a
@@ -949,7 +1055,8 @@ Intend(s, A) ==
     /\ Standing(s, A)
     /\ \A t \in A : s \notin rec[t]
     /\ mark' = [mark EXCEPT ![s] = TRUE]
-    /\ UNCHANGED <<election, raft, copy, floor, hold, rec, reached, plane, delivered, used>>
+    /\ UNCHANGED <<election, raft, copy, floor, hold, rec, reached, who, claimed, plane, delivered,
+                   used>>
 
 \* Another member records it, whatever that member's own state.
 Announce(s, t) ==
@@ -960,7 +1067,8 @@ Announce(s, t) ==
     /\ mark[s]
     /\ s \notin rec[t]
     /\ rec' = [rec EXCEPT ![t] = @ \cup {s}]
-    /\ UNCHANGED <<election, raft, copy, floor, hold, mark, reached, plane, delivered, used>>
+    /\ UNCHANGED <<election, raft, copy, floor, hold, mark, reached, who, claimed, plane, delivered,
+                   used>>
 
 \* The member votes. With FormRecord: once every member that answers holds
 \* the record. It does not read the answers again, which allows more than
@@ -975,9 +1083,9 @@ Form(s, A) ==
          ELSE Standing(s, A)
     /\ hold' = [hold EXCEPT ![s] = 0]
     /\ reached' = [reached EXCEPT ![s] = @ \/ FormReached]
-    /\ UNCHANGED <<election, raft, copy, floor, mark, rec, plane, delivered, used>>
+    /\ UNCHANGED <<election, raft, copy, floor, mark, rec, who, claimed, plane, delivered, used>>
 
-Up == Brokers \ Absent
+Up == {s \in Brokers \ Absent : who[s] # Nobody}
 
 Next ==
     \/ \E s \in Up : \E A \in SUBSET InitBrokers : Intend(s, A) \/ Form(s, A)
@@ -995,6 +1103,7 @@ Next ==
     \/ \E i, j \in Up :
         \/ GrantVote(i, j) \/ Heartbeat(i, j) \/ Replicate(i, j) \/ LearnCommit(i, j) \/ Probe(i, j)
         \/ AskTarget(i, j) \/ Transfer(i, j)
+        \/ Claim(i, j) \/ Claimed(i, j)
     \/ CpRewind
     \/ \E x \in target : CpRemove(x)
     \/ \E x \in target : \E y \in Brokers : CpMove(x, y)
@@ -1033,7 +1142,9 @@ TypeOK ==
     /\ used.targets \in 0..MaxTargets
     /\ used.wipes \in 0..MaxWipes
 
-OneLeaderPerTerm == \A a, b \in elected : a[1] = b[1] => a[2] = b[2]
+\* By member id and by process: a stale process that wins the term its
+\* successor's broker also won is a second leader.
+OneLeaderPerTerm == \A a, b \in elected : a[1] = b[1] => a[2] = b[2] /\ a[3] = b[3]
 
 LogMatching ==
     \A s, t \in Brokers : \A i \in 1..Min(LastIdx(s), LastIdx(t)) :
