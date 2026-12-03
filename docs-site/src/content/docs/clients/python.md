@@ -138,17 +138,18 @@ cannot run and the stream waits for it, up to the 30 seconds.
 
 The example below does the control plane calls with `urllib` and keeps the
 rotating refresh token. The refresh token works once: every refresh returns a
-replacement, so the provider stores it before it returns. A 403 means the
-refresh token expired or was revoked: run the exchange again (fresh OIDC login)
-and connect a new client; the client keeps the last token until it expires.
-`get_oidc_token` returns a current IdP token. The provider calls it again when
-the exchange handed out no refresh token, which an issuer can ask for (see
-[Getting a token](/clients/overview/#getting-a-token)).
+replacement, so the provider stores it before it returns. A 401 or 403 means the
+chain ended or was revoked, so the provider exchanges a current IdP token from
+`get_oidc_token` instead. It does the same when the last answer carried no
+refresh token, which happens when the issuer turned refresh off for its tokens
+(see [Getting a token](/clients/overview/#getting-a-token)). If that exchange
+fails too, the client keeps the last token until it expires.
 `urllib` raises `HTTPError` with the status in its message, so that is what the
 provider's failure says.
 
 ```python
 import json
+import urllib.error
 import urllib.request
 
 import felix
@@ -179,13 +180,18 @@ def connect(get_oidc_token):
     minted = exchange()
     refresh_token = minted.get("refresh_token")
 
+    def refresh():
+        """The next tokens, or None once the chain has ended or was revoked."""
+        try:
+            return post_json("/token/refresh", {"refresh_token": refresh_token})
+        except urllib.error.HTTPError as err:
+            if err.code in (401, 403):
+                return None
+            raise
+
     def fetch_token():
         nonlocal refresh_token
-        if refresh_token:
-            minted = post_json("/token/refresh", {"refresh_token": refresh_token})
-        else:
-            # This IdP's tokens come with no refresh token: exchange a new one.
-            minted = exchange()
+        minted = (refresh() if refresh_token else None) or exchange()
         refresh_token = minted.get("refresh_token")
         return minted["felix_token"]
 
@@ -206,8 +212,10 @@ The `aiohttp` session has to outlive everything that can call the provider, so
 the example is an async context manager that closes the session after the
 client block, on every path. Open subscriptions and `with_identity` handles
 inside that block: one that outlives it keeps the provider alive with a closed
-session. `raise_for_status=True` makes a 403 raise with the status in the
-message, and the session timeout stays under the client's 30 seconds.
+session. `raise_for_status=True` makes a failed call raise with the status in
+the message, and the session timeout stays under the client's 30 seconds. Here
+`get_oidc_token` is an `async def` too, since fetching an IdP token is a
+network call.
 
 ```python
 import contextlib
@@ -233,19 +241,24 @@ async def connect_async(get_oidc_token):
             return await post_json(
                 "/token/exchange",
                 {"requested": ["stream.publish"], "resources": ["stream:t1/default/*"]},
-                bearer=get_oidc_token(),
+                bearer=await get_oidc_token(),
             )
 
         minted = await exchange()
         refresh_token = minted.get("refresh_token")
 
+        async def refresh():
+            """The next tokens, or None once the chain has ended or was revoked."""
+            try:
+                return await post_json("/token/refresh", {"refresh_token": refresh_token})
+            except aiohttp.ClientResponseError as err:
+                if err.status in (401, 403):
+                    return None
+                raise
+
         async def fetch_token():
             nonlocal refresh_token
-            if refresh_token:
-                minted = await post_json("/token/refresh", {"refresh_token": refresh_token})
-            else:
-                # This IdP's tokens come with no refresh token: exchange a new one.
-                minted = await exchange()
+            minted = (await refresh() if refresh_token else None) or await exchange()
             refresh_token = minted.get("refresh_token")
             return minted["felix_token"]
 

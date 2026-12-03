@@ -736,6 +736,10 @@ class FakeControlPlane:
         )
 
 
+async def _async_oidc():
+    return "oidc"
+
+
 def test_the_documented_example_rotates_the_refresh_token(monkeypatch):
     import urllib.request
 
@@ -781,7 +785,7 @@ def test_the_documented_example_rotates_the_refresh_token(monkeypatch):
     assert [sync["token_provider"]() for _ in range(3)] == ["ft2", "ft3", "ft4"]
 
     async def use_async():
-        async with namespace["connect_async"](lambda: "oidc") as client:
+        async with namespace["connect_async"](_async_oidc) as client:
             assert built["async"]["token"] == "ft5"
             fetch = built["async"]["token_provider"]
             assert asyncio.iscoroutinefunction(fetch)
@@ -801,7 +805,7 @@ def test_the_documented_example_rotates_the_refresh_token(monkeypatch):
     assert log == ["published", "client closed", "session closed"]
 
     log.clear()
-    asyncio.run(namespace["main"](lambda: "oidc"))
+    asyncio.run(namespace["main"](_async_oidc))
     assert log == ["published", "client closed", "session closed"]
 
 
@@ -844,13 +848,16 @@ def test_the_documented_example_exchanges_again_without_a_refresh_token(monkeypa
         asked.append(1)
         return "oidc"
 
+    async def get_oidc_token_async():
+        return get_oidc_token()
+
     namespace["connect"](get_oidc_token)
     sync = built["client"]
     assert sync["token"] == "ft1"
     assert [sync["token_provider"]() for _ in range(2)] == ["ft2", "ft3"]
 
     async def use_async():
-        async with namespace["connect_async"](get_oidc_token):
+        async with namespace["connect_async"](get_oidc_token_async):
             assert built["async"]["token"] == "ft4"
             assert await built["async"]["token_provider"]() == "ft5"
 
@@ -858,3 +865,52 @@ def test_the_documented_example_exchanges_again_without_a_refresh_token(monkeypa
     assert plane.refreshes == 0
     assert plane.exchanges == 5
     assert len(asked) == 5, "each exchange asks for a current IdP token"
+
+
+def test_the_documented_example_exchanges_again_once_a_refresh_is_refused(monkeypatch):
+    """A chain the issuer kept short ends, and the refresh is then refused
+    with 403. The provider exchanges a current IdP token instead of failing."""
+    import urllib.request
+
+    plane = FakeControlPlane()
+    monkeypatch.setattr(urllib.request, "urlopen", plane.urlopen)
+    monkeypatch.setitem(sys.modules, "aiohttp", plane.aiohttp_module([]))
+    built = {}
+
+    class FakeClient:
+        def __init__(self, addrs, **kwargs):
+            built["client"] = kwargs
+
+    class FakeAsyncClient:
+        @staticmethod
+        async def connect(addrs, **kwargs):
+            built["async"] = kwargs
+            return FakeAsyncClient()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(felix, "Client", FakeClient)
+    monkeypatch.setattr(felix, "AsyncClient", FakeAsyncClient)
+    namespace = {}
+    for snippet in _doc_snippets():
+        exec(compile(snippet, "python.md", "exec"), namespace)  # noqa: S102
+
+    namespace["connect"](lambda: "oidc")
+    plane.live.clear()  # every chain ended
+    assert built["client"]["token_provider"]() == "ft2"
+    assert plane.exchanges == 2
+    # The exchange's refresh token works again.
+    assert built["client"]["token_provider"]() == "ft3"
+    assert plane.refreshes == 1
+
+    async def use_async():
+        async with namespace["connect_async"](_async_oidc):
+            plane.live.clear()
+            assert await built["async"]["token_provider"]() == "ft5"
+
+    asyncio.run(use_async())
+    assert plane.exchanges == 4

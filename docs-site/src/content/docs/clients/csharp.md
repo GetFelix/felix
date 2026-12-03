@@ -108,14 +108,15 @@ already. There is no separate synchronous form.
 
 The example calls the control plane with `HttpClient`. A refresh token
 works once: every refresh returns a replacement, so the provider stores it before
-it returns. A 403 means the refresh token expired or was revoked: run the exchange
-again (fresh OIDC login) and connect a new client; the client keeps the last token
-until it expires. `EnsureSuccessStatusCode` puts the status in the message the
-failing operation reports. An issuer can turn refresh off for its tokens; the
-exchange then answers with no refresh token, and the provider exchanges a
-current IdP token each time instead.
+it returns. A 401 or 403 means the chain ended or was revoked, so the provider
+exchanges a current IdP token instead. It does the same when the last answer
+carried no refresh token, which happens when the issuer turned refresh off for
+its tokens. If that exchange fails too, the client keeps the last token until it
+expires. `EnsureSuccessStatusCode` puts the status in the message the failing
+operation reports.
 
 ```csharp
+using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json.Serialization;
 using Felix;
@@ -137,16 +138,15 @@ await using var client = await FelixClient.ConnectAsync(new FelixClientOptions
     Token = minted.FelixToken,
     TokenProvider = async ct =>
     {
-        var next = refreshToken is null
-            ? await ExchangeAsync(ct)
-            : await RefreshAsync(refreshToken, ct);
+        var next = (refreshToken is null ? null : await RefreshAsync(refreshToken, ct))
+            ?? await ExchangeAsync(ct);
         refreshToken = next.RefreshToken;
         return next.FelixToken;
     },
 });
 
-// GetOidcTokenAsync returns a current IdP token. It is called again whenever
-// the last answer carried no refresh token.
+// GetOidcTokenAsync fetches a current IdP token. It runs again whenever there is
+// no refresh token to use, or the control plane refused the last one.
 async Task<Minted> ExchangeAsync(CancellationToken ct)
 {
     using var exchange = new HttpRequestMessage(HttpMethod.Post, "token/exchange")
@@ -163,9 +163,14 @@ async Task<Minted> ExchangeAsync(CancellationToken ct)
         ?? throw new InvalidOperationException("the control plane returned no token");
 }
 
-async Task<Minted> RefreshAsync(string token, CancellationToken ct)
+// Null once the chain has ended or was revoked: exchange again then.
+async Task<Minted?> RefreshAsync(string token, CancellationToken ct)
 {
     using var response = await http.PostAsJsonAsync("token/refresh", new { refresh_token = token }, ct);
+    if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+    {
+        return null;
+    }
     return await response.EnsureSuccessStatusCode().Content.ReadFromJsonAsync<Minted>(ct)
         ?? throw new InvalidOperationException("the control plane returned no token");
 }

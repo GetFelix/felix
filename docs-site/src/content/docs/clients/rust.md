@@ -197,11 +197,13 @@ The client has no HTTP code of its own, so the exchange and refresh calls are
 yours. This example uses `reqwest` (with its `json` feature) and `serde`:
 
 ```rust
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use felix_client::{ClientConfig, RefreshingToken};
+use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -232,29 +234,34 @@ async fn exchange(http: &reqwest::Client, oidc_token: &str) -> Result<Minted> {
     Ok(minted)
 }
 
-async fn refresh(http: &reqwest::Client, refresh_token: &str) -> Result<Minted> {
-    let minted = http
+/// `None` when the chain has ended or was revoked: exchange again.
+async fn refresh(http: &reqwest::Client, refresh_token: &str) -> Result<Option<Minted>> {
+    let response = http
         .post(format!("{CONTROLPLANE}/token/refresh"))
         .json(&json!({ "refresh_token": refresh_token }))
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
-    Ok(minted)
+    if matches!(
+        response.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ) {
+        return Ok(None);
+    }
+    Ok(Some(response.error_for_status()?.json().await?))
 }
 
-// `oidc_token` returns a current IdP token. It is called again whenever the
-// last answer carried no refresh token.
-async fn configure(
-    config: &mut ClientConfig,
-    oidc_token: impl Fn() -> String + Send + Sync + 'static,
-) -> Result<()> {
+// `oidc_token` fetches a current IdP token. It runs again whenever there is no
+// refresh token to use, or the control plane refused the last one.
+async fn configure<F, Fut>(config: &mut ClientConfig, oidc_token: F) -> Result<()>
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<String>> + Send,
+{
     // Well inside the client's 30 second limit on one fetch.
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()?;
-    let first = exchange(&http, &oidc_token()).await?;
+    let first = exchange(&http, &oidc_token().await?).await?;
     // The client runs one fetch at a time, so this lock is never contended;
     // it only gives the `Fn` closure somewhere to keep the newest refresh token.
     let refresh_token = Arc::new(Mutex::new(first.refresh_token));
@@ -265,9 +272,13 @@ async fn configure(
         let oidc_token = Arc::clone(&oidc_token);
         async move {
             let mut refresh_token = refresh_token.lock().await;
-            let minted = match refresh_token.as_deref() {
+            let refreshed = match refresh_token.as_deref() {
                 Some(token) => refresh(&http, token).await?,
-                None => exchange(&http, &oidc_token()).await?,
+                None => None,
+            };
+            let minted = match refreshed {
+                Some(minted) => minted,
+                None => exchange(&http, &oidc_token().await?).await?,
             };
             *refresh_token = minted.refresh_token;
             Ok(minted.felix_token)
@@ -280,11 +291,11 @@ async fn configure(
 ```
 
 The refresh token works once: every refresh returns a replacement, so the
-provider stores it before it returns. A 403 means the refresh token expired or
-was revoked: run the exchange again (fresh OIDC login) and connect a new
-client; the client keeps the last token until it expires. An issuer can turn
-refresh off for its tokens, and then the exchange answers with no refresh
-token, so the provider exchanges a current IdP token each time instead.
+provider stores it before it returns. A 401 or 403 means the chain ended or
+was revoked, so the provider exchanges a current IdP token instead. It does the
+same when the last answer carried no refresh token, which happens when the
+issuer turned refresh off for its tokens. If that exchange fails too, the
+client keeps the last token until it expires.
 
 A gateway gives each user's handle a provider of its own; see [Acting for many
 users](#acting-for-many-users).
