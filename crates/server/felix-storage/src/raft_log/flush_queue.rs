@@ -9,33 +9,33 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 
 use super::LogPoint;
+use super::RaftStore;
 use super::writer::io_error;
 use crate::DiskLog;
-use crate::disk_log::PendingAppend;
 use crate::raft_copy::CopyMarks;
 
 /// What an append's callback is given.
 pub(super) type Flushed = Box<dyn FnOnce(io::Result<()>) + Send>;
 
-pub(super) struct FlushQueue {
+pub(super) struct FlushQueue<S: RaftStore = DiskLog> {
     /// Appends whose callback has not fired.
     waiting: Arc<watch::Sender<usize>>,
     /// To the task, which starts with the first append that has to wait.
-    sender: parking_lot::Mutex<Option<mpsc::UnboundedSender<Waiting>>>,
+    sender: parking_lot::Mutex<Option<mpsc::UnboundedSender<Waiting<S::Pending>>>>,
     /// Appends handed to the task, each one a wake of it.
     #[cfg(test)]
     pushed: std::sync::atomic::AtomicU64,
 }
 
-struct Waiting {
-    pending: PendingAppend,
+struct Waiting<P> {
+    pending: P,
     flushed: Flushed,
     /// The exact log mark to sync before `flushed` fires: the marks and the
     /// append's last entry.
     mark: Option<(CopyMarks, LogPoint)>,
 }
 
-impl Default for FlushQueue {
+impl<S: RaftStore> Default for FlushQueue<S> {
     fn default() -> Self {
         Self {
             waiting: Arc::new(watch::channel(0).0),
@@ -46,7 +46,7 @@ impl Default for FlushQueue {
     }
 }
 
-impl FlushQueue {
+impl<S: RaftStore> FlushQueue<S> {
     /// No callback is outstanding, so one fired now is in order.
     pub(super) fn is_empty(&self) -> bool {
         *self.waiting.borrow() == 0
@@ -69,8 +69,8 @@ impl FlushQueue {
     /// `mark` is synced, after every callback queued before it.
     pub(super) fn push(
         &self,
-        log: &DiskLog,
-        pending: PendingAppend,
+        log: &S,
+        pending: S::Pending,
         flushed: Flushed,
         mark: Option<(CopyMarks, LogPoint)>,
     ) {
@@ -101,19 +101,22 @@ impl FlushQueue {
 
 /// The task's state. Dropped when the task ends, however it ends, including
 /// before its first poll.
-struct Task {
+struct Task<S: RaftStore> {
     /// Held so an append still queued when the last user of the log goes is
     /// answered with its real flush. The task ends once the queue is gone
     /// and everything on it is answered.
-    log: DiskLog,
+    log: S,
     waiting: Arc<watch::Sender<usize>>,
-    receiver: mpsc::UnboundedReceiver<Waiting>,
+    receiver: mpsc::UnboundedReceiver<Waiting<S::Pending>>,
     /// Taken off the channel and not yet answered.
-    batch: Vec<Waiting>,
+    batch: Vec<Waiting<S::Pending>>,
 }
 
-impl Task {
-    fn spawn(log: DiskLog, waiting: Arc<watch::Sender<usize>>) -> mpsc::UnboundedSender<Waiting> {
+impl<S: RaftStore> Task<S> {
+    fn spawn(
+        log: S,
+        waiting: Arc<watch::Sender<usize>>,
+    ) -> mpsc::UnboundedSender<Waiting<S::Pending>> {
         let (sender, receiver) = mpsc::unbounded_channel();
         // Built before the spawn, so a task dropped unpolled still fails
         // what was sent to it.
@@ -171,7 +174,7 @@ impl Task {
     }
 }
 
-impl Drop for Task {
+impl<S: RaftStore> Drop for Task<S> {
     /// Fail what was never answered: the task panicked, or its runtime shut
     /// down. Otherwise those callbacks would never fire and a truncation
     /// would wait for them for ever.

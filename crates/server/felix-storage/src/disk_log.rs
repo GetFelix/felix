@@ -50,6 +50,7 @@ pub mod inspect;
 pub mod layout;
 
 mod append;
+pub(crate) use append::Refused;
 mod ballot;
 pub(crate) mod crash_point;
 pub(crate) mod dir_lock;
@@ -2204,7 +2205,7 @@ impl DiskLog {
 /// What the log holds at one offset, as its record header says.
 #[cfg(feature = "raft")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WriterAt {
+pub enum WriterAt {
     /// No record: the offset is below the oldest segment, or at or past the
     /// tail.
     Absent,
