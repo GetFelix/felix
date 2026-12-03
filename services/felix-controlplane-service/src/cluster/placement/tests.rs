@@ -2,6 +2,7 @@
 //! clusters every theme plans over.
 mod abandon;
 mod balance;
+mod balance_sweep;
 mod caches;
 mod diskless;
 mod in_memory;
