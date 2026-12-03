@@ -186,3 +186,133 @@ fn an_entry_inside_a_segment_off_its_derived_base_fails_the_open() {
     let err = open(dir.path(), None).expect_err("a jump inside a segment");
     assert!(matches!(err, StorageError::Corruption(_)), "{err:?}");
 }
+
+/// **A crash at each step of starting an epoch over an empty segment leaves
+/// a log that opens and starts the epoch.** The empty segment is removed
+/// before the epoch's is created, so no step leaves two segments with
+/// nothing between them.
+#[test]
+fn a_crash_at_each_step_of_an_epoch_over_an_empty_segment_reopens() {
+    let start = LogStart {
+        index: 5,
+        offset: 5,
+    };
+    let epoch = EpochStart {
+        after: start,
+        first: LogStart {
+            index: 9,
+            offset: 9,
+        },
+    };
+    let open = |dir: &Path| FrameLog::open(dir, LABEL, config(), start, Some(8), &[epoch]);
+    for stop in 0..3 {
+        let dir = new_dir();
+        let mut log = open(dir.path()).expect("open");
+        crate::disk_log::crash_point::watch(dir.path(), Some(stop));
+        let crashed = append_from(&mut log, &history(9, 10), 9).is_err();
+        crate::disk_log::crash_point::unwatch(dir.path());
+        assert_eq!(crashed, stop < 2, "step {stop}");
+        drop(log);
+
+        let mut log = open(dir.path()).unwrap_or_else(|err| panic!("step {stop}: {err}"));
+        if crashed {
+            append_from(&mut log, &history(9, 10), 9)
+                .unwrap_or_else(|err| panic!("step {stop}: the epoch starts after it: {err}"));
+        }
+        assert_eq!(bases(&log, 9), vec![(9, 9), (10, 10)], "step {stop}");
+    }
+}
+
+/// **A power cut between the epoch's segment and its first frame** leaves
+/// the epoch's segment empty past the base. The open takes it, and the
+/// next entry is the epoch's first.
+#[test]
+fn an_epoch_segment_with_no_frame_reopens_at_the_epoch() {
+    let dir = new_dir();
+    drop(filled(dir.path(), BASE_END));
+    let mut log = FrameLog::open(dir.path(), LABEL, config(), START, None, &[EPOCH]).expect("open");
+    log.open_epoch(EPOCH, EPOCH.first.index - 1)
+        .expect("the epoch's segment");
+    assert_eq!(log.next_index(), 20);
+    drop(log);
+
+    let mut log = open_epoch(dir.path()).expect("reopen");
+    assert_eq!((log.next_index(), log.next_offset()), (20, 20));
+    assert_eq!(log.read_held(1, 20).expect("base").len() as u64, BASE_END);
+    append_from(&mut log, &history(20, 21), 20).expect("the epoch's first entry");
+    drop(log);
+    let log = open_epoch(dir.path()).expect("reopen");
+    assert_eq!(bases(&log, 20), vec![(20, 20), (21, 21)]);
+}
+
+/// An epoch is started only where the log ends and with the purged id
+/// just before it.
+#[test]
+fn an_epoch_is_opened_only_at_the_logs_end_after_its_purged_id() {
+    let dir = new_dir();
+    drop(filled(dir.path(), BASE_END - 1));
+    let mut log = FrameLog::open(dir.path(), LABEL, config(), START, None, &[EPOCH]).expect("open");
+    log.open_epoch(EPOCH, 19)
+        .expect_err("the log ends short of the epoch's base");
+    drop(log);
+    let dir = new_dir();
+    drop(filled(dir.path(), BASE_END));
+    let mut log = FrameLog::open(dir.path(), LABEL, config(), START, None, &[EPOCH]).expect("open");
+    log.open_epoch(EPOCH, 18)
+        .expect_err("a purged id not just before the epoch");
+    assert_eq!(log.next_index(), BASE_END + 1);
+}
+
+/// **A truncation inside the epoch keeps the base and the epoch's start.**
+/// One that reaches below the epoch's start, into the base under the purged
+/// id, is refused and changes nothing.
+#[test]
+fn a_truncation_across_the_epoch_boundary() {
+    let dir = new_dir();
+    let mut log = started(dir.path());
+    append_from(&mut log, &history(20, 24), 20).expect("append");
+
+    log.truncate_after(Some(21)).expect("inside the epoch");
+    assert_eq!(log.next_index(), 22);
+    log.truncate_after(Some(BASE_END - 2))
+        .expect_err("into the base below the purged id");
+    log.truncate_after(Some(BASE_END))
+        .expect_err("the base's last entry, below the purged id");
+    assert_eq!(log.next_index(), 22);
+    drop(log);
+
+    let mut log = open_epoch(dir.path()).expect("reopen");
+    assert_eq!(bases(&log, 20), vec![(20, 20), (21, 21)]);
+    assert_eq!(log.read_held(1, 20).expect("base").len() as u64, BASE_END);
+    // `None` cuts back to the first index, the epoch's start, as naming
+    // the purged id does.
+    log.truncate_after(None).expect("to the start");
+    assert_eq!(log.next_index(), BASE_END + 1);
+    append_from(&mut log, &history(20, 20), 20).expect("the epoch starts again");
+}
+
+/// **The epoch's start matches exactly, offset included.** An epoch named
+/// at offset 21 takes a first entry at 21 and refuses one at 20, and an
+/// open refuses an epoch segment whose base is not the named one.
+#[test]
+fn an_epoch_start_matches_its_offset_exactly() {
+    let shifted = EpochStart {
+        first: LogStart {
+            index: 20,
+            offset: 21,
+        },
+        ..EPOCH
+    };
+    let dir = new_dir();
+    drop(filled(dir.path(), BASE_END));
+    let mut log =
+        FrameLog::open(dir.path(), LABEL, config(), START, Some(19), &[shifted]).expect("open");
+    append_from(&mut log, &history(20, 20), 20).expect_err("the offset the epoch does not name");
+    append_from(&mut log, &history(20, 20), 21).expect("the named offset");
+    drop(log);
+
+    FrameLog::open(dir.path(), LABEL, config(), START, Some(19), &[shifted]).expect("reopen");
+    let err = FrameLog::open(dir.path(), LABEL, config(), START, Some(19), &[EPOCH])
+        .expect_err("an epoch segment off the named offset");
+    assert!(matches!(err, StorageError::Corruption(_)), "{err:?}");
+}

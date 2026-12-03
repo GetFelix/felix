@@ -487,8 +487,11 @@ impl FrameLog {
             "starting the epoch at index {} failed",
             first.index
         ));
+        let step = || crate::disk_log::crash_point::reached(&self.dir).map_err(StorageError::Io);
         remove_segment(&self.dir, self.active.header().first_index)?;
+        step()?;
         self.active = create_segment(&self.dir, &self.config, first)?;
+        step()?;
         self.next_offset = first.offset;
         self.poisoned = None;
         Ok(())
