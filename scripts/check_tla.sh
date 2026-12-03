@@ -336,6 +336,7 @@ expectations=(
   "FelixRaftGroupsSwitchToLeader pass"
   "FelixRaftGroupsSwitchToDurable pass"
   "FelixRaftGroupsHandOverAttempts pass"
+  "FelixRaftGroupsLeaderClaimsTwoChanges pass"
   "FelixRaftGroupsLeaderClaimsTwoChangesSmall pass"
   "FelixRaftGroupsLeaderClaimsRounds pass"
   "FelixRaftGroupsDurableClaimsRounds pass"
@@ -961,6 +962,9 @@ fi
 # 46104122614), with no violation at 196M, 165M, 123M and 185M distinct
 # states and queues of 52M to 90M left. Each is registered once a run gives
 # it an outcome.
+# FelixRaftGroupsTransferOps is not registered: it ran six hours on a CI
+# runner (run 47060477205, 263M distinct states, queue still growing) with
+# no violation. FelixRaftGroupsTransferOpsSmall reaches the same steps.
 # FelixRaftReformBatchKeptEarlier* answer the same question at a scope that
 # ends (#3423). In run 46177863342 AllDeadNoEarlier violates in 14 s,
 # OneDeadNoEarlier passes in 9 min (5.1M distinct) and AllDead in 14 min
@@ -1155,9 +1159,10 @@ weights=(
   "FelixRaftSleepEnds 2"
   "FelixRaftSleepMidHandshake 87"
   "FelixRaftSleepWake 9"
-  "FelixRaftGroups 7"
-  "FelixRaftGroupsTwoChanges 20"
-  "FelixRaftGroupsLeaderClaims 10"
+  "FelixRaftGroups 10"
+  "FelixRaftGroupsTwoChanges 26"
+  "FelixRaftGroupsLeaderClaims 24"
+  "FelixRaftGroupsLeaderClaimsTwoChanges 38"
 )
 
 # Minutes a configuration took on a pull request's runner, from the `Finished
