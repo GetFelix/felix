@@ -217,8 +217,8 @@ fn lost_a_page_and_kept_a_later_one(before: &[u8], after: &[u8], from: usize) ->
 /// What the cut left of the newest segment's unsynced pages must read as a
 /// torn tail, however the pages landed: a page lost before one that was
 /// kept is an unfinished write, not rot. `setup` leaves the log with
-/// `kept` entries synced and returns the newest segment and how far it was
-/// synced; then entries up to `written` go in unsynced.
+/// `kept` entries synced and returns it; then entries up to `written` go
+/// in unsynced.
 fn cut_unsynced_pages(
     name: &str,
     segment_bytes: u64,
@@ -231,26 +231,29 @@ fn cut_unsynced_pages(
         let at = format!("{name}, seed {seed}");
         let sim = Sim::new(name, seed);
         let mut log = setup(&sim);
-        let newest = |log: &FrameLog| {
-            let first = log.active.header().first_index;
-            (segment_path(&sim.dir(), first), log.active.size_bytes())
-        };
-        let (_, synced) = newest(&log);
         let mark_from = log.active.header().first_index;
+        let synced = log.active.size_bytes();
         append(&mut log, &wide(kept + 1, written, 2)).expect("unsynced");
-        let (segment, _) = newest(&log);
-        // A just-rolled segment had only its header synced.
-        let from = if log.active.header().first_index == mark_from {
-            synced
-        } else {
-            FRAME_SEGMENT_HEADER_LEN
-        };
+        // The segment the mark names, from where its sync ended. A roll
+        // syncs nothing, so after one it is unsynced past that too, and the
+        // segment after it, still provisional, had only its header synced.
+        // Either can be the newest after the cut.
+        let mut segments = vec![(segment_path(&sim.dir(), mark_from), synced)];
+        if log.active.header().first_index != mark_from {
+            segments.push((log.active.path().to_path_buf(), FRAME_SEGMENT_HEADER_LEN));
+        }
         drop(log);
-        let before = crate::fs::read(&segment).expect("read");
+        let before: Vec<_> = segments
+            .iter()
+            .map(|(path, _)| crate::fs::read(path).expect("read"))
+            .collect();
         sim_fs::crash(&sim.0, seed).expect("crash");
-        let after = crate::fs::read(&segment).unwrap_or_default();
-        if lost_a_page_and_kept_a_later_one(&before, &after, from as usize) {
-            reordered += 1;
+        for ((path, from), before) in segments.iter().zip(&before) {
+            let after = crate::fs::read(path).unwrap_or_default();
+            if lost_a_page_and_kept_a_later_one(before, &after, *from as usize) {
+                reordered += 1;
+                break;
+            }
         }
 
         let mut log =
@@ -285,7 +288,7 @@ fn a_cut_that_loses_a_page_before_a_kept_one_is_a_torn_tail() {
 #[test]
 fn a_cut_that_reorders_a_just_rolled_segment_is_a_torn_tail() {
     // The first segment fills and rolls during the unsynced append, so the
-    // newest segment has had nothing synced but its header.
+    // new segment, still provisional, has had nothing synced but its header.
     cut_unsynced_pages("rolled", 16 * 1024, 20, 90, |sim| {
         let mut log = open_wide(&sim.dir(), 16 * 1024).expect("open");
         append(&mut log, &wide(1, 20, 1)).expect("append");
@@ -308,4 +311,67 @@ fn a_cut_after_a_truncation_reads_the_pages_past_the_cut_as_a_torn_tail() {
         log.truncate_after(Some(20)).expect("truncate");
         log
     });
+}
+
+/// **A truncation below a provisional segment syncs its removal.** The
+/// flush synced the retired segment N and the provisional N+1, then lost
+/// the race to a truncation below N+1. A new term fills N up to where N+1
+/// began, and the power goes with unsynced directory changes lost. The old
+/// N+1 must not come back: it would follow N exactly, and the open would
+/// keep it, putting truncated entries behind newer ones.
+#[test]
+fn a_truncated_provisional_segment_stays_gone() {
+    for seed in 0..SEEDS {
+        let at = format!("seed {seed}");
+        let sim = Sim::new("truncated-provisional", seed);
+        let mut log = open(&sim.dir(), None).expect("open");
+        append(&mut log, &history(1, 3)).expect("append");
+        log.sync().expect("sync");
+        // A spare, as a frame store builds one: its directory entry synced.
+        let (path, reserve) = log.spare_wanted().expect("a spare wanted");
+        let spare = BlankSegment::create(&path, reserve, true).expect("spare");
+        assert!(log.install_spare(Some(spare)).is_none());
+        let first = roll_pending(&mut log, &history(4, 40));
+        assert_eq!(log.roll_creates(), 0, "{at}");
+        // Steps 1 and 2 of the flush.
+        let point = log.sync_point().expect("point");
+        point.sync_sealed().expect("sync N");
+        point.sync().expect("sync N+1");
+        log.truncate_after(Some(first - 2)).expect("truncate");
+        assert_eq!(log.sealing(), None, "{at}");
+        assert!(provisional_files(&sim.dir()).is_empty(), "{at}");
+        let newer = normal(100, first - 1, "newer term");
+        append(&mut log, std::slice::from_ref(&newer)).expect("refill");
+        assert_eq!(log.next_index(), first, "{at}");
+        log.sync().expect("sync");
+        drop(log);
+        sim_fs::crash(&sim.0, seed).expect("crash");
+
+        let log = open(&sim.dir(), None).unwrap_or_else(|err| panic!("{at}: {err}"));
+        assert_eq!(log.next_index(), first, "{at}: an old entry came back");
+        assert_eq!(entries(&log, first - 1, first), vec![newer], "{at}");
+    }
+}
+
+/// **A roll with no spare names its segment provisionally too.** The power
+/// goes before any sync: the retired segment may be torn, so the new one
+/// must not have a live name.
+#[test]
+fn a_cut_after_a_roll_without_a_spare_opens() {
+    for seed in 0..SEEDS {
+        let at = format!("seed {seed}");
+        let sim = Sim::new("fallback", seed);
+        let mut log = open(&sim.dir(), None).expect("open");
+        append(&mut log, &history(1, 1)).expect("append");
+        log.sync().expect("sync");
+        // The retired segment ends with entries no sync covered.
+        let first = roll_pending(&mut log, &history(2, 40));
+        assert!(first > 2, "{at}");
+        assert_eq!(log.roll_creates(), 1, "{at}");
+        drop(log);
+        sim_fs::crash(&sim.0, seed).expect("crash");
+
+        recover(&sim, None, 1, first, &at);
+        assert!(provisional_files(&sim.dir()).is_empty(), "{at}");
+    }
 }

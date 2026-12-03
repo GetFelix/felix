@@ -33,10 +33,10 @@ pub(super) fn load(dir: &Path) -> Option<DurableMark> {
 
 /// Where damage in the segment that starts at index `first` stops being
 /// possible rot. Only the newest segment is judged by it: every older one
-/// was synced whole before the next was created.
+/// was synced whole before the next got its live name.
 ///
 /// A segment newer than the mark's has had nothing synced but its header,
-/// which its creation syncs. A newest segment older than the mark's is
+/// which is synced before the segment gets its live name. A newest segment older than the mark's is
 /// left by a truncation that removed the segments after it, or by an open
 /// that removed an unfinished one; it was synced whole, so it is judged
 /// strictly.
