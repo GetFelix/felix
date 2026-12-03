@@ -1185,8 +1185,8 @@ impl StreamLog {
     /// floor is not yet the one readers below it must get.
     pub(crate) fn raft_pending_trim_floor(&self) -> Option<Offset> {
         match &self.log {
-            Backend::Disk(log) if !log.config().raft_log => None,
-            Backend::Disk(log) => log.pending_trim_floor(),
+            // Every Raft group's log is a frame log.
+            Backend::Disk(_) => None,
             #[cfg(feature = "raft")]
             Backend::Frames(frames) => frames.pending_trim_floor(),
         }

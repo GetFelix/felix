@@ -1214,10 +1214,10 @@ mechanism:
   alone covers it then only when this restore's gap is no smaller than
   that epoch's and it comes more than twice as long after that epoch began
   as the earlier clock ran ahead of this one.
-- The gap costs no space. The first append past it starts a segment whose
-  header carries `FOLLOWS_GAP` and the low 32 bits of where the gap starts
-  (`docs/storage-format.md`), so neither the segments nor the sparse
-  indexes grow with it.
+- The gap costs no space. The first append past it starts a frame segment
+  at the first index, and the epoch file names the jump
+  (`docs/storage-format.md`, "A Raft log of frames"), so neither the segments nor
+  the sparse indexes grow with it.
 
 **An RF 1 copy restored alone.** An RF 1 group re-forms like any other: its
 only copy is the source and the only voter, and the plan is unmarked when

@@ -931,44 +931,6 @@ impl DiskLog {
         .map_err(|err| StorageError::Io(std::io::Error::other(err)))?
     }
 
-    /// Keep every record and go on at `first`, past the tail: the offsets
-    /// between are a gap no record takes. Reads step over it as over any
-    /// offset that holds no record.
-    ///
-    /// For a re-formed voter, whose epoch starts at `first` above the base it
-    /// keeps. The old segment is sealed and a new one starts at `first`, with
-    /// a header that tells recovery where the gap begins; see
-    /// `docs/storage-format.md`, "Gap segments". Refused with
-    /// [`StorageError::OutsideLog`] when `first` is not past the tail.
-    #[cfg(feature = "raft")]
-    pub(crate) async fn open_gap(&self, first: Offset) -> Result<()> {
-        let inner = Arc::clone(&self.inner);
-        let fence = inner.fence_rolls().await?;
-        let _flush_guard = inner.durability.lock_flushes().await;
-        let operation = Arc::clone(&inner);
-        felix_common::blocking::spawn(move || {
-            let _fence = fence;
-            let _appends = operation.append_lock.lock();
-            let mut segments = operation.segments.write();
-            segments.check_open()?;
-            operation.sync_pending_seal()?;
-            if let Err(err) = segments.roll_past_gap(first) {
-                operation.poison_after_writer_failure(&segments);
-                return operation.poison_on_sync_failure("a segment rollover", Err(err));
-            }
-            operation.note_sealed_before(segments.active().id());
-            // Everything below `first` is synced: the seal took the records
-            // and the gap holds none.
-            operation.durability.note_durable(first);
-            let snapshot = operation.snapshot(&segments);
-            drop(segments);
-            operation.store_snapshot(snapshot);
-            Ok(())
-        })
-        .await
-        .map_err(|err| StorageError::Io(std::io::Error::other(err)))?
-    }
-
     /// Cut the log back to `offset` to put a copy of it back as it stood at
     /// a backup point. Offline only: run against a copy, with no broker
     /// serving it.
@@ -985,38 +947,10 @@ impl DiskLog {
     /// the point is past every entry the leader acknowledged, which can be
     /// past what this copy saved as committed.
     pub async fn restore_to(&self, offset: Offset) -> Result<()> {
-        self.restore_at(offset, None, None).await
+        self.restore_at(offset).await
     }
 
-    /// [`Self::restore_to`] on a Raft log, refused with nothing written
-    /// unless the entry below `offset` was written by `generation`. A copy
-    /// whose entry there differs holds another leader's entries at the
-    /// point's offsets, not the acknowledged ones.
-    ///
-    /// `purged` is the generation of the purged or snapshotted id at
-    /// `offset - 1`, if one is stored: the log may start exactly at `offset`,
-    /// leaving no record of that entry to read. With neither, the term
-    /// cannot be shown and the restore is refused.
-    #[cfg(feature = "raft")]
-    #[allow(
-        dead_code,
-        reason = "groups restore through a frame store; the record-log Raft path goes in a later change"
-    )]
-    pub(crate) async fn restore_raft_to(
-        &self,
-        offset: Offset,
-        generation: u64,
-        purged: Option<u64>,
-    ) -> Result<()> {
-        self.restore_at(offset, Some(generation), purged).await
-    }
-
-    async fn restore_at(
-        &self,
-        offset: Offset,
-        expect: Option<u64>,
-        purged: Option<u64>,
-    ) -> Result<()> {
+    async fn restore_at(&self, offset: Offset) -> Result<()> {
         let inner = Arc::clone(&self.inner);
         let fence = inner.fence_rolls().await?;
         let _flush_guard = inner.durability.lock_flushes().await;
@@ -1043,29 +977,10 @@ impl DiskLog {
                     .generation_at(last, &operation.label)?
                     .flatten()
                     .unwrap_or(0),
-                // The log starts at the point: only the purged or snapshot
-                // id remembers the entry below it.
-                Some(_) if operation.config.raft_log => purged.unwrap_or(0),
                 _ => 0,
             };
             #[cfg(not(feature = "raft"))]
-            let below = {
-                let _ = purged;
-                0
-            };
-            if let Some(expect) = expect
-                && below != expect
-            {
-                let why = if below == 0 {
-                    "no record of its term, so this copy cannot show it holds the point".to_string()
-                } else {
-                    format!("the entry below {offset} is of generation {below}, but the point's is {expect}; this copy holds another leader's entries there")
-                };
-                return Err(StorageError::Io(std::io::Error::other(format!(
-                    "{}: {why}",
-                    operation.label
-                ))));
-            }
+            let below = 0;
             // Set on disk before anything is cut, so a restore interrupted
             // between the two can simply be run again.
             let commit = operation.commit_offset.load(Ordering::Acquire);

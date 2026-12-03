@@ -602,29 +602,6 @@ async fn a_failed_sync_with_appends_waiting_returns() {
     assert_eq!(raft.positions().borrow().flushed, None);
 }
 
-/// **A sync under the segments write lock raises `flushed` without
-/// blocking.** Opening a re-form gap seals the active segment and raises
-/// the durable bound with the segments lock held; the hook must not take
-/// it.
-#[test]
-fn a_gap_raised_under_the_segments_lock_raises_flushed() {
-    on_own_runtime("a gap", BOUND, || async {
-        let root = tempdir().expect("dir");
-        let raft = waiting_on_sync(root.path(), 3).await;
-        let log = raft.disk_log().clone();
-        tokio::time::timeout(BOUND, tokio::spawn(async move { log.open_gap(10).await }))
-            .await
-            .expect("the gap opens")
-            .expect("join")
-            .expect("open gap");
-        assert_eq!(
-            raft.positions().borrow().flushed,
-            Some(LogPoint { term: 1, index: 2 }),
-            "the seal synced the waiting appends"
-        );
-    });
-}
-
 /// **A truncation lowers `flushed` and no sync raises it past the cut.**
 /// The truncation syncs, takes the hook's queue and only then cuts, under
 /// the flush lock and the segments lock; the cut's own bound reset calls

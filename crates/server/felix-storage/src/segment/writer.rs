@@ -146,8 +146,7 @@ impl SegmentWriter {
         )
     }
 
-    /// [`Self::create_at_version`] with the whole header given, for a
-    /// segment past a gap ([`SegmentHeader::follows_gap`]).
+    /// [`Self::create_at_version`] with the whole header given.
     pub(crate) fn create_with_header(
         dir: &Path,
         id: SegmentId,

@@ -225,8 +225,12 @@ impl RaftStore for DiskLog {
         DiskLog::reset_to(self, base)
     }
 
-    fn open_gap(&self, first: Offset) -> impl Future<Output = Result<()>> + Send {
-        DiskLog::open_gap(self, first)
+    /// Refused: a record log is only the control plane's metadata log,
+    /// which never re-forms. Re-formed groups live in frame stores.
+    async fn open_gap(&self, _first: Offset) -> Result<()> {
+        Err(crate::StorageError::Unsupported(
+            "a record log takes no re-form gap",
+        ))
     }
 
     async fn trim_before(&self, before: Offset) -> Result<()> {
