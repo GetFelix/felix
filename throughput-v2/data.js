@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796268759117,
+  "lastUpdate": 1796270289881,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -78052,6 +78052,58 @@ window.BENCHMARK_DATA = {
             "range": "47988.26",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1697820.94\nmean: 1714088.84\nstdev: 47988.26\ncv: 2.80%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8349552e1ca5aa7b74beaa0d36d978e04963825e",
+          "message": "test(raft): a cache group answers while every stream group thread stays held, with no wall-clock bound (#3545) (#3549)\n\nThe test failed on CI with a 500 ms bound on a write and a read. With the\nstream threads held, a cache that waited on one would never answer, so the\nbound now only ends a hung run. The test also holds the threads past the\nlease and checks that a read still answers through heartbeats.\n\nSpec-Unaffected: test only",
+          "timestamp": "2026-12-02T19:12:15-08:00",
+          "tree_id": "11c21321e68355a44f4e7e087af30757192e58b6",
+          "url": "https://github.com/GetFelix/felix/commit/8349552e1ca5aa7b74beaa0d36d978e04963825e"
+        },
+        "date": 1796270289327,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 376088.41,
+            "range": "13104.27",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 376088.41\nmean: 376827.23\nstdev: 13104.27\ncv: 3.48%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 376088.41,
+            "range": "13104.27",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 376088.41\nmean: 376827.23\nstdev: 13104.27\ncv: 3.48%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 86016.08,
+            "range": "642.20",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 86016.08\nmean: 85820.90\nstdev: 642.20\ncv: 0.75%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 860160.79,
+            "range": "6421.99",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 860160.79\nmean: 858209.01\nstdev: 6421.99\ncv: 0.75%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
