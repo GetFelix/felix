@@ -3816,9 +3816,10 @@ async fn a_group_that_opens_late_after_a_restart_commits_within_about_a_heartbea
     );
 }
 
-/// Calls to a follower that answers every other call after its deadline,
-/// over a few seconds of steady writes, and the walks its leader started.
-async fn calls_to_a_flaky_peer(wake: bool) -> (u32, usize) {
+/// A follower that answers every other call after its deadline, over a few
+/// seconds of steady writes: the calls to it, the walks its leader started,
+/// and how long the window took.
+async fn calls_to_a_flaky_peer() -> (u32, usize, Duration) {
     use std::sync::atomic::Ordering::Relaxed;
     let patient = RuntimeConfig {
         election_min: Duration::from_secs(10),
@@ -3832,41 +3833,46 @@ async fn calls_to_a_flaky_peer(wake: bool) -> (u32, usize) {
     cluster.form(0).await;
     let leader = cluster.elected(0).await;
     let runtime = cluster.runtime(&leader.broker);
-    runtime.reach().no_wake.store(!wake, Relaxed);
     let flaky = *BROKERS
         .iter()
         .find(|broker| **broker != &*leader.broker)
         .expect("a follower");
     *cluster.net.flaky.lock() = Some(flaky.into());
-    let until = tokio::time::Instant::now() + Duration::from_secs(4);
+    let started = tokio::time::Instant::now();
+    let until = started + Duration::from_secs(4);
     while tokio::time::Instant::now() < until {
         cluster.write(0, b"steady").await;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     *cluster.net.flaky.lock() = None;
-    let calls = cluster.net.flaky_calls.load(Relaxed);
     let walks = runtime.reach().walks.load(Relaxed);
+    let took = started.elapsed();
+    let calls = cluster.net.flaky_calls.load(Relaxed);
     assert_eq!(leader, cluster.elected(0).await, "the leader changed");
     cluster.stop().await;
-    (calls, walks)
+    (calls, walks, took)
 }
 
-/// A peer that answers every other call too late is not retried ahead of
-/// openraft's own backoff any more often than without the wake (#2543).
+/// A peer that answers every other call too late keeps coming back, and
+/// the wake walks it at most once per `CEILING` (#2543). Each walk lets
+/// each group's stream to it retry once ahead of openraft's backoff.
+///
+/// This counts walks. A call total depends on how far openraft's own
+/// backoff grows, which depends on how the late answers interleave: a busy
+/// runner moved the total of a run without the wake from 35 to 23 (#3573).
+/// The ticker checks walks against its own clock, so load only makes them
+/// fewer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_peer_timing_out_every_other_call_is_called_no_more_than_without_the_wake() {
-    // Side by side, so a busy runner slows both windows alike. One after the
-    // other, a slow first half made the second look like extra calls.
-    let ((without, _), (with, walks)) =
-        tokio::join!(calls_to_a_flaky_peer(false), calls_to_a_flaky_peer(true));
-    eprintln!(
-        "calls to the flaky peer: {without} without the wake, {with} with it ({walks} walks)"
-    );
-    assert!(without > 10, "the peer was called {without} times");
+async fn a_peer_timing_out_every_other_call_is_walked_at_most_once_per_ceiling() {
+    let (calls, walks, took) = calls_to_a_flaky_peer().await;
+    eprintln!("calls to the flaky peer: {calls} in {took:?}, {walks} walks");
+    assert!(calls > 10, "the peer was called {calls} times");
     assert!(
-        with <= without + without / 5 + 4,
-        "{with} calls with the wake, {without} without"
+        walks >= 1,
+        "the peer never came back, so this measured nothing"
     );
+    let most = (took.as_millis() / CEILING.as_millis()) as usize + 1;
+    assert!(walks <= most, "{walks} walks in {took:?}");
 }
 
 #[test]
