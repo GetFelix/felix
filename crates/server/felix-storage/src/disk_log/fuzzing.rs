@@ -12,7 +12,6 @@ use super::offload::Manifest;
 use super::producers::{self, SNAPSHOT_HEADER_LEN};
 use super::recovery::{End, plan_recovery, recover_shard};
 use super::replica_state::ReplicaState;
-use super::set::ReplicaSet;
 use crate::StorageError;
 use crate::log::LogConfig;
 
@@ -40,14 +39,6 @@ pub(crate) fn sidecars(data: &[u8]) {
         if let Ok(ballot) = Ballot::decode(&bytes) {
             assert!(!ballot.committed || !ballot.leader.is_empty());
             assert_eq!(Ballot::decode(&ballot.encode()), Ok(ballot));
-        }
-    }
-
-    // The replica set's CRC closes the file too.
-    for bytes in [data.to_vec(), with_crc(data, ballot_crc, 0..ballot_crc)] {
-        if let Some((set, wiped)) = ReplicaSet::decode(&bytes) {
-            let again = set.encode(wiped.as_ref()).expect("a decoded set encodes");
-            assert_eq!(ReplicaSet::decode(&again), Some((set, wiped)));
         }
     }
 

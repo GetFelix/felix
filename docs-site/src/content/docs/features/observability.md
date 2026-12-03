@@ -524,8 +524,8 @@ reboot the host before restarting the broker; the broker log has the details
 ```
 
 A failed flush of one of the broker's own records in the data directory,
-such as its copy-trust record, turns `/ready` false the same way, with a line
-like `a sync of the node record copy-trust failed: (...)`.
+such as its registration, turns `/ready` false the same way, with a line
+like `a sync of the node record registration failed: (...)`.
 
 A poisoned log refuses writes until the broker restarts, because the
 operating system may have dropped the data the failed flush was meant to

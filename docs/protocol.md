@@ -2994,14 +2994,11 @@ negotiated `EXT_RECORD_HEADERS` gets them on its event frames, one block (or a
 zero length) per record; every other subscriber gets exactly the frame it got
 before. Consumer groups do not deliver headers.
 
-In a cluster, replication and forwarding carry the blocks, so a follower's log
-holds exactly the records the leader's does and a promoted follower delivers the
-same headers. A leader ships them to a follower that offers the `RECORD_HEADERS`
-peer capability, and the ingress broker forwards them to an owner that offers it
-([the peer protocol](internal-protocol.md#replication)). A follower from an
-older build does not offer it: the leader holds shipping at the first record with
-a block rather than send it bare, so that follower stays behind until it is
-upgraded.
+In a cluster, a shard's Raft entries carry the blocks, so every member's log
+holds exactly the records the leader's does and a new leader delivers the same
+headers. The ingress broker forwards them only to an owner that offers the
+`RECORD_HEADERS` peer capability
+([the peer protocol](internal-protocol.md#authorization-across-a-forward)).
 
 Header names that start with `felix.` are reserved for Felix's own listeners
 (the MQTT listener will use `felix.mqtt.*`). A publish that carries one is

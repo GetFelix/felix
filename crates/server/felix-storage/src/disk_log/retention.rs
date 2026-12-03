@@ -230,7 +230,7 @@ impl LogInner {
     pub(super) fn delete_below_floor(&self) -> Result<Vec<crate::log::SegmentDescriptor>> {
         // A Raft log's floor stays logical: its entries leave only through
         // openraft's purge, which knows the log starts there.
-        if self.config.raft_log || self.head_floor() == 0 || self.holds_seal() {
+        if self.config.raft_log || self.head_floor() == 0 {
             return Ok(Vec::new());
         }
         // Before the floor is read: a truncation, which can lower it, takes
@@ -258,29 +258,9 @@ impl LogInner {
     /// The commit offset only rises, so a floor read before the plan is a
     /// safe bound for the whole pass.
     pub(super) fn retention_floor(&self) -> Option<crate::log::Offset> {
-        // A copy that promised a seal keeps its log: the seal's digest runs
-        // from the start the copy answered with, and a voter that trimmed
-        // past it could not start from the base.
-        if self.holds_seal() {
-            return Some(0);
-        }
         self.hold_at_commit
             .load(Ordering::Acquire)
             .then(|| self.commit_offset.load(Ordering::Acquire))
-    }
-
-    /// Whether a seal promise holds: no later generation accepted since.
-    fn holds_seal(&self) -> bool {
-        #[cfg(feature = "raft")]
-        {
-            self.switch_seal.lock().is_some_and(|promise| {
-                self.accepted_generation.load(Ordering::Acquire) <= promise.generation
-            })
-        }
-        #[cfg(not(feature = "raft"))]
-        {
-            false
-        }
     }
 
     /// Cut `chosen` back to the segments, from the head, whose copy the

@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use felix_replication::engine::{CommitError, Engine, Placement, Unreadable};
-use felix_wire::internal::{InternalMessage, PeerCapabilities};
 
 use super::ShardKey;
 use super::routing::IngressRouter;
@@ -943,15 +942,6 @@ impl Engine for StreamEngine {
 
     /// A Raft group follows its placement through the routing feed.
     fn placement_changed(&self, _shard: &ShardKey, _placement: &Placement) {}
-
-    async fn handle(
-        &self,
-        _from: Option<&str>,
-        _caller: PeerCapabilities,
-        request: InternalMessage,
-    ) -> InternalMessage {
-        local::refuse_replication(&request)
-    }
 }
 
 /// [`StreamEngine::committed_bound`] as the broker core asks for it

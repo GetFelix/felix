@@ -45,15 +45,11 @@
 //! `<durable root>/restore-pending` says a restore tool is rotating the id.
 //! No start runs while it is there. See [`rotate_for_restore`].
 //!
-//! `<durable root>/copy-trust` names the copies a leader has vouched for
-//! since the last rotation, and the copies this broker led before a crash.
-//! See [`copy_trust`].
-//!
 //! `<durable root>/run-token` pairs the directory with a witness outside it,
 //! which a restore cannot bring back. See [`witness`].
 
 mod boot;
-pub mod copy_trust;
+pub(crate) mod rotation;
 pub mod witness;
 
 use std::collections::HashSet;
@@ -62,6 +58,7 @@ use std::path::{Path, PathBuf};
 use parking_lot::Mutex;
 
 pub use self::boot::{BootId, this_boot};
+pub use self::rotation::rotate_storage_id;
 use crate::io::sync_dir;
 use crate::storage_identity::{self, Origin, StorageId};
 use crate::{Result, StorageError};
@@ -269,9 +266,9 @@ pub fn begin_with(
         ))));
     }
     // A deleted storage-id is a rotation too: start the Raft mark log over
-    // before the new id exists, as `copy_trust::rotate_storage_id` does.
+    // before the new id exists, as `rotate_storage_id` does.
     if storage_identity::load(root)?.is_none() {
-        copy_trust::forget_raft_marks(root)?;
+        rotation::forget_raft_marks(root)?;
     }
     let (loaded, origin) = storage_identity::load_or_create(root, &mut fresh)?;
     // After the id: a crash in between leaves an id with no record, which
@@ -285,7 +282,7 @@ pub fn begin_with(
             },
         )?;
     }
-    copy_trust::ensure(root, origin == Origin::Created)?;
+    remove_retired(root)?;
     // A copy that vouched for unsynced records did so after the run's record
     // was written, so the marker speaks for the last run and for this one.
     // That run's record gets its boot right after the marker. A record still
@@ -336,9 +333,9 @@ pub fn begin_with(
         // Before the new id: a crash in between must not leave a rotated
         // directory whose copies a later clean start still trusts.
         let id = if keep_marks {
-            copy_trust::rotate_storage_id_keeping_marks(root, next)?
+            rotation::rotate_storage_id_keeping_marks(root, next)?
         } else {
-            copy_trust::rotate_storage_id(root, next)?
+            rotation::rotate_storage_id(root, next)?
         };
         #[cfg(test)]
         tests::crash_point(2)?;
@@ -669,7 +666,7 @@ pub struct Rotated {
 pub fn rotate_for_restore(root: &Path, fresh: [u8; 16]) -> Result<StorageId> {
     let Some(from) = storage_identity::load(root)? else {
         // No id: no copy was minted under one, so there is nothing to chain.
-        return copy_trust::rotate_storage_id(root, fresh);
+        return rotation::rotate_storage_id(root, fresh);
     };
     let marker = format!("restore_pending\n{}\n", from.to_hex());
     write_atomically(root, RESTORE_PENDING_FILE_NAME, marker.as_bytes(), true)?;
@@ -678,7 +675,7 @@ pub fn rotate_for_restore(root: &Path, fresh: [u8; 16]) -> Result<StorageId> {
     record_relaxed_crash(root, from, StorageId::from_bytes(fresh), true)?;
     #[cfg(test)]
     tests::crash_point(4)?;
-    let id = copy_trust::rotate_storage_id(root, fresh)?;
+    let id = rotation::rotate_storage_id(root, fresh)?;
     #[cfg(test)]
     tests::crash_point(5)?;
     remove_record(root, RESTORE_PENDING_FILE_NAME)?;
@@ -883,7 +880,7 @@ impl Binding {
     }
 }
 
-/// The directory's last rotation: [`copy_trust::rotate_storage_id`] gave it
+/// The directory's last rotation: [`rotation::rotate_storage_id`] gave it
 /// `to` in place of `from` while the directory's registration was `bound`.
 /// `None` when the directory held no registration it could name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1404,6 +1401,41 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Record> {
 
 fn write(root: &Path, record: &[u8], durable: bool) -> Result<()> {
     write_atomically(root, FILE_NAME, record, durable)
+}
+
+/// The root files the retired hybrid engine kept: `copy-trust`, which named
+/// the copies a leader had vouched for, and `copy-trust-kept`, with their
+/// temporaries. Nothing reads them; a start removes them unread.
+const RETIRED_FILE_NAMES: &[&str] = &[
+    "copy-trust",
+    "copy-trust.tmp",
+    "copy-trust-kept",
+    "copy-trust-kept.tmp",
+];
+
+/// Remove the [`RETIRED_FILE_NAMES`] under `root`, synced with the
+/// directory when one was there.
+///
+/// Not on a root that still holds a shard directory the hybrid wrote: a
+/// broker refuses to serve that root, and a rollback to 0.7 would read a
+/// missing `copy-trust` as a fresh one and forget which copies it doubted.
+fn remove_retired(root: &Path) -> Result<()> {
+    #[cfg(feature = "raft")]
+    if crate::raft_copy::hybrid_log_under(root)?.is_some() {
+        return Ok(());
+    }
+    let mut removed = false;
+    for name in RETIRED_FILE_NAMES {
+        match crate::fs::remove_file(root.join(name)) {
+            Ok(()) => removed = true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(StorageError::Io(err)),
+        }
+    }
+    if removed {
+        crate::io::sync_dir(root).map_err(StorageError::Io)?;
+    }
+    Ok(())
 }
 
 /// A crash leaves the old record or the new one, never a mix. With `durable`

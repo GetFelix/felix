@@ -668,8 +668,8 @@ fn register(root: &Path, incarnation: u64) {
 
 /// Rotate the id as the Raft restore gate does mid-run, then stop cleanly.
 fn rotate_mid_run(root: &Path, fresh: u8) -> StorageId {
-    let id = felix_storage::run_state::copy_trust::rotate_storage_id(root, [fresh; 16])
-        .expect("rotate at open");
+    let id =
+        felix_storage::run_state::rotate_storage_id(root, [fresh; 16]).expect("rotate at open");
     mark_clean_stop(root, id).expect("clean stop");
     id
 }

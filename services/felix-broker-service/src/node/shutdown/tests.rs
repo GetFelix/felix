@@ -31,7 +31,7 @@ fn a_clean_stop_after_a_rotation_in_the_run_keeps_the_new_id() {
     let begun =
         run_state::begin(dir.path(), true, None, boot, || false, || [1; 16]).expect("begin");
     // The gate's rotation, as `Behind::rotate` makes it.
-    let rotated = run_state::copy_trust::rotate_storage_id(dir.path(), [2; 16]).expect("rotate");
+    let rotated = run_state::rotate_storage_id(dir.path(), [2; 16]).expect("rotate");
     assert_ne!(rotated, begun.id);
 
     record_clean_stop(dir.path(), begun.id).expect("clean stop");

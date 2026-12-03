@@ -83,22 +83,3 @@ fn a_broker_reports_fencing_every_change_only_with_the_fence() {
     assert!(features_for(true, true).contains(every_change));
     assert!(!features_for(false, false).contains(every_change));
 }
-
-/// A broker offers `WRITER_GENERATIONS` whatever its fence and election
-/// settings.
-#[test]
-fn a_broker_offers_writer_generations() {
-    use felix_wire::internal::PeerCapabilities;
-    for fence in [false, true] {
-        for election in [false, true] {
-            let offers = felix_replication::peer::PeerTransportConfig {
-                fence,
-                election,
-                ..Default::default()
-            }
-            .capabilities()
-            .contains(PeerCapabilities::WRITER_GENERATIONS);
-            assert!(offers, "{fence} {election}");
-        }
-    }
-}
