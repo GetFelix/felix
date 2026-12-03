@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796256164674,
+  "lastUpdate": 1796257245886,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -98802,6 +98802,72 @@ window.BENCHMARK_DATA = {
             "range": "9.76",
             "unit": "us",
             "extra": "trials: 5\nmedian: 256.00\nmean: 259.40\nstdev: 9.76\ncv: 3.76%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "adbb714b13ee2856471af8bc54405d8af25cb0c8",
+          "message": "perf(storage): small Raft state files sync in place, with no journal commit per write (#3428) (#3530)\n\n* test(storage): the Raft write path issues no sync on the runtime thread (#3428)\n\nThe rf3-1k profile for #3428 showed fsync and fdatasync on threads named\ntokio-rt-worker. The broker renames runtime workers to felix-rt-worker on\nfirst park, so those are blocking-pool threads: replica_state::store and\nthe mark log's batched write, both already off the runtime. No sync ran\non a runtime worker or a Raft group thread.\n\nThis adds a guard for that: a per-thread sync count at the io seam, and a\ncurrent-thread test that drives votes, appends and flushes, a commit save,\na truncation and a purge under both mark modes and asserts the runtime\nthread synced nothing. Moving the ballot write onto the runtime makes it\nfail with 6 syncs.\n\nSpec-Unaffected: test and docs only; no behaviour changes.\n\n* perf(storage): Raft small-file syncs no longer force a journal commit (#3428)\n\nOn rf3-1k, head's blocking pool issues about 45 small-file syncs per broker\nper 15 s that wait in jbd2_log_wait_commit, and the segment flushes and\nappends wait behind the same commits: the flush thread's fdatasync peaks\nat 634-995 ms against 84 ms on v0.7.3.\n\nThe Raft mark log appended each frame, so every batched fdatasync changed\nthe file size and forced a commit. It now grows the file with zeros 64 KiB\nat a time, in the same write and sync as the frame that needs the room,\nand writes later frames over the zeros. The open already reads zeros as\nthe end of the frames; it now keeps them instead of cutting them.\n\nA Raft log's replica state was replaced each second through a temporary,\nan fsync, a rename and a directory sync. It is now a version 3 file of two\nslots in separate blocks, written in turn in place with a data sync. A\ntorn write damages only the older slot being written, so the open reads\nthe synced state before it. Both stores still return only after the sync,\nso every vote, commit save and generation raise keeps its order.\n\nSpec-Unaffected: on-disk layout and sync calls only; what is durable before each answer is unchanged.\n\n* test(storage): the power-loss model captures in-place writes to large files (#3428)\n\nThe model read a file over 64 KiB only from the page its last capture\nended in, taking it to only grow. The mark log now passes that size and\nis overwritten in place, so a power loss rebuilt synced, answered marks\nas zeros and never tore a real in-place write.\n\nWrites through the io seam now note where they began, after they land,\nand a capture of a large file reads from the lower of that and its last\nlength. A note made after a capture's ticket survives that capture, so\na write racing it is read by the next one. Segments still cost only\ntheir new pages.\n\nThe two-slot replica file is under 64 KiB and still read whole; its\nslots sit in separate pages, which a crash keeps or tears independently.\n\nAlso rewords the ballot comment that pointed at replica_state::store.\n\nSpec-Unaffected: test model and a comment only.\n\n* test(storage): a power cut keeps every returned replica slot and mark write (#3428)\n\nSpec-Unaffected: tests only.\n\n* docs(storage): which small Raft files sync when, and why none forces a journal commit (#3428)\n\nAlso moves four line citations the earlier commits shifted.\n\nSpec-Unaffected: docs only.\n\n* test(storage): a power cut at each step of a mark write keeps the old marks or the new (#3428)\n\nSpec-Unaffected: test crash points and docs only; no sync moves.\n\n* test(storage): sync the directory of the in-place power-loss test's file (#3428)\n\nThe crash model keeps an unsynced new name only on a coin flip, so one of\nthe 64 seeds always dropped the file and the read of the crash image failed\nwith NotFound. The mark log creates its file durably; the test now does too.\n\nSpec-Unaffected: test setup only.",
+          "timestamp": "2026-12-03T00:12:55Z",
+          "tree_id": "0a3e8d1fe45590570b9ddfac3cfeceac8a939535",
+          "url": "https://github.com/GetFelix/felix/commit/adbb714b13ee2856471af8bc54405d8af25cb0c8"
+        },
+        "date": 1796257209873,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 140,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 140.00\nmean: 139.80\nstdev: 0.84\ncv: 0.60%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 193,
+            "range": "1.87",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 193.00\nmean: 192.00\nstdev: 1.87\ncv: 0.97%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 260,
+            "range": "182.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 260.00\nmean: 358.80\nstdev: 182.30\ncv: 50.81%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 184,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 184.00\nmean: 183.60\nstdev: 0.55\ncv: 0.30%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 374,
+            "range": "6.82",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 374.00\nmean: 371.00\nstdev: 6.82\ncv: 1.84%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 718,
+            "range": "432.92",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 718.00\nmean: 856.20\nstdev: 432.92\ncv: 50.56%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
