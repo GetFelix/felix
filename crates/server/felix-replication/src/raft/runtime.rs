@@ -1826,6 +1826,11 @@ impl GroupRuntime {
     }
 
     #[cfg(test)]
+    pub(crate) fn registry(&self) -> &Registry {
+        &self.inner.registry
+    }
+
+    #[cfg(test)]
     pub(crate) fn trip_ticker(&self) {
         self.inner
             .registry

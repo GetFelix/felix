@@ -44,8 +44,9 @@ const MAX_CONCURRENT_FORWARDS_PER_STREAM: usize = 256;
 pub(super) const MAX_CONTROLS_PER_STREAM: usize = 1024;
 
 /// Raft messages one stream may have being answered at once. Past it a
-/// message is refused, and Raft sends it again.
-const MAX_RAFT_PER_STREAM: usize = 1024;
+/// message is refused, and Raft sends it again. A group's appends all come on
+/// one stream, each up to its window.
+const MAX_RAFT_PER_STREAM: usize = 1024 * super::RAFT_APPEND_WINDOW;
 
 /// Of those, tail fetches that may run at once. Each answer holds up to 4 MiB
 /// of records until it is written; the rest wait their turn off the stream.
@@ -113,6 +114,26 @@ pub trait RaftHandler: Send + Sync + 'static {
     /// `from` is the node id the connection's `Hello` bound; a message that
     /// names another broker as its sender must be refused.
     async fn answer(&self, from: Option<Arc<str>>, body: bytes::Bytes) -> bytes::Bytes;
+
+    /// Which messages must reach the handler in the order they were read:
+    /// those with the same key. `None`, the default, for one that need not.
+    fn order_key(&self, body: &bytes::Bytes) -> Option<u64> {
+        let _ = body;
+        None
+    }
+
+    /// [`Self::answer`] for a message with an [`Self::order_key`]. The
+    /// handler waits for `turn` before the part that must go in order, and
+    /// drops it after. By default it is dropped at once.
+    async fn answer_in_turn(
+        &self,
+        from: Option<Arc<str>>,
+        body: bytes::Bytes,
+        turn: super::Turn,
+    ) -> bytes::Bytes {
+        drop(turn);
+        self.answer(from, body).await
+    }
 
     /// The Raft body layouts this handler reads and answers in, given to a
     /// caller that offers [`PeerCapabilities::RAFT_LAYOUTS`].
@@ -603,6 +624,7 @@ async fn serve_connection(
             let fetches = Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES_PER_STREAM));
             let batches = Arc::new(Semaphore::new(MAX_CONCURRENT_BATCHES_PER_STREAM));
             let rafts = Arc::new(Semaphore::new(MAX_RAFT_PER_STREAM));
+            let order = Arc::new(super::order::Order::default());
             // Cancelled when a batch's handler overran or panicked: the
             // stream is given up as a request answered in turn would be.
             let given_up = CancellationToken::new();
@@ -966,12 +988,21 @@ async fn serve_connection(
                         // would otherwise hold the permit for good. The
                         // refusal clears the sender's waiter.
                         let deadline = super::raft_deadline(&call.body);
+                        // Taken here, in the order the stream is read: the
+                        // handler's task may start after a later one's.
+                        let turn = raft.order_key(&call.body).map(|key| order.take(key));
                         let send = Arc::clone(&send);
                         app.spawn(async move {
                             let _running = running;
                             let correlation_id = call.correlation_id;
                             answer_out_of_order(&send, offered_by, async move {
-                                match tokio::time::timeout(deadline, raft.answer(from, call.body)).await {
+                                let answer = async {
+                                    match turn {
+                                        Some(turn) => raft.answer_in_turn(from, call.body, turn).await,
+                                        None => raft.answer(from, call.body).await,
+                                    }
+                                };
+                                match tokio::time::timeout(deadline, answer).await {
                                     Ok(body) => InternalMessage::RaftAnswer(RaftAnswer {
                                         correlation_id,
                                         body,

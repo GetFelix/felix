@@ -559,4 +559,44 @@ fn a_backed_up_queue_brings_the_limit_back_to_the_bound() {
     assert_eq!(elections.limit, 8);
 }
 
+/// A peer that goes down and answers again every heartbeat is walked once
+/// per `CEILING`, not on every return (#2543, #3573).
+#[tokio::test(start_paused = true)]
+async fn a_flapping_peer_is_walked_at_most_once_per_ceiling() {
+    let config = super::super::RuntimeConfig {
+        group_threads: 0,
+        ..Default::default()
+    };
+    let heartbeat = config.heartbeat;
+    let runtime = super::super::GroupRuntime::without_ticker(
+        "a",
+        config,
+        Arc::new(super::super::network::AgreeingPeers),
+    )
+    .expect("timers");
+    let registry = runtime.registry();
+    let reach = &registry.reach;
+    let b: Arc<str> = "b".into();
+    let mut back = Back::default();
+    let window = CEILING * 4;
+    let started = Instant::now();
+    let mut returns = 0;
+    while started.elapsed() < window {
+        // Two failures a streak apart with no answer between: down.
+        reach.lost(&b, reach.now());
+        tokio::time::advance(heartbeat).await;
+        reach.lost(&b, reach.now());
+        assert!(reach.down(&b), "the streak marks it down");
+        reach.answered(&b);
+        returns += 1;
+        back.retry(registry, heartbeat);
+    }
+    let walks = reach.walks.load(Ordering::Relaxed);
+    assert!(returns >= 15, "it came back {returns} times");
+    assert_eq!(
+        walks, 4,
+        "{walks} walks in {window:?} for {returns} returns"
+    );
+}
+
 mod storm;
