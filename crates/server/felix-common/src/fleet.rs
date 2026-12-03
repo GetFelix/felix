@@ -81,7 +81,6 @@ pub const IMPLEMENTED: &[FleetFeature] = &[
     RAFT_HEAD_TRIM,
     RECORD_HEADERS,
     RAFT_RECORD_HEADERS,
-    RECORD_GENERATIONS,
     RAFT_ATOMIC_COMMIT,
     RAFT_STREAM_PURGE,
     RAFT_CONSUMER_GROUPS,
@@ -129,13 +128,13 @@ pub const LEASE_FREE_READS: FleetFeature = FleetFeature::new("lease_free_reads")
 pub const FENCED_CACHES: FleetFeature = FleetFeature::new("fenced_caches");
 
 /// A stream shard accepts atomic commits: an event and state updates written
-/// as one commit record. The record needs storage format v5 and a replication
+/// as one commit record. The record needs a replication
 /// mark an older build refuses, so it waits for the whole fleet. See
 /// `docs/atomic-commit.md`.
 pub const ATOMIC_COMMIT: FleetFeature = FleetFeature::new("atomic_commit");
 
 /// A durable stream stores the principal that published each record, and
-/// replication ships it. The record needs storage format v6 and a mark an
+/// replication ships it. The record carries a mark an
 /// older build refuses, so it waits for the whole fleet. See
 /// `docs/protocol.md` ("Publisher").
 pub const PUBLISHER_PRINCIPAL: FleetFeature = FleetFeature::new("publisher_principal");
@@ -164,7 +163,7 @@ pub const CACHE_INCARNATIONS: FleetFeature = FleetFeature::new("cache_incarnatio
 
 /// A durable stream shard accepts head trims: a trim record that hides the
 /// records below its floor, shipped with a replication mark an older build
-/// refuses and stored in storage format v7. So it waits for the whole fleet.
+/// refuses. So it waits for the whole fleet.
 /// See `docs/durable-storage.md` ("Conditional head trim").
 pub const HEAD_TRIM: FleetFeature = FleetFeature::new("head_trim");
 
@@ -182,8 +181,7 @@ pub const RAFT_HEAD_TRIM: FleetFeature = FleetFeature::new("raft_head_trim");
 pub const RAFT_FOLLOWER_READ: FleetFeature = FleetFeature::new("raft_follower_read");
 
 /// A durable stream stores each record's headers and key, and replication and
-/// forwarding carry them. A record with them needs storage format v8, which an
-/// older build refuses to open, so a cluster accepts headers only once the
+/// forwarding carry them. An older build refuses a record with them, so a cluster accepts headers only once the
 /// whole fleet has finalized this. A lone broker has no fleet and accepts
 /// them from the start. See `docs/protocol.md` ("Extended frames and record
 /// headers").
@@ -232,22 +230,6 @@ pub const RAFT_ALONE_REFORM: FleetFeature = FleetFeature::new("raft_alone_reform
 /// for [`RAFT_HEAD_TRIM`]. See `docs/per-shard-raft.md` ("Purging below the
 /// floor").
 pub const RAFT_STREAM_PURGE: FleetFeature = FleetFeature::new("raft_stream_purge");
-
-/// A stream log starts its next segment in storage format v9, whose record
-/// headers carry a generation, and stamps each record with the generation it
-/// accepted. A committed vote may then be saved too, in ballot format v2. An
-/// older build refuses both, so a broker moves onto them only once the whole
-/// fleet has finalized this, and an existing segment is never rewritten. A
-/// lone broker has no fleet and stays on the older formats. See
-/// `docs/storage-format.md` ("Generations").
-///
-/// Reported only by a build whose peers offer `WRITER_GENERATIONS`, which
-/// every build that reports it does, so once it is finalized every replica of
-/// every log negotiates the generation that wrote each record: admission
-/// refuses a broker that does not report an enabled feature. Needs
-/// [`GENERATION_START`]: a leader stamps its appends only once it has
-/// recorded where its generation starts, which is required only under it.
-pub const RECORD_GENERATIONS: FleetFeature = FleetFeature::new("record_generations");
 
 /// Every change of a shard's replica set, and the next generation a leader
 /// opens for a replacement, is fenced jointly: a majority of the set being
@@ -387,7 +369,7 @@ pub fn prerequisites(feature: &str) -> &'static [FleetFeature] {
         FOR_ELECTION
     } else if feature == JOINT_FENCE.name() {
         FOR_JOINT_FENCE
-    } else if feature == MAJORITY_ACK.name() || feature == RECORD_GENERATIONS.name() {
+    } else if feature == MAJORITY_ACK.name() {
         &[GENERATION_START]
     } else if feature == RAFT_HEAD_TRIM.name() {
         &[HEAD_TRIM]
@@ -398,8 +380,7 @@ pub fn prerequisites(feature: &str) -> &'static [FleetFeature] {
     } else if feature == RAFT_ATOMIC_COMMIT.name() {
         &[ATOMIC_COMMIT]
     } else if feature == SHARD_RAFT.name() {
-        // The switch reads each record's term from its header.
-        &[GENERATION_START, RECORD_GENERATIONS]
+        &[GENERATION_START]
     } else if feature == LEASE_FREE_READS.name() || feature == FENCED_CACHES.name() {
         BY_FOLLOWERS
     } else {

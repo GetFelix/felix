@@ -37,8 +37,6 @@ pub(crate) const INBOUND_REJECTED_TOTAL: &str = "felix_broker_peer_inbound_rejec
 
 pub(crate) const OUTCOME_CONNECTED: &str = "connected";
 pub(crate) const OUTCOME_UNREACHABLE: &str = "unreachable";
-/// Refused at the in-flight limit. The peer was never dialled and may be healthy.
-pub(crate) const OUTCOME_SHED: &str = "shed";
 pub(crate) const OUTCOME_HANDSHAKE: &str = "handshake";
 pub const OUTCOME_OK: &str = "ok";
 pub const OUTCOME_ERROR: &str = "error";

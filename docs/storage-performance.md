@@ -32,7 +32,7 @@ records counts N). A value near 1 under concurrent single-record load means
 appends are serialising on the device and something has regressed.
 
 On a Raft shard the publish lane also merges publishes before they reach the
-log, as the hybrid's claim does. The plain publishes queued behind one are
+log. The plain publishes queued behind one are
 proposed with it as one batch: one proposal, one openraft write, one commit
 wait and one delivery for up to 64 publishes or 1 MiB, instead of one of each
 per publish (`docs/per-shard-raft.md`, "Publishes queued on one lane are one

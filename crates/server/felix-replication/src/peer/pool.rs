@@ -337,11 +337,44 @@ impl PeerPool {
             (_, LaneClass::Forward) => &peer.inflight,
             _ => &peer.replication_inflight,
         };
-        let Ok(_permit) = Arc::clone(budget).try_acquire_owned() else {
+        // A Raft leader keeps a window of appends in flight to each member,
+        // so a slow but healthy peer fills this budget in the normal course.
+        // Those wait for room, as one append at a time would have waited for
+        // its answer, and are refused as busy only if none comes in time.
+        let raft_entries = matches!(
+            (&message, class),
+            (InternalMessage::Raft(_), LaneClass::Replication)
+        );
+        let permit = match Arc::clone(budget).try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) if raft_entries => {
+                // Half the sender's deadline, so the refusal reaches it
+                // before its own timeout, which would count the peer lost.
+                let deadline = match &message {
+                    InternalMessage::Raft(call) => super::raft_deadline(&call.body),
+                    _ => super::RAFT_MAX_DEADLINE,
+                };
+                let wait = (deadline / 2).min(request_timeout(&self.config, &message));
+                tokio::select! {
+                    permit = tokio::time::timeout(wait, Arc::clone(budget).acquire_owned()) => {
+                        permit.ok().and_then(Result::ok)
+                    }
+                    () = self.shutdown.cancelled() => return Err(PeerError::ShuttingDown),
+                }
+            }
+            Err(_) => None,
+        };
+        let Some(_permit) = permit else {
             metrics::record_request_shed();
-            return Err(PeerError::Shed {
-                node_id: node_id.to_string(),
-                limit: self.config.max_inflight_per_peer,
+            let detail = format!(
+                "{} requests already in flight",
+                self.config.max_inflight_per_peer
+            );
+            let node_id = node_id.to_string();
+            return Err(if raft_entries {
+                PeerError::Busy { node_id, detail }
+            } else {
+                PeerError::Unavailable { node_id, detail }
             });
         };
 
@@ -514,15 +547,15 @@ impl PeerPool {
 /// the second is not necessarily safe to retry at all.
 #[derive(Debug, thiserror::Error)]
 pub enum PeerError {
-    /// The peer is in a reconnect backoff window or cut off by fault
-    /// injection. Nothing was sent.
+    /// The peer is in a reconnect backoff window, or at its in-flight limit.
+    /// Nothing was sent.
     #[error("peer {node_id} is unavailable: {detail}")]
     Unavailable { node_id: String, detail: String },
-    /// This broker already has `limit` requests in flight to the peer, so this
-    /// one was not sent. Says nothing about the peer's health: it was not
-    /// dialled, and it may be reachable.
-    #[error("peer {node_id} already has {limit} requests in flight")]
-    Shed { node_id: String, limit: usize },
+    /// This broker has as many requests in flight to the peer as it allows,
+    /// and none finished in time. Nothing was sent, and the peer may well be
+    /// up: it says nothing about whether it can be reached.
+    #[error("peer {node_id} is busy: {detail}")]
+    Busy { node_id: String, detail: String },
     /// The connection could not be established or the handshake was refused.
     #[error("peer {node_id} handshake failed: {detail}")]
     Handshake { node_id: String, detail: String },
@@ -554,7 +587,7 @@ impl PeerError {
     /// rather than a repair. Deciding that is the caller's, with the ack mode in
     /// hand.
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Unavailable { .. } | Self::Shed { .. })
+        matches!(self, Self::Unavailable { .. } | Self::Busy { .. })
     }
 
     /// Whether the peer may have received the request. Every other variant
@@ -569,8 +602,9 @@ impl PeerError {
 
     fn outcome(&self) -> &'static str {
         match self {
-            Self::Unavailable { .. } | Self::ShuttingDown => metrics::OUTCOME_UNREACHABLE,
-            Self::Shed { .. } => metrics::OUTCOME_SHED,
+            Self::Unavailable { .. } | Self::Busy { .. } | Self::ShuttingDown => {
+                metrics::OUTCOME_UNREACHABLE
+            }
             Self::Handshake { .. } => metrics::OUTCOME_HANDSHAKE,
             Self::Disconnected { .. } | Self::Abandoned { .. } => metrics::OUTCOME_DISCONNECTED,
             Self::Timeout { .. } => metrics::OUTCOME_TIMEOUT,

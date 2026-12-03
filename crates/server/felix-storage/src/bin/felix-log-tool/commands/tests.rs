@@ -126,7 +126,7 @@ async fn verify_accepts_a_gap_its_segment_header_names() {
         SegmentWriter::create(dir.path(), last_id + 1, 10, 0, 1 << 20, 4096).expect("segment");
     past_gap.append(&[record(10), record(11)]).expect("append");
     past_gap.sync().expect("sync");
-    let header = SegmentHeader::at_version(10, 0, past_gap.version()).past_gap(3);
+    let header = SegmentHeader::new(10, 0).past_gap(3);
     let path = past_gap.path().to_path_buf();
     drop(past_gap);
     let mut bytes = std::fs::read(&path).expect("read");

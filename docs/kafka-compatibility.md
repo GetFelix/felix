@@ -45,8 +45,7 @@ partition of a topic whose shards are led by different brokers, and follows a
 shard move. `crates/testing/felix-cluster/tests/failures/kafka_produce.rs`
 re-sends an idempotent producer's batches to a promoted leader and to a move's
 destination, and checks that Fetch and ListOffsets return the same records at
-the same offsets after the leader changes. It runs against hybrid shards and,
-with `FELIX_TEST_RAFT_SHARDS=1`, against Raft shards.
+the same offsets after the leader changes. It runs against Raft shards, with `FELIX_TEST_RAFT_SHARDS=1`.
 
 > `kcat_consumes_every_partition_from_the_beginning_and_from_an_offset`,
 > `kcat_receives_a_record_published_while_its_fetch_waits`,
@@ -346,7 +345,7 @@ goes away, never holds up other writers on the partition or a shard move.
 On a Raft shard an idempotent producer's records for a partition go to the
 group as one proposal, under one turn of the producer, so a request costs one
 round through the group, not one per record. Each record is still stored as a
-batch of its own at its own sequence, as on the hybrid, so a leader change that
+batch of its own at its own sequence, so a leader change that
 cuts the request partway leaves whole records, and the re-send writes only the
 rest.
 
@@ -354,8 +353,7 @@ An idempotent producer's batches keep their order through this. A batch is
 checked against the records the log holds or has claimed, so the next one is
 not refused as a gap while the one before it commits. When a batch fails after
 it was claimed, the ones claimed behind it cannot commit ahead of it: on a Raft
-shard a later entry never commits without the ones before it, and on the
-hybrid a failed flush poisons the log. The producer re-sends them, and the log
+shard a later entry never commits without the ones before it. The producer re-sends them, and the log
 answers whatever it already holds as a duplicate.
 
 ### Keys, headers and timestamps
@@ -367,10 +365,8 @@ them. A record with neither has no block, so its bytes are what they always
 were. The key still picks the partition on the producer's side too, so records
 with the same key land on the same shard in order.
 
-The variable is off by default because the first stored block moves the logs to
-storage format v8, which an older build refuses to open, and nearly every Kafka
-producer sends keys. Turning it on is that one-way step, so it is never a side
-effect of enabling the listener. Off, the key and headers are dropped and
+The variable is off by default because nearly every Kafka producer sends keys,
+so storing them is never a side effect of enabling the listener. Off, the key and headers are dropped and
 counted, as they were before the option existed.
 
 A few rules come from Felix's record model:
@@ -556,7 +552,7 @@ All of these are read by the broker. The listener is off unless
 | `FELIX_KAFKA_DEFAULT_NAMESPACE` | unset | Namespace for topic names without a dot. |
 | `FELIX_KAFKA_MAX_CONNECTIONS` | `1024` | Connections served at once. Extra ones are closed on arrival. |
 | `FELIX_KAFKA_MAX_CONNECTIONS_PER_IP` | `128` | Connections one source IP may hold, checked before the total. `0` is unlimited. |
-| `FELIX_KAFKA_RECORD_HEADERS` | `false` | Store a produced record's key and headers instead of dropping them. The first stored one moves the logs to storage format v8, which an older build refuses to open, so this is the one-way step (see [Upgrades](https://docs.getfelix.dev/deployment/upgrades/#record_headers)). Also needs the broker to accept record headers. |
+| `FELIX_KAFKA_RECORD_HEADERS` | `false` | Store a produced record's key and headers instead of dropping them (see [Upgrades](https://docs.getfelix.dev/deployment/upgrades/#record_headers)). Also needs the broker to accept record headers. |
 | `FELIX_KAFKA_AUTH_TIMEOUT_MS` | `10000` | How long a connection has to finish SASL before it is closed. Until then each request is capped at 64 KiB, which is far more than `ApiVersions` and the SASL exchange need. |
 
 With TLS on, the listener serves the same certificate the QUIC listeners do:

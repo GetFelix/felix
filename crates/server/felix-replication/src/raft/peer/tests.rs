@@ -267,6 +267,90 @@ impl crate::peer::PeerRequester for Counting {
     }
 }
 
+/// A requester whose peer offers Raft and whose every request ends as
+/// `answer` says.
+struct Answering(Answer);
+
+type Answer = fn(&str) -> Result<InternalMessage, PeerError>;
+
+impl crate::peer::PeerRequester for Answering {
+    async fn request(
+        &self,
+        node_id: &str,
+        _addr: SocketAddr,
+        _message: InternalMessage,
+    ) -> Result<InternalMessage, PeerError> {
+        (self.0)(node_id)
+    }
+
+    async fn capabilities(
+        &self,
+        _node_id: &str,
+        _addr: SocketAddr,
+    ) -> Result<PeerCapabilities, PeerError> {
+        Ok(PeerCapabilities::RAFT)
+    }
+
+    async fn raft_offer(
+        &self,
+        _node_id: &str,
+        _addr: SocketAddr,
+    ) -> Result<crate::peer::RaftOffer, PeerError> {
+        Ok(crate::peer::RaftOffer {
+            capabilities: PeerCapabilities::RAFT,
+            layouts: Some(wire::LAYOUTS),
+        })
+    }
+}
+
+/// A full in-flight budget, on this broker or at the peer's listener, says
+/// the peer is busy, not gone. Refused as unreachable, it would mark a
+/// healthy follower down and back its leader off from it.
+#[tokio::test]
+async fn a_full_budget_is_shed_and_a_full_listener_slow() {
+    let book = Book::default();
+    book.lock()
+        .insert("b".into(), "127.0.0.1:1".parse().expect("addr"));
+    let busy: [(Answer, bool); 2] = [
+        (
+            |node_id| {
+                Err(PeerError::Busy {
+                    node_id: node_id.into(),
+                    detail: "full".into(),
+                })
+            },
+            true,
+        ),
+        (
+            |_| {
+                Ok(InternalMessage::ReplicateError(
+                    felix_wire::internal::ReplicateError {
+                        correlation_id: 0,
+                        code: felix_wire::internal::ErrorCode::Overload,
+                        expected_offset: 0,
+                        detail: "full".into(),
+                        reason: None,
+                    },
+                ))
+            },
+            false,
+        ),
+    ];
+    for (answer, shed) in busy {
+        let transport = PeerTransport::new(Arc::new(Answering(answer)), self::book(&book));
+        let refused = transport
+            .send(vote_for(GroupId::new(shard(), 0), MemberId::new("b", 1)))
+            .await
+            .err()
+            .expect("refused");
+        if shed {
+            assert!(matches!(refused, Refused::Shed(_)), "{refused}");
+        } else {
+            assert!(matches!(refused, Refused::Slow(_)), "{refused}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_peer_that_has_not_offered_raft_is_never_sent_one() {
     let book = Book::default();
@@ -1359,7 +1443,7 @@ async fn a_listener_states_its_layouts_to_the_pool() {
     b.stop().await;
 }
 
-/// Only shedding is `Slow`. A connection that fails is still `Unreachable`,
+/// Only a shed is spared. A connection that fails is still `Unreachable`,
 /// and the broker counts down for it.
 #[tokio::test]
 async fn a_lost_connection_is_still_unreachable() {

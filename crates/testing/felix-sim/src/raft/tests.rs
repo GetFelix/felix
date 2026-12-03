@@ -313,7 +313,7 @@ fn page(offsets: &[u64], next: u64) -> felix_storage::log::ReadPage {
                 mark: RecordMark::None,
                 publisher: None,
                 headers: None,
-                generation: Some(1),
+                generation: 1,
             })
             .collect(),
         next,

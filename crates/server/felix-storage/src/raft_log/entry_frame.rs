@@ -40,7 +40,17 @@ where
     K: EntryCodec<C>,
 {
     let (record, generation) = record_from_entry::<C, K>(codec, entry, timestamp_micros)?;
-    let index = entry.log_id.index;
+    frame_from_record(record, generation, entry.log_id.index, base_offset)
+}
+
+/// The frame that holds the record an entry was stored as, at `index` and
+/// `base_offset`.
+pub(crate) fn frame_from_record(
+    record: AppendRecord,
+    generation: u64,
+    index: u64,
+    base_offset: Offset,
+) -> io::Result<Frame> {
     let opaque = |kind, record: AppendRecord| -> io::Result<(FrameKind, FrameBody)> {
         if record.publisher.is_some() || record.headers.is_some() {
             return Err(invalid(format!(
@@ -129,7 +139,7 @@ where
             "the frame at index {index} is below the log's first index {first_index}"
         )));
     }
-    let term = term_of(Some(frame.generation), index)?;
+    let term = term_of(frame.generation, index)?;
     let (offset, generation) = (frame.base_offset, frame.generation);
     let payload = match (frame.kind, frame.body) {
         (FrameKind::Blank, FrameBody::Opaque(body)) => {
@@ -151,6 +161,30 @@ where
         }
     };
     Ok(C::Entry::new(log_id::<C>(term, index), payload))
+}
+
+/// The record `frame` was written from by [`frame_from_record`], as a read
+/// of a record log returns it but for the checksum.
+pub(crate) fn record_from_frame(frame: Frame) -> io::Result<LogRecord> {
+    let (index, offset, generation) = (frame.index, frame.base_offset, frame.generation);
+    let mark = match frame.kind {
+        FrameKind::Blank => Some(RecordMark::GenerationStart),
+        FrameKind::Membership => Some(RecordMark::Membership),
+        _ => None,
+    };
+    match (mark, frame.body) {
+        (Some(mark), FrameBody::Opaque(payload)) => Ok(LogRecord {
+            mark,
+            ..record_of(
+                FrameKind::Group,
+                FrameBody::Opaque(payload),
+                index,
+                offset,
+                generation,
+            )?
+        }),
+        (_, body) => record_of(frame.kind, body, index, offset, generation),
+    }
 }
 
 /// A command's frame as the record [`EntryCodec::decode_data`] reads.
@@ -204,7 +238,7 @@ fn record_of(
         mark,
         publisher: record.publisher,
         headers: record.headers.map(Box::new),
-        generation: Some(generation),
+        generation,
     })
 }
 

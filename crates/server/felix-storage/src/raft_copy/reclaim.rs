@@ -343,7 +343,6 @@ async fn judge(
                         .map_err(io::Error::other)?
                     {
                         WriterAt::Absent => Some(HeldReason::NotHeld),
-                        WriterAt::Unstamped => Some(HeldReason::Diverged),
                         WriterAt::Generation(ours) => (generation != Some(ours)
                             || ours == UNKNOWN_WRITER)
                             .then_some(HeldReason::Diverged)

@@ -307,11 +307,16 @@ pub(crate) fn preallocate(file: &File, offset: u64, len: u64) -> io::Result<()> 
 /// The measured cost is the same either way (~4ms per flush on APFS), which is
 /// itself the evidence that the flush is reaching the device.
 pub(crate) fn sync_data(file: &File) -> io::Result<()> {
-    sync_data_unmarked(file).map_err(SyncFailure::mark)
+    sync_data_at(IoSite::Other, file)
 }
 
-fn sync_data_unmarked(file: &File) -> io::Result<()> {
-    before_sync(file, SyncKind::Data)?;
+/// [`sync_data`] for a flush a test fault can aim at by `site`.
+pub(crate) fn sync_data_at(site: IoSite, file: &File) -> io::Result<()> {
+    sync_data_unmarked(site, file).map_err(SyncFailure::mark)
+}
+
+fn sync_data_unmarked(site: IoSite, file: &File) -> io::Result<()> {
+    before_sync(file, SyncKind::Data, site)?;
     #[cfg(feature = "sim")]
     if let Some(mem) = file.as_mem() {
         return mem.sync();
@@ -482,11 +487,16 @@ pub(crate) fn devices_under(
 /// renamed into place (indexes, generation history), where the extra metadata
 /// round trip does not matter.
 pub(crate) fn sync_all(file: &File) -> io::Result<()> {
-    sync_all_unmarked(file).map_err(SyncFailure::mark)
+    sync_all_at(IoSite::Other, file)
 }
 
-fn sync_all_unmarked(file: &File) -> io::Result<()> {
-    before_sync(file, SyncKind::All)?;
+/// [`sync_all`] for a flush a test fault can aim at by `site`.
+pub(crate) fn sync_all_at(site: IoSite, file: &File) -> io::Result<()> {
+    sync_all_unmarked(site, file).map_err(SyncFailure::mark)
+}
+
+fn sync_all_unmarked(site: IoSite, file: &File) -> io::Result<()> {
+    before_sync(file, SyncKind::All, site)?;
     #[cfg(feature = "sim")]
     if let Some(mem) = file.as_mem() {
         return mem.sync();
@@ -564,10 +574,12 @@ pub(crate) enum SyncKind {
 ///
 /// An injected failure returns before the flush and before the power-loss
 /// layer sees it: a flush that reported `EIO` made nothing durable.
-fn before_sync(file: &File, kind: SyncKind) -> io::Result<()> {
+fn before_sync(file: &File, kind: SyncKind, site: IoSite) -> io::Result<()> {
     #[cfg(test)]
     SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
-    injected_fault()?;
+    #[cfg(test)]
+    SYNC_SITES.with(|sites| sites.borrow_mut().push(site));
+    injected_fault(site)?;
     #[cfg(all(
         target_os = "linux",
         any(test, debug_assertions, feature = "fault-injection")
@@ -584,6 +596,10 @@ thread_local! {
     /// How many file and directory syncs this thread issued, for tests that
     /// check a runtime thread issues none.
     pub(crate) static SYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The site of each file sync this thread issued, for tests that check a
+    /// flush is tagged for the fault it should take.
+    pub(crate) static SYNC_SITES: std::cell::RefCell<Vec<IoSite>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -609,7 +625,7 @@ fn before_sync_dir(path: &std::path::Path) -> io::Result<()> {
         names.sort();
         syncs.borrow_mut().push((path.to_path_buf(), names));
     });
-    injected_fault()?;
+    injected_fault(IoSite::Other)?;
     #[cfg(all(
         target_os = "linux",
         any(test, debug_assertions, feature = "fault-injection")
@@ -619,10 +635,10 @@ fn before_sync_dir(path: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
-/// What a write through [`write_all_at`] is for, so a test fault can fail
-/// one kind and leave the rest alone.
+/// What a write or flush is for, so a test fault can fail one kind and leave
+/// the rest alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WriteSite {
+pub(crate) enum IoSite {
     Segment,
     Mark,
     Other,
@@ -630,7 +646,7 @@ pub(crate) enum WriteSite {
 
 /// [`write_all_at`] for a write that is neither a segment append nor a mark.
 pub(crate) fn write_all(file: &File, buf: &[u8]) -> io::Result<()> {
-    write_all_at(WriteSite::Other, file, buf)
+    write_all_at(IoSite::Other, file, buf)
 }
 
 /// Write all of `buf` at the file's cursor.
@@ -638,7 +654,7 @@ pub(crate) fn write_all(file: &File, buf: &[u8]) -> io::Result<()> {
 /// Passes the write fault from `crate::fault` first, which in a release build
 /// without `fault-injection` is compiled out. An injected failure writes half
 /// of `buf` before it reports, like a disk that fills mid-batch.
-pub(crate) fn write_all_at(site: WriteSite, mut file: &File, buf: &[u8]) -> io::Result<()> {
+pub(crate) fn write_all_at(site: IoSite, mut file: &File, buf: &[u8]) -> io::Result<()> {
     #[cfg(all(
         target_os = "linux",
         any(test, debug_assertions, feature = "fault-injection")
@@ -688,17 +704,19 @@ impl Drop for WriteNoted<'_> {
 }
 
 /// A slow or failing device, from `crate::fault`.
-fn injected_fault() -> io::Result<()> {
+fn injected_fault(site: IoSite) -> io::Result<()> {
     #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
     {
         crate::fault::refresh();
         if let Some(delay) = crate::fault::fsync_delay() {
             std::thread::sleep(delay);
         }
-        if let Some(err) = crate::fault::injected_failure() {
+        if let Some(err) = crate::fault::injected_failure(site) {
             return Err(err);
         }
     }
+    #[cfg(not(any(debug_assertions, test, feature = "fault-injection")))]
+    let _ = site;
     Ok(())
 }
 

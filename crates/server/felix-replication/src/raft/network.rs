@@ -231,13 +231,14 @@ pub enum Refused {
     /// one would purge records it was never sent. No member takes one.
     #[error("{0} takes no snapshot: a shard's records are only in its log")]
     NoSnapshots(Box<Addressee>),
-    /// Sent with other groups' heartbeats, the member had not answered by
-    /// the time the others had. Its broker is up; the member may be busy.
-    #[error("{0} did not answer while the other heartbeats sent with it did")]
+    /// Its broker is up but the message got no answer: sent with other
+    /// groups' heartbeats, the member had not answered by the time the
+    /// others had, or the peer's listener had no room for it.
+    #[error("{0} did not answer, though its broker is up")]
     Slow(Box<Addressee>),
-    /// Never sent: this broker already has its limit of requests in flight to
-    /// the member's broker. Raised and consumed on the sending side, so it
-    /// never crosses the wire.
+    /// Never sent: this broker's in-flight budget to the member's broker
+    /// stayed full. Raised and consumed on the sending side, so it never
+    /// crosses the wire.
     #[error("{0} was not sent: too many requests already in flight to its broker")]
     Shed(Box<Addressee>),
 }
@@ -723,7 +724,12 @@ impl RaftNetworkFactory<ShardTypes> for Network {
     async fn new_client(&mut self, target: MemberId, _node: &EmptyNode) -> Self::Network {
         let router = self.router.toward(&target, &self.group);
         Client {
-            adapter: GroupNetworkAdapter::new(router, target, self.group.clone()),
+            adapter: GroupNetworkAdapter::new(router.clone(), target.clone(), self.group.clone()),
+            target: Arc::new(client::Target {
+                router,
+                to: target,
+                group: self.group.clone(),
+            }),
             hold: self.commit_hold,
         }
     }

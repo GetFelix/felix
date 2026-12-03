@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use felix_common::random::HashMap;
 use parking_lot::Mutex;
 
-use super::network::{Addressee, RaftReply, RaftRequest, RaftTransport, Refused, send_each};
+use super::network::{RaftReply, RaftRequest, RaftTransport, Refused, send_each};
 use super::runtime::GroupRuntime;
 use super::wire;
 use crate::peer::{PeerError, PeerRequester, RaftHandler};
@@ -107,13 +107,6 @@ impl<R> PeerTransport<R> {
     }
 }
 
-fn shed_addressee(request: &RaftRequest) -> Addressee {
-    Addressee {
-        group: request.group.clone(),
-        to: request.to.clone(),
-    }
-}
-
 #[async_trait]
 impl<R> RaftTransport for PeerTransport<R>
 where
@@ -121,7 +114,6 @@ where
 {
     async fn send(&self, mut request: RaftRequest) -> Result<RaftReply, Refused> {
         let broker = Arc::clone(&request.to().broker);
-        let addressee = shed_addressee(&request);
         let unreachable =
             |detail: String| Refused::Unreachable(format!("broker {broker}: {detail}"));
         let (addr, offered) = self.reach(&broker).await.map_err(unreachable)?;
@@ -138,15 +130,27 @@ where
             correlation_id: 0,
             body,
         });
+        // A full listener at the peer means the peer is up. A full budget
+        // here means nothing was sent, so it says nothing about the peer.
+        // Either way, answered as unreachable it would back the leader off.
+        let addressee = || {
+            Box::new(super::network::Addressee {
+                group: request.group().clone(),
+                to: request.to().clone(),
+            })
+        };
         match self.requester.request(&broker, addr, call).await {
             Ok(InternalMessage::RaftAnswer(answer)) => wire::decode_reply(answer.body)
                 .map_err(|err| unreachable(format!("its answer does not read: {err}")))?,
+            Ok(InternalMessage::ReplicateError(refusal))
+                if refusal.code == felix_wire::internal::ErrorCode::Overload =>
+            {
+                Err(Refused::Slow(addressee()))
+            }
+            Err(PeerError::Busy { .. }) => Err(Refused::Shed(addressee())),
             // Overloaded, or a refusal from a build that does not know the
             // kind. Raft sends again later either way.
             Ok(other) => Err(unreachable(format!("it answered {:?}", other.kind()))),
-            // Local overload, not a failure of the peer: Raft sends again
-            // and the broker is neither counted down nor marked healthy.
-            Err(PeerError::Shed { .. }) => Err(Refused::Shed(Box::new(addressee))),
             Err(err) => Err(unreachable(err.to_string())),
         }
     }
@@ -167,7 +171,6 @@ where
             return vec![self.send(beat).await];
         }
         let broker = Arc::clone(&beats[0].to().broker);
-        let addressees: Vec<Addressee> = beats.iter().map(shed_addressee).collect();
         let all = |detail: String| -> Vec<Result<RaftReply, Refused>> {
             (0..count)
                 .map(|_| Err(Refused::Unreachable(format!("broker {broker}: {detail}"))))
@@ -196,10 +199,6 @@ where
                 }
             }
             Ok(other) => all(format!("it answered {:?}", other.kind())),
-            Err(PeerError::Shed { .. }) => addressees
-                .into_iter()
-                .map(|to| Err(Refused::Shed(Box::new(to))))
-                .collect(),
             Err(err) => all(err.to_string()),
         }
     }
@@ -219,6 +218,29 @@ impl RaftHandler for GroupRuntime {
                 "the connection has not said which broker it is".to_owned(),
             )),
             (Ok(request), Some(from)) => self.handle_from(&from, request).await,
+        };
+        wire::encode_reply(&reply)
+    }
+
+    fn order_key(&self, body: &Bytes) -> Option<u64> {
+        wire::order_key(body)
+    }
+
+    /// An append that carries entries goes to openraft in its turn.
+    async fn answer_in_turn(
+        &self,
+        from: Option<Arc<str>>,
+        body: Bytes,
+        turn: crate::peer::Turn,
+    ) -> Bytes {
+        let reply = match (wire::decode_request(body), from) {
+            (Err(err), _) => Err(Refused::Unreachable(format!(
+                "the message does not read: {err}"
+            ))),
+            (Ok(_), None) => Err(Refused::Unreachable(
+                "the connection has not said which broker it is".to_owned(),
+            )),
+            (Ok(request), Some(from)) => self.handle_in_turn(&from, request, Some(turn)).await,
         };
         wire::encode_reply(&reply)
     }
