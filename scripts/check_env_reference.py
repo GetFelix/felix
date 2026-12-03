@@ -48,6 +48,7 @@ NOT_OPERATIONAL = {
     "FELIX_CLOCK_FAULT_FILE",
     # Debug and `fault-injection` builds only; a release broker ignores it.
     "FELIX_PEER_PARTITION_FILE",
+    "FELIX_RAFT_WITHHOLD_FILE",
     "FELIX_STORAGE_BOOT_ID_FILE",
     "FELIX_STORAGE_FAULT_FILE",
     "FELIX_STORAGE_POWER_LOSS_ROOT",

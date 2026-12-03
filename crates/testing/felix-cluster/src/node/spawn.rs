@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow};
 
 use super::{
     BrokerNode, boot_id_file, clock_fault_file, partition_file, storage_dir, storage_fault_file,
+    withhold_file,
 };
 use crate::proxy::Links;
 use crate::{ClusterConfig, Credentials, pki, ports};
@@ -90,6 +91,7 @@ pub(crate) fn spawn_broker(
         .env("FELIX_PEER_PARTITION_FILE", partition_file(&data_dir))
         .env("FELIX_CLOCK_FAULT_FILE", clock_fault_file(&data_dir))
         .env("FELIX_STORAGE_FAULT_FILE", storage_fault_file(&data_dir))
+        .env("FELIX_RAFT_WITHHOLD_FILE", withhold_file(&data_dir))
         .env("FELIX_STORAGE_BOOT_ID_FILE", boot_id_file(&data_dir))
         // Each broker generates its own certificate, so each needs its own
         // file: one shared path would leave every broker but the last
