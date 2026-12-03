@@ -64,12 +64,12 @@ that goes to the old shard lifecycle.
 assignment names this broker as leader, the shard is not draining, and the
 stream is registered here in memory at the assignment's incarnation
 (`shards/memory.rs:149-151` `in_memory_at`). It opens the shard's write fence
-at the assigned generation (`shards/memory.rs:245` `open`). The next
+at the assigned generation (`shards/memory.rs:250` `open`). The next
 generation on the same owner carries on with what it holds
-(`shards/memory.rs:388` `continues_to`); any other change closes the shard,
+(`shards/memory.rs:431` `continues_to`); any other change closes the shard,
 waits up to `QUIESCE_BOUND` for writes in flight, and ends every reader with
 the generation it moved at and the next owner if one is known
-(`shards/memory.rs:278` `finish_close`, `shards/memory.rs:403` `handoff`). A
+(`shards/memory.rs:284` `finish_close`, `shards/memory.rs:446` `handoff`). A
 new owner starts empty.
 
 ### Writing
@@ -135,7 +135,7 @@ one is seeded from the restore incarnation and the change sequence
 | --- | --- | --- |
 | `ShardFence` gates and phases | In-memory shards only. A Raft shard never enters it: its dispatch is answered by the engine before the fence is read (`shards/routing.rs:514` `engine_dispatch`) | Deleted |
 | The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:128-129` `reader_and_log`, `serving/group_ops.rs:697` `require_lease`). The cache, counter and backup branches serve only shards the lifecycle opened (`observability/backup.rs:136` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
-| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2301` `head`, `shards/raft.rs:2304` `placement`) | Kept, reduced (see "The fence") |
+| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2306` `head`, `shards/raft.rs:2309` `placement`) | Kept, reduced (see "The fence") |
 | `ShardReaders::watch_leadership` | In-memory shards and the lifecycle's active shards | Deleted |
 | `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine and `MemoryShards` take every stream and cache shard before it, as #3362's review suspected | Deleted |
 | `placement/in_memory.rs` and the generation bump | In-memory shards only once #2262 lands | Kept as the placement rule; see "The control plane" |
@@ -184,7 +184,7 @@ tests for the move:
 
 Nothing openraft can use. `RaftLog` is a log of records read as an
 openraft log, over a `RaftStore`: a `DiskLog`, or the frame log that no group
-opens on yet (`raft_log.rs:137` `RaftLog`,
+opens on yet (`raft_log.rs:133` `RaftLog`,
 `raft_log/store.rs:28` `RaftStore`). The
 `AppendOnlyLog` trait has one implementation, the disk log
 (`felix-storage/src/log.rs:26` `AppendOnlyLog`), and `RaftLog` holds the
@@ -301,7 +301,7 @@ monotonic per-shard number the control plane writes now.
 
 The same owner at the next generation keeps its group and raises the
 generation it reports and admits at, as `continues_to` keeps the shard today
-(`shards/memory.rs:166` `continues_to`, `shards/memory.rs:388` `continues_to`),
+(`shards/memory.rs:166` `continues_to`, `shards/memory.rs:431` `continues_to`),
 unless that generation is a release (see "Moving a live owner's shard"). Any
 other generation change on the same broker closes the group and opens a new,
 empty one, as `apply` does today (`shards/memory.rs:175-178` `closes`). A
