@@ -74,7 +74,7 @@ failover redelivers anything unfinished and never skips it.
 
 ## How it works on Felix
 
-A queue is a durable stream read through a **consumer group** instead of by
+A queue is a durable stream read through a consumer group instead of by
 subscription. Where every subscriber sees every record, the members of a
 group divide the records: a worker polls, holds the records it receives
 for a visibility timeout, and acknowledges each when it is done. The records
@@ -102,8 +102,8 @@ Delivery is at-least-once. A crash between finishing the work and
 acknowledging it looks like a crash before starting, and the job comes back.
 `attempts` greater than 1 tells a worker it is looking at a retry.
 
-On the producing side, the failure that matters is a lost acknowledgement that
-makes the client send a job twice. An idempotent producer numbers its batches
+On the producing side, a lost acknowledgement can make the client send a job
+twice. An idempotent producer numbers its batches
 and the shard's leader answers a re-send of a sequence it already holds
 without appending it, so a retried enqueue lands once. That removes duplicates
 caused by the publish path. It does not remove duplicates the application

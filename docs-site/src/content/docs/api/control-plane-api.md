@@ -8,7 +8,8 @@ publishes the assignment feed brokers follow. It is never on the data path.
 This page documents its endpoints and how brokers and operators use them.
 
 Every route is plain HTTP and JSON under `/v1`. The control plane also serves
-its OpenAPI document at `/v1/openapi.json`. A browsable reference page is available but off by default; see [Viewing the API document](#viewing-the-api-document).
+its OpenAPI document at `/v1/openapi.json`. A browsable reference page exists
+but is off by default; see [Viewing the API document](#viewing-the-api-document).
 
 ## Authentication and Token Exchange (HTTP)
 
@@ -43,9 +44,9 @@ Content-Type: application/json
 }
 ```
 
-`requested` and `resources` narrow the permissions RBAC grants and never widen
-them, as a cross product of actions and resources. `permissions` narrows by
-`action:object` pairs instead, each on its own, so a token can subscribe to one
+`requested` and `resources` can only narrow the permissions RBAC grants, as a
+cross product of actions and resources. `permissions` narrows by
+`action:object` pairs, each on its own, so a token can subscribe to one
 stream and publish to another:
 
 ```json
@@ -61,10 +62,10 @@ stream and publish to another:
 `permissions` must come with `"requested": []` and no non-empty `resources`,
 or the request is a `400`; a pair that does not parse is a `400` too. The empty
 `requested` makes an older control plane, which ignores `permissions`, refuse
-rather than mint full rights. With the Raft store a pair narrowing is a `409`
-until every member supports it. If nothing is left, the exchange returns `403`. `audience` picks who the
-token is for: `felix-broker` (the default) or `felix-controlplane` for this
-API. A token is accepted by one of the two, never both.
+instead of minting full rights. With the Raft store a pair narrowing is a `409`
+until every member supports it. If nothing is left, the exchange returns `403`.
+`audience` picks who the token is for: `felix-broker` (the default) or
+`felix-controlplane` for this API. Only one of the two accepts a given token.
 
 `actor_token` (RFC 8693) is for a gateway that will delegate the token it is
 exchanging for: its own `felix-controlplane` token, holding
@@ -86,12 +87,12 @@ token was issued before a revocation of it or RBAC no longer grants it
 ```
 
 That code means the gateway's own token was refused. A user who lacks
-permissions is still a `403` with code `forbidden`, so a gateway can tell the
-two apart by `code` without reading `message`. With the Raft store it is a `409` until every
-member supports it.
+permissions still gets a `403` with code `forbidden`, so a gateway can tell the
+two apart by `code` without reading `message`. With the Raft store it is a
+`409` until every member supports it.
 
-A delegating gateway gets the broker token its own shared connections
-authenticate with by sending `{"requested": [], "permissions": []}`. For a
+A delegating gateway gets the broker token for its own shared connections
+by sending `{"requested": [], "permissions": []}`. For a
 principal that holds `token.delegate:tenant:{tenant_id}`, that mints a
 connection-only token: the gateway's `sub` and no permissions, so it opens a
 connection and can do nothing on it. Refreshing it checks `token.delegate`
@@ -109,7 +110,7 @@ Content-Type: application/json
 { "refresh_token": "<opaque>" }
 ```
 
-The answer has the same shape as the exchange's. A refresh token is single-use:
+The answer has the same shape as the exchange's. A refresh token works once;
 each refresh returns its replacement. It lasts `FELIX_REFRESH_TOKEN_TTL_SECONDS`
 (30 days by default). The token keeps the audience its exchange chose, and
 naming a different `audience` is a `400`.
@@ -147,8 +148,8 @@ imply it. The subject token must be a broker token of the same tenant that is
 not already delegated, and its `may_act` must name the caller: it has to come
 from an exchange (or a refresh of one) that sent the caller's token as
 `actor_token`. A subject token with no `may_act` is refused. The result has the subject token's `sub`, `act:
-{"sub": "<caller>"}`, its permissions or the subset `permissions` keeps (never
-wider), and expires no later than the subject token. `subject_token_type` and
+{"sub": "<caller>"}`, and its permissions or the subset `permissions` keeps
+(never wider). It expires no later than the subject token. `subject_token_type` and
 `permissions` are optional. No refresh token is issued.
 
 `400` for a wrong `grant_type` or `subject_token_type` or a malformed
@@ -158,7 +159,7 @@ or was not minted for the caller, or nothing is left after narrowing.
 
 ### Configuring Allowed IdPs
 
-IdP allowlists are stored per tenant in the control plane database (`idp_issuers` table) and can be managed via the admin HTTP endpoints below (or directly in the store for tests/dev).
+IdP allowlists are stored per tenant in the control plane database (`idp_issuers` table). You manage them through the admin HTTP endpoints below, or directly in the store for tests and dev.
 
 Required fields:
 - `issuer` (iss)
@@ -286,8 +287,8 @@ The waits between the steps are in the auth design doc's rotation section.
 
 Every admin endpoint needs a token minted with `"audience": "felix-controlplane"`.
 
-Scope is enforced server-side. Callers can only mutate rules/assignments within
-their own RBAC scope (tenant/namespace/stream/cache).
+The server enforces scope. Callers can only change rules and assignments
+within their own RBAC scope (tenant, namespace, stream or cache).
 
 Canonical object grammar for RBAC policy payloads:
 - `tenant:{tenant_id}`
@@ -356,9 +357,9 @@ brokers offer the peer capabilities they need (see
 [Failover without the control plane](/deployment/failover-without-control-plane/#turning-it-on)).
 
 Support turns nothing on. `POST /v1/fleet/features/{feature}/finalize`
-(`node.manage:cluster:*`) enables a feature, and is refused with 409 unless
-every live or draining broker supports it. It is also refused before the
-features it only works alongside: `majority_ack` and `record_generations`
+(`node.manage:cluster:*`) enables a feature, and answers 409 unless every
+live or draining broker supports it. It also answers 409 until the features
+it only works alongside are finalized: `majority_ack` and `record_generations`
 before `generation_start`, `raft_head_trim` before `head_trim`,
 `raft_record_headers` before `record_headers`, `raft_atomic_commit` before
 `atomic_commit`, `raft_stream_purge` before `head_trim` and `raft_head_trim`,
@@ -382,7 +383,7 @@ is refused with 409 naming it. `felixctl features ls` and
 
 `cluster:*` sits outside the tenant hierarchy and no tenant scope contains it,
 so a tenant admin cannot grant themselves cluster access. The tenant comes from
-the token's own `tid` claim rather than a path segment, and only selects which
+the token's own `tid` claim, not a path segment, and only selects which
 signing keys to verify against.
 
 `POST /v1/nodes/{node_id}/drain` marks a broker as leaving: it keeps serving,
@@ -414,7 +415,7 @@ cover.
 
 ### Shard moves and placement
 
-What an operator uses to steer shard moves; the walk-through is
+Operators use these to steer shard moves; the walk-through is
 [Moving shards by hand](/deployment/moving-shards/), and
 `felixctl` (`shard moves`, `shard move`, `placement ...`) is a command-line client of these endpoints. Reads
 take `node.view:cluster:*`; the rest take `node.manage:cluster:*`.
@@ -453,7 +454,7 @@ span once the move cuts over, counting a broker without a zone as one of its
 own. A move that narrows the spread is started anyway and logged as a
 warning; see [Zones](https://github.com/GetFelix/felix/blob/main/docs/control-plane.md#zones).
 
-A start is refused where placement would not make the move: 404
+A start is refused when placement would not make the move: 404
 `unknown_shard` or `unknown_node`, or 409 `destination_not_live`,
 `already_leader`, `at_capacity`, `already_moving`, `leader_unavailable` or
 `move_limit`. A cancel answers `cancel` before the fence and `retake` after
@@ -491,10 +492,10 @@ brokers than its replication factor (`FELIX_PLACEMENT_SETTLE_MS`).
 
 ### Tenants, namespaces, streams and caches
 
-Every resource endpoint takes a Felix bearer token, checked before anything
-else. A tenant that does not exist has no signing keys, so a request against
-it answers `401` whatever the token says. A `404` would reveal whether the
-tenant exists.
+Every resource endpoint takes a Felix bearer token, and the control plane
+checks it first. A tenant that does not exist has no signing keys, so a request
+against it answers `401` whatever the token says. A `404` would reveal whether
+the tenant exists.
 
 | Endpoint | Requires |
 | --- | --- |
@@ -633,11 +634,11 @@ GET /v1/tenants/t1/namespaces/payments/streams?limit=100&cursor=InMyIg
 
 The tenant catalog (which tenants exist) is cluster metadata, so creating,
 listing and deleting tenants takes the same kind of operator credential as
-managing the fleet, and deleting is operator-only even for the tenant's own
-admin. The feeds are what brokers seed from, and take the broker's own
-credential (`FELIX_NODE_TOKEN`), the same one that reads the shard-assignment
-watch. An operator credential comes out of bootstrap the same way a broker's
-does: a policy granting the cluster actions to a role, and an exchange.
+managing the fleet. Even a tenant's own admin cannot delete it. Brokers seed
+from the feeds with their own credential (`FELIX_NODE_TOKEN`), the same one
+that reads the shard-assignment watch. An operator credential comes out of
+bootstrap the same way a broker's does: a policy granting the cluster actions
+to a role, and an exchange.
 
 A create, update or delete of a tenant, namespace, stream or cache can answer
 `503`. Code `unavailable` means no Raft quorum committed the write in time and
@@ -695,16 +696,16 @@ Content-Type: application/json
 | `503` | `not_ready`: the Raft group has not recorded its identity yet; retry | nothing |
 
 A success lists every item in request order with `"status": "created"` or
-`"unchanged"`, so a caller that failed part-way sends the same batch again.
-Permission is checked for every item before anything is read. The new items
-are written in one Raft log entry, so a concurrent
+`"unchanged"`, so a caller that failed part-way can send the same batch again.
+The control plane checks permission for every item before reading anything.
+The new items go into one Raft log entry, so a concurrent
 create of the same name cannot leave part of a batch behind. See
 [Creating streams and caches together](https://github.com/GetFelix/felix/blob/main/docs/control-plane.md#creating-streams-and-caches-together)
 for the details.
 
 ### Internal Bootstrap API (Day-0)
 
-Used once per tenant to seed auth before any admin tokens exist. Disabled by default and bound to a separate internal address when enabled; the listener can additionally require mTLS (see [Security](/security/authentication/#bootstrap-mode-day-0)).
+Use it once per tenant to seed auth before any admin tokens exist. It is off by default, and when enabled it binds to a separate internal address; the listener can additionally require mTLS (see [Security](/security/authentication/#bootstrap-mode-day-0)).
 
 ```http
 POST /internal/bootstrap/tenants/{tenant_id}/initialize
@@ -734,7 +735,7 @@ bootstrapped flag only commits together with a complete seed.
 
 ### GET /v1/tenants/{tenant_id}/.well-known/jwks.json
 
-Fetch tenant signing keys (public JWKS) used by brokers to verify Felix tokens.
+Fetch the tenant's public signing keys (JWKS). Brokers use them to verify Felix tokens.
 
 **Response**:
 
@@ -863,20 +864,20 @@ namespace, stream and cache feeds every `FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`
 leadership change reaches brokers without waiting for the next poll.
 
 The control plane is not on the data path, so publishes and subscriptions
-never wait on it. A broker that can't reach it keeps the metadata it last saw.
-New streams and placement changes reach it once it can reach the control plane
+never wait on it. A broker that can't reach it keeps the metadata it last saw,
+and gets new streams and placement changes once it can reach the control plane
 again.
 
 ## Consistency
 
-A write is acknowledged once the backend has it: committed by a
-majority of the Raft group. On Raft, reads are answered by the
-instance that receives them, so a follower can be a moment behind the leader.
+A write is acknowledged once the backend has it: a majority of the Raft group
+has committed it. On Raft, the instance that receives a read answers it, so a
+follower can be a moment behind the leader.
 Brokers see changes later still, by up to the poll interval above.
 
-Audit records are written for bootstrap only: every initialization attempt,
-accepted or rejected, is logged with the tenant and the outcome. Other
-operations are traced but not audit-logged.
+Audit records cover bootstrap only: every initialization attempt, accepted or
+rejected, is logged with the tenant and the outcome. Other operations are
+traced but not audit-logged.
 
 ## Running it well
 
@@ -908,19 +909,19 @@ under `/v1`. In the
 config file the keys are `api_ui` and `api_ui_path`. The default is `off`, and
 an unknown value stops startup rather than quietly leaving the page off.
 
-What to know before you turn it on:
+Before you turn it on:
 
-- **The browser needs internet access to the CDN.** The page is a short HTML
+- The browser needs internet access to the CDN. The page is a short HTML
   file that loads one script from `cdn.jsdelivr.net`. It does not work offline
   or in an air-gapped network; use an external viewer there.
-- **The script is pinned.** The page names an exact Scalar version and a
+- The script is pinned. The page names an exact Scalar version and a
   Subresource Integrity hash, so the browser refuses a script that differs.
   Upgrading Felix is what changes the version.
-- **A Content-Security-Policy limits the page.** Scripts may only come from the
+- A Content-Security-Policy limits the page. Scripts may only come from the
   pinned URL, and the page may only make requests to the control plane itself,
   so "Try it" cannot reach any other host. The page and the API share an origin,
   which is why no CORS headers are needed.
-- **The page needs no sign-in**, like `/v1/openapi.json`. It holds no cluster
+- The page needs no sign-in, like `/v1/openapi.json`. It holds no cluster
   data. To use "Try it" on a route that needs a token, add an
   `Authorization: Bearer <token>` header in the request builder; the request
   goes from your browser to the control plane.

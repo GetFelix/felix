@@ -297,8 +297,8 @@ loses records cannot tell from the stream; only
 ## Development
 
 **The story.** You are trying Felix, writing code against it, or running CI.
-What usually fails is your own code, not a machine. You care that it starts
-with one command and behaves like the real thing.
+Your own code usually fails, not a machine. You want Felix to start with one
+command and behave like the real thing.
 
 **Why.** One command starts a control plane and brokers on free ports.
 
@@ -341,8 +341,8 @@ See [Adding and removing brokers](/deployment/scaling/) and
 ## Riding out a control-plane outage
 
 Run the control plane highly available, with three or five Raft members
-([Control-plane HA](/deployment/control-plane-ha/)). That is the main
-defence.
+([Control-plane HA](/deployment/control-plane-ha/)). This is your best
+protection.
 
 Brokers keep serving streams and caches while the control plane is down. Every
 shard is a Raft group, so a leader that dies during the outage is replaced by

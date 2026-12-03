@@ -393,8 +393,8 @@ where it got to. A subscriber asks for a start position (`latest`, `earliest`,
 or an exact offset), and every delivered event
 carries its offset, so the client has something to checkpoint.
 
-The hard part is joining history to live delivery without losing a record in
-between, and the ordering that does it is not the obvious one.
+Joining history to live delivery without losing a record in between depends on
+an ordering that is not the obvious one.
 
 ![Two orderings for joining stored history to live delivery. Reading history first and registering the live subscription afterwards leaves a window with no subscriber in it, so a publish landing there is never delivered. Registering first, clamped to the oldest offset the replay ring holds, captures that publish; the older range is only then read from disk, and it is closed because nothing can grow it.](/diagrams/subscribe-join.svg)
 

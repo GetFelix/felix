@@ -17,8 +17,8 @@ first.
   processes through the cluster harness.
 - The RBAC live and cross-tenant demos start a control plane, a broker and a
   fake IdP on local ports.
-- Demo auth helpers are enabled for convenience (not production-safe).
-- All commands are run from the repository root.
+- The demos turn on auth helpers for convenience. They are not safe for production.
+- Run every command from the repository root.
 - With Task: `task demo:slow-consumer`, `task demo:state-divergence`, `task demo:queues`, `task cluster:consistency`, `task demo:pubsub`, `task demo:cache`, `task demo:latency`, `task demo:notifications`, `task demo:orders`, `task demo:rbac-live`, or `task demo:cross-tenant-isolation`. The durable-restart demo has no Task target; run it with `cargo run`.
 
 ## Demo catalog
@@ -29,9 +29,9 @@ first.
   costs a consumer that holds a local copy of state. Both demos run an ephemeral
   stream that drops on overflow; a durable stream replays by offset and a queue
   redelivers, so this is a cost you opt into, not Felix's delivery model.
-- A stalled consumer recovers, everything settles, and it is still permanently
+- A stalled consumer recovers and everything settles, yet it stays permanently
   wrong about most of the keyspace, with no signal that it is.
-- Demonstrates what dropping costs, which is the case for choosing a durable
+- It shows what dropping costs, which is the case for choosing a durable
   stream or a queue when a consumer keeps derived state.
 - See [Local State Divergence](/demos/state-divergence/).
 
@@ -60,10 +60,10 @@ cargo run --release -p felix-broker-service --bin durable-restart-demo
 - Work distribution, redelivery after a worker dies mid-job, an attempt bound,
   and a dead letter, with the two jobs queued behind the poison one running
   anyway, which is the point of the bound.
-- Honest about the cost: it counts the redeliveries, because at-least-once is a
-  promise about loss and not about duplicates.
-- Deterministic, because it drives the visibility timeout rather than
-  sleeping, so `task demo:check` runs it as a behavioural test.
+- It counts the redeliveries, because at-least-once promises no loss but allows
+  duplicates.
+- It is deterministic: it drives the visibility timeout instead of sleeping, so
+  `task demo:check` runs it as a behavioural test.
 - See [Queue Semantics](/demos/queue-semantics/).
 
 ```bash
@@ -77,8 +77,8 @@ cargo run --release -p felix-broker-service --bin queue-semantics-demo
 - Quorum stops answering once the leader is alone, so the new leader holds
   every acknowledged record. Leader keeps answering until its lease runs out,
   and those records are lost with the old leader.
-- Both shards stay available. The demo's point is that `Leader` trades the
-  records its leader acknowledged alone for latency.
+- Both shards stay available. With `Leader`, you trade the records the leader
+  acknowledged alone for lower latency.
 - See [Leader vs Quorum](/demos/cluster-consistency/).
 
 ```bash
@@ -88,8 +88,8 @@ task cluster:consistency
 ### Slow-consumer Isolation (`demo-slow-consumer`)
 
 - The flagship demo: one consumer stalls, the healthy ones carry on.
-- Runs the identical workload under both subscriber queue policies and compares
-  them, so the trade-off is measured rather than claimed.
+- It runs the identical workload under both subscriber queue policies and
+  compares them, so you see the trade-off measured.
 - Live terminal UI, with automatic plain-text fallback when stdout is not a TTY.
 - See [Slow-consumer Isolation](/demos/slow-consumer-isolation/).
 
@@ -99,10 +99,11 @@ cargo run --release --manifest-path demos/slow-consumer/Cargo.toml
 
 ### Live RBAC Policy Change (`demo-rbac-live`)
 
-- Demonstrates live RBAC mutations via the control plane API and immediate
-  authorization changes in the broker without restarts.
+- Changes RBAC through the control plane API and shows the broker's
+  authorization change straight away, with no restart.
 - Uses a fake ES256 OIDC IdP and the real Felix token exchange flow.
-- Exercises publish/subscribe/cache operations before and after RBAC updates.
+- Runs publish, subscribe and cache operations before and after the RBAC
+  update.
 - Uses an in-memory control-plane store.
 
 ```bash
@@ -119,9 +120,9 @@ STEP 16 publish allowed: PASS
 
 ### Cross-Tenant Isolation (`demo-cross-tenant-isolation`)
 
-- Proves tenant boundaries are enforced end-to-end by the broker.
+- Checks that the broker enforces tenant boundaries end to end.
 - Uses an in-memory control-plane store, a fake ES256 IdP, and real token exchange.
-- Demonstrates that a `t1` token cannot access `t2` resources.
+- Shows that a `t1` token cannot access `t2` resources.
 
 ```bash
 cargo run --manifest-path demos/cross_tenant_isolation/Cargo.toml
@@ -137,8 +138,8 @@ STEP 21 t2 token publish denied: PASS
 
 ### Pub/Sub Demo (`pubsub-demo-simple`)
 **What it does**:
-- Demonstrates a basic QUIC publish/subscribe round-trip
-- Shows subscription, publishing, and event delivery
+- Runs a basic QUIC publish/subscribe round trip
+- Subscribes, publishes, and receives the events
 
 **Run**:
 ```bash
@@ -184,7 +185,7 @@ FELIX_CACHE_BENCH_OPS=put,get_hit,get_miss
 ### Latency Demo (`latency-demo`)
 **What it does**:
 - Measures pub/sub latency and throughput
-- Supports fanout, batch size, and payload tuning
+- Lets you tune fanout, batch size, and payload
 
 **Run**:
 ```bash
@@ -212,9 +213,9 @@ cargo run --release -p felix-broker-service --features demo --bin latency-demo -
 ### Notifications Demo (`pubsub-demo-notifications`)
 **What it does**:
 - Simulates multi-tenant real-time alerts
-- Demonstrates tenant isolation and fanout
-- Writes "last N" alerts to cache
-- Supports subscriber drop/restart
+- Shows tenant isolation and fanout
+- Writes the last N alerts to cache
+- Can drop and restart a subscriber
 
 **Run**:
 ```bash
@@ -237,9 +238,9 @@ cargo run --release -p felix-broker-service --bin pubsub-demo-notifications
 
 ### Orders/Payments Pipeline Demo (`pubsub-demo-orders`)
 **What it does**:
-- Implements a three-stage pipeline: `orders` -> `payments` -> `shipments`
+- Runs a three-stage pipeline: `orders` -> `payments` -> `shipments`
 - Uses idempotent workers and cache-backed state
-- Supports worker restart mid-run
+- Can restart a worker mid-run
 
 **Run**:
 ```bash

@@ -10,11 +10,11 @@ client speaks the same protocol but has not been tested against Felix yet. The
 offsets are the same ones a Felix client sees, and a Kafka producer's records go
 through the same publish path as a Felix client's.
 
-Two things are missing, on purpose: consumer groups and transactions. A consumer
+Consumer groups and transactions are missing on purpose. A consumer
 that assigns its own partitions and keeps its own offsets works; one that sets
 `group.id` and calls `subscribe()` gets an error saying Felix has no groups. A
 producer works, idempotent or not; one that sets `transactional.id` gets an
-error saying Felix has no transactions. Between them, those rule out Kafka
+error saying Felix has no transactions. Together, those rule out Kafka
 Connect, Kafka Streams, ksqlDB, Debezium and MirrorMaker.
 
 The reference for the protocol side, including every error code and why groups
@@ -151,7 +151,7 @@ printf 'order-1\norder-2\n' | kcat -P -t orders.created -p 0
 
 ### Looking at a stream during an incident
 
-kcat is useful when you want to see what is actually in a stream without writing
+kcat lets you see what is actually in a stream without writing
 a Felix client. Latest offset of partition 1:
 
 ```console
@@ -182,7 +182,7 @@ kcat -C -t orders.created -o end
 ```
 
 A fetch waiting at the tail is woken by the publish itself, so records appear as
-soon as they are durable rather than on a polling interval.
+soon as they are durable, with no polling interval.
 
 Where it stops: only durable streams are visible. An in-memory stream does not
 appear as a topic at all; read it with a Felix subscriber instead.
@@ -308,7 +308,7 @@ producer.produce("orders.created", value=order_json, key=order_id)
 producer.flush()
 ```
 
-That is a sketch; kcat is what is tested. Four things to know on the way in:
+That is a sketch; kcat is what is tested. Four things apply on the way in:
 
 - **The key and headers are dropped unless you turn on
   `FELIX_KAFKA_RECORD_HEADERS`.** The client hashes the key to choose a
@@ -344,8 +344,8 @@ Where it stops: transactional producers. See
 
 ### Moving producers over one at a time
 
-Because Felix speaks the producer side of the protocol, a migration does not
-need every writer rewritten at once. Point one producer at Felix, check its
+Felix speaks the producer side of the protocol, so you do not have to
+rewrite every writer at once. Point one producer at Felix, check its
 records with `kcat -C` or a Felix subscriber, then move the next. Producers
 that are rewritten later against a Felix client write to the same stream, and
 readers cannot tell the difference, provided the Kafka listener stores keys
@@ -353,7 +353,7 @@ and headers (`FELIX_KAFKA_RECORD_HEADERS=true`). Without it, records from a
 Kafka producer arrive with no key or headers, while a Felix client's keep
 theirs.
 
-Two things to settle before moving a producer:
+Settle two things before moving a producer:
 
 - **Partition count.** A topic has one partition per shard. A producer that
   hard-codes partition numbers needs them to be below the stream's shard
@@ -427,7 +427,7 @@ wrap. Re-sends and gaps are recognised across it the same as anywhere else.
 | `1` | The leader has written it, as durably as the stream's fsync policy says | Same | The leader alone; replicas may not have it yet |
 | `all` (`-1`) | The stream's own guarantee has been met | The leader has it, and that is all a `Leader` stream promises. `acks=all` does not wait for replicas here | A majority of the replica set has it |
 
-`acks=all` never claims more than the stream gives. On a `Leader` stream it is
+`acks=all` promises only what the stream gives. On a `Leader` stream it is
 the same as `acks=1`, because a `Leader` stream acknowledges on the leader's
 write by design. If you need a write to survive the leader, use a `Quorum`
 stream and `acks=all`. When a `Quorum` write does not reach a majority in time,
@@ -449,7 +449,7 @@ the reason. kcat 1.7.1 prints:
 % ERROR: init_transactions(): Failed to find transaction coordinator: sasl_plaintext://broker-1.internal:9092/1480824465: Broker: Transactional Id authorization failed: Felix does not support Kafka transactions; unset transactional.id. See docs/kafka-compatibility.md
 ```
 
-and exits. Unset `transactional.id`; an idempotent producer gives you
+and exits. Unset `transactional.id`. An idempotent producer gives you
 exactly-once writes per partition, which is often what the transaction was
 there for.
 
@@ -636,8 +636,8 @@ not finish SASL within `FELIX_KAFKA_AUTH_TIMEOUT_MS`, and
 
 ## Limits
 
-Everything below is on purpose or not done yet. If your setup depends on one of
-them, this is not the tool for that part of it.
+Everything below is either on purpose or not done yet. If your setup depends on one of
+them, Felix does not cover that part.
 
 **Refused, with an error that says why**
 

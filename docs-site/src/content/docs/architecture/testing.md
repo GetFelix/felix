@@ -11,7 +11,7 @@ tests use it to pin one scenario at a time. A simulator runs a whole cluster
 inside one process on a seeded random number generator and a virtual clock, so
 a faulty run can be started again from its seed. TLA+ models cover the
 interleavings no injected fault reliably reaches. This page says what each one
-does and where the detail lives.
+does and where to find the detail.
 
 ## The history checker
 
@@ -24,7 +24,7 @@ the checker takes a final read of each stream from its leader and compares the
 history with what a replicated append-only log promises.
 
 The model is Elle's list-append. Felix hands a reader the offset of every
-record, so the checker reads positions directly and does not have to infer an
+record, so the checker reads positions directly and never has to infer an
 order. An append ends as acknowledged, as a definite failure (only a typed
 refusal that says the broker applied nothing), or as unknown (a timeout, a lost
 connection, `outcome_unknown`). Half the clients are idempotent producers that
@@ -70,9 +70,9 @@ stream explains what the clients saw. A stale read is the common case: an
 append returned, a read began afterwards, and the read stopped before it.
 Rule 20 searches for an order of a key's operations the way a linearizability
 checker does, so it also catches an anomaly that needs several operations to
-show, such as two conditional puts on an absent key that both applied. A key
-too tangled to decide within the search budget is reported as undecided, which
-is neither a pass nor a failure. The cycle rules need reads that end at the
+show, such as two conditional puts on an absent key that both applied. If a key
+is too tangled to decide within the search budget, the checker reports it as
+undecided, which is neither a pass nor a failure. The cycle rules need reads that end at the
 true end of the log. A live subscriber may drop its newest records, so the
 cluster campaigns leave the anti-dependency edges out. The simulator turns
 them on.
@@ -107,10 +107,10 @@ storage under the same power-loss model the storage suite uses, so on the
 directive it builds the directory a reboot would find, with unflushed writes
 lost, torn or zeroed, and dies; the harness swaps that image in and restarts
 the whole cluster. The campaign then runs with fsync and acknowledgement on
-commit, so any acknowledged append or cache put that goes missing is a write
-acknowledged before it was durable. This needs Linux.
+commit, so any acknowledged append or cache put that goes missing was acknowledged
+before it was durable. This needs Linux.
 
-And it crashes the control plane 300 ms after starting a move, a drain or the
+It also crashes the control plane 300 ms after starting a move, a drain or the
 kill of a leader, keeping its state, and brings it back after the hold with
 placement running again. The heal waits for any move it had started to
 finish or be dropped.
@@ -158,7 +158,7 @@ FELIX_HISTORY_SEED=<seed> FELIX_HISTORY_NEMESIS=adversarial \
 ```
 
 The seed fixes the fault schedule and the clients' choices but not thread
-interleaving, so a failing seed makes the failure likely to recur, not certain.
+interleaving, so a failing seed makes the failure likely to recur but does not guarantee it.
 Run it a few times.
 
 Detail, including how to read a violation and how to add a fault:
@@ -330,7 +330,7 @@ Detail: [`docs/cluster-harness.md`](https://github.com/GetFelix/felix/blob/main/
 
 ### Shard starvation
 
-Some failures need size, not faults. felixd, a workload runner built on Felix,
+Some failures only show up at size. felixd, a workload runner built on Felix,
 keeps its leases in a Felix cache. In its scale test (1000 workloads, about 2000
 replicated streams) the lease renewals waited longer than the lease TTL while
 every broker stayed up and nothing was logged at ERROR. Each broker ships at
@@ -371,7 +371,7 @@ within the configured bounds.
 
 Each configuration declares whether it must pass or which invariant it must
 break. The breaking ones remove one piece of the design, such as the fence, the
-start record or the read round, and exist to show that piece is load-bearing.
+start record or the read round, and exist to show that the piece matters.
 If one of them stopped finding its violation, the check would fail.
 
 CI runs TLC when the spec changes (`task tla:check`; it needs Java, Docker or
@@ -379,8 +379,8 @@ Podman): a pull request checks the configurations of ten minutes or less and
 the ones whose `.cfg` it changes, each changed one over 30 minutes on a runner
 of its own. Main checks all of them, about an hour across seven four-core
 runners. Model
-checking shows the spec is consistent, not that it still describes the code,
-so CI also runs
+checking shows the spec is consistent. It does not show the spec still
+describes the code, so CI also runs
 `scripts/check_spec_pairing.py` on every pull request that changes code: a change to code the model covers must change
 the spec too, or carry a `Spec-Unaffected:` line in a commit message or the PR
 description saying why not. `task tla:pairing` runs that check locally, and
@@ -390,7 +390,7 @@ every test the spec cites still exists.
 The exhaustive configurations stop at a move or two and a promotion or two.
 A nightly job (`tla-walk.yml`, `task tla:walk`) runs TLC in simulation mode
 over the configurations too big to check exhaustively, and samples behaviours a
-few hundred steps long. That is sampling, not proof. Each walk has a
+few hundred steps long. That is sampling, and it proves nothing. Each walk has a
 negative twin that must find its violation within the same budget.
 
 Detail, with every configuration and its state count:

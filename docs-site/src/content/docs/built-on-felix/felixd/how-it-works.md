@@ -137,7 +137,7 @@ along with the epoch floor. After that:
   others. Because the workload is deterministic they are what it would have
   written.
 
-Writing the claim at the tail read with the floor, not at a fresh tail, matters:
+The claim has to go at the tail read with the floor, not at a fresh tail:
 a claimer frozen between taking its epoch and writing its claim would otherwise
 land its claim after a later owner's.
 
@@ -427,14 +427,14 @@ should have caught up. It exits with 1 if it finds anything and writes nothing.
 
 The safety argument has two layers.
 
-**The fence alone** guarantees that nothing from a lower epoch lands after a
+The fence alone guarantees that nothing from a lower epoch lands after a
 claim, so the epochs on the stream never decrease and two owners never take
 turns.
 
-**Determinism** adds that what a stale owner wrote before the claim equals what
+Determinism adds that what a stale owner wrote before the claim equals what
 the new owner would have written, so skipping it is correct.
 
-Determinism is enforced, not requested. The runtime refuses a component that
+The runtime enforces determinism instead of asking for it. It refuses a component that
 imports anything, so a workload has no clock, randomness, files or network, and
 anything from outside arrives as an input record. NaN bit patterns are
 canonicalized and relaxed SIMD is off. Fuel, memory, the Wasm stack, and the
@@ -446,17 +446,17 @@ and never from the node it runs on.
 
 What breaks determinism:
 
-- **A different felixd build.** Where fuel runs out and where the stack overflows
+- A different felixd build. Where fuel runs out and where the stack overflows
   depend on the code wasmtime generates, so they can move between versions. Every
   node must run the same felixd build. Recording the build in the spec is an open
   question ([#62](https://github.com/GetFelix/felixd/issues/62)).
-- **A different machine architecture, possibly.** Stack depth can depend on the
+- Possibly a different machine architecture. Stack depth can depend on the
   instruction set. The stack size is fixed, but a cluster that mixes
   architectures is not covered yet ([#62](https://github.com/GetFelix/felixd/issues/62)).
-- **A changed module or input under a workload that already has output.**
+- A changed module or input under a workload that already has output.
   `felixd run` refuses it. A spec written to the cache by other means is not
   checked, and the workload fails with the divergence the next time it resumes.
-- **A workload that is not a pure function of its inputs.** The sandbox removes
+- A workload that is not a pure function of its inputs. The sandbox removes
   the sources it can. A bug that still makes a workload behave differently on a
   second run shows up as a divergence in `felixd replay --diff` and `felixd
   check`, or fails the workload on resume.

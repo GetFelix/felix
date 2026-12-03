@@ -54,9 +54,9 @@ flowchart LR
 ## A commit at an expected offset
 
 `commit_if` takes one more argument, the offset the commit must land at: the
-shard's next. It is written only if nothing was appended to the shard since
-the writer saw that offset, and refused otherwise with the shard's tail and
-nothing written, neither the event nor the state. On a stream shard that runs
+shard's next. The broker writes the commit only if nothing was appended to the
+shard since the writer saw that offset. Otherwise it refuses, returns the
+shard's tail and writes nothing, neither the event nor the state. On a stream shard that runs
 on Raft the refusal still takes one offset, which readers skip, so the tail
 it answers is one further on.
 
@@ -90,9 +90,9 @@ one lock, and on a `Quorum` stream both wait together for the mark.
 Each stream shard is its own log, so a commit cannot span two streams, two
 shards, or a stream and a cache. The client refuses such a commit with
 `CommitError::NotOnOwningShard` before sending anything. Felix never splits a
-commit across logs, and it does not offer cross-log transactions.
+commit across logs, and it has no cross-log transactions.
 
-A few more limits apply today:
+A few more limits today:
 
 - A commit is not idempotent. Re-sending one whose answer was lost may write
   it twice.
@@ -113,11 +113,11 @@ A few more limits apply today:
 ## Checked, not just claimed
 
 The TLA+ model `FelixAtomicCommit` shows a commit is all-or-nothing across a
-failover and a second promotion, and two variants show why it has to be one
+failover and a second promotion. Two variants show why it has to be one
 record applied whole: split into records, or applied part by part, the model
 finds a reader seeing half a commit. The history checker runs commits against
-a three-broker cluster under kills, pauses, partitions and clock faults, and
-its partial-commit rule fails the run if a reader ever sees the event without
+a three-broker cluster under kills, pauses, partitions and clock faults. Its
+partial-commit rule fails the run if a reader ever sees the event without
 the state or the state without the event.
 
 The full semantics, the wire messages and the record format are in

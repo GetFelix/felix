@@ -9,7 +9,7 @@ Part of the [Rust client guide](/clients/rust/). Setup and configuration are on 
 
 `Client` follows the cluster: it takes one or more addresses, learns the
 rest, reconnects when the broker it is using goes away, and follows a redirect
-to whichever broker owns a shard. `Connection` talks to one broker; it is the
+to whichever broker owns a shard. `Connection` talks to one broker. It is the
 single-connection building block, and applications should use `Client`
 (see [Which client to use](/clients/rust/#which-client-to-use)).
 
@@ -21,12 +21,12 @@ multiplexed on it. A second connection opens only when the first is saturated
 replaced when a stream next needs the room; `connections_per_node()` reports
 the count per broker.
 
-A broker that is killed or cut off sends nothing to say so; the client notices
+A broker that is killed or cut off sends nothing to say so. The client notices
 when the QUIC connection has been silent for the idle timeout (6 s by default,
 `FELIX_MAX_IDLE_TIMEOUT_MS`). A publish waiting on that connection fails then
 and is retried on another broker, so a leader failover costs the client about
 that long. Keep-alives every 2 s (`FELIX_KEEPALIVE_MS`) keep a quiet but healthy
-connection open. The 30 s ack timeout is only a backstop for a broker that is
+connection open. The 30 s ack timeout is a backstop for a broker that is
 alive and never answers.
 
 ```rust
@@ -61,7 +61,7 @@ answers while it fences its replicas) is asked again with the `ReconnectPolicy`
 backoff; the call fails only if some shard is still refused after the last attempt.
 
 **Ordering is per shard only.** Merging cannot restore an order that never
-existed. Resumption is a vector: `positions()` returns one offset per
+existed. To resume, keep a vector of offsets: `positions()` returns one offset per
 shard, and `resubscribe_sharded` takes it back. See
 [Multi-node client](https://github.com/GetFelix/felix/blob/main/docs/multi-node-client.md)
 for the full contract.
@@ -74,8 +74,8 @@ broker's routing snapshot. It needs `FEATURE_SHARD_OWNERS`.
 Cache and counter calls (`cache_put`, `cache_get`, `cache_delete`,
 `counter_add`, `counter_get`) are on `Client` too. Each goes to the owner
 of the key's shard, asked once per cache with `shard_owners`, and otherwise
-through the broker in use, which forwards. A write that may have been applied
-is not sent twice, as for `publish`; a failed read is asked again under the
+through the broker in use, which forwards. The client never sends a write that may have been applied
+twice, as for `publish`; a failed read is asked again under the
 `ReconnectPolicy`, and a write only after a refusal that applied nothing.
 
 An `AckMode::None` publish returns once it is queued. Call
@@ -92,7 +92,7 @@ arrived. A shard that moves is followed to its new owner and reported as
 owner left off. A lost connection is followed the same way, without a notice,
 and a move or loss inside the state phase restarts that shard's state phase,
 so `StateComplete` waits for its new state. A shard that cannot be followed
-ends with `ShardClosed`, whose `error` says why. Needs `FEATURE_CACHE_SHARDS`. The [Python](/clients/python/#a-prefix-across-every-shard)
+ends with `ShardClosed`, whose `error` says why. It needs `FEATURE_CACHE_SHARDS`. The [Python](/clients/python/#a-prefix-across-every-shard)
 and [TypeScript](/clients/typescript/#a-prefix-across-every-shard) bindings wrap it, with the same items.
 
 ## Connection Management
@@ -136,11 +136,11 @@ that hangs does not stop the others resolving. See `docs/multi-node-client.md`.
 
 ### Reconnecting
 
-Publishes, opening and following subscriptions, commits, `publish_if`, state reads, cache calls and consumer-group calls retry under these options. A read, and a group describe or dead-letter listing, retries on any error that is not terminal. A write, including a group poll, which claims records, retries only on a broker's retryable refusal, which says nothing was applied, so a write that may have applied is never sent twice. The deadline covers re-routes and, for a call over every shard of a stream, all its shards together. Four options tune the retrying, and all default to the Rust client's own policy, so a client that sets none of them behaves as it always did.
+Publishes, opening and following subscriptions, commits, `publish_if`, state reads, cache calls and consumer-group calls retry under these options. A read, and a group describe or dead-letter listing, retries on any error that is not terminal. A write, including a group poll, which claims records, retries only on a broker's retryable refusal, which says nothing was applied, so a write that may have applied is never sent twice. The deadline covers re-routes and, for a call over every shard of a stream, all its shards together. Four options tune the retrying. They all default to the Rust client's own policy, so a client that sets none of them behaves as it always did.
 
 - **Attempts** is how many times a call tries to reach a broker before it gives up. Each attempt tries every broker the client knows. The default is 5, and the minimum is 1.
 - **Deadline** is a ceiling on one call across every attempt and every wait between them. It is off by default, and it is checked between attempts, before each backoff sleep, so a call can last the deadline plus one attempt's own timeout. Attempt counts alone do not bound time: five attempts against a broker that takes its full publish timeout to answer is minutes.
-- **Backoff** is the ceiling of the first wait between attempts. It doubles each attempt up to the max backoff, and each wait is a random fraction of its ceiling, so every client of a cluster does not retry in step. The default is 200 ms.
+- **Backoff** is the ceiling of the first wait between attempts. It doubles each attempt up to the max backoff, and each wait is a random fraction of its ceiling, so the clients of a cluster do not all retry in step. The default is 200 ms.
 - **Max backoff** is the longest any one wait can be. The default is 2 s. Every wait is capped at it, even when the backoff is larger.
 
 `Client::connect_with_policy` takes them as the `attempts`, `deadline`, `backoff` and `max_backoff` fields of a `ReconnectPolicy`.
@@ -204,16 +204,16 @@ if let Some(samples) = timings::take_samples() {
 ```
 
 :::caution[Telemetry Overhead]
-Telemetry adds measurable overhead (5-15% in high-throughput workloads). Use only for debugging and profiling, not in production hot paths unless necessary.
+Telemetry adds measurable overhead (5-15% in high-throughput workloads). Use it for debugging and profiling, and keep it out of production hot paths unless you need it.
 :::
 
 ## Patterns
 
 ### Connection Pooling
 
-Connect once and share the client: it is cheap to clone an `Arc` of it into
-every task, and its pools are the expensive part. Connect inside the
-application's own runtime: the client's tasks live on the runtime that created
+Connect once and share the client. Cloning an `Arc` of it into
+every task is cheap, and its pools are the expensive part. Connect inside the
+application's own runtime, because the client's tasks live on the runtime that created
 it, so a client built on a throwaway runtime dies with that runtime.
 
 ```rust
@@ -299,8 +299,8 @@ fn safe_to_resend(error: &anyhow::Error) -> bool {
 
 ### Resource Cleanup
 
-Dropping a subscription, a watch or a client closes it. The one thing a drop
-cannot do is wait, so a client that published with `AckMode::None` calls
+Dropping a subscription, a watch or a client closes it. A drop
+cannot wait, so a client that published with `AckMode::None` calls
 `finish` before it goes:
 
 ```rust
@@ -393,8 +393,8 @@ async fn cache_entry_expires() -> Result<()> {
 
 ## Performance
 
-Reuse one client (its pools are the expensive part), batch publishes when
-latency permits, pipeline cache requests, and keep the subscription loop
-non-blocking by spawning slow work instead of stalling the reader. Tune
+Reuse one client, since its pools are the expensive part. Batch publishes when
+latency permits, pipeline cache requests, and spawn slow work instead of
+stalling the subscription reader. Tune
 anything else from a measurement; see
 [Benchmarks](/features/benchmarks/).

@@ -35,8 +35,8 @@ The first `add` prints `1`, the second prints `2`, and `get` prints `2`. Each
 
 `counter_add` appends a signed delta and answers with the sum including that
 delta, in one round trip. There is no read-modify-write to race, and no
-`INCR` followed by a separate `EXPIRE` that has to be made atomic with a
-script.
+`INCR` followed by a separate `EXPIRE` that you would have to make atomic with
+a script.
 
 The sum is durable. It survives a restart, compaction and leader failover, and
 on a `Quorum` cache an add is acknowledged once a majority of the shard's

@@ -6,7 +6,7 @@ description: "Seeds, reconnection, token refresh, retry classes, unknown outcome
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 Brokers get restarted, shards move, tokens expire and networks drop packets.
-Felix's clients absorb most of that, and this page covers the part they leave
+Felix's clients absorb most of that. This page covers what they leave
 to you. Each section says what the client already does, then shows the code an
 application adds, in every language that has the API. The per-language pages
 ([Rust](/clients/rust/), [Python](/clients/python/),
@@ -158,7 +158,7 @@ static FelixClient *connect_cluster(struct waiter *w, const char *token) {
 
 ### What the client does for you
 
-- **A broker fails.** A call waiting on it fails once the connection has been
+- A broker fails: a call waiting on it fails once the connection has been
   silent for the idle timeout (6 s by default), with the connection already
   rebuilt from the brokers that remain. Reads and writes the broker refused
   without applying are retried on another broker. A write that may have been
@@ -170,10 +170,10 @@ static FelixClient *connect_cluster(struct waiter *w, const char *token) {
   the watch ends and reports why. A cache request that cannot connect to the
   shard's owner goes through another broker and asks again who owns the
   shard, rather than waiting on the dead owner every time.
-- **A shard moves.** A publish that reaches the old owner is redirected to the
+- A shard moves: a publish that reaches the old owner is redirected to the
   new one, and the client remembers where each shard lives. A subscription
   follows its shard to the new owner and carries on.
-- **A broker fails over.** Publishes ride out a leader failover inside the
+- A broker fails over: publishes ride out a leader failover inside the
   retry budget below. A leader change costs the client about the idle timeout.
 
 The client does not hide a failure it cannot recover from. Those arrive as the
@@ -469,7 +469,7 @@ static FelixClient *connect_refreshing(struct waiter *w) {
 
 ### When a broker rejects the token
 
-A refused token is one retry, not a loop. The client asks the provider again,
+A refused token gets one retry. The client asks the provider again,
 and only if it returns a different token does it try again. If the broker
 refuses that one too, the call fails with the language's auth error. The
 client does not retry that error: a provider call can rotate a refresh token,
@@ -608,7 +608,7 @@ How each client shows the class:
 | C# | `FelixException.Status`, `IsRetryable` and `OutcomeUnknown`. The class is folded into the status, and `IsRetryable` is also true for a connection error. |
 | C | The `FelixStatus` of the callback. The class is folded into the status. |
 
-**A lost acknowledgement is an unknown outcome.** A publish that was written
+A lost acknowledgement is an unknown outcome. A publish that was written
 before the connection failed reports `outcome_unknown` (Rust `AckLost`, Python
 and TypeScript `OutcomeUnknownError`, `FELIX_STATUS_OUTCOME_UNKNOWN`), not a
 connection error. A connection error that remains means the write was not
@@ -616,7 +616,7 @@ sent, or the failure came before it. Resend an unknown outcome only with an idem
 stream back. C#'s `IsRetryable` and TypeScript's `retryable` suit reads, and
 the write loops below test the class or the specific statuses instead.
 
-**A stale settle is final.** The cluster client does not retry a `stale_claim`
+A stale settle is final. The cluster client does not retry a `stale_claim`
 refusal, and reports its retry class as `fatal` whatever the broker sent, so
 every client sees it at once. Log it and move on
 ([Consumer groups under failure](#consumer-groups-under-failure)).
@@ -828,7 +828,7 @@ choose one of three answers.
   after it has been replaced, and a refusal is an answer, not an error.
   Rust, Python, TypeScript, C# and C have it.
 - **At-least-once.** The client resends an ambiguous publish to another
-  broker. The record is certain to land and **may land twice**, so the
+  broker. The record is certain to land and may land twice, so the
   consumers must tolerate a duplicate, usually by carrying an id in the
   payload. Every client has it, with or without a routing key.
 
@@ -1126,8 +1126,8 @@ static bool write_if_next(struct conditional *result, const FelixClient *client,
 
 A subscriber's queue sheds records under the default policy rather than
 blocking the publisher, so a subscriber can miss records. On a durable stream
-every delivered event carries its log offset, and that is what makes losing
-your place detectable and fixable.
+every delivered event carries its log offset, so you can tell when you lost
+your place and fix it.
 
 ### Resume one shard
 
@@ -1136,8 +1136,8 @@ first record you have **not** seen, so a resuming consumer passes `offset + 1`.
 Handle the record before you save the checkpoint, so a crash between the two
 repeats one record instead of losing it.
 
-Check the offsets as they arrive. **A jump between consecutive offsets is a
-drop**, with one exception the broker tells you about: a new leader writes a
+Check the offsets as they arrive. A jump between consecutive offsets is a
+drop, with one exception the broker tells you about: a new leader writes a
 generation-start record that takes an offset and is never delivered, and the
 event after it reports the count in `skipped_before`. The first offset an event
 accounts for is `offset - skipped_before`.
@@ -1489,7 +1489,7 @@ answer by setting `*next` to the start you chose and subscribing with
 
 A subscription reads one shard. `subscribe_sharded` opens one per shard,
 follows each shard's own owner, and merges them. Order holds within a shard
-and nowhere across shards. Resuming is a **map** from shard to last offset,
+and nowhere across shards. Resuming takes a map from shard to last offset,
 because offsets are per shard, and a single number carried across shards
 replays on every shard but one.
 
@@ -1923,19 +1923,19 @@ A consumer group hands each record to one consumer and takes it back if nobody
 settles it. Records are pulled, because only the consumer knows when it has
 capacity. Four things go wrong, and each has a tool.
 
-- **A consumer dies mid-record.** The record's claim lapses after the
+- A consumer dies mid-record. The record's claim lapses after the
   visibility timeout (`FELIX_GROUP_VISIBILITY_TIMEOUT_MS`, 30 s by default) and
   the record goes to whoever polls next. The same record can therefore be seen
   twice, so handling must be idempotent. `attempts` counts deliveries,
   this one included, so `1` is a first attempt and anything higher is a
   redelivery.
-- **The work takes longer than the timeout.** Extend the claim before it
+- The work takes longer than the timeout. Extend the claim before it
   lapses. `extend` is for the delivery you hold: once the claim has lapsed and
   the record has gone out again, it is refused with `stale_claim`, even if
   your worker is still running. Every client has `extend`, named
   `group_extend` in Rust and Python and `groupExtend` in
   TypeScript.
-- **A consumer restarts.** A claim belongs to the group, not the process, so a
+- A consumer restarts. A claim belongs to the group, not the process, so a
   restarted consumer would wait out the timeout for its old records. Poll with
   a stable consumer name (1 to 128 bytes, unique per live process) and set
   `reclaim` after a restart, and the records that name still holds come back at
@@ -1943,7 +1943,7 @@ capacity. Four things go wrong, and each has a tool.
   every poll is harmless. On a Raft shard claims survive a failover and the
   new leader gives them back; on the hybrid engine they are the leader's
   memory, so this holds while the shard's leader stays put.
-- **A settle comes too late.** An ack, nack or extend for a claim that no
+- A settle comes too late. An ack, nack or extend for a claim that no
   longer stands is refused with `stale_claim`. Nothing was applied, and the
   record will be delivered again. The cluster client retries a stale ack or
   nack with backoff first, so the refusal surfaces only after the reconnect
@@ -2255,18 +2255,18 @@ static FelixStatus work_the_queue(struct claim *claim, const FelixClient *client
 
 ## Shutting down cleanly
 
-Dropping or closing a handle ends it, and the one thing closing cannot do is
-wait. Wait for what you care about first.
+Dropping or closing a handle ends it without waiting, so wait for what you
+care about first.
 
-- **Stop reading.** Close subscriptions and watches. A client's subscriptions
+- Stop reading. Close subscriptions and watches. A client's subscriptions
   hold their own connection and keep running after the client is closed, so
   closing the client does not stop them.
-- **Flush what you wrote.** A publish with `AckMode::None` returns once it is
+- Flush what you wrote. A publish with `AckMode::None` returns once it is
   queued, and records still queued are lost with the process. Rust's `finish()`
   waits for everything queued on every broker and then ends publishing through
   that client. An idempotent producer's `close` waits for the batches it was
   handed, and a close with a timeout gives up after that long.
-- **Close the client last.** Whatever it still has pending is cancelled or
+- Close the client last. Whatever it still has pending is cancelled or
   fails, and a publish that may have been sent is reported as an unknown
   outcome.
 
