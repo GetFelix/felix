@@ -521,6 +521,13 @@ u32  records, then per record ascending:          (op 10 only)
 A configure carries no creation token and always applies: the setting is
 kept by group name, so a seek or a delete of the group leaves it
 (`docs/group-claims-design.md`).
+Neither a claim nor an attempts entry creates a group; on a group the table
+does not hold, both are ignored.
+
+A member built before ops 9 and 10 fails the apply of either as invalid
+and stops. That is acceptable only because group entries are 0.8-only,
+there is no fleet bit for them, and 0.8 starts fresh, so a supported
+cluster never mixes the two builds.
 
 Big-endian, like the rest of the format. A reader refuses an unknown
 version, operation, creation kind or flag, and any byte past the end, rather
