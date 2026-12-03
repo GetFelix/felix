@@ -562,10 +562,11 @@ impl StreamEngine {
     /// routing answered: one record, written only at offset `expected`.
     /// `None` when no Raft member runs it here.
     ///
-    /// The leader's log decides the condition at the entry's final index and
-    /// followers copy it, so a refused publish still takes an offset (a blank readers skip) and is
-    /// answered [`CommitError::OffsetMismatch`] with the offset after it.
-    /// Either answer waits for the commit, whatever the stream's level.
+    /// The leader appends it only if its log ends right before `expected`.
+    /// A refused publish appends nothing, takes no offset, and is answered
+    /// [`CommitError::OffsetMismatch`] with the shard's next offset. Either
+    /// answer waits for a commit, whatever the stream's level. A blank at
+    /// the append is only a backstop behind that check.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_at_on_raft(
         &self,
@@ -628,8 +629,8 @@ impl StreamEngine {
     /// routing answered: `event` and `ops` as one entry, only at offset
     /// `expected` when there is one. `None` when no Raft member runs it here.
     ///
-    /// A commit refused at its final index takes an offset, as a
-    /// conditional publish does. Either answer waits for the commit.
+    /// A refused commit appends nothing and takes no offset, as a
+    /// conditional publish does. Either answer waits for a commit.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_on_raft(
         &self,
@@ -686,10 +687,10 @@ impl StreamEngine {
     /// answered: hide the shard below `before`, only if its next offset is
     /// `expected`. `None` when no Raft member runs it here.
     ///
-    /// Checked and answered as on the hybrid, except that a trim the
-    /// leader's log refuses at its final index still takes an offset, as a
-    /// conditional publish does. The answer waits for the commit and for
-    /// the floor to reach this broker's replay ring.
+    /// Checked and answered as on the hybrid: a refused trim appends nothing
+    /// and takes no offset, as a conditional publish does. The answer waits
+    /// for a commit, and a kept trim also for its floor to reach this
+    /// broker's replay ring.
     #[allow(clippy::too_many_arguments)]
     pub async fn trim_at_on_raft(
         &self,

@@ -34,11 +34,11 @@ impl Broker {
     ///
     /// Otherwise `propose` is handed one record, the headers, and must
     /// queue it as a trim to `before` that lands only at `expected`, as
-    /// [`Self::propose_publish_at`] does. The leader's log decides that at
-    /// the entry's final index, so a tail that moved after the check still
-    /// refuses it there, with `mismatch` given the offset after the blank
-    /// it took. [`ProposedTrim::complete`] answers once the floor is in the
-    /// ring.
+    /// [`Self::propose_publish_at`] does. A tail that moved after the check
+    /// is caught when the trim is appended: the engine refuses it with
+    /// nothing appended, or, as a backstop, stores a blank answered with
+    /// `mismatch`. [`ProposedTrim::complete`] answers once the floor is in
+    /// the ring.
     #[allow(clippy::too_many_arguments)]
     pub async fn propose_trim_at<F, E>(
         &self,
@@ -231,8 +231,8 @@ enum Step<E: Send + 'static> {
 /// Why a [`ProposedTrim`] was not answered with an outcome.
 #[derive(Debug)]
 pub enum TrimFailed<E> {
-    /// The engine's answer, including the mismatch of a trim its log
-    /// stored as a blank.
+    /// The engine's answer, including the mismatch of a trim it refused
+    /// with nothing appended.
     Engine(E),
     /// The broker's: the floor did not reach the ring in time, or the
     /// shard moved before it did. The trim may have landed.

@@ -108,9 +108,10 @@ pub struct Batch {
     pub term: Option<u64>,
     /// Set when the batch is an idempotent producer's.
     pub producer: Option<Sequenced>,
-    /// Set on a conditional publish: the offset its one record must be
-    /// written at. Written anywhere else, the leader's log stores a blank
-    /// entry there, followers copy it, and the record is never delivered.
+    /// Set on a conditional publish: the offset its first record must be
+    /// written at. The batch is sent with a precondition that refuses it,
+    /// with nothing appended, anywhere else. A blank stored at the append
+    /// is only a backstop behind that.
     /// Never set with `producer`.
     pub expected: Option<u64>,
     /// Set on a head trim: the floor below which reads stop once its one

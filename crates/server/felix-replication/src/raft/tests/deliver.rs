@@ -1213,6 +1213,44 @@ async fn a_conditional_entry_off_its_offset_is_a_blank_on_every_member() {
     led.cluster.stop().await;
 }
 
+/// **A proposed conditional entry that gets past the precondition and
+/// reaches the append off its offset is stored as a blank, and the backstop
+/// counts it once.** Sent here without the precondition but with the
+/// token the propose task gives it, as only the leader's own append sees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_backstop_blanks_and_counts_a_proposed_entry_off_its_offset() {
+    let mut led = led().await;
+    let at = led.committed + 1;
+    let raft = leader_member(&led).raft().clone();
+    let (token, _written) = felix_storage::raft_log::WrittenToken::channel();
+    let off = Command {
+        timestamp_micros: 1_700_000_000,
+        payload: Bytes::from_static(b"off"),
+        producer: None,
+        expected: Some(at + 1),
+        trim: None,
+        commit: false,
+        group: false,
+        publisher: None,
+        headers: None,
+        written: Some(token),
+        cond: None,
+    };
+    let before = super::super::codec::backstop_blanks();
+    let (to, told) = oneshot::channel();
+    let responders = super::super::propose::respond(vec![(1, to)], true);
+    super::super::propose::write(&raft, vec![off], responders, Some(led.term), None)
+        .await
+        .expect("running");
+    let span = told.await.expect("answered").expect("written");
+    assert_eq!(span.first.index, at);
+    for marks in marks_on_every_member(&led, at, 1).await {
+        assert!(marks.iter().all(|mark| !mark.is_data()), "{marks:?}");
+    }
+    assert_eq!(super::super::codec::backstop_blanks(), before + 1);
+    led.cluster.stop().await;
+}
+
 /// A conditional publish of `payload` at `expected`, admitted at `led`'s
 /// term and answered within `timeout`.
 fn publish_at_within(
@@ -1294,11 +1332,10 @@ async fn a_refused_publish_whose_tail_never_commits_is_answered_not_appended() {
     led.cluster.stop().await;
 }
 
-/// **A conditional publish admitted at an earlier term is not appended,
-/// even where its offset would match.** openraft checks the term before the
-/// log, so a write admitted before a leader change is refused whole and
-/// answered not appended, not as a mismatch. Backs the term half of the
-/// precondition, whose broken twin is `FelixRaftCondPreconditionStale.cfg`.
+/// **A conditional publish admitted at an earlier term is answered not
+/// appended, even where its offset would match, and the precondition does
+/// not turn that into a mismatch.** The term check runs first, so the
+/// publisher hears that it may resend, not that the shard moved on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_conditional_publish_at_a_lost_term_is_not_appended() {
     let mut led = led().await;
