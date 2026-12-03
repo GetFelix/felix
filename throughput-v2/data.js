@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796294372088,
+  "lastUpdate": 1796303390652,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -78364,6 +78364,58 @@ window.BENCHMARK_DATA = {
             "range": "12921.43",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1302824.90\nmean: 1306148.48\nstdev: 12921.43\ncv: 0.99%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3f6eebbd11f76ff763e86877ef6c16dd7430aded",
+          "message": "storage(raft): a RaftStore seam and a frame-log store behind it (#3359 step 3b, part i) (#3556)\n\n* storage(raft_log): a frame log takes a re-form epoch's start past its base (#3359, step 3b)\n\nA re-form epoch's first entry may start a frame segment past the log's\nend only at an epoch start the caller names from raft-epoch: the log ends\nexactly at that base, and the purged id is the entry just before the\nepoch. The open checks the same pair between segments, and every frame\ninside a segment must sit at its derived offset. No header flag: the\nepoch file is the record of the jump.\n\nSpec-Unaffected: the frame log serves nothing yet; the epoch start mirrors the gap segment FelixRaftReform already models\n\n* storage(raft_log): epoch start tests renamed, changelog, doc wording (#3359, step 3b)\n\nSpec-Unaffected: docs, test file name and changelog only\n\n* storage(raft_log): RaftLog over a store trait, DiskLog its only store so far (#3359, step 3b)\n\nRaftLog, its reader and the flush queue are generic over RaftStore, the\ncalls the adapter makes into its log. DiskLog implements it by calling\nits own methods, and RaftLog's store parameter defaults to DiskLog, so\nevery caller keeps the same type and the same code path.\n\nSpec-Unaffected: a type parameter with one implementation; no behaviour changes\n\n* storage(raft_log): a frame store for RaftLog, with group commit, vote and commit id (#3359, step 3b)\n\nFrameStore keeps a Raft log's records as batch frames in a FrameLog and\nimplements RaftStore. A sync covers everything written before it and the\ndurable bound rises only once the sync returns; waiters that arrive during\na sync are covered by the next one. Under Periodic a task syncs once per\ninterval, and the progress hook is told after every sync. The vote goes in\na ballot file under DiskLog's rules (VoteFile), and the commit id in\nraft-committed, at most once a second. open_gap starts the epoch's segment\nthrough FrameLog::open_epoch.\n\nRaftLog::on_frames opens a Raft log on one. Nothing serving does yet; it\npasses openraft's whole storage suite.\n\nSpec-Unaffected: a store no group opens on; DiskLog paths unchanged\n\n* storage(raft_log): test the frame store's group commit, hooks and power cuts (#3359, step 3b)\n\nopenraft's storage suite runs over both stores. The frame store's own\ntests: one sync answers every waiter, a callback and flushed wait for the\nsync, written commit counts at the write and flushes after a sync, a\nperiodic sync and a trim's sync raise flushed, a poisoned store fails its\nwaiters, and the vote and commit id survive a reopen. Power cuts with\nappends waiting on a sync, after the callback, and under written commit.\n\nSpec-Unaffected: tests only\n\n* storage(raft_log): open an epoch's segment before its first entry; test the epoch start's edges (#3359, step 3b)\n\nFrameLog::open_epoch begins an epoch's segment where the log ends, with\nthe purged id just before it, for the frame store's open_gap. Tests: a\ncrash at each step of starting an epoch over an empty segment, an epoch\nsegment with no frame reopens at the epoch, a truncation across the\nepoch boundary, and the start matching its offset exactly.\n\nSpec-Unaffected: the frame log serves nothing yet; tests and a test-only crash point\n\n* storage(raft_log): run the adapter's rules over both stores; a frame store open keeps what is below the purged id (#3359, step 3b)\n\ntests/both.rs runs each generic test on a record log and a frame log. The\nepoch append over a log not at its base caught the frame store's open\nrestarting past the purged id and dropping the base, where a record log\nkeeps it and the Raft log refuses the append. The frame store now opens\nthe frame log as if nothing were purged and hides through the purged id\n(FrameLog::hide_through), so the Raft log decides on its next purge or\nappend, as it does over a record log.\n\nSpec-Unaffected: a store no group opens on; tests\n\n* docs: the Raft log's store trait and the frame store (#3359, step 3b)\n\nStatus lines in the design doc, per-shard-raft.md and durable-storage.md,\na changelog fragment, and line citations moved by the store trait. The\ndisk log's new re-exports sit at the end of disk_log.rs so its citations\nstay put.\n\nSpec-Unaffected: docs and re-export placement only\n\n* storage: gate the store trait's re-exports on raft; trim the per-shard-raft note to its line budget (#3359, step 3b)\n\nSpec-Unaffected: visibility attributes and docs only\n\n* storage(raft): fsync frames without the log lock; cut a refused frame write back and retry it (#3359, step 3b)\n\nA frame store's sync notes the log's end under a read lock, fsyncs the\nactive segment without it, then raises the durable bound to the noted end\nunless a cut came in between. Appends and reads go on during the fsync.\n\nA frame write the disk refuses (full or EIO) is cut back to the last whole\nframe and handed back for a retry, as a record segment's is. A failed\nrewind, a failed segment create or a failed fsync still stops the log.\nIndex entries are written only for synced frames.\n\nSpec-Unaffected: storage-local sync and write-retry mechanics; no Raft protocol state changes\n\n* storage(raft): an armed power cut tears frame segments; the frame power-cut tests show bytes dropped (#3359, step 3b)\n\nThe simulator counts a .frames file as a segment, so an armed cut tears a\nframe append the way it tears a record append. Each frame power-cut test\nnow arms the cut on an unsynced append, checks the torn segment came back\nshorter than the process wrote it, then checks recovery returns the synced\nprefix. Docs note the lock-free fsync and the refused-write retry.\n\nSpec-Unaffected: simulator and storage tests; no Raft protocol state changes\n\n* storage(raft): a frame sync returns only once its target is durable; refuse a truncation below the first index (#3359, step 3b)\n\nA sync whose fsync spanned a cut raised nothing and still returned Ok.\nsync_through now loops until a sync covers the target, and fails if the\ntarget's entries were cut. A truncation below the log's first index is\nrefused instead of cutting from the first index. A new test holds an\nfsync while appends roll segments and checks the bound stays at what the\nfsync covered.\n\nSpec-Unaffected: storage-local sync and truncation checks; no Raft protocol state changes\n\n* storage(raft): name the frame refused-write test as a raft_log test (#3359, step 3b)\n\nThe openraft containment check allows openraft in felix-storage tests named\nraft_log*. The frame store's refused-write test drives RaftLog through\nopenraft's storage traits, as its record-log sibling does, so it takes the\nsame name prefix.\n\nSpec-Unaffected: test file rename only",
+          "timestamp": "2026-12-03T12:58:48Z",
+          "tree_id": "a1f84996631f534252881d5237ebffa4e79f7c2a",
+          "url": "https://github.com/GetFelix/felix/commit/3f6eebbd11f76ff763e86877ef6c16dd7430aded"
+        },
+        "date": 1796303389994,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 536660.79,
+            "range": "14040.96",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 536660.79\nmean: 536403.14\nstdev: 14040.96\ncv: 2.62%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 536660.79,
+            "range": "14040.96",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 536660.79\nmean: 536403.14\nstdev: 14040.96\ncv: 2.62%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 127998.72,
+            "range": "1367.65",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 127998.72\nmean: 127690.50\nstdev: 1367.65\ncv: 1.07%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1279987.19,
+            "range": "13676.53",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1279987.19\nmean: 1276904.99\nstdev: 13676.53\ncv: 1.07%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
