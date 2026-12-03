@@ -489,6 +489,7 @@ fn plan_once(
                 &leaving,
                 &eligible,
                 &mut load,
+                shares,
                 now,
             );
             // Not beside a write, which may change the set the id is for.

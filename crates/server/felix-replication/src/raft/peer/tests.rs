@@ -1442,3 +1442,24 @@ async fn a_listener_states_its_layouts_to_the_pool() {
     a.stop().await;
     b.stop().await;
 }
+
+/// Only a shed is spared. A connection that fails is still `Unreachable`,
+/// and the broker counts down for it.
+#[tokio::test]
+async fn a_lost_connection_is_still_unreachable() {
+    let book = Book::default();
+    book.lock()
+        .insert("b".into(), "127.0.0.1:1".parse().expect("addr"));
+    let requester = Arc::new(Counting {
+        offered: PeerCapabilities::RAFT,
+        sent: AtomicUsize::new(0),
+    });
+    let transport = PeerTransport::new(Arc::clone(&requester), self::book(&book));
+    let refused = transport
+        .send(vote_for(GroupId::new(shard(), 0), MemberId::new("b", 1)))
+        .await
+        .err()
+        .expect("refused");
+    assert!(matches!(refused, Refused::Unreachable(_)), "{refused}");
+    assert_eq!(requester.sent.load(Ordering::SeqCst), 1);
+}

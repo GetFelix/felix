@@ -554,6 +554,12 @@ pub(super) fn store(dir: &Path, ballot: &Ballot) -> Result<()> {
     Ok(())
 }
 
+/// The ballot's file name in a log directory.
+#[cfg(feature = "raft")]
+pub(crate) fn file_name() -> &'static str {
+    FILE_NAME
+}
+
 fn path_in(dir: &Path) -> PathBuf {
     dir.join(FILE_NAME)
 }

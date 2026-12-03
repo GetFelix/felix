@@ -36,7 +36,7 @@ use crate::log::{
 use crate::{Result, StorageError};
 
 /// The file the commit id is kept in.
-const COMMITTED_FILE: &str = "raft-committed";
+pub(crate) const COMMITTED_FILE: &str = "raft-committed";
 
 /// How a [`FrameStore`] lays out and syncs its log.
 #[derive(Debug, Clone, Copy)]
