@@ -752,7 +752,7 @@ work for data nobody reads back.
 **A memory member without openraft.** The engine runs the shard behind the
 same interface with no openraft instance. Cheapest at run time, but it is two
 member implementations behind one engine, the duplication this work removes.
-The no-openraft fallback is deferred; see <issue>.
+The no-openraft fallback is deferred; see [#3561](https://github.com/GetFelix/felix/issues/3561).
 
 **No re-placement on loss.** Make an in-memory shard wait for its owner like
 a durable RF 1 shard, so Raft alone fences it. It drops a documented
@@ -767,7 +767,7 @@ memory groups. The fast path for durable RF 1 shards is #3482's own question.
 Settled after PR 3 measured it: an idle memory group costs about 72 KB, mostly
 openraft's tasks and channels, and that cost is accepted. The 32 KiB
 recommendation is dropped, the test bound is 80 KiB, and the no-openraft
-fallback is deferred; see <issue>.
+fallback is deferred; see [#3561](https://github.com/GetFelix/felix/issues/3561).
 
 Still open:
 
