@@ -311,13 +311,20 @@ async fn an_idle_member_stays_within_the_designs_memory() {
     let reserved = RESERVED
         .load(Ordering::Relaxed)
         .saturating_sub(reserved_before);
-    println!(
-        "{members} idle members, leaders per broker {leaders:?}: {} KB each, after {} KB for a \
-         written log, and {} MiB in large allocations for the whole process that are not counted",
-        each / 1024,
-        a_written_log / 1024,
-        reserved / (1024 * 1024)
-    );
+    // Written to stderr directly: `println!` is swallowed when the test passes, and the
+    // figure is what the budget is set from.
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "raft_memory: {members} idle members, leaders per broker {leaders:?}: {} KB each \
+             ({each} bytes), after {} KB for a written log, and {} MiB in large allocations \
+             for the whole process that are not counted",
+            each / 1024,
+            a_written_log / 1024,
+            reserved / (1024 * 1024)
+        );
+    }
     print_trace(members);
     assert!(
         each <= MEMBER_BUDGET,

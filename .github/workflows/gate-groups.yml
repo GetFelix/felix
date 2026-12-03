@@ -61,6 +61,10 @@ on:
         description: "Seconds of idle CPU sampling"
         type: string
         default: "60"
+      member_memory:
+        description: "Instead of the gate: run the in-process idle member memory test three times and print its figure"
+        type: boolean
+        default: false
       heap_profile:
         description: "Instead of the gate: heaptrack one idle broker at small_members (issue 3272)"
         type: boolean
@@ -87,6 +91,23 @@ env:
   CARGO_TARGET_DIR_HEAD: /tmp/felix-gate-target-head
 
 jobs:
+  member-memory:
+    if: ${{ inputs.member_memory }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.0"
+      - name: Run the test
+        run: |
+          for i in 1 2 3; do
+            cargo test --locked -p felix-replication --test raft_memory 2>&1 | grep -E "raft_memory:|test result|panicked|budget" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
   heap:
     if: ${{ inputs.heap_profile }}
     runs-on: ${{ vars.FELIX_LARGE_RUNNER || 'ubuntu-latest' }}
@@ -131,7 +152,7 @@ jobs:
           retention-days: 14
 
   measure:
-    if: ${{ !inputs.heap_profile }}
+    if: ${{ !inputs.heap_profile && !inputs.member_memory }}
     runs-on: ${{ vars.FELIX_LARGE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 300
     steps:
