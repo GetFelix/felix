@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796306383209,
+  "lastUpdate": 1796307199577,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -99792,6 +99792,72 @@ window.BENCHMARK_DATA = {
             "range": "1261.14",
             "unit": "us",
             "extra": "trials: 5\nmedian: 897.00\nmean: 1531.60\nstdev: 1261.14\ncv: 82.34%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e9aa0390ef44093b4a59542a0363c243cff9badb",
+          "message": "perf(raft): pipeline AppendEntries per follower (#3450) (#3580)\n\n* spec(raft): model pipelined appends on a lossy, reordering lane (#3450)\n\nFelixRaftPipeline.tla: up to Window appends in flight per (leader,\nfollower), answered to openraft in send order, a refusal behind an\nacknowledgement ending the session unreported. Twins: a follower that\ntakes a gap (LogMatching) and a lane that reports every refusal\n(ConflictAboveMatch).\n\n* perf(raft): keep up to three appends in flight to each follower (#3450)\n\nopenraft's sequential stream_append held one append per follower, so a\nwrite that arrived while one was out waited a round trip and the\nfollower's fsync before it left. The client now sends up to three on one\nordered lane per (group, follower) and hands answers back in send order.\n\nA refusal or error behind an acknowledgement in the same stream ends it\nwithout reaching openraft: the follower held the entry the refusal names,\nso the later append got there first, and openraft would read it as the\nfollower's log going back. openraft resends from what was acknowledged.\nA newer vote is always passed on.\n\nModel: docs/formal/FelixRaftPipeline.tla, in the commit before.\n\n* spec(raft): pipelined appends across a crash that drops unsynced entries (#3450)\n\nA follower answers an append once its entries are synced and a leader\ncounts its own copy the same way. A crash keeps the term and the synced\nprefix. FelixRaftPipelineCrash must pass; CrashAckUnsynced, a follower\nanswering before its sync, violates AckedSurvive.\n\n* perf(raft): a follower takes a leader's appends in the order sent (#3450)\n\nThe listener ran each Raft message in a task of its own, and the pool\nspread a group's appends over the replication streams, so appends in a\nwindow reached the follower's openraft out of order and were refused and\nresent.\n\n- The pool keeps each (group, member)'s appends on one stream.\n- The listener numbers them as it reads them (peer/order.rs); the member\n  hands each to one openraft stream_append per leader in its turn, so\n  their flushes still overlap (raft/group/feed.rs).\n- An entry-less append is held while appends are out: it goes on the\n  control stream and could pass them.\n- The leader's budget for appends with entries and the listener's per-\n  stream Raft budget grow by the window, so a window is not shed (#3447).\n- felix_broker_raft_append_ended_behind_ack_total counts resends.\n\nModel: FelixRaftPipeline.tla already lets the lane reorder anything;\nthis narrows what reaches openraft, it does not widen it.\n\n* perf(raft): a full append budget waits or reads as slow, never as a lost peer (#3450)\n\nA leader's window of appends can fill the peer pool's budget for appends\ntoward a slow but healthy follower. Past it, an append now waits for a free\nslot for up to the request timeout instead of being shed, and a full budget\non either broker (the pool's, or the listener's per-stream cap) reaches Raft\nas Refused::Slow, which neither marks the follower down nor backs its leader\noff (#3447 for this path).\n\nAdds a unit test for a follower that crashes with a window in flight, and\nfixes a line citation the branch had moved.\n\nSpec-Unaffected: the model has no request budgets; a slow refusal is a lost message to it, which it already explores\n\n* perf(raft): an append waits for room at most half its deadline (#3450)\n\nThe router times an append out at the deadline the body carries, and a\ntimeout counts the peer as lost. A permit wait as long as the pool's request\ntimeout would outlast it, so the wait ends at half the deadline and the\nbusy refusal arrives first.\n\nSpec-Unaffected: request budgets are not modelled\n\n* perf(raft): send an append ahead only when the answer before it is late (#3450)\n\nA paired RF 3 run showed batch-1 p50 about 5% worse with three appends\nalways in flight, and at parity with one: sent ahead, each append carries a\nsingle entry instead of what came during the round trip. The client now\nsends ahead of an answer only once that answer is out longer than the last\nround trip, so steady load batches as before and a slow follower still gets\nthe window.\n\nThe model's pass configurations ran past three hours (dispatch 46938681057);\nsmaller twins take their place on pull requests and the big ones are listed\nas unregistered.\n\nSpec-Unaffected: the gate only narrows when the client sends ahead, a subset of what the model already allows\n\n* tla(raft): check the big pipeline configs nightly and their twins at the small size (#3450)\n\nFelixRaftPipeline, FelixRaftPipelineCrash and FelixRaftPipelineWide join the\nnightly exhaustive job and the release gate. The small pass configs each get\ntwins at their own size, so a pass there is shown to reach the behaviour.\n\nSpec-Unaffected: configurations and CI wiring only; the module is unchanged\n\n* docs: follow group.rs lines the branch moved\n\nSpec-Unaffected: documentation citations only\n\n* tla(raft): two sends for the small pipeline configs; twins check only their target (#3450)\n\nAt three sends the small pass configs passed 100M distinct states in 90\nminutes without finishing (dispatch 46974969002). The crash twin tripped\nMatchTrue before AckedSurvive, so each twin now checks only its own\ninvariant, as the original twins do.\n\nSpec-Unaffected: configurations only\n\n* perf(raft): open the append window at twice the last round trip (#3450)\n\nAt one round trip the window still opened under steady batch-64 load, where\nround trips vary, and p99 rose about 6% in paired run 46974962804 (batch 1\nwas at parity). Twice the round trip keeps steady load on one append at a\ntime.\n\nSpec-Unaffected: the gate only narrows when the client sends ahead\n\n* WIP tla(raft): candidate sizes for the full pipeline configs (#3450)\n\nThe full configs do not finish in six hours, so they leave the nightly job;\nthese candidates are being measured to replace them.\n\nSpec-Unaffected: configurations and CI wiring only\n\n* perf(raft): a follower hands each append to openraft directly, in its turn (#3450)\n\nopenraft's pipelined stream_append overlapped a follower's flushes, but its\ntask hops cost about 2% of batch-1 p50 in paired RF 3 runs (46992149327 with\nthe feed, 46999358916 without: 0.968 vs 0.991, batch-64 p99 0.983 vs 1.008).\nThe follower now holds an append's turn until openraft answers it. A slow\nfollower's flushes run one after another, so there the window saves network\ntime only.\n\nSpec-Unaffected: the follower takes one append at a time, a subset of what the model's follower may do\n\n* docs: plainer wording for the append window and its follower path (#3450)\n\nSpec-Unaffected: prose only\n\n* tla: size the pipeline configs to finish on a runner\n\nFelixRaftPipeline and FelixRaftPipelineWide drop to one write and three\nsends and run in the nightly exhaustive job (3 h 25 min and 3 h 37 min,\ndispatch 46999748059). FelixRaftPipelineCrash did not finish in five hours\nat three sends, so it stays unregistered and CI checks its Small config.\n\nSpec-Unaffected: config bounds only, no change to the model\n\n* fix(raft): an append never sent for a full local budget is not an answer\n\nA full in-flight budget on the leader's broker now becomes Refused::Shed,\nwhich leaves reach alone, so a broker that answers nothing still goes down\non its timeouts. Only the listener's Overload reply counts as answered. The\nshape matches #3558.\n\nSpec-Unaffected: peer reachability is not in the pipeline model\n\n* docs(formal): note that pipelined appends are not modelled with written-majority acks (#3566)\n\nSpec-Unaffected: documentation of a model gap\n\n* tla: crash configs that reach a resend after a crash mid-window\n\nFelixRaftPipelineCrashSmall capped sends at two, so a follower could not\ncrash with two appends in flight and then be sent one again. It now has one\nterm and three sends (7.8M distinct, 10 minutes). FelixRaftPipelineCrashBlank\nkeeps two terms with no client write and runs nightly (103M, 1 h 12 min).\nA temporary probe invariant showed the resend is reachable at three sends\nand not at two (runs 47049853484 and 47072518129).\n\nSpec-Unaffected: config bounds only, no change to the model\n\n* docs: plainer wording for an unsent append\n\nSpec-Unaffected: wording only\n\n* chore(replication): no dead-code warning for turns without the raft feature\n\nSpec-Unaffected: lint only",
+          "timestamp": "2026-12-03T14:07:01Z",
+          "tree_id": "345002a089949c6ed4bf0eb4ef58c7f6eb62d007",
+          "url": "https://github.com/GetFelix/felix/commit/e9aa0390ef44093b4a59542a0363c243cff9badb"
+        },
+        "date": 1796307180012,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 95,
+            "range": "5.66",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 95.00\nmean: 98.00\nstdev: 5.66\ncv: 5.77%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 142,
+            "range": "10.24",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 142.00\nmean: 146.60\nstdev: 10.24\ncv: 6.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 228,
+            "range": "107.61",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 228.00\nmean: 288.00\nstdev: 107.61\ncv: 37.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 115,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 115.00\nmean: 115.20\nstdev: 0.45\ncv: 0.39%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 268,
+            "range": "111.70",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 268.00\nmean: 319.00\nstdev: 111.70\ncv: 35.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 850,
+            "range": "857.68",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 850.00\nmean: 1068.40\nstdev: 857.68\ncv: 80.28%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
