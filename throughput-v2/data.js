@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796304437019,
+  "lastUpdate": 1796305748699,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -78468,6 +78468,58 @@ window.BENCHMARK_DATA = {
             "range": "3957.81",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 850835.28\nmean: 850582.46\nstdev: 3957.81\ncv: 0.47%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c862e17c3318fbd14336a0ca1eefbd8448d8c36c",
+          "message": "spec(raft): FelixRaftReplace, moving a shard between brokers (#3361, PR 1) (#3569)\n\n* spec(raft): FelixRaftReplace, moving an in-memory shard between single-voter groups (#3361)\n\nOne shard, one group per placement, the broker lease with drift and\nsuspend, lossy and reordered heartbeats, a close of any length, and the\ncontrol plane's release and report-driven placement as #3526's fix builds\nthem. AtMostOneAdmitting and GenerationsRise pass; twins without the\nreport, the lease, the close's answer check, the lease at the answer, or a\nclock that counts suspend each violate AtMostOneAdmitting, and a witness\nshows a move completes.\n\n* spec(raft): FelixRaftReplace drops answers older than a refusal; smaller PR config\n\nThe heartbeat loop reads only the answer to its current request. Without\nthat, a stale answer confirmed a surrendered broker's routes before its\nshard was placed again, which the code cannot do. Drift and suspend move to\nFelixRaftReplaceDrift.\n\n* spec(raft): FelixRaftReplace measured; README rows, nightly run, Drift unregistered\n\nFelixRaftReplace passes in 1 h 10 min (186.7M distinct states), so it\nweighs 70 and runs nightly. FelixRaftReplaceDrift ran past six hours with\nno violation and is listed unregistered. Every twin violates as declared\nin seconds.",
+          "timestamp": "2026-12-03T13:39:18Z",
+          "tree_id": "b28b042b48767e86cfe33867eb83c0c713210073",
+          "url": "https://github.com/GetFelix/felix/commit/c862e17c3318fbd14336a0ca1eefbd8448d8c36c"
+        },
+        "date": 1796305747968,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 348357.55,
+            "range": "14744.28",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 348357.55\nmean: 354447.25\nstdev: 14744.28\ncv: 4.16%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 348357.55,
+            "range": "14744.28",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 348357.55\nmean: 354447.25\nstdev: 14744.28\ncv: 4.16%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83796.42,
+            "range": "4043.38",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83796.42\nmean: 82099.37\nstdev: 4043.38\ncv: 4.92%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 837964.16,
+            "range": "40433.83",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 837964.16\nmean: 820993.73\nstdev: 40433.83\ncv: 4.92%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
