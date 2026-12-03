@@ -1597,7 +1597,12 @@ for entry in "${selected[@]}"; do
     pass)
       if [ "$clean" -ne 1 ] || grep -q "is violated" <<<"$output"; then
         echo "   FAIL: expected no violation"
-        echo "$output" | tail -80
+        # The whole trace: the start of a counterexample is what explains it.
+        if grep -q "^Error: The behavior up to this point is:" <<<"$output"; then
+          echo "$output" | sed -n '/^Error: The behavior up to this point is:/,$p' | head -n 4000
+        else
+          echo "$output" | tail -80
+        fi
         failed=1
       fi
       ;;
