@@ -402,9 +402,6 @@ pub enum InitializeError {
     NotAMember(MemberId),
     #[error("the group was not formed: {0}")]
     Raft(String),
-    /// The shard runs as a memory group here, which has one member for good.
-    #[error("the shard's memory group takes no other member")]
-    MemoryGroup,
 }
 
 /// Why a member set was not found untouched by any group.
@@ -1169,9 +1166,6 @@ impl GroupRuntime {
         shard: &ShardKey,
         members: BTreeSet<MemberId>,
     ) -> Result<(), InitializeError> {
-        if self.holds_memory(shard) {
-            return Err(InitializeError::MemoryGroup);
-        }
         let group = self
             .inner
             .registry
@@ -1486,10 +1480,6 @@ impl GroupRuntime {
     /// the leader acts only on one at least as new as its membership.
     /// False if it was not kept, or the shard has no group here.
     pub fn retarget(&self, shard: &ShardKey, target: Target, term: u64) -> bool {
-        if self.holds_memory(shard) {
-            tracing::warn!(shard = ?shard, "refusing a target for a memory group, which has one member");
-            return false;
-        }
         self.group(shard)
             .is_some_and(|group| group.retarget(target, term))
     }

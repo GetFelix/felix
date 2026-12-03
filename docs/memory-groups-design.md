@@ -240,8 +240,8 @@ because a memory group has exactly one voter and can never get another:
 - **One voter, fixed.** The group is initialized with this broker's member as
   its only voter. Every membership change is refused before it is proposed,
   and the runtime admits no peer message for a memory group, so no other
-  member can ever vote in it. As built, `initialize` and `retarget` refuse a
-  memory shard, a peer message for one is refused before any member sees it
+  member can ever vote in it. As built, `initialize` and `retarget` find no
+  Raft member for a memory shard, a peer message for one is refused before any member sees it
   (`runtime/admission.rs`), and the group's log refuses a membership entry
   that names anyone else, which stops the group before the entry takes
   effect (`memory_group/alone.rs` `OneVoterLog`). The group also sends
@@ -329,9 +329,9 @@ accepted and then hang. For a memory group both answers read the lease: on a
 lapse dispatch answers unavailable with the lease reason, `serves_reads` is
 false, and a new subscribe gets the same `LeaseLapsed` refusal it gets today.
 Existing subscribers are ended the way the engine ends a leaderless member's
-(`shards/raft.rs:1628` `end_deposed_subscriptions`), naming no owner. When the
-lease comes back the group serves again only if the assignment still names
-this broker at its generation; otherwise it closes.
+(`shards/raft.rs:1628` `end_deposed_subscriptions`), naming no owner. As built, the group serves again as soon as the lease holds.
+Checking that the assignment still names this broker at its generation, and
+closing the group if it does not, is the broker's job and is not built yet.
 
 This keeps today's argument for a silent owner intact. The broker stops a
 margin before the control plane can declare it down, and the control plane
@@ -536,10 +536,7 @@ peers and no target, so it runs no driver. With the fast path its writes skip
 the propose queue, so it runs none. Snapshots are never built on a timer,
 only for purge, so it has no snapshot work in the background. openraft's
 channel sizes are configurable per group, and a memory group needs room for
-one writer's traffic, not a leader's. PR 3 pins the result with
-`an_idle_memory_group_stays_within_its_budget`, at a budget the maintainer
-sets (see "Decisions"). If openraft's core alone cannot meet it, the fallback
-is the memory member without openraft in "Alternatives".
+one writer's traffic, not a leader's.
 
 As built, a memory group runs no driver, no leadership task, no propose
 queue and no ticker, and openraft's tick, heartbeat, elections and snapshot
@@ -549,7 +546,9 @@ all of it is openraft's floor: each node spawns six tasks (its core, the
 state machine worker, a step-down watcher and three deadline notifiers) and
 allocates the first block of four channels, and no config setting turns
 these off. Smaller channel sizes do not help, because a channel's first
-block has a fixed size. The test pins 80 KiB until the budget is decided.
+block has a fixed size. That is the accepted cost: single-voter openraft
+groups ship in 0.8 at about 72 KB each, and
+`an_idle_memory_group_stays_within_its_budget` holds them under 80 KiB.
 
 ### The perf gate
 
@@ -749,7 +748,7 @@ work for data nobody reads back.
 **A memory member without openraft.** The engine runs the shard behind the
 same interface with no openraft instance. Cheapest at run time, but it is two
 member implementations behind one engine, the duplication this work removes.
-It is the fallback if PR 4's A/B or PR 3's idle budget cannot pass.
+The no-openraft fallback is deferred; see <issue>.
 
 **No re-placement on loss.** Make an in-memory shard wait for its owner like
 a durable RF 1 shard, so Raft alone fences it. It drops a documented
@@ -761,24 +760,20 @@ Settled on 2026-12-02: the control-plane lease stays as the fence; in-memory
 latency gates 0.8; #3482's single-voter path is in 0.8 (milestone v0.8.0) for
 memory groups. The fast path for durable RF 1 shards is #3482's own question.
 
+Settled after PR 3 measured it: an idle memory group costs about 72 KB, mostly
+openraft's tasks and channels, and that cost is accepted. The 32 KiB
+recommendation is dropped, the test bound is 80 KiB, and the no-openraft
+fallback is deferred; see <issue>.
+
 Still open:
 
-1. **The idle budget for a memory group.** Recommendation: 32 KiB, a quarter
-   of today's measured member, checked by
-   `an_idle_memory_group_stays_within_its_budget`. Memory groups count toward
-   the 5,000-member gate at that weight, not a full member's. If openraft's
-   core cannot get under it, take the memory member without openraft.
-   Measured in PR 3: about 72 KB, so openraft's core cannot get under 32 KiB
-   (see "Memory and tasks"). The choice is between accepting about 72 KB, a
-   little under two thirds of a full member, and the memory member without
-   openraft. The test holds the cost at 80 KiB meanwhile.
-2. **Does a standalone broker's in-memory stream move too?** A standalone
+1. **Does a standalone broker's in-memory stream move too?** A standalone
    broker has no lease and no placement, so its in-memory path has no
    ownership code to delete, but it is the default for anyone trying Felix.
    Recommendation: yes, last, after PR 6 and behind the same A/B, so there is
    one publish path; otherwise the old in-memory publish branch stays for
    standalone only.
-3. **Expose offsets on in-memory streams later?** A memory group has indexes
+2. **Expose offsets on in-memory streams later?** A memory group has indexes
    now, and with a group identity on the wire a subscriber could detect drops.
    Recommendation: not in this work; the wire stays byte-identical, and it is
    a separate feature with its own negotiated bit.

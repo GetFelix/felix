@@ -161,8 +161,8 @@ const PROCESS_RESERVE: usize = 8 * 1024 * 1024;
 /// together. The design asked for 32 KiB. This measures about 70 KB at the
 /// pinned openraft, nearly all of it openraft's own: its four channels'
 /// first blocks and the six tasks every node spawns, none of which its
-/// config turns off. So the bound pins that cost against growth, and
-/// whether it is low enough is the design's open question ("Decisions").
+/// config turns off. That cost is accepted ("Decisions" in the design), and
+/// the bound keeps it from growing.
 const MEMORY_GROUP_BUDGET: usize = 80 * 1024;
 /// How many memory groups the budget test opens.
 const MEMORY_GROUPS: usize = 200;

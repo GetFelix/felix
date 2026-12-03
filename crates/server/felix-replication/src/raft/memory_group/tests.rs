@@ -121,7 +121,7 @@ fn vote_from(from: MemberId, to: MemberId) -> RaftRequest {
 }
 
 /// A memory group has one voter for good: the runtime's membership calls
-/// refuse it, a peer's message is refused before any member sees it, and a
+/// find no Raft member for the shard (its slot holds none), a peer's message is refused before any member sees it, and a
 /// membership naming another member stops the group before it is in the log.
 #[tokio::test]
 async fn a_memory_group_refuses_a_second_voter() {
@@ -131,7 +131,7 @@ async fn a_memory_group_refuses_a_second_voter() {
 
     let formed = runtime.initialize(&shard(), both.clone()).await;
     assert!(
-        matches!(formed, Err(InitializeError::MemoryGroup)),
+        matches!(formed, Err(InitializeError::NoSuchGroup)),
         "a second member was not refused: {formed:?}"
     );
     let target = Target {
@@ -294,4 +294,53 @@ async fn a_closed_memory_group_frees_its_shard() {
     assert_eq!(runtime.memory_generation(&shard()), Some(2));
     runtime.shutdown().await;
     assert_eq!(runtime.memory_generation(&shard()), None);
+}
+
+/// One batch is one append: two written at once each take a run of
+/// consecutive indexes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_batches_each_land_contiguous() {
+    const RECORDS: u64 = 200;
+    let (runtime, _lease, _) = open(1).await;
+    let first = runtime
+        .write_memory(&shard(), 0, records(1))
+        .await
+        .expect("written");
+    let write = |runtime: GroupRuntime| {
+        tokio::spawn(async move {
+            runtime
+                .write_memory(&shard(), 0, records(RECORDS as usize))
+                .await
+                .expect("written")
+        })
+    };
+    let (a, b) = (write(runtime.clone()), write(runtime.clone()));
+    let (a, b) = (a.await.expect("a"), b.await.expect("b"));
+    let (low, high) = (a.index.min(b.index), a.index.max(b.index));
+    assert_eq!(
+        (low, high),
+        (first.index + RECORDS, first.index + 2 * RECORDS),
+        "the two batches interleaved"
+    );
+    runtime.shutdown().await;
+}
+
+/// openraft refuses a batch whole before appending any of it. A refusal
+/// after one of its entries was applied leaves that entry written, so the
+/// outcome is unknown and the write must not be retried as if nothing landed.
+#[test]
+fn a_refusal_after_an_applied_entry_is_outcome_unknown() {
+    let forward = || {
+        openraft::error::ClientWriteError::<ShardTypes>::ForwardToLeader(
+            openraft::error::ForwardToLeader::new(MemberId::new("a", 1), EmptyNode {}),
+        )
+    };
+    assert!(matches!(
+        super::refused(&forward(), false),
+        CommitError::NotAppended { .. }
+    ));
+    assert!(matches!(
+        super::refused(&forward(), true),
+        CommitError::LeadershipLost { .. }
+    ));
 }

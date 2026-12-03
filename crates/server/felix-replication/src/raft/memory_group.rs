@@ -29,8 +29,10 @@ use std::time::Duration;
 
 use felix_storage::raft_log::LogPoint;
 use felix_storage::raft_log::memory::MemLog;
+use futures::StreamExt;
 use openraft::async_runtime::watch::WatchReceiver;
-use openraft::error::{ClientWriteError, RaftError};
+use openraft::error::ClientWriteError;
+use openraft::raft::WriteOption;
 use openraft::{Config, Raft, ServerState, SnapshotPolicy};
 
 use super::propose::Record;
@@ -152,30 +154,42 @@ impl MemoryGroup {
 
     /// Write `records` and answer once they are applied, which at one voter
     /// is once they are in the log. `generation` is the one the caller was
-    /// routed at; zero takes any.
+    /// routed at; zero takes any. Returns the batch's last entry.
+    ///
+    /// The batch goes to openraft as one message, which appends all of it at
+    /// consecutive indexes or none of it, so concurrent batches never
+    /// interleave. A caller that stops waiting after that leaves the whole
+    /// batch written and unanswered.
     pub(crate) async fn write(
         &self,
         generation: u64,
         records: Vec<Record>,
     ) -> Result<LogPoint, CommitError> {
+        if records.is_empty() {
+            return Err(not_appended("it held no record"));
+        }
         self.admit(generation)?;
+        let mut results = self
+            .raft
+            .client_write_many(records.into_iter().map(command), WriteOption::default())
+            .await
+            // Not submitted: openraft had stopped.
+            .map_err(|_| not_appended("the memory group has stopped"))?;
         let mut last = None;
-        for record in records {
-            let written = self
-                .raft
-                .client_write(command(record))
-                .await
-                .map_err(write_error)?;
-            last = Some(LogPoint {
-                term: written.log_id.leader_id.term,
-                index: written.log_id.index,
-            });
+        while let Some(result) = results.next().await {
+            match result {
+                Ok(Ok(written)) => {
+                    last = Some(LogPoint {
+                        term: written.log_id.leader_id.term,
+                        index: written.log_id.index,
+                    });
+                }
+                Ok(Err(err)) => return Err(refused(&err, last.is_some())),
+                Err(_) => return Err(unanswered("the memory group stopped")),
+            }
         }
         self.answer()?;
-        last.ok_or(CommitError::NotAppended {
-            what: "write",
-            detail: "it held no record",
-        })
+        last.ok_or_else(|| unanswered("the memory group stopped"))
     }
 
     /// Stop admitting and answering. A write already admitted is refused at
@@ -307,10 +321,13 @@ fn unanswered(detail: &'static str) -> CommitError {
     }
 }
 
-fn write_error(err: RaftError<ShardTypes, ClientWriteError<ShardTypes>>) -> CommitError {
+/// What an entry's refusal means for its batch. openraft refuses a batch
+/// whole with `ForwardToLeader` before appending any of it; a refusal after
+/// an entry of the batch was applied leaves that entry written, so the
+/// outcome is unknown.
+fn refused(err: &ClientWriteError<ShardTypes>, applied_before: bool) -> CommitError {
     match err {
-        // A memory group never forwards: its one member leads or has stopped.
-        RaftError::APIError(ClientWriteError::ForwardToLeader(_)) => {
+        ClientWriteError::ForwardToLeader(_) if !applied_before => {
             not_appended("the memory group does not lead")
         }
         _ => unanswered("the memory group stopped"),
