@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796276170357,
+  "lastUpdate": 1796277004221,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -78208,6 +78208,58 @@ window.BENCHMARK_DATA = {
             "range": "10447.60",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1303746.11\nmean: 1301536.54\nstdev: 10447.60\ncv: 0.80%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e2159ea2352acc5f955f14d1e8590c4b6650c34e",
+          "message": "storage: every log writes format v9 and reads only v9; drop the v2 to v8 readers and the record_generations gate (#3387) (#3551)\n\n* storage: drop the v2 segment, v2/v4 index and v1-v4 producer snapshot readers (#3387, part)\n\n0.8 starts fresh. Readers now take only layouts a current writer produces:\n\n- Segments: version 2 is refused at open with SegmentVersion, naming the\n  shard, segment and version. The header is checked before any record, so\n  an old segment is never taken for a torn tail and cut. The v2-only\n  branches go: holds_marks and first_markable_offset.\n- Index files: only version 3, the one written, is read. Any other is not\n  trusted and is rebuilt from its segment, like any bad index.\n- Producer snapshot: only version 5 is read. An older one is ignored with a\n  warning naming the file and version, and the state is rebuilt from the log.\n\nSegment versions 3 to 8 stay readable: non-Raft logs (the broker's stream,\ncache and counter logs) still write them, so they are current layouts.\n\nSpec-Unaffected: removes readers for on-disk versions no 0.8 writer produces; no modelled behaviour changes.\n\n* storage: every log writes and reads only segment format v9 (#3387)\n\nDelete the record_generations fleet feature, its broker gate, the\nrecord-generations run_state marker and the join check. Every log writes\nv9 from its first segment; a log that is not a Raft log stamps its appends\nwith UNKNOWN_WRITER (0), which is never compared. Copied runs keep their\ngenerations, so the switch seal is still stamped with its generation.\n\nReaders for segment versions 3 to 8 are gone: any version but 9 is refused\nat open and nothing is cut. A committed vote no longer waits for a gate.\nThe head file and .gen files are written for every log.\n\nSpec-Unaffected: no TLA spec models the record_generations gate or the segment version; FelixRaftCond names it only as kept out by a fleet gate\n\n* storage: v9-only follow-ups: changelog, current comments, record layout drawing, old-index recovery test\n\nSpec-Unaffected: comments, docs and a test only; no behaviour change\n\n* Fix the merge with main and the inspect fixtures for v9 records\n\nThe v9 record header is 8 bytes larger, so the inspect tests' segments held\nthree records, not four. Derive the record size from RECORD_HEADER_LEN and\nsize the segment from it. Frame entries carry a plain generation now.\nRefresh doc line citations.\n\nSpec-Unaffected: test fixtures, doc citations and a type fix; no protocol or spec change\n\n* storage: the generation crash-point test rolls on size again\n\nThe test appended through a helper that never rolls, so the roll the old\nversion step-up forced no longer happened. Add a helper that rolls when the\nbatch does not fit, as a real append does, and use it there.\n\nSpec-Unaffected: test helper only",
+          "timestamp": "2026-12-02T21:20:56-08:00",
+          "tree_id": "0f5ec331acff897eb2eb77fd6136d1f299fc9145",
+          "url": "https://github.com/GetFelix/felix/commit/e2159ea2352acc5f955f14d1e8590c4b6650c34e"
+        },
+        "date": 1796277003524,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 422656,
+            "range": "29779.79",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 422656.00\nmean: 408099.15\nstdev: 29779.79\ncv: 7.30%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 422656,
+            "range": "29779.79",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 422656.00\nmean: 408099.15\nstdev: 29779.79\ncv: 7.30%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 95820.72,
+            "range": "5998.39",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 95820.72\nmean: 93255.31\nstdev: 5998.39\ncv: 6.43%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 958207.25,
+            "range": "59983.86",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 958207.25\nmean: 932553.09\nstdev: 59983.86\ncv: 6.43%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
