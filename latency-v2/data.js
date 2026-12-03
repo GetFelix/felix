@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796272993035,
+  "lastUpdate": 1796276166968,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -99264,6 +99264,72 @@ window.BENCHMARK_DATA = {
             "range": "120.08",
             "unit": "us",
             "extra": "trials: 5\nmedian: 348.00\nmean: 399.80\nstdev: 120.08\ncv: 30.03%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "210e9f1077ffab03c5252a742eb693f884fb585c",
+          "message": "test(raft): the idle-member memory test is a drift alarm at 96 KB; heap profile mode for the groups gate (#3272) (#3550)\n\n* ci: heap profile of one idle broker at N members under heaptrack (#3272)\n\nSpec-Unaffected: harness only\n\n* ci: longer harness waits under heaptrack (#3272)\n\nSpec-Unaffected: harness only\n\n* ci: heaptrack broker name fits pgrep's 15 characters (#3272)\n\nSpec-Unaffected: harness only\n\n* ci: heap profile script survives set -e on the unprofiled brokers (#3272)\n\nSpec-Unaffected: harness only\n\n* ci: heap profile with quiet logs and longer waits (#3272)\n\nSpec-Unaffected: harness only\n\n* ci: find the heaptrack output without ls and pipefail (#3272)\n\nSpec-Unaffected: harness only\n\n* ci: wait for the whole heaptrack stream; folded leak stacks (#3272)\n\nSpec-Unaffected: harness only\n\n* test: print the idle member cost when raft_memory passes; member_memory dispatch (#3272)\n\nSpec-Unaffected: harness only\n\n* test: raft_memory budget from Linux CI, asserted on Linux only; perf note for heap_profile (#3272)\n\nSpec-Unaffected: harness only\n\n* docs: memory budget is a 96 KB drift alarm; fix MEMBER_BUDGET citation\n\nSpec-Unaffected: doc text and citations only",
+          "timestamp": "2026-12-02T21:20:34-08:00",
+          "tree_id": "4e9e112bc972cac02854298399893357e9a013ae",
+          "url": "https://github.com/GetFelix/felix/commit/210e9f1077ffab03c5252a742eb693f884fb585c"
+        },
+        "date": 1796276153506,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 64,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 64.00\nmean: 64.40\nstdev: 0.89\ncv: 1.39%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 114,
+            "range": "1.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 114.00\nmean: 114.60\nstdev: 1.52\ncv: 1.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 143,
+            "range": "3.58",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 143.00\nmean: 142.40\nstdev: 3.58\ncv: 2.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 80,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 80.00\nmean: 79.80\nstdev: 0.84\ncv: 1.05%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 174,
+            "range": "3.74",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 174.00\nmean: 173.00\nstdev: 3.74\ncv: 2.16%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 273,
+            "range": "14.57",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 273.00\nmean: 274.60\nstdev: 14.57\ncv: 5.31%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
