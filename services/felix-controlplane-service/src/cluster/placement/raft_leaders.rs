@@ -79,9 +79,20 @@ impl Bound {
     fn allows(self, from: u32, to: u32) -> bool {
         to.saturating_add(2) <= from
             && match self.tier {
-                Tier::Share => from > self.floor && to < self.ceil,
+                Tier::Share => self.fits(from, to),
                 Tier::Excess => from > self.ceil,
             }
+    }
+
+    /// Whether a move made for the other count keeps this one inside its
+    /// share: the giver above the floor and the taker below the ceiling. A
+    /// stream move that left a broker past the totals' ceiling would have
+    /// the totals rule pull a shard back, and the reverse.
+    fn fits(self, from: u32, to: u32) -> bool {
+        match self.tier {
+            Tier::Share => from > self.floor && to < self.ceil,
+            Tier::Excess => true,
+        }
     }
 }
 
@@ -244,21 +255,39 @@ pub(super) fn raft_step<'a>(
         for tier in [Tier::Share, Tier::Excess] {
             let stream = Bound::stream(shares, tier);
             let cluster = Bound::cluster(shares, tier);
-            let over = |count: &dyn Fn(&str) -> u32, bound: Bound| {
-                fewest(count, &|to| bound.allows(count(leader), count(to)))
+            let of = |node: &str| leaders.of(key, node);
+            let total = |node: &str| leaders.total(node);
+            // The best taker for one count, held to the other's share. One
+            // that does not fit waits for a later pass rather than the shard
+            // going to the next best, which a later move would undo.
+            let best = |first: &dyn Fn(&str) -> u32,
+                        then: &dyn Fn(&str) -> u32,
+                        primary: Bound,
+                        secondary: Bound| {
+                members
+                    .iter()
+                    .copied()
+                    .filter(|to| primary.allows(first(leader), first(to)))
+                    .min_by_key(|node| {
+                        (first(node), then(node), u64::MAX - score(key, node), *node)
+                    })
+                    .map(|to| Some(to).filter(|to| secondary.fits(then(leader), then(to))))
             };
-            let for_stream = over(&|node| leaders.of(key, node), stream);
+            let for_stream = best(&of, &total, stream, cluster);
             moves.stream_wanted |= for_stream.is_some();
             // For the totals only where the stream's own spread does not get
             // worse, or the next pass's stream rule moves it straight back.
-            chosen = for_stream.or_else(|| {
+            let found = for_stream.or_else(|| {
                 moves
                     .cluster_moves
-                    .then(|| over(&|node| leaders.total(node), cluster))
+                    .then(|| best(&total, &of, cluster, stream))
                     .flatten()
-                    .filter(|to| leaders.of(key, to) < leaders.of(key, leader))
+                    .filter(|to| to.is_none_or(|to| of(to) < of(leader)))
             });
-            if chosen.is_some() {
+            // A best taker the other count holds back stops the totals rule
+            // from picking a second choice in this tier.
+            if let Some(Some(to)) = found {
+                chosen = Some(to);
                 break;
             }
             // A broker outside the set before an excess move within it, so a
@@ -530,39 +559,44 @@ fn balanced_outside<'a>(
                 )
             })
     };
-    let under = |count: &dyn Fn(&str) -> u32, bound: Bound, keep: &dyn Fn(&str) -> bool| {
+    // As within the set: the best taker with a seat, held to the other
+    // count's share, or none this pass.
+    let under = |count: &dyn Fn(&str) -> u32,
+                 then: &dyn Fn(&str) -> u32,
+                 bound: Bound,
+                 secondary: Bound,
+                 keep: &dyn Fn(&str) -> bool| {
         let mut candidates: Vec<&'a str> = outside
             .iter()
             .copied()
             .filter(|to| bound.allows(count(leader), count(to)) && keep(to))
             .collect();
-        candidates.sort_by_key(|node| (count(node), u64::MAX - score(key, node), *node));
+        candidates
+            .sort_by_key(|node| (count(node), then(node), u64::MAX - score(key, node), *node));
         candidates
             .into_iter()
             .find_map(|to| seat_for(to).map(|from| (to, from)))
+            .map(|(to, from)| secondary.fits(then(leader), then(to)).then_some((to, from)))
     };
     // An RF 1 move copies the whole log, so it serves the stream's spread
     // only where the totals hold too. Otherwise a fresh cluster, placed
     // even on totals, trades one shard each way between two brokers.
-    let for_stream = under(
-        &|node| leaders.of(key, node),
-        Bound::stream(shares, tier),
-        &|to| !single || leaders.total(to) < leaders.total(leader),
-    );
+    let (stream, cluster) = (Bound::stream(shares, tier), Bound::cluster(shares, tier));
+    let of = |node: &str| leaders.of(key, node);
+    let total = |node: &str| leaders.total(node);
+    let for_stream = under(&of, &total, stream, cluster, &|to| {
+        !single || total(to) < total(leader)
+    });
     moves.stream_wanted |= for_stream.is_some();
     // As for a member: the totals only where the stream's spread holds.
-    let (to, from) = for_stream.or_else(|| {
+    let found = for_stream.or_else(|| {
         moves
             .cluster_moves
-            .then(|| {
-                under(
-                    &|node| leaders.total(node),
-                    Bound::cluster(shares, tier),
-                    &|to| leaders.of(key, to) < leaders.of(key, leader),
-                )
-            })
+            .then(|| under(&total, &of, cluster, stream, &|to| of(to) < of(leader)))
             .flatten()
     })?;
+    // As for a member: a taker the other count holds back is waited for.
+    let (to, from) = found?;
     if moves.recovering || existing.nodes().any(|node| !is_serving(node)) {
         return Some(Decision::Waiting(Blocked::Recovering));
     }
@@ -644,6 +678,9 @@ fn relay<'a>(
         .copied()
         .filter(|node| domain(eligible, node) != zone)
         .filter(|node| leaders.of(key, node) <= shares.ceil.min(led - 1))
+        .filter(|node| {
+            leaders.total(leader) > shares.cluster_floor && leaders.total(node) <= shares.cluster
+        })
         .min_by_key(|node| (leaders.of(key, node), u64::MAX - score(key, node), *node))
 }
 
