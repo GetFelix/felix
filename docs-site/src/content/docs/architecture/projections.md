@@ -15,13 +15,13 @@ named below still exists.
 
 ![One append-only log read three ways at once. Records carrying a key and a value are appended with ascending offsets. A stream marker advances across every record in order; a queue marker advances over the same records but trails, moving only as they are acknowledged; and a cache is not one position but one marker per key, each jumping to that key's newest record. Records superseded by a later write to the same key are marked as dead for the cache alone, and the stream still reads them.](/diagrams/three-readings.svg)
 
-A stream, a queue and a cache are **three ways of pointing into one log**, and
+A stream, a queue and a cache are three ways of pointing into one log, and
 they run at the same time over the same bytes:
 
-- a **stream** marker sweeps every record, in the order it was written;
-- a **queue** marker covers the same records but trails, because it moves only
+- a stream marker sweeps every record, in the order it was written;
+- a queue marker covers the same records but trails, because it moves only
   as records are acknowledged;
-- a **cache** is one marker per key, each jumping to that key's newest record and leaving the older ones
+- a cache is one marker per key, each jumping to that key's newest record and leaving the older ones
   behind.
 
 So only the cache treats an older record as dead. Compaction reclaims
@@ -34,14 +34,14 @@ can disturb another.
 Every semantic gets the same four things from the log, and none of them
 reimplements any of it:
 
-- **Durability.** Records are fsynced according to the stream's policy, and a
+- Durability. Records are fsynced according to the stream's policy, and a
   record acknowledged as durable is on disk.
-- **Recovery.** A torn tail is repaired at startup; interior corruption refuses
+- Recovery. A torn tail is repaired at startup; interior corruption refuses
   to start rather than silently losing acknowledged records.
-- **Placement and routing.** Every shard of every stream and cache has one
+- Placement and routing. Every shard of every stream and cache has one
   leader, chosen by rendezvous hashing. A broker that receives a request for a
   shard it does not lead forwards it or refuses.
-- **Replication.** The leader ships records at their offsets; a follower checks
+- Replication. The leader ships records at their offsets; a follower checks
   each batch begins at its tail.
 
 A new leader writes a generation-start record before it serves. It takes an
@@ -83,7 +83,7 @@ at that offset.
   it is behind. That lets a promoted follower serve records that arrived by replication instead of through a put.
 
 Compaction copies the live set forward and drops superseded and expired
-records. It **appends the live set at the tail** rather than renumbering from
+records. It appends the live set at the tail instead of renumbering from
 zero, so an offset names the same record for the life of the shard, then
 deletes the sealed segments below the point it copied from. It runs on a
 background task with its own I/O budget, so no write waits for it, and a crash
@@ -136,27 +136,27 @@ operator's redrive works there.
 
 ### What a queue does not promise
 
-**Order.** A shared cursor gives it up the moment two consumers hold adjacent
+Order. A shared cursor gives it up the moment two consumers hold adjacent
 records, and a redelivery reorders regardless of how many consumers there are.
 A queue in Felix preserves the order records were *handed out* in, and nothing
 about the order they are finished in.
 
-**A consumer per group.** A group is bound to the shard the caller names, and
+A consumer per group. A group is bound to the shard the caller names, and
 nothing assigns shards across a group's consumers. Scaling one past a single
 consumer per shard is the application's job today.
 
-**Exactly-once.** A record can be delivered twice: after a claim lapses, after a
-leader is lost, or after a redrive. Every consumer has to be able to see the
+Exactly-once. A record can be delivered twice: after a claim lapses, after a
+leader is lost, or after a redrive. Every consumer has to cope with seeing the
 same record again.
 
 ## Where this stops being true
 
 The claims above are the ones with tests. These are the known gaps:
 
-- **Retention outranks a group.** A record trimmed before a group reached it is
+- Retention outranks a group. A record trimmed before a group reached it is
   skipped, and the group moves past. A retention window shorter than a group is
   allowed to fall behind loses work.
-- **Dead letters in a per-group log do not travel.** Dead letters ship in one
+- Dead letters in a per-group log do not travel. Dead letters ship in one
   log per stream shard, which the replication driver walks. A per-`(stream,
   group)` dead-letter log is still read and still discardable, but the driver
   cannot enumerate those logs, so it never ships them. On a shard carrying one,

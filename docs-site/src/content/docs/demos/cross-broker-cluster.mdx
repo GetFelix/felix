@@ -33,22 +33,22 @@ client does nothing special: it connects to a broker and publishes.
 
 **`published "hello" to orders via broker-0 → forwarded to broker-2 → acknowledged`**
 
-`broker-0` received the publish, resolved that
-`broker-2` owns the shard, sent it there over the internal protocol, waited for
-`broker-2` to write it durably, and only then acknowledged. The record then
-appears in the subscriber pane, attached to `broker-2`.
+`broker-0` received the publish and worked out that `broker-2` owns the shard.
+It sent the record there over the internal protocol, waited for `broker-2` to
+write it durably, and only then acknowledged. The record then appears in the
+subscriber pane, attached to `broker-2`.
 
 **`published "direct" to orders via broker-2 (the owner) — written locally, no hop`**
 
-The same command aimed at the owner, so there is no hop. The forward happens
-only when it has to, and the client sees the same result either way.
+The same command aimed at the owner, so there is no hop. Felix forwards only
+when it has to, and the client sees the same result either way.
 
 **The two bursts at the end.** Six records sent one at a time arrive in order.
 Twenty-four sent twelve at a time do not (`par-004`, `par-006`, `par-005` and so
-on). This is expected. Concurrent publishes through different brokers have no
+on). That is expected. Concurrent publishes through different brokers have no
 defined relative order, and the owner assigns offsets as it commits them. Felix
-keeps each publisher's own sequence in order, but not the order across three
-racing publishers.
+keeps each publisher's own sequence in order, but it cannot order three racing
+publishers against each other.
 
 ## Running it yourself
 

@@ -52,7 +52,7 @@ use one position and cannot disagree about what happened.
 
 Gaps are visible. Every event on a durable stream carries its log offset, and a
 jump between consecutive offsets, less any `skipped_before`, tells a reader its
-queue dropped events. A reader never has to guess whether it missed a record.
+queue dropped events, so a reader can tell when it missed a record.
 
 Replay by time is built in. Records carry the broker's append time, and
 `offset_for_time` returns the first offset at or after a time on a shard, so
@@ -100,12 +100,11 @@ consecutive offsets, less any `skipped_before` the event reports, means the
 subscriber's queue dropped events, which is how a reader notices a gap instead of
 silently missing records.
 
-Records carry the time the broker
-appended them, so you can look up the first offset at or after a time and replay
-from there. A durable stream can also store the principal that published each record,
-the subject of the token the broker accepted the write from, so replay says who
-wrote what. Producers can be idempotent, so a retried publish does not
-appear in the log twice.
+Records carry the time the broker appended them, so you can look up the first
+offset at or after a time and replay from there. A durable stream can also store
+the principal that published each record, the subject of the token the broker
+accepted the write from, so replay says who wrote what. Producers can be
+idempotent, so a retried publish does not appear in the log twice.
 
 ## Example
 

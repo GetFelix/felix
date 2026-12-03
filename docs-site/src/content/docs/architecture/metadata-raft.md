@@ -19,8 +19,8 @@ tell when it reaches another. `GET /v1/cluster/identity` returns it.
 The failure handling is covered by tests. Three instances under continuous
 broker traffic come through rolling restarts, a leader killed with SIGKILL, a
 leader frozen past several elections and then thawed, and a member whose
-volume is wiped, with **zero failed calls, and every acknowledged write
-present on every member afterwards**. The faults injected are the ones a single
+volume is wiped, with zero failed calls, and every acknowledged write
+present on every member afterwards. The faults injected are the ones a single
 machine can produce; multi-machine fault injection is not covered. The design
 record, with the alternatives considered and the problems found while building
 it, is
@@ -40,27 +40,25 @@ flowchart LR
 
 ## Design choices
 
-- **The broker contract is frozen.** Snapshots, change feeds, heartbeats and
+- The broker contract is frozen. Snapshots, change feeds, heartbeats and
   leases keep their shape. The design lives entirely behind the store
   traits where the memory/Raft split already lives, and the same
   contract test suites run against both backends.
-- **The state machine is the in-memory store.** `InMemoryStore` already
+- The state machine is the in-memory store. `InMemoryStore` already
   implements every store trait; Raft puts a command log in front of it.
   Commands are API-shaped (`CreateStream`, `RegisterNode`,
-  `BootstrapTenantAuth`), so every check-then-act race is closed by the log's
-  total ordering.
-- **Apply is deterministic.** Timestamps are stamped at propose time and
+  `BootstrapTenantAuth`), so the log's total ordering closes every check-then-act race.
+- Apply is deterministic. Timestamps are stamped at propose time and
   generated values are carried in the command, so three instances applying
   the same log reach byte-identical state. A test asserts exactly that.
-- **Reads stay local; writes go through the leader.** Broker watches are
+- Reads stay local; writes go through the leader. Broker watches are
   pull-based and eventually consistent by contract, so followers serve them.
-  The expiry sweep and shard placement run only on the leader, so there is
-  only ever one sweep.
-- **Leases keep their arithmetic.** The Raft leader is the lease grantor; a
+  The expiry sweep and shard placement run only on the leader, so only one sweep ever runs.
+- Leases keep their arithmetic. The Raft leader is the lease grantor; a
   new leader learns every outstanding grant from the log and waits out the
   same safety margin before granting again. Data-plane fencing is
   unchanged: it still rests on the assignment generation.
-- **Raft is fine here even though stream replication rejected it.** The
+- Raft is fine here even though stream replication rejected it. The
   [replication design](https://github.com/GetFelix/felix/blob/main/docs/replication-design.md)
   rejected Raft for stream payloads because Raft truncates divergent log
   suffixes and the segment store never rewrote records. It now cuts a log
@@ -103,11 +101,11 @@ FELIX_RAFT_TLS_CA=/etc/felix/raft/ca.crt
 FELIX_RAFT_INITIAL_CLUSTER_STATE=new   # first start of the cluster only
 ```
 
-Every member must carry the **same** peers map (initializing two disjoint
-member sets is how split brain is manufactured), and the data directory
-must survive restarts, because that is what makes a restart a rejoin.
+Every member must carry the same peers map, because initializing two disjoint
+member sets creates a split brain. The data directory must also survive
+restarts, because that is what makes a restart a rejoin.
 
-The Raft RPCs are served on their own **peer listener**
+The Raft RPCs are served on their own peer listener
 (`FELIX_RAFT_BIND_ADDR`), and `FELIX_RAFT_PEERS` names each member's peer
 listener, not its API port. Every peer request must name the cluster, or it
 is refused before any route runs. Expose the peer port to the other members
@@ -215,16 +213,16 @@ new ones only answer authenticated ones on the peer port. Restart every
 member together (set `FELIX_RAFT_CLUSTER_ID` to any stable name; existing
 data dirs adopt it). Metadata writes pause for the restart; brokers keep
 serving. A release that adds a Raft command has its own rule, in
-[the design doc](https://github.com/GetFelix/felix/blob/main/docs/metadata-raft-design.md#upgrading). Writes reaching
-a follower forward to the leader invisibly; the expiry sweep and shard
+[the design doc](https://github.com/GetFelix/felix/blob/main/docs/metadata-raft-design.md#upgrading). Writes that reach
+a follower are forwarded to the leader invisibly; the expiry sweep and shard
 placement run only on the leader, confirmed by a linearizable check each
 tick. A proposal that cannot commit (no leader, quorum lost) fails after a
-bounded deadline (default 10s) rather than hanging, and the API answers it
+bounded deadline (default 10s) instead of hanging, and the API answers it
 `503` with code `unavailable`. The write
 may still have committed after the deadline, so a retried create can answer
 `409`.
 
-Timings are tunable when the defaults (150ms heartbeat, 600–1200ms election
+Timings are tunable when the defaults (150ms heartbeat, 600 to 1200ms election
 window, snapshot every 500 entries) don't fit: `FELIX_RAFT_HEARTBEAT_MS`,
 `FELIX_RAFT_ELECTION_TIMEOUT_MIN_MS` / `_MAX_MS`,
 `FELIX_RAFT_SNAPSHOT_LOGS_SINCE_LAST`, `FELIX_RAFT_LOGS_KEPT_BEHIND_SNAPSHOT`,
@@ -283,7 +281,7 @@ the group or this member stops leading.
 ### Leader deploys pause writes for one election
 
 The control plane does not hand leadership over before a member stops, so a
-rolling deploy that restarts the current **leader** pauses metadata writes
+rolling deploy that restarts the current leader pauses metadata writes
 for one election timeout (~1.2s at defaults) while a successor elects
 itself. Reads keep
 serving, followers restart with no pause, and brokers are unaffected: they
@@ -296,7 +294,7 @@ pause is expected behaviour.
 
 ### Deploying on Kubernetes
 
-The design assumes a StatefulSet with one PVC per member and a headless
+The design needs a StatefulSet with one PVC per member and a headless
 service for stable peer names:
 
 ```yaml
@@ -385,8 +383,8 @@ always had, fed by a versioned command set with one API-shaped command per
 mutation. Heartbeat and expiry carry their timestamps and bootstrap carries
 its candidate signing keys, so nothing inside apply reads a clock or
 generates a value. The determinism harness applies a
-full-coverage command script to two machines and requires **byte-identical
-snapshots**, so change events published in HashMap order, or anything else
+full-coverage command script to two machines and requires byte-identical
+snapshots, so change events published in HashMap order, or anything else
 that differs between members, fails the test. On a real three-node group, eight
 concurrent tenant bootstraps come out with exactly one winner and three
 byte-identical replicas, settled by nothing but the order the log assigned.
@@ -427,8 +425,8 @@ deliberately travel one channel to one authority. The 15 s liveness timeout is t
 lease, and a `Leader` shard has to wait it out (plus a 3.75 s margin) before
 another broker may lead, so faster detection buys nothing safety uses. The
 hybrid's lease-free `Quorum` stream failed over in about 5 s on its followers'
-word. And SWIM's constant-load advantage pays off at
-hundreds of nodes rather than tens. The full decision, including the asymmetric
+word. And SWIM's constant-load advantage only pays off at
+hundreds of nodes, not tens. The full decision, including the asymmetric
 reachability gap that peer-reachability reports would cover more cheaply and
 the triggers for reopening, is in
 [`docs/control-plane.md`](https://github.com/GetFelix/felix/blob/main/docs/control-plane.md#why-liveness-stays-centralized-swim-considered).

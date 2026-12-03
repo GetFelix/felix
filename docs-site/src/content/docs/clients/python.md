@@ -81,9 +81,9 @@ The provider is a callable that takes no arguments and returns the token as a
 to have the first connect call the provider (`None` or `""` counts as none), or
 pass a token you already hold to have it used first.
 
-**When it is called.** When a stream is about to authenticate and the client
-holds no token, the held one is due for replacement, or a broker just refused
-it. An idle client makes no calls, and there is no timer. The client never runs
+**When it is called.** The client calls it when a stream is about to
+authenticate and it holds no token, the held one is due for replacement, or a
+broker just refused it. An idle client makes no calls, and there is no timer. The client never runs
 two calls at once: streams that open together wait on one and share its token.
 That is also what makes it safe to rotate a refresh token inside the provider.
 `with_identity` authenticates its streams before it returns, so it calls the
@@ -568,7 +568,7 @@ Each `ShardPublish` has the `shard`, the `records` positions (in the order you p
 
 ### Idempotent producers
 
-At-least-once *without* the duplicate. `client.producer()` asks the broker for a
+This gives you at-least-once *without* the duplicate. `client.producer()` asks the broker for a
 producer id and returns a `Producer`. It numbers its batches per shard, and the
 shard's leader answers a number it already holds from memory instead of
 appending, so a batch that got no answer can be sent again and lands once, across
@@ -787,8 +787,8 @@ while position < end:
 
 ### Offsets are how you notice a drop
 
-Subscriber queues shed under the default policy rather than blocking the
-publisher. On a durable stream a reader that falls behind does not lose
+Under the default policy a full subscriber queue sheds records, so the
+publisher never blocks. On a durable stream a reader that falls behind does not lose
 records: the broker or this client ends the subscription at the first drop,
 and the subscription resubscribes after the last record it delivered,
 catching up from the log. A shard reader of a sharded subscription reports the
@@ -814,7 +814,7 @@ with client.subscribe("t1", "default", "events") as events:
         handle(event.payload)
 ```
 
-That is worth writing even when you do not resume from offsets. It is the only
+Write this check even when you do not resume from offsets. It is the only
 signal that the queue overflowed.
 
 ### A consumer that survives a restart
@@ -857,8 +857,8 @@ def run(client, checkpoint, handle):
 ```
 
 `handle` runs before the checkpoint is saved, so a crash between the two
-repeats one record rather than losing it. The two `except` clauses do
-different things. The recovery differs, so the error types differ.
+repeats one record instead of losing it. The two `except` clauses recover
+differently, which is why they are separate error types.
 
 ## Errors you can act on
 
@@ -974,9 +974,8 @@ the claim has lapsed and the record has gone out again, the nack is refused
 with `stale_claim` rather than taking it from the consumer now holding it.
 
 `record.attempts` counts deliveries **including this one**, so `1` is a first
-attempt and anything higher is a redelivery. It is how a consumer tells a retry
-from a first try, which is worth branching on before doing anything expensive or
-side-effecting:
+attempt and anything higher is a redelivery. Use it to tell a retry from a first
+try before you do anything expensive or side-effecting:
 
 ```python
 for record in records:
@@ -996,7 +995,7 @@ after a rebalance moves the shard, so any broker address works.
 
 ### Dead letters
 
-Past the attempt bound a record is set aside rather than retried forever:
+Once a record passes the attempt bound, the group sets it aside instead of retrying it forever:
 
 ```python
 for offset in client.group_dead_letters("t1", "default", "orders", shard, "billing"):
@@ -1250,19 +1249,19 @@ def mirror(client, roster):
             return                               # the broker ended the watch
 ```
 
-Three things in that example matter:
+The example relies on three things:
 
-- **`retained_count`** tells you the moment your state is complete. Without it
+- `retained_count` tells you the moment your state is complete. Without it
   you are guessing when to start trusting the map.
-- **`value is None` means removed**, and is deliberately distinguishable from
-  an empty value. A watcher mirroring a cache has to tell those apart.
-- **`CacheWatchLagged` is a value, not an exception.** Re-watching from
+- `value is None` means removed, and you can tell it from an empty value. A
+  watcher mirroring a cache has to tell those apart.
+- `CacheWatchLagged` is a value, not an exception. Re-watching from
   `resume_from` is gapless. `CacheWatchShardMoved` is only a notice: the watch
   follows its shard to the new owner and carries on, with no change repeated
   or skipped.
 
 A prefix watch with `watch_cache` reads **one shard**. On a multi-shard cache
-the broker refuses a prefix watch that names no shard, rather than quietly
+the broker refuses a prefix watch that names no shard, instead of quietly
 reading shard 0; the next section covers a cache with several.
 
 ### A prefix across every shard
@@ -1353,7 +1352,7 @@ except felix.EventCountError as err:
     raise
 ```
 
-Both are mistakes in the ops, so the example logs and re-raises rather than
+Both are mistakes in the ops, so the example logs and re-raises instead of
 retrying. Both are subclasses of `CommitError`, itself a `FelixError`. Failures after the
 commit was sent are the ordinary classes above; note that a commit is **not
 idempotent**, so an `OutcomeUnknownError` means it may already be written.
@@ -1504,7 +1503,7 @@ with client.subscribe_sharded("t1", "default", "orders") as stream:
             log.info("shard %d: stream deleted", item.shard)
 ```
 
-Resuming is a **map**, not a number, because offsets are per shard.
+Resuming takes a map of shard to offset, because offsets are per shard.
 `positions()` returns `{shard: last offset handled}`; pass it back as `resume=`
 and each listed shard continues after its offset:
 
@@ -1588,8 +1587,8 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
     offsets = list(pool.map(publish, payloads))
 ```
 
-Creating a client per thread is the thing to avoid: each is a QUIC endpoint
-with its own connection pool, and they do not share discovery.
+Do not create a client per thread. Each one is a QUIC endpoint with its own
+connection pool, and they do not share discovery.
 
 ## What is not wrapped
 
@@ -1601,6 +1600,6 @@ The [Rust client](/clients/rust/) has one thing this binding does not wrap:
 
 Python passes every required scenario in the
 [client conformance catalogue](/clients/overview/#the-conformance-suite),
-and CI is gated on it. The suite runs against a real three-node cluster rather
-than a mock, because what it checks (reconnection, redirect-following, offset
+and CI is gated on it. The suite runs against a real three-node cluster, not
+a mock, because what it checks (reconnection, redirect-following, offset
 accounting) only exists in a cluster.

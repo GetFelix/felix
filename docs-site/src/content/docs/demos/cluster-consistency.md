@@ -7,7 +7,7 @@ description: "The same fault put to both consistency levels on a real three-node
 
 [`Quorum` and `Leader`](/architecture/semantics/#consistency-how-many-brokers-must-hold-it)
 are one field on a stream. This demo puts the **same fault** to both and shows
-what that field actually bought.
+what that field buys you.
 
 ```bash
 task cluster:consistency
@@ -55,8 +55,8 @@ killed, those records go with it:
 ```
 
 The demo fills in the broker names and the counts, which differ from run to
-run. What does not change is their shape: the
-missing records are the last ones acknowledged, with no gap before them. Once
+run. The shape stays the same: the missing records are the last ones
+acknowledged, with no gap before them. Once
 the lease runs out the leader answers a `Leader` publish as it would a
 `Quorum` one, so the loss is bounded by the lease.
 
@@ -70,8 +70,8 @@ leader whichever level the stream has.
 | **Quorum** | a majority holds the record | nothing that was acknowledged |
 | **Leader** | the leader has written it, while its lease holds | what it acknowledged alone |
 
-`Leader` is the default because one round trip beats two and most streams would
-rather have the latency than the guarantee. Set `consistency: Quorum` on the
+`Leader` is the default because one round trip is faster than two, and most
+streams would rather have the speed. Set `consistency: Quorum` on the
 ones that must keep every acknowledged record across a failover.
 
 ## Its counterpart

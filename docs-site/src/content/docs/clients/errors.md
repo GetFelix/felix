@@ -5,7 +5,7 @@ description: "Every broker error code and retry class, and the exception or stat
 
 A broker that refuses a request sends two things: a **code** that says what went wrong, and a **retry class** that says what the caller may do about it. This page shows what each client gives you for each of them, so you can write the same error handling in any language.
 
-The [Error Codes Reference](/reference/error-codes/) explains each code, its cause and the detail reasons. This page only maps them to client types.
+The [Error Codes Reference](/reference/error-codes/) explains each code, its cause and the detail reasons. This page maps them to client types.
 
 ## Act on the retry class first
 
@@ -19,11 +19,11 @@ Branch on the class, not the code. A client that does not know a newer code stil
 | `outcome_unknown` | It may have been applied. Resend only an idempotent request. | `outcome_unknown(&err)`, `AckLost` | `OutcomeUnknownError` | `OutcomeUnknownError` | `OutcomeUnknown` property | `FELIX_STATUS_OUTCOME_UNKNOWN` |
 | `fatal` | Sending it again fails the same way. | `RetryClass::Fatal` | `err.retry == "fatal"` | `err.retry === "fatal"` | other statuses | other statuses |
 
-The clients retry `retry`, `retry_after` and `redirect` themselves before an error reaches you. What you see is what was left after that. See [Building Resilient Clients](/clients/resilient-clients/).
+The clients retry `retry`, `retry_after` and `redirect` themselves before an error reaches you, so you only see what is left after that. See [Building Resilient Clients](/clients/resilient-clients/).
 
 In C#, `IsRetryable` is true for `Connection`, `ShardUnavailable` and `Overloaded`. `NotFound` is not retryable there, even though the broker sends `not_found` with the `retry_after` class.
 
-The C ABI reports one status per call and has no field for the broker's class. It folds the class into the status, as the table shows.
+The C ABI reports one status per call and has no field for the broker's class, so it folds the class into the status, as the table shows.
 
 ## Error codes
 
