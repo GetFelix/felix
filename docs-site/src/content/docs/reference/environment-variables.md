@@ -430,7 +430,9 @@ it is queued.
   commit
 - `0`, `false`, `no`, `off`: ack on accept for every stream. This
   is faster, but an acknowledged record can be lost if the broker crashes, or
-  its cluster lease lapses, before the record is written
+  its cluster lease lapses, before the record is written. The ack can also
+  arrive before the record is readable, so a read or a subscription from an
+  offset right after the ack may not find it yet
 - any other value: logged as a warning, and the default is kept
 
 A shard on Raft ignores this setting: its publishes
