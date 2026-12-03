@@ -188,11 +188,6 @@ The short version:
 
 **Open**
 
-- **Hybrid replication does not check membership per request.** On the
-  hybrid engine, a broker with a certificate from the internal CA can send
-  fetch, replicate, fence and seal requests to a replica set it is not in;
-  only the ballot and generation bound them
-  ([#2920](https://github.com/GetFelix/felix/issues/2920)).
 - **A compromised broker can replay what it was shown.** It can forward a
   client's token and certificate chain until either expires. Closing that
   needs proof that the client holds its key

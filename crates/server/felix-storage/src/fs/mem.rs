@@ -238,9 +238,14 @@ impl Tree {
             }
             None => return Err(not_found()),
         };
+        // Frame segments too, so an armed cut tears a Raft frame log's
+        // appends as it does a record log's.
         let segment = name
             .to_str()
-            .and_then(crate::segment::parse_segment_file_name)
+            .filter(|name| {
+                crate::segment::parse_segment_file_name(name).is_some()
+                    || crate::segment::frame::parse_frame_segment_file_name(name).is_some()
+            })
             .map(|_| Arc::from(path));
         if segment.is_some() && !UNOBSERVED.get() {
             let mut opened = self.opened.lock();

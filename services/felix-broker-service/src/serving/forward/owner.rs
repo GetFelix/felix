@@ -314,6 +314,17 @@ impl ForwardingHandler {
                         .await
                         .into_publish_answer(correlation_id);
                 }
+                // The lease lapsed after the claim: a successor may own the
+                // shard without this write, so its outcome is unknown.
+                if let Err(err) = self.ingress.fence().answer_lease() {
+                    metrics::record_served(metrics::OUTCOME_ERROR);
+                    let code = if publish.producer.is_some() {
+                        ErrorCode::LeadershipLost
+                    } else {
+                        ErrorCode::StorageFailed
+                    };
+                    return error(correlation_id, code, err.to_string());
+                }
                 metrics::record_served(metrics::OUTCOME_OK);
                 InternalMessage::ForwardPublishOk(ForwardPublishOk::new(
                     correlation_id,
@@ -777,6 +788,12 @@ impl ForwardingHandler {
                 });
             }
         };
+        // The write is in the store, but a successor may own the shard by now
+        // without it: the outcome is unknown, as on Raft.
+        if writes && let Err(err) = self.ingress.fence().answer_lease() {
+            metrics::record_served(metrics::OUTCOME_ERROR);
+            return cache_error(correlation_id, ErrorCode::LeadershipLost, err.to_string());
+        }
 
         metrics::record_served(metrics::OUTCOME_OK);
         if let (Some(mint), Some(outcome)) = (mint, outcome) {
@@ -1155,6 +1172,9 @@ impl ForwardingHandler {
                     .await;
                 drop(_fenced);
                 match added {
+                    Ok(_) if let Err(err) = self.ingress.fence().answer_lease() => {
+                        Err((ErrorCode::LeadershipLost, err.to_string()))
+                    }
                     Ok((sum, _)) => Ok(Some(sum)),
                     Err(err) => Err((ErrorCode::Unavailable, err.to_string())),
                 }

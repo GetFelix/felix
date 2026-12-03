@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 
+use super::RaftStore;
 use super::{LogPoint, Shared};
 use crate::log::Offset;
 
@@ -27,7 +28,7 @@ impl Synced {
     }
 }
 
-impl<K> Shared<K> {
+impl<K, S: RaftStore> Shared<K, S> {
     /// Raise `flushed` to `last` once the log's own syncs cover `target`,
     /// after every append handed here before it.
     pub(super) fn raise_when_synced(&self, target: Offset, last: LogPoint) {

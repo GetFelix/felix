@@ -951,8 +951,20 @@ named `<first index, 20 digits>.frames` with the index beside it as
   so offsets still equal indexes. An append stamped with any other base is
   refused before anything is written, and a segment whose header does not
   start at the previous segment's next index and derived offset fails the
-  open. Only an empty log's start and a restart after a snapshot set a base
-  that is not derived.
+  open. The same holds for every frame inside a segment when the open scans
+  it. Only an empty log's start, a restart after a snapshot and a re-form
+  epoch's first entry set a base that is not derived.
+- **A re-form epoch starts a segment past its base.** The caller names each
+  epoch start from the copy's `raft-epoch` file: where the base ends (next
+  index and next offset) and where the epoch's first entry goes. The epoch's
+  first entry may then start past the log's end only when the log ends
+  exactly at that base and the purged id is the entry just before the
+  epoch, which is how a re-form's start leaves a copy. It begins a new
+  segment, and the base stays below the purged id. The open accepts a
+  segment past the one before it only for the same pair, so an append and a
+  reopen agree on what is a jump. The segment header carries no flag for
+  it, since the epoch file records the jump, and a Raft log of frames has
+  no gap segments.
 - **A segment is synced before the next is created.** So only the newest
   segment can have a torn tail. A sealed segment with one fails the open.
 - **Sealed segments open by their tail.** Their index is loaded and only

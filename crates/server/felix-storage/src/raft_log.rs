@@ -1,4 +1,4 @@
-//! A [`DiskLog`] read as an openraft log: one record is one entry, the
+//! A log of records read as an openraft log: one record is one entry, the
 //! record's offset is the entry's index, and the generation in the record's
 //! header gives its term.
 //!
@@ -38,6 +38,7 @@ mod codec;
 pub mod entry_frame;
 mod flush_queue;
 pub mod frame_log;
+mod frame_store;
 pub(crate) mod held;
 mod hide;
 pub mod memory;
@@ -49,6 +50,7 @@ pub(crate) mod snapshot;
 mod synced;
 pub(crate) use crate::state_file;
 mod slow;
+mod store;
 mod tail_cache;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -59,6 +61,7 @@ mod written;
 pub use crate::disk_log::CarriedFloor;
 pub use codec::EntryCodec;
 pub(crate) use codec::{LogEntry, record_from_entry};
+pub use frame_store::{FramePending, FrameStore, FrameStoreConfig};
 /// The leader id in a log id: for this log, the term. Named in the bounds
 /// of everything generic over [`LogTypes`].
 pub use openraft::type_config::alias::CommittedLeaderIdOf;
@@ -80,6 +83,7 @@ use openraft::type_config::alias::LogIdOf;
 
 use self::flush_queue::FlushQueue;
 use self::hide::{Bounds, Covering, PastSnapshot};
+pub(crate) use self::store::RaftStore;
 use self::tail_cache::Tail;
 use crate::DiskLog;
 use crate::disk_log::WriterAt;
@@ -123,10 +127,11 @@ where
 {
 }
 
-/// A [`DiskLog`] as an openraft log. Cheap to clone; every clone and every
-/// [`LogReader`] reads the same log.
-pub struct RaftLog<C, K> {
-    shared: Arc<Shared<K>>,
+/// A log of records as an openraft log, kept in a [`DiskLog`] unless `S`
+/// names another store. Cheap to clone; every clone and every [`LogReader`]
+/// reads the same log.
+pub struct RaftLog<C, K, S: RaftStore = DiskLog> {
+    shared: Arc<Shared<K, S>>,
     types: std::marker::PhantomData<fn() -> C>,
 }
 
@@ -182,8 +187,8 @@ impl Positions {
     }
 }
 
-struct Shared<K> {
-    log: DiskLog,
+struct Shared<K, S: RaftStore = DiskLog> {
+    log: S,
     codec: K,
     positions: Positions,
     /// The last purged entry.
@@ -193,7 +198,7 @@ struct Shared<K> {
     covering: std::sync::OnceLock<Covering>,
     /// Appends whose callback has not fired. A truncation waits for it to
     /// empty.
-    flushes: FlushQueue,
+    flushes: FlushQueue<S>,
     /// Purged segments still to unlink, behind the purges that asked.
     removals: removal::Removals,
     /// Times each of openraft's calls once [`RaftLog::warn_slow_calls`] set
@@ -250,7 +255,7 @@ struct Marking {
     exact: bool,
 }
 
-impl<K> Shared<K> {
+impl<K, S: RaftStore> Shared<K, S> {
     /// Put the data root's head-trim marker on disk before this log stores
     /// a trim entry, on every member alike, so that a copy holding one
     /// refuses a fleet that has not finalized `head_trim`
@@ -300,7 +305,7 @@ impl<K> Shared<K> {
     }
 }
 
-impl<C, K> Clone for RaftLog<C, K> {
+impl<C, K, S: RaftStore> Clone for RaftLog<C, K, S> {
     fn clone(&self) -> Self {
         Self {
             shared: Arc::clone(&self.shared),
@@ -341,18 +346,53 @@ where
     /// As [`Self::new`], with this log's tail cache counted against `budget`
     /// instead of the process's. Every log of one broker shares one.
     pub fn with_tail_budget(log: DiskLog, codec: K, budget: Arc<TailBudget>) -> io::Result<Self> {
-        if !log.config().raft_log {
+        Self::over(log, codec, budget)
+    }
+
+    /// The log underneath.
+    pub fn disk_log(&self) -> &DiskLog {
+        &self.shared.log
+    }
+}
+
+impl<C, K> RaftLog<C, K, FrameStore>
+where
+    C: LogTypes,
+    CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
+    K: EntryCodec<C>,
+{
+    /// Use `store`, a log of batch frames, as a Raft log, with the rules
+    /// [`RaftLog::new`] states for a [`DiskLog`]. No group opens on one yet.
+    pub fn on_frames(store: FrameStore, codec: K, budget: Arc<TailBudget>) -> io::Result<Self> {
+        Self::over(store, codec, budget)
+    }
+
+    /// The frame log underneath.
+    pub fn frame_store(&self) -> &FrameStore {
+        &self.shared.log
+    }
+}
+
+impl<C, K, S: RaftStore> RaftLog<C, K, S>
+where
+    C: LogTypes,
+    CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
+    K: EntryCodec<C>,
+{
+    /// [`RaftLog::with_tail_budget`] over any store.
+    pub(crate) fn over(log: S, codec: K, budget: Arc<TailBudget>) -> io::Result<Self> {
+        if !log.is_raft_log() {
             return Err(invalid(format!(
                 "{} was not opened as a Raft log",
                 log.label()
             )));
         }
-        let written_commit = log.config().fsync_mode != FsyncMode::OnCommit;
+        let written_commit = log.fsync_mode() != FsyncMode::OnCommit;
         if written_commit && !crate::run_state::rotates_on_crash(log.dir()) {
             return Err(invalid(format!(
                 "{} is a Raft log under {:?} on a root whose run does not rotate on a crash; it must fsync on commit",
                 log.label(),
-                log.config().fsync_mode
+                log.fsync_mode()
             )));
         }
         let purged = purged::load(log.dir())?;
@@ -378,7 +418,7 @@ where
             reserved = Some(next);
         }
         Ok(Self {
-            shared: Arc::new_cyclic(|shared: &std::sync::Weak<Shared<K>>| {
+            shared: Arc::new_cyclic(|shared: &std::sync::Weak<Shared<K, S>>| {
                 // Weak: the log holds the hook, and the hook must not keep
                 // this adapter alive.
                 let shared = shared.clone();
@@ -530,13 +570,8 @@ where
         self.shared.slow.set(threshold);
     }
 
-    /// The log underneath.
-    pub fn disk_log(&self) -> &DiskLog {
-        &self.shared.log
-    }
-
     /// A reader of this log. It sees entries appended after it was made.
-    pub fn reader(&self) -> LogReader<C, K> {
+    pub fn reader(&self) -> LogReader<C, K, S> {
         LogReader::new(Arc::clone(&self.shared))
     }
 
@@ -629,7 +664,7 @@ pub(crate) fn purged_point(dir: &std::path::Path) -> io::Result<Option<LogPoint>
 /// The last entry `log` holds as a Raft log, or the purged id when it holds
 /// none above it. What a member opening the directory would report as its
 /// last log id: none for an adopted base no install has purged over.
-pub(crate) async fn last_point(log: &DiskLog) -> io::Result<Option<LogPoint>> {
+pub(crate) async fn last_point(log: &impl RaftStore) -> io::Result<Option<LogPoint>> {
     let purged = purged::load(log.dir())?;
     // The base is hidden from openraft, so no mark may claim it: a discard
     // that drops it would read as a log below its mark.
@@ -656,7 +691,7 @@ pub(crate) async fn last_point(log: &DiskLog) -> io::Result<Option<LogPoint>> {
     }
 }
 
-impl<K> Shared<K> {
+impl<K, S: RaftStore> Shared<K, S> {
     /// Wait for every queued flush. On a written-commit log a queued flush
     /// waits for a sync it does not start, and under `None` none comes, so
     /// this syncs first.

@@ -19,11 +19,12 @@ use std::io;
 use std::ops::Deref;
 use std::sync::Arc;
 
+use super::RaftStore;
 use super::purged::{self, Purged};
 use super::snapshot::SnapshotStore;
 use super::writer::io_error;
 use super::{EntryCodec, LogTypes, RaftLog, Shared, generation_of, invalid, term_at, term_of};
-use crate::log::{AppendOnlyLog, Offset};
+use crate::log::Offset;
 use openraft::type_config::alias::CommittedLeaderIdOf;
 
 /// What a purge past the stored snapshot does.
@@ -59,7 +60,7 @@ impl Bounds {
     }
 }
 
-impl<C, K> RaftLog<C, K>
+impl<C, K, S: RaftStore> RaftLog<C, K, S>
 where
     C: LogTypes,
     CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
@@ -98,7 +99,7 @@ where
     }
 }
 
-impl<K> Shared<K> {
+impl<K, S: RaftStore> Shared<K, S> {
     /// The snapshot store a hidden purge is measured against, when this log
     /// hides.
     pub(super) fn hides(&self) -> Option<&SnapshotStore> {
