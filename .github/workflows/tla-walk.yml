@@ -167,6 +167,7 @@ jobs:
         config:
           - FelixRaftPlacementFull
           - FelixRaftPlacementFullC1
+          - FelixRaftReplace
           - FelixRaftPlacementRewindSpare
           - FelixRaftPlacementDirectTerms
           - FelixRaftWrittenFailover
