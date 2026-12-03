@@ -925,6 +925,9 @@ fi
 # sibling FelixRaftPlacementFullC1 (52 minutes), FelixRaftPlacementRewindSpare
 # (176 minutes) and FelixRaftPlacementDirectTerms (4 h 49 min) run nightly
 # (tla-walk.yml).
+# FelixRaftPlacementStaleWipeRewind (about eight hours) runs nightly on the
+# self-hosted runner; FelixRaftPlacementStaleWipeRewindC2 is its cheaper
+# registered form.
 # FelixRaftPlacementMoveWipeFull did not finish in three hours and
 # FelixRaftPlacementTransferMoveFull, TransferMove with a write, not in six,
 # so nothing checks them yet (issue 2497).

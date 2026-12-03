@@ -585,7 +585,8 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftPlacementTransferMoveWipe.cfg` | `FelixRaftPlacementTransferMove.cfg` with one lost directory, no write | expected to pass the election, log and commit checks and `NeverLeadsRemoved`; not registered yet: past 34M distinct states and 45 minutes on a build box, and unfinished after six hours on a CI runner. The same with a write is issue #2497 |
 | `FelixRaftPlacementDirectTerms.cfg` | four voters, three terms, two target changes, at least three voters, and openraft 0.10's direct change: one membership entry when every old majority meets every new one. A leader waits for its blank entry to commit before a membership call. No membership report or doom, and one candidate per term (`DirectScope`) | pass the election, log and commit checks (47.2M distinct states, 4 h 49 min on a CI runner); not registered, checked nightly. Without the one-candidate bound it did not finish in six hours |
 | `FelixRaftPlacementDirectTermsNoBarrier.cfg` | the same where a leader proposes a membership before its blank entry commits | violate `StateMachineSafety`: an older leader's direct entry overwrites a committed one (5.0M distinct states, 19 minutes on a CI runner) |
-| `FelixRaftPlacementStaleWipeRewind.cfg` | `FelixRaftPlacementStaleWipe.cfg` with one restore of the control plane's metadata from a backup and two target changes. The restore raises the incarnation, every broker acknowledges it before any target or doom, and a delete is void below the highest incarnation the broker has seen | pass the safety checks (46.9M distinct states, 4 h 35 min on a CI runner). The implementation does not have these rules yet (issue #2529) |
+| `FelixRaftPlacementStaleWipeRewind.cfg` | `FelixRaftPlacementStaleWipe.cfg` with one restore of the control plane's metadata from a backup and two target changes. The restore raises the incarnation, every broker acknowledges it before any target or doom, and a delete is void below the highest incarnation the broker has seen | pass the safety checks; not registered, checked nightly on the self-hosted runner (`exhaustive-long` in `tla-walk.yml`, 720 minutes) and required by the release gate. It did not finish in six hours on a hosted runner, at 39.1M of about 47M distinct states. The implementation does not have these rules yet (issue #2529) |
+| `FelixRaftPlacementStaleWipeRewindC2.cfg` | the same with two membership calls instead of three | pass the safety checks (15.1M distinct states, depth 46, 1 h 53 min on the self-hosted runner). It checks every interleaving of at most two calls, so a rule broken within two calls shows up in a pull request. It does not reach the three-call sequence of the same-incarnation hole below: its same-incarnation twin finds no violation (10.8M distinct states, depth 44), so only the full configuration covers that |
 | `FelixRaftPlacementStaleWipeRewindSameInc.cfg` | the same where the restore keeps the incarnation | violate `AckedOnDisk` at depth 36: a delete told before the restore takes a copy a later target placed again (25.2M distinct states, 3 h 11 min on a CI runner). With one target change it passes, so the bound is two. Issue #2529 tracks the rules the code still lacks |
 | `FelixRaftPlacementStaleWipeRewindNoAck.cfg` | the same where targets and dooms go out before every broker has acknowledged the new incarnation | expected to violate `AckedOnDisk`; not registered yet: unfinished after six hours on a CI runner |
 | `FelixRaftPlacementStaleReturnWipe.cfg` | three brokers, one term, one lost disk: a seat is removed, placed back and removed again, and a leader may act on a replaced target. The doom rule is the report rule above | expected to pass the safety checks; not registered yet: unfinished in a CI dispatch so far |
@@ -4906,7 +4907,12 @@ its own job with a six-hour limit (the `exhaustive` job in
 `FelixRaftPlacementRewindSpare.cfg`, `FelixRaftPlacementDirectTerms.cfg`, `FelixRaftWrittenFailover.cfg`,
 `FelixRaftReformTwoReformsOldRestore.cfg`, `FelixRaftReformTwoReformsOldRestoreCut1.cfg`, `FelixRaftReformKeptTerms.cfg` and
 `FelixRaftWrittenCommitsReformJointCutDead.cfg`. Each must pass. A failure
-shows as a failed run of that nightly workflow. Either set can also be run on
+shows as a failed run of that nightly workflow.
+
+`FelixRaftPlacementStaleWipeRewind.cfg` needs about eight hours, so it has a job
+of its own, `exhaustive-long`, on the self-hosted runner with a 720-minute
+limit. A failure or a timeout turns the run red, and the release gate requires
+it to pass on the release commit. Either set can also be run on
 a branch through the dispatch of either workflow.
 
 ## Long random walks
