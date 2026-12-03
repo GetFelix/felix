@@ -3215,8 +3215,9 @@ runtime each wake can hop threads: a scheduler pass and a kernel wake-up.
 So a broker runs every group's tasks on a few group threads instead
 (`raft/executor.rs`): one per four cores, at most 8, and none under eight
 cores, where the runtime already has a worker per core. Operators have no
-setting for it. Cache groups get as many again (none when there are none),
-so a lease read never queues behind stream groups opening in bulk. A group
+setting for it. Cache groups get as many again, and one from four cores up
+where stream groups get none, so a lease read never queues behind stream
+groups opening in bulk. A group
 opens and stays on the single-threaded runtime of its kind least busy by
 sampled time share (ties to fewer groups; opens since a sample count).
 openraft spawns its tasks on the runtime it is started from, so starting a
