@@ -2,31 +2,58 @@
 //!
 //! Every frame segment is copied whole, so each entry keeps its frame bytes,
 //! its base offset and the generation that wrote it, and the destination
-//! opens to exactly what the source would. The log's other files come with
-//! it: the purged id, the re-form epochs, the vote, the commit id, the
-//! snapshot, the carried floor and the forgotten batches. The copy id, the reservation and any marker stay with
-//! the source: they belong to a copy, not to its log. Sparse indexes are
-//! rebuilt at open, so they are not copied.
+//! opens to exactly what the source would. Every other file an open reads
+//! comes with it: the purged id, the re-form epochs, the adopted-base mark,
+//! the reservation, the vote, the commit id, the snapshot, the carried floor
+//! and the forgotten batches. The copy id and the start and rotation markers
+//! stay with the source: they belong to a copy, not to its log. Sparse
+//! indexes are rebuilt at open, so they are not copied.
 //!
 //! The copy is built in a sibling directory and renamed into place only once
 //! every file and that directory are synced, so a power cut leaves the
-//! destination complete or absent. The source must be closed: a log written
-//! during the copy could be read part old and part new.
+//! destination complete or absent. The source is a closed store
+//! ([`ClosedFrameLog`]): a log written during the copy could be read part
+//! old and part new. A close stops every clone of the store.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::raft_log::FrameStore;
 use crate::segment::frame::parse_frame_segment_file_name;
 
 /// The suffix of the directory a copy is built in.
 const BUILDING: &str = ".frame-copy";
 
-/// Copy the closed frame log in `source` to `dest`, which must not exist.
+/// A frame log whose store was closed, synced, so nothing writes it while
+/// a copy reads it.
+pub(crate) struct ClosedFrameLog {
+    dir: PathBuf,
+}
+
+impl ClosedFrameLog {
+    /// Close `store`, taken by value so the caller gives up its handle.
+    pub(crate) async fn close(store: FrameStore) -> crate::Result<Self> {
+        store.close().await?;
+        Ok(Self {
+            dir: crate::raft_log::RaftStore::dir(&store).to_path_buf(),
+        })
+    }
+
+    /// The log in `dir`, which no store has open, for a test.
+    #[cfg(test)]
+    pub(crate) fn closed_in(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+        }
+    }
+}
+
+/// Copy the closed frame log `source` to `dest`, which must not exist.
 /// A directory an earlier, interrupted copy to `dest` left is removed first.
 /// `step` runs after each write that a power cut could split from the next,
 /// for the crash tests.
 pub(crate) fn copy_frame_log(
-    source: &Path,
+    source: &ClosedFrameLog,
     dest: &Path,
     step: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<()> {
@@ -40,8 +67,10 @@ pub(crate) fn copy_frame_log(
     let building = building_dir(dest)?;
     if crate::fs::try_exists(&building)? {
         crate::fs::remove_dir_all(&building)?;
+        step()?;
         crate::io::sync_dir(parent)?;
     }
+    let source = &source.dir;
     let names = log_files(source)?;
     crate::fs::create_dir_all(&building)?;
     for name in &names {
@@ -65,6 +94,8 @@ fn log_files(dir: &Path) -> io::Result<Vec<String>> {
     let carried = [
         super::purged::FILE_NAME,
         crate::raft_copy::epoch_file::FILE_NAME,
+        super::adopted::FILE_NAME,
+        super::reserved::FILE_NAME,
         crate::disk_log::ballot_file_name(),
         super::frame_store::COMMITTED_FILE,
         super::snapshot::FILE_NAME,

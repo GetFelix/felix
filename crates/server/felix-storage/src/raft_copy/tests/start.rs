@@ -1197,45 +1197,55 @@ fn files_of(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<(String, Vec<u8>)> {
     files
 }
 
-/// A kept frame log replaces the copy's own byte for byte: the copy's
-/// segments, indexes and commit id go, and a cut at any step is redone by
-/// copying again.
+/// A start or restore on a frame log is refused before anything is
+/// written: they read the commit from the record log's replica state, which
+/// a frame log does not keep, so they would see 0 and could cut committed
+/// entries. A kept frame log is refused the same way.
 #[tokio::test]
-async fn a_kept_frame_log_replaces_the_copys_own_byte_for_byte() {
+async fn a_start_or_restore_on_a_frame_log_is_refused_untouched() {
     use crate::segment::frame::parse_frame_segment_file_name;
-    let is_segment = |name: &str| parse_frame_segment_file_name(name).is_some();
+    let everything = |_: &str| true;
+    let frames: Vec<_> = (0..10).map(|index| normal(1, index, "frames")).collect();
+
     let kept = tempfile::tempdir().expect("kept");
-    let base: Vec<_> = (0..10).map(|index| normal(1, index, "kept")).collect();
-    frame_log_of(kept.path(), &base).await;
-    let want = files_of(kept.path(), is_segment);
-    assert!(want.len() > 1, "one segment proves little");
-    let steps = want.len() + 3;
-    for crash_at in 1..=steps {
-        let dir = tempfile::tempdir().expect("copy");
-        let own: Vec<_> = (0..30).map(|index| normal(2, index, "own")).collect();
-        frame_log_of(dir.path(), &own).await;
-        let taken = std::cell::Cell::new(0);
-        let crash = || {
-            taken.set(taken.get() + 1);
-            if taken.get() == crash_at {
-                return Err(io::Error::other("crash"));
-            }
-            Ok(())
-        };
-        if crate::raft_copy::start::copy_kept(kept.path(), dir.path(), &crash).is_err() {
-            crate::raft_copy::start::copy_kept(kept.path(), dir.path(), &|| Ok(()))
-                .expect("copy again");
-        }
-        let at = format!("crash at step {crash_at}");
-        let got = files_of(dir.path(), is_segment);
-        let names = |files: &[(String, Vec<u8>)]| -> Vec<String> {
-            files.iter().map(|(name, _)| name.clone()).collect()
-        };
-        assert_eq!(names(&got), names(&want), "{at}");
-        assert!(got == want, "{at}: a segment's bytes differ");
-        let stale = files_of(dir.path(), |name| {
-            name.ends_with(".fidx") || name.starts_with("raft-committed")
-        });
-        assert!(stale.is_empty(), "{at}: {stale:?}");
-    }
+    frame_log_of(kept.path(), &frames).await;
+    let dir = tempfile::tempdir().expect("copy");
+    log_of(dir.path(), 4).await;
+    let before = files_of(dir.path(), everything);
+    let refused = crate::raft_copy::start::copy_kept(kept.path(), dir.path(), &|| Ok(()))
+        .expect_err("a kept frame log");
+    assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
+    assert!(
+        files_of(dir.path(), everything) == before,
+        "the copy was touched"
+    );
+
+    let mut voter = start(Role::Voter);
+    voter.kept = Some(kept.path().to_path_buf());
+    let refused = start_copy(dir.path(), &voter, &config())
+        .await
+        .expect_err("a kept frame log");
+    assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
+    assert!(
+        files_of(dir.path(), everything) == before,
+        "the copy was touched"
+    );
+
+    let before = files_of(kept.path(), everything);
+    assert!(
+        before
+            .iter()
+            .any(|(name, _)| parse_frame_segment_file_name(name).is_some())
+    );
+    let refused = start_copy(kept.path(), &start(Role::Voter), &config())
+        .await
+        .expect_err("a frame log");
+    assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
+    crate::raft_copy::restore_copy(kept.path(), "t/ns/raft/0", 3, Some(1), config())
+        .await
+        .expect_err("a frame log");
+    assert!(
+        files_of(kept.path(), everything) == before,
+        "the frame log was touched"
+    );
 }

@@ -1119,15 +1119,16 @@ named `<first index, 20 digits>.frames` with the index beside it as
   segment's header is synced before any frame goes after it, so a newest
   file shorter than a header, or exactly a header that does not decode,
   holds no frame. Any other segment like it fails the open.
-- **A copy moves segments whole.** A kept directory a voter rebuilds from,
-  a learner's finished staging log, and a closed log copied to a new
-  directory (`raft_log::frame_copy`) each carry their `.frames` files
-  unchanged, so every entry keeps its frame bytes, base offset and
-  generation. Indexes are rebuilt at open. A copy to a new directory is
+- **A copy moves segments whole.** A learner's finished staging log and a
+  closed log copied to a new directory (`raft_log::frame_copy`) each carry
+  their `.frames` files unchanged, so every entry keeps its frame bytes,
+  base offset and generation. A re-form start and a restore refuse a frame
+  log for now: they read the commit from the record log's replica state. Indexes are rebuilt at open. A copy to a new directory is
   built in a sibling directory, every file and that directory synced, then
   renamed into place and the parent synced, so a power cut leaves the
-  destination complete or absent. It also carries the purged id, the
-  re-form epochs, the vote, the commit id (`raft-committed`), the snapshot,
+  destination complete or absent. It also carries every other file an open
+  reads: the purged id, the re-form epochs, the adopted-base mark, the
+  reservation, the vote, the commit id (`raft-committed`), the snapshot,
   the carried floor and the forgotten batches.
 
 ## Known-generations file

@@ -56,6 +56,8 @@ impl Store for DiskLog {
 
     fn test_config() -> LogConfig {
         LogConfig {
+            // Small, so a base spans segments and an adoption renames several.
+            segment_size_bytes: crate::segment::SEGMENT_HEADER_LEN + 200,
             fsync_mode: FsyncMode::OnCommit,
             preallocate_segments: false,
             raft_log: true,
@@ -117,7 +119,13 @@ const BASE: EpochLogId = EpochLogId {
 /// entries.
 async fn source<S: Store>() -> (TempDir, Vec<TestEntry>) {
     let dir = tempdir().expect("dir");
-    let mut raft = S::raft(dir.path());
+    let read = source_in::<S>(dir.path()).await;
+    (dir, read)
+}
+
+/// [`source`] in `dir`.
+async fn source_in<S: Store>(dir: &Path) -> Vec<TestEntry> {
+    let mut raft = S::raft(dir);
     let entries = vec![
         blank(2, 0),
         normal(2, 1, "one"),
@@ -129,7 +137,7 @@ async fn source<S: Store>() -> (TempDir, Vec<TestEntry>) {
     append_flushed(&mut raft, &entries).await;
     let read = all(&raft).await.expect("entries");
     S::store(&raft).close_staging().await.expect("close");
-    (dir, read)
+    read
 }
 
 /// Stage `entries[1..]` in `copy` in two chunks and finish.
@@ -163,7 +171,7 @@ async fn records<S: Store>(dir: &Path, start: u64) -> Vec<LogRecord> {
 }
 
 fn segments<S: Store>(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
+    crate::fs::read_dir(dir)
         .expect("dir")
         .filter(|entry| {
             let name = entry.as_ref().expect("entry").file_name();
@@ -305,4 +313,64 @@ async fn a_copy_that_holds_entries_keeps_them<S: Store>() {
     let raft = S::raft(copy.path());
     assert_eq!(all(&raft).await.expect("read"), entries[..3]);
     S::store(&raft).close_staging().await.expect("close");
+}
+
+#[cfg(feature = "sim")]
+mod power_cuts {
+    use super::*;
+
+    over_both!(a_power_cut_in_the_adoption_leaves_the_copy_blank_or_whole);
+    use crate::sim_fs;
+
+    /// A power cut after each step of an adoption, and one after it
+    /// returns, on the simulator's filesystem. Adopting again, as the next
+    /// open does, leaves the copy holding the whole base and no staging
+    /// log or marker.
+    async fn a_power_cut_in_the_adoption_leaves_the_copy_blank_or_whole<S: Store>() {
+        for seed in 0..32 {
+            for cut_at in 1.. {
+                let at = format!("seed {seed}, cut after step {cut_at}");
+                let root = std::env::temp_dir().join(format!(
+                    "felix-simfs-adopt-{}-{}-{seed}-{cut_at}",
+                    std::process::id(),
+                    S::BLANK_TIME
+                ));
+                sim_fs::register_root(&root);
+                let source = root.join("source");
+                let copy = root.join("copy");
+                crate::io::create_dir_all_durable(&source).expect("source");
+                crate::io::create_dir_all_durable(&copy).expect("copy");
+                let entries = source_in::<S>(&source).await;
+                let want = records::<S>(&source, 1).await;
+                stage::<S>(&copy, &entries).await;
+
+                let taken = Cell::new(0);
+                let step = || {
+                    taken.set(taken.get() + 1);
+                    if taken.get() == cut_at {
+                        sim_fs::crash(&root, seed)?;
+                        return Err(io::Error::other("power cut"));
+                    }
+                    Ok(())
+                };
+                let returned = adopt_staged(&copy, (5, 3), &step).is_ok();
+                if returned {
+                    sim_fs::crash(&root, seed).expect("cut");
+                }
+                adopt_staged(&copy, (5, 3), &no_crash).expect("adopt again");
+                assert!(!crate::fs::try_exists(copy.join(STAGING_DIR)).expect("staging"));
+                assert!(!crate::fs::try_exists(copy.join(ADOPTING)).expect("marker"));
+                let got = records::<S>(&copy, 1).await;
+                assert_eq!(
+                    got.iter().map(|record| record.offset).collect::<Vec<_>>(),
+                    want.iter().map(|record| record.offset).collect::<Vec<_>>(),
+                    "{at}"
+                );
+                sim_fs::unregister_root(&root);
+                if returned {
+                    break;
+                }
+            }
+        }
+    }
 }

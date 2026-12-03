@@ -371,6 +371,10 @@ pub(super) async fn start_with(
     let step = || crash_point::reached(dir);
     let gap_end = base.first_index.checked_sub(1);
 
+    refuse_frames(dir)?;
+    if let Some(kept) = &start.kept {
+        refuse_frames(kept)?;
+    }
     state_file::store(dir, BUILDING, &[])?;
     step()?;
     // Before the first append, so an offset below the first index is never
@@ -705,6 +709,34 @@ pub(super) fn empty_log(dir: &Path) -> io::Result<()> {
     crate::io::sync_dir(dir)
 }
 
+/// Refuse `dir` when it holds a frame log. A start and a restore read and
+/// write the saved commit in the record log's replica state, and a frame
+/// log keeps its own in `raft-committed`: on one they would read a commit
+/// of 0, and a refusal that guards committed entries would never fire.
+/// They move onto the frame store when Raft groups do.
+pub(super) fn refuse_frames(dir: &Path) -> io::Result<()> {
+    if !crate::fs::try_exists(dir)? {
+        return Ok(());
+    }
+    for entry in crate::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| parse_frame_segment_file_name(name).is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{}: holds a frame log, and a re-form start or restore cannot read \
+                     its commit yet",
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Rebuild `dir`'s log from `kept`'s segments, durable mark, forgotten
 /// batches, carried floor and snapshot. Each file is
 /// copied under a temporary name and synced, and only then are they renamed
@@ -712,7 +744,7 @@ pub(super) fn empty_log(dir: &Path) -> io::Result<()> {
 /// file's name. A cut part way leaves the marker, and the start run again
 /// empties the directory and copies again. The saved commit goes to zero
 /// first: it belongs to the log being replaced, and the kept log's claim is
-/// checked by the caller.
+/// checked by the caller. A kept frame log is refused ([`refuse_frames`]).
 pub(super) fn copy_kept(
     kept: &Path,
     dir: &Path,
@@ -724,6 +756,7 @@ pub(super) fn copy_kept(
             dir.display()
         )));
     }
+    refuse_frames(kept)?;
     crate::disk_log::store_saved_commit(dir, 0, 0).map_err(io::Error::other)?;
     empty_log(dir)?;
     step()?;
@@ -738,7 +771,10 @@ pub(super) fn copy_kept(
         let Some(name) = name.to_str() else {
             continue;
         };
-        if is_segment(name) || name == durable_mark::mark_file_name() || carried.contains(&name) {
+        if parse_segment_file_name(name).is_some()
+            || name == durable_mark::mark_file_name()
+            || carried.contains(&name)
+        {
             names.push(name.to_owned());
         }
     }
@@ -849,7 +885,9 @@ fn holds_nothing(dir: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Whether `name` is a segment of either store: records or frames.
+/// Whether `name` is a segment of either store: records or frames. Only a
+/// frame store writes a `.frames` file and a copy's directory holds one
+/// store's log, so a record log's directory never has one to move or remove.
 fn is_segment(name: &str) -> bool {
     parse_segment_file_name(name).is_some() || parse_frame_segment_file_name(name).is_some()
 }

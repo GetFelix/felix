@@ -134,6 +134,11 @@ fn no_crash() -> io::Result<()> {
     Ok(())
 }
 
+/// Copy `source` under its lock.
+fn copy(source: &Path, dest: &Path, step: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+    copy_frame_log(&ClosedFrameLog::closed_in(source), dest, step)
+}
+
 /// The copy opens where the source does: the same first index past the
 /// purged segments, the gap to the epoch, the last log id, the vote and
 /// the commit id, and every segment byte for byte.
@@ -150,7 +155,7 @@ async fn a_copied_frame_log_opens_as_its_source_does() {
     assert_eq!(want.vote, Some(vote(4, 7, true)));
     assert_eq!(want.committed, Some(log_id(3, 21)));
 
-    copy_frame_log(&source, &dest, &no_crash).expect("copy");
+    copy(&source, &dest, &no_crash).expect("copy");
     same_segments(&source, &dest);
     assert_eq!(opened(&dest).await, want);
 
@@ -159,8 +164,8 @@ async fn a_copied_frame_log_opens_as_its_source_does() {
     close(raft).await;
 }
 
-/// A copy never replaces a directory, and a building directory an
-/// interrupted copy left is cleared by the next.
+/// A copy reads a closed source, never replaces a directory, and clears a
+/// building directory an interrupted copy left.
 #[tokio::test]
 async fn a_copy_refuses_an_existing_destination_and_clears_a_stale_build() {
     let root = tempdir().expect("root");
@@ -168,18 +173,64 @@ async fn a_copy_refuses_an_existing_destination_and_clears_a_stale_build() {
     let dest = root.path().join("dest");
     write_source(&source).await;
 
+    let raft = open(&source);
+    let closed = ClosedFrameLog::close(raft.frame_store().clone())
+        .await
+        .expect("close");
+    // A close stops every clone, so the log cannot move under the copy.
+    assert!(crate::raft_log::RaftStore::is_closed(raft.frame_store()));
+    drop(raft);
     std::fs::create_dir(&dest).expect("dest");
-    let refused = copy_frame_log(&source, &dest, &no_crash).expect_err("dest exists");
+    let refused = copy_frame_log(&closed, &dest, &no_crash).expect_err("dest exists");
     assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
     std::fs::remove_dir(&dest).expect("remove");
 
     let stale = building_dir(&dest).expect("building");
     std::fs::create_dir(&stale).expect("stale");
     std::fs::write(stale.join("999.frames"), b"left by a crash").expect("stale file");
-    copy_frame_log(&source, &dest, &no_crash).expect("copy");
+    copy(&source, &dest, &no_crash).expect("copy");
     assert!(!stale.exists());
     assert!(!dest.join("999.frames").exists());
     assert_eq!(opened(&dest).await, opened(&source).await);
+}
+
+/// A learner's adopted base, copied before its gap snapshot installs, opens
+/// as the source does: shown to openraft as no entry, with the base still
+/// on disk.
+#[tokio::test]
+async fn an_adopted_base_is_copied_with_its_mark() {
+    use crate::raft_copy::Staging;
+    use crate::raft_copy::adopt_staged;
+    use crate::raft_log::tests::Types;
+
+    let root = tempdir().expect("root");
+    let source = root.path().join("source");
+    let dest = root.path().join("dest");
+    crate::io::create_dir_all_durable(&source).expect("dir");
+    let base: Vec<_> = (1..=5).map(|index| normal(2, index, "base")).collect();
+    let mut staging = Staging::<FrameStore>::begin(&source, 1, &frame_config(FsyncMode::OnCommit))
+        .await
+        .expect("begin");
+    staging
+        .append::<Types, Codec>(&Codec, &base, 5)
+        .await
+        .expect("stage");
+    staging
+        .finish(EpochLogId {
+            index: 5,
+            epoch: 0,
+            term: 2,
+        })
+        .await
+        .expect("finish");
+    assert!(adopt_staged(&source, (5, 2), &no_crash).expect("adopt"));
+    let want = opened(&source).await;
+    assert_eq!(want.last, None, "an adopted base is shown as no entry");
+    assert!(want.entries.is_empty());
+
+    copy(&source, &dest, &no_crash).expect("copy");
+    assert_eq!(opened(&dest).await, want);
+    assert!(dest.join(crate::raft_log::adopted::FILE_NAME).exists());
 }
 
 #[cfg(feature = "sim")]
@@ -192,9 +243,9 @@ mod power_cuts {
     struct Sim(std::path::PathBuf);
 
     impl Sim {
-        fn new(seed: u64, at: usize) -> Self {
+        fn new(seed: u64, at: usize, stale: bool) -> Self {
             let root = std::env::temp_dir().join(format!(
-                "felix-simfs-frame-copy-{}-{seed}-{at}",
+                "felix-simfs-frame-copy-{}-{seed}-{at}-{stale}",
                 std::process::id()
             ));
             sim_fs::register_root(&root);
@@ -214,19 +265,28 @@ mod power_cuts {
     /// is the whole copy. Once the copy has returned it is always there.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_power_cut_leaves_the_copy_whole_or_absent() {
-        let steps = {
-            let sim = Sim::new(0, 0);
+        let files = {
+            let sim = Sim::new(0, 0, false);
             write_source(&sim.0.join("source")).await;
-            log_files(&sim.0.join("source")).expect("files").len() + 2
+            log_files(&sim.0.join("source")).expect("files").len()
         };
-        for seed in 0..SEEDS {
+        for (seed, stale) in (0..SEEDS).flat_map(|seed| [(seed, false), (seed, true)]) {
+            // A stale build adds a cut once it is cleared.
+            let steps = files + 2 + usize::from(stale);
             for cut_at in 1..=steps + 1 {
-                let at = format!("seed {seed}, cut after step {cut_at} of {steps}");
-                let sim = Sim::new(seed, cut_at);
+                let at =
+                    format!("seed {seed}, stale build {stale}, cut after step {cut_at} of {steps}");
+                let sim = Sim::new(seed, cut_at, stale);
                 let source = sim.0.join("source");
                 let dest = sim.0.join("dest");
                 write_source(&source).await;
                 let want = opened(&source).await;
+                if stale {
+                    let building = building_dir(&dest).expect("building");
+                    crate::io::create_dir_all_durable(&building).expect("stale");
+                    crate::fs::write(building.join("999.frames"), b"left by a crash")
+                        .expect("stale file");
+                }
 
                 let taken = Cell::new(0);
                 let step = || {
@@ -237,7 +297,7 @@ mod power_cuts {
                     }
                     Ok(())
                 };
-                let copied = copy_frame_log(&source, &dest, &step);
+                let copied = copy(&source, &dest, &step);
                 if cut_at > steps {
                     copied.expect("the copy ran every step");
                     sim_fs::crash(&sim.0, seed).expect("cut");
@@ -249,9 +309,13 @@ mod power_cuts {
                     copied.expect_err("cut");
                 }
                 if !crate::fs::try_exists(&dest).expect("dest") {
-                    copy_frame_log(&source, &dest, &no_crash).expect("copy again");
+                    copy(&source, &dest, &no_crash).expect("copy again");
                 }
                 same_segments(&source, &dest);
+                assert!(
+                    !crate::fs::try_exists(dest.join("999.frames")).expect("stale"),
+                    "{at}"
+                );
                 assert_eq!(opened(&dest).await, want, "{at}");
             }
         }
