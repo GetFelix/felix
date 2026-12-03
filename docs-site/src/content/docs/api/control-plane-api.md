@@ -216,9 +216,11 @@ An issuer can carry its keys inline instead:
 
 `jwks` excludes `jwks_url` and `discovery_url`. It holds 1 to 16 RSA or EC
 keys with distinct `kid`s, so a rotation can overlap two. With
-`single_use_jti` (which needs a `max_token_lifetime_seconds` of at most 600) a token exchanges once; the record is kept in memory by each
-control plane replica, so it holds per replica and does not survive a restart
-(a restarted replica refuses tokens issued before it started). See
+`single_use_jti` (which needs a `max_token_lifetime_seconds` of at most 600) a token exchanges once across the whole control plane. Each
+exchange records the token's `jti` in the replicated metadata log before it
+answers, so a replay to another replica, after a restart, or after a leader
+change is refused with `401`. Until every control plane member is at metadata
+level 58 such a token is refused with `409`. See
 [Auth](https://github.com/GetFelix/felix/blob/main/docs/auth.md#admin-api-preferred)
 for the details and limits.
 

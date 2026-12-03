@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 57;
+pub const METADATA_VERSION: u16 = 58;
 
 /// The metadata level whose members' placement acts on the internal node
 /// role ([`MetaCommand::label_level`]).
@@ -684,6 +684,19 @@ pub enum MetaCommand {
         now_secs: i64,
         next: RefreshToken,
     },
+    /// Record a single-use upstream token's `jti`
+    /// ([`crate::store::AuthStore::claim_jti`]). Level 58. The first claim
+    /// of a `jti` to apply wins; every later one is refused on every member.
+    ClaimJti {
+        issuer: String,
+        jti: String,
+        /// The token's `exp` plus the allowed clock skew.
+        until: i64,
+        /// The proposer's clock. It only moves the record's horizon forward,
+        /// and a claim behind the horizon is refused, so a proposer whose
+        /// clock is off can refuse a valid token but never let a replay in.
+        now_secs: i64,
+    },
 }
 
 impl MetaCommand {
@@ -828,6 +841,9 @@ impl MetaCommand {
             // A member before level 57 would refuse the entry and keep a
             // fence the others ended.
             Self::RecordStreamStopped { .. } => 57,
+            // A member before level 58 would refuse the entry and keep no
+            // record of the `jti`, so a replay sent to it would be accepted.
+            Self::ClaimJti { .. } => 58,
             // Listed, not a wildcard: a new variant must pick its level.
             Self::CreateTenant { .. }
             | Self::DeleteTenant { .. }
@@ -970,6 +986,10 @@ pub enum MetaResponse {
     /// What `TakeRefreshToken` found, carried back from the apply.
     RefreshTokenTake {
         take: RefreshTokenTake,
+    },
+    /// What `ClaimJti` decided, carried back from the apply.
+    JtiClaim {
+        claim: crate::auth::jti::JtiClaim,
     },
     /// The leader's delete fences, for `LeaderRequest::DeleteFences`. Never
     /// the answer to a command.

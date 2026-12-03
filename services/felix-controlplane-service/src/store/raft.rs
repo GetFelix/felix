@@ -2181,6 +2181,39 @@ impl AuthStore for RaftStore {
         }
     }
 
+    async fn claim_jti(
+        &self,
+        issuer: &str,
+        jti: &str,
+        _issued_at: i64,
+        until: i64,
+        now_secs: i64,
+    ) -> StoreResult<crate::auth::jti::JtiClaim> {
+        // A write decided at apply, never a read of any replica's record:
+        // the log orders concurrent claims, and the record outlives restarts
+        // and leader changes, so the start-time check of a store serving
+        // alone is not needed. Below level 58 the proposal is refused, so
+        // the exchange is too.
+        match self
+            .propose(MetaCommand::ClaimJti {
+                issuer: issuer.to_string(),
+                jti: jti.to_string(),
+                until,
+                now_secs,
+            })
+            .await?
+        {
+            MetaResponse::JtiClaim { claim } => Ok(claim),
+            _ => Err(unexpected_shape("jti claim")),
+        }
+    }
+
+    async fn used_jtis(&self) -> StoreResult<crate::auth::jti::UsedJtiState> {
+        // Read locally, like every other export read: an export runs against
+        // a store whose writes are frozen.
+        self.local()?.used_jtis().await
+    }
+
     async fn purge_expired_refresh_tokens(&self, before_secs: i64) -> StoreResult<u64> {
         match self
             .propose(MetaCommand::PurgeExpiredRefreshTokens { before_secs })
