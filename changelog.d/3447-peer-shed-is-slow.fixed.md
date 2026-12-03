@@ -1,0 +1,1 @@
+- A Raft message shed at a peer's in-flight limit is no longer reported `Unreachable` (#3447). It is a retryable network error, so the peer is not backed off and not counted down by the shed itself. A peer that holds its slots and answers nothing still goes down through its timed-out requests. Connection, TLS and timeout failures are still `Unreachable`.

@@ -8,8 +8,9 @@ use felix_broker::Broker;
 use felix_router::{RegionRouter, ShardRouter};
 use felix_storage::EphemeralCache;
 use felix_wire::internal::{
-    AckMode, CacheOpKind, ClientCertified, Fence, ForwardCacheOp, ForwardPublish, PreVote,
-    ReplicaLog, ReplicateBootstrap, ReplicateFetch, ReplicateRebuild, ReplicateRecords, ShardRef,
+    AckMode, CacheOpKind, ClientCertified, Fence, ForwardCacheOp, ForwardPublish, FromCopy,
+    PreVote, ReplicaLog, ReplicateBootstrap, ReplicateFetch, ReplicateRebuild, ReplicateRecords,
+    SealAck, SealFence, ShardRef,
 };
 
 use super::*;
@@ -178,7 +179,16 @@ fn bootstrap() -> ReplicateBootstrap {
     }
 }
 
-/// Every request the replication engine answers.
+fn fence() -> Fence {
+    Fence {
+        correlation_id: 14,
+        shard: shard(),
+        log: ReplicaLog::Stream,
+        election: None,
+    }
+}
+
+/// Every hybrid replication, fence, seal and election request.
 fn replication_requests() -> Vec<InternalMessage> {
     vec![
         InternalMessage::ReplicateRecords(records()),
@@ -198,12 +208,7 @@ fn replication_requests() -> Vec<InternalMessage> {
             log: ReplicaLog::Stream,
             base_offset: 0,
         }),
-        InternalMessage::Fence(Fence {
-            correlation_id: 14,
-            shard: shard(),
-            log: ReplicaLog::Stream,
-            election: None,
-        }),
+        InternalMessage::Fence(fence()),
         InternalMessage::ReplicateFetch(ReplicateFetch {
             correlation_id: 15,
             shard: shard(),
@@ -223,22 +228,45 @@ fn replication_requests() -> Vec<InternalMessage> {
             log_end: 0,
             set_generation: 0,
         }),
+        InternalMessage::SealFence(SealFence {
+            fence: fence(),
+            sealer: [7; 16],
+        }),
+        InternalMessage::SealAck(SealAck {
+            correlation_id: 17,
+            shard: shard(),
+            sealer: [7; 16],
+            offset: 0,
+            timestamp_micros: 0,
+            payload: bytes::Bytes::from_static(b"seal"),
+        }),
+        InternalMessage::FromCopy(FromCopy {
+            copy: [7; 16],
+            message: Box::new(InternalMessage::ReplicateRecords(records())),
+        }),
     ]
 }
 
-/// A replication request reaches the engine, which answers it as a replica
-/// would; one dropped from the routing falls through to the refusal of a
-/// message that is not a request at all.
+/// A Raft broker keeps no hybrid replica, so every hybrid replication, fence,
+/// seal and election request is refused, from any sender, without touching a
+/// log. A kind dropped from the routing would come back `Malformed`.
 #[tokio::test]
-async fn every_replication_request_reaches_the_engine() {
+async fn every_hybrid_request_is_refused_from_any_sender() {
     let handler = handler();
     for request in replication_requests() {
         let kind = request.kind();
-        let answer = handler.handle(request).await;
-        let text = format!("{answer:?}");
-        assert!(
-            !text.contains("is not a"),
-            "{kind:?} was not routed: {text}"
-        );
+        let correlation_id = request.correlation_id();
+        for sender in [None, Some(Arc::<str>::from("broker-b"))] {
+            let answer = handler
+                .handle_from(sender, PeerCapabilities::SWITCH_SEAL, request.clone())
+                .await;
+            match &answer {
+                InternalMessage::ForwardPublishError(error) => {
+                    assert_eq!(error.code, ErrorCode::Unavailable, "{kind:?}: {answer:?}");
+                    assert_eq!(error.correlation_id, correlation_id, "{kind:?}");
+                }
+                other => panic!("{kind:?} was not refused: {other:?}"),
+            }
+        }
     }
 }
