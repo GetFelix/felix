@@ -1536,6 +1536,9 @@ Raft calls have in-flight budgets per peer of their own
 take the permits its pings and fences need. Appends that carry entries have
 one budget and every other Raft message another, so appends stalled on a slow
 follower cannot shed other groups' heartbeats and votes.
+A Raft message shed at a budget is not `Unreachable`: the peer was never dialled,
+so the shed neither counts it down nor marks it healthy, and the message is sent
+again later. Its requests already in flight still answer or time out.
 
 An append with entries goes on the replication streams. Every other Raft
 message goes on the control stream, so a heartbeat or a vote never waits
