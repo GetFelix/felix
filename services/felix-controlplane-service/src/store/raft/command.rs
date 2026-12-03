@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 58;
+pub const METADATA_VERSION: u16 = 59;
 
 /// The metadata level whose members' placement acts on the internal node
 /// role ([`MetaCommand::label_level`]).

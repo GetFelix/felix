@@ -288,16 +288,18 @@ pub async fn refresh_token_handler(
     // the chain can end the whole chain. It is stored in the same write that
     // spends the token presented: a write that failed in between would leave
     // the chain spent, and the client's retry would look like a replay.
-    let ttl = refresh_ttl();
     let (mut next, next_secret) = issue(
         &tenant_id,
         &found.principal_id,
         found.groups.clone(),
         Some(found.family_id.clone()),
         now,
-        ttl,
+        refresh_ttl(),
     );
     next.narrowing = found.narrowing.clone();
+    // The chain ends when its first token does. Rotating only swaps the
+    // secret, so a chain that keeps refreshing still ends on schedule.
+    next.expires_at_secs = next.expires_at_secs.min(found.expires_at_secs);
 
     // Everything that can fail runs before the spend, so an error here costs
     // the caller nothing. Re-evaluated, never carried over: a grant removed
@@ -362,6 +364,7 @@ pub async fn refresh_token_handler(
     )
     .map_err(|_| api_internal_message("failed to mint token"))?;
 
+    let next_expires_at = next.expires_at_secs;
     let record = match rotate(&state, &tenant_id, token_id, now, next).await? {
         RefreshTokenTake::Taken(record) => *record,
         RefreshTokenTake::Replayed(record) => {
@@ -386,7 +389,7 @@ pub async fn refresh_token_handler(
         expires_in: access_ttl.as_secs(),
         token_type: "Bearer".to_string(),
         refresh_token: next_secret,
-        refresh_expires_in: ttl.as_secs(),
+        refresh_expires_in: next_expires_at.saturating_sub(now).max(0) as u64,
     }))
 }
 

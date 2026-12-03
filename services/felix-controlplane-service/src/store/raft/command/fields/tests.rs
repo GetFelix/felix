@@ -313,6 +313,7 @@ fn issuer() -> IdpIssuerConfig {
         jwks: Some(jwks()),
         single_use_jti: true,
         max_token_lifetime_seconds: Some(120),
+        refresh_ttl_seconds: Some(300),
         claim_mappings: ClaimMappings {
             subject_claim: s("sub"),
             groups_claim: Some(s("groups")),
@@ -1379,4 +1380,35 @@ fn the_level_table_names_one_feature_per_level() {
         rows.contains_key(&METADATA_VERSION),
         "no row for METADATA_VERSION"
     );
+}
+
+/// **An issuer record from before `refresh_ttl_seconds` reads back
+/// unchanged** (#3600): the field defaults to absent, which keeps the global
+/// refresh TTL, and is not written back out, so the upsert keeps its old
+/// level and an older member reads the same bytes. Setting it, to 0
+/// included, needs level 59.
+#[test]
+fn an_issuer_record_without_a_refresh_ttl_is_unchanged() {
+    let old = serde_json::json!({
+        "issuer": "https://idp",
+        "audiences": ["a"],
+        "discovery_url": null,
+        "jwks_url": "https://idp/j",
+        "single_use_jti": true,
+        "max_token_lifetime_seconds": 120,
+        "claim_mappings": {"subject_claim": "sub", "groups_claim": null},
+    });
+    let issuer: IdpIssuerConfig = serde_json::from_value(old.clone()).expect("old record");
+    assert_eq!(issuer.refresh_ttl_seconds, None);
+    assert_eq!(serde_json::to_value(&issuer).expect("serializes"), old);
+    let upsert = |issuer| MetaCommand::UpsertIdpIssuer {
+        tenant_id: s("t"),
+        issuer,
+    };
+    assert_eq!(upsert(issuer.clone()).version(), 43);
+    for ttl in [0, 60] {
+        let mut set = issuer.clone();
+        set.refresh_ttl_seconds = Some(ttl);
+        assert_eq!(upsert(set).version(), 59, "refresh_ttl_seconds {ttl}");
+    }
 }

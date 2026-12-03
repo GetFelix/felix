@@ -126,7 +126,13 @@ pub async fn upsert_idp_issuer(
         revocation,
     )
     .await
-    .map_err(|err| api_internal("failed to upsert issuer", &err))?;
+    .map_err(|err| match err {
+        // A setting that needs every Raft member upgraded first.
+        crate::store::StoreError::Conflict(message) => {
+            crate::api::error::api_conflict("conflict", &message)
+        }
+        err => api_internal("failed to upsert issuer", &err),
+    })?;
     Ok(StatusCode::NO_CONTENT)
 }
 

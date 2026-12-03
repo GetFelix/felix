@@ -193,3 +193,66 @@ fn a_refresh_honours_only_groups_from_trusted_issuers() {
         vec!["https://corp.example#ops".to_string()]
     );
 }
+
+/// **Rotation never moves a chain's end** (#3600). Each refresh used to
+/// start the replacement with a full TTL, so a chain that kept refreshing
+/// never ended.
+#[tokio::test]
+async fn rotation_never_extends_the_chain() {
+    use crate::store::AuthStore;
+    let (store, _keys) = crate::test_support::one_shard_cluster().await;
+    store
+        .add_rbac_policy(
+            "t1",
+            crate::auth::rbac::policy_store::PolicyRule {
+                subject: "p:user".to_string(),
+                object: "stream:t1/ns/feed".to_string(),
+                action: "stream.subscribe".to_string(),
+            },
+        )
+        .await
+        .expect("policy");
+    let state = crate::test_support::app_state_ready(store);
+    let (first, mut presented) = issue(
+        "t1",
+        "p:user",
+        vec![],
+        None,
+        now_secs(),
+        Duration::from_secs(100),
+    );
+    let deadline = first.expires_at_secs;
+    state
+        .store
+        .insert_refresh_token(first)
+        .await
+        .expect("insert");
+
+    for _ in 0..3 {
+        let Json(refreshed) = refresh_token_handler(
+            Path("t1".to_string()),
+            State(state.clone()),
+            None,
+            Json(TokenRefreshRequest {
+                refresh_token: presented,
+                audience: None,
+            }),
+        )
+        .await
+        .expect("refresh");
+        assert!(
+            refreshed.refresh_expires_in <= 100,
+            "{}",
+            refreshed.refresh_expires_in
+        );
+        presented = refreshed.refresh_token;
+        let (token_id, _) = refresh_token::split(&presented).expect("token");
+        let next = state
+            .store
+            .peek_refresh_token("t1", token_id)
+            .await
+            .expect("peek")
+            .expect("stored");
+        assert_eq!(next.expires_at_secs, deadline);
+    }
+}
