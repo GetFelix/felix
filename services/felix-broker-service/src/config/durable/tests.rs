@@ -382,3 +382,121 @@ fn the_open_sealed_segment_bound_is_a_setting_with_a_broker_wide_default() {
         || assert!(DurableStorageConfig::from_env().is_err()),
     );
 }
+
+/// Every log this config opens, stream, cache and counter, writes segment
+/// version 9 from its first segment, and reads back after a restart.
+#[serial]
+#[tokio::test]
+async fn every_log_writes_v9_from_its_first_segment_and_reopens() {
+    use felix_storage::log::AppendOnlyLog;
+    use felix_storage::{CounterStore, DiskLog, LogCache};
+    let root = tempfile::tempdir().expect("root");
+    let dir = root.path().to_str().expect("utf-8").to_string();
+    let config = with_env(
+        &[
+            ("FELIX_DURABLE_STORAGE_DIR", &dir),
+            ("FELIX_DURABLE_PREALLOCATE", "false"),
+        ],
+        || {
+            DurableStorageConfig::from_env()
+                .expect("config")
+                .expect("enabled")
+        },
+    );
+    let stream = config.stream_log(Some("node-a")).expect("stream config");
+    assert!(!stream.raft_log);
+    let stream_dir = root.path().join("stream");
+    let record = |payload: &'static str| felix_storage::log::AppendRecord {
+        payload: bytes::Bytes::from_static(payload.as_bytes()),
+        timestamp_micros: 1,
+        mark: Default::default(),
+        publisher: None,
+        headers: None,
+    };
+
+    let log = DiskLog::open(&stream_dir, "t/ns/s/0", stream.clone()).expect("open");
+    log.append(&[record("a")]).await.expect("append");
+    log.shutdown().await.expect("shutdown");
+    let cache = LogCache::open(root.path().join("caches"), config.log.clone()).expect("cache");
+    cache
+        .put_checked(
+            "t",
+            "ns",
+            "c",
+            0,
+            "k",
+            bytes::Bytes::from_static(b"v"),
+            None,
+        )
+        .await
+        .expect("put");
+    cache.shutdown().await.expect("shutdown");
+    let counters =
+        CounterStore::open(root.path().join("counters"), config.log.clone()).expect("counters");
+    counters.add("t", "ns", "n", 0, "k", 3).await.expect("add");
+    counters.shutdown().await.expect("shutdown");
+
+    let segments = segment_files(root.path());
+    for kind in ["stream", "caches", "counters"] {
+        assert!(
+            segments
+                .iter()
+                .any(|path| path.starts_with(root.path().join(kind))),
+            "no {kind} segment in {segments:?}"
+        );
+    }
+    for path in &segments {
+        let bytes = std::fs::read(path).expect("read");
+        assert_eq!(bytes[4..6], [0, 9], "{}", path.display());
+    }
+
+    let log = DiskLog::open(&stream_dir, "t/ns/s/0", stream).expect("reopen");
+    let read = log
+        .read_range(felix_storage::log::ReadRange {
+            start: 0,
+            max_bytes: usize::MAX,
+        })
+        .await
+        .expect("read");
+    assert_eq!(read.records.len(), 1);
+    assert_eq!(
+        read.records[0].generation,
+        felix_storage::log::UNKNOWN_WRITER
+    );
+    log.shutdown().await.expect("shutdown");
+    let cache = LogCache::open(root.path().join("caches"), config.log.clone()).expect("cache");
+    let value = cache
+        .get_checked("t", "ns", "c", 0, "k")
+        .await
+        .expect("get");
+    assert_eq!(value.as_deref(), Some(&b"v"[..]));
+    cache.shutdown().await.expect("shutdown");
+    let counters =
+        CounterStore::open(root.path().join("counters"), config.log.clone()).expect("counters");
+    assert_eq!(
+        counters.get("t", "ns", "n", 0, "k").await.expect("get"),
+        Some(3)
+    );
+    counters.shutdown().await.expect("shutdown");
+}
+
+/// Every segment file under `root`.
+fn segment_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("list") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "log")
+                && path.file_stem().is_some_and(|stem| {
+                    stem.len() == 20 && stem.to_string_lossy().bytes().all(|b| b.is_ascii_digit())
+                })
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}

@@ -1,13 +1,11 @@
 use tempfile::tempdir;
 
 use super::*;
-use crate::segment::GENERATION_VERSION;
 use crate::segment::writer::SegmentWriter;
 
 /// A segment of records stamped `stamps`, and its length.
 fn segment(dir: &Path, stamps: &[u64]) -> u64 {
-    let mut writer =
-        SegmentWriter::create_at_version(dir, 0, 0, 1, 0, 64, GENERATION_VERSION).expect("create");
+    let mut writer = SegmentWriter::create(dir, 0, 0, 1, 0, 64).expect("create");
     for stamp in stamps {
         let record = crate::log::AppendRecord {
             payload: bytes::Bytes::from_static(b"x"),
@@ -16,7 +14,7 @@ fn segment(dir: &Path, stamps: &[u64]) -> u64 {
             publisher: None,
             headers: None,
         };
-        writer.append_at(&[record], Some(*stamp)).expect("append");
+        writer.append_at(&[record], *stamp).expect("append");
     }
     writer.sync().expect("sync");
     writer.size_bytes()
@@ -27,8 +25,7 @@ fn a_written_file_loads_only_while_it_matches_its_segment() {
     let dir = tempdir().expect("dir");
     let len = segment(dir.path(), &[0, 7, 9, 0]);
     let path = dir.path().join(known_file_name(0));
-    let load =
-        |len| KnownGenerations::load_verified(dir.path(), 0, "t", GENERATION_VERSION, 0, len);
+    let load = |len| KnownGenerations::load_verified(dir.path(), 0, "t", 0, len);
     assert_eq!(load(len), None, "missing");
 
     let mut known = KnownGenerations::default();

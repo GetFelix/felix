@@ -291,6 +291,40 @@ counts it: 32 commits on three copies take 96 commit-path flushes when the
 log fsyncs on commit, and none on `periodic`, where no flush of any kind
 moves the durable offset before the timer.
 
+### 13. A Raft log's small files do not force a journal commit
+
+Beside its segments a Raft log keeps a few small files, and on ext4 every
+rename, directory sync, or sync that changes a file's size or blocks commits
+the journal. The segment flushes and appends then wait behind that commit. In
+an RF 3 profile on one ext4 disk (#3428) these small syncs, a few a second per
+broker, doubled the time the segment flush thread spent in `fdatasync`.
+
+What a stream shard syncs in steady state, and when:
+
+| File | When | Thread | Before an ack? |
+|---|---|---|---|
+| `replica` (commit index) | at most once a second, behind the call | blocking pool | no |
+| `raft-marks` (log marks) | once a second per data root, batched | blocking pool | no |
+| `ballot` and the vote mark | on a vote | blocking pool | before the vote is answered |
+| `raft-reserved` | once per 1,048,576 entries | blocking pool | before entries past it count |
+
+The ballot and the reservation are rare and keep their temporary, rename and
+directory sync. The two that run every second change format instead:
+
+- `replica` holds two slots in separate blocks. A write overwrites the older
+  slot in place and syncs its data only. No rename, no directory sync, and the
+  file's size and blocks do not change.
+- `raft-marks` is grown with zeros 64 KiB at a time, in the same write and
+  sync as the frame that needs the room. Later frames land on the zeros, so
+  most mark syncs are a data flush only.
+
+Neither change moves a sync later. Each write still returns only after its
+sync, so what is durable before a vote, a commit save or a mark is answered
+is unchanged. `a_crash_at_each_step_of_a_slot_write_keeps_the_old_state_or_the_new`
+and `a_power_cut_at_each_step_of_a_mark_write_keeps_the_old_marks_or_the_new`
+cut the power before, inside and after each write and fail if the sync is
+dropped.
+
 ## Where the time goes
 
 ```mermaid

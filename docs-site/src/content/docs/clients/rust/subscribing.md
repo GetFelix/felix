@@ -18,11 +18,11 @@ while let Some(event) = subscription.next_event().await? {
 ```
 
 `None` means the broker ended the stream. A lost connection is an error,
-`SubscriptionLost`, so the loop above stops with `?` rather than exiting as if
+`SubscriptionLost`, so the loop above stops with `?` instead of exiting as if
 the stream had finished. A `Client` subscription resubscribes by itself
-from the offset after the last one it delivered; on an in-memory stream there
-is no offset to resume from, so it returns the error. `next_event` is
-cancel-safe, so wrapping it in `tokio::time::timeout` is fine: a resubscribe in
+from the offset after the last one it delivered. An in-memory stream has no
+offset to resume from, so it returns the error. `next_event` is
+cancel-safe, so you can wrap it in `tokio::time::timeout`. A resubscribe in
 progress keeps running in the background and the next call picks it up.
 
 ### Event Structure
@@ -59,8 +59,8 @@ pub struct Event {
 
 Set `publishers: true` in the `ClientConfig` and each event says who published
 it: `event.publisher` is the subject of the token the broker accepted the
-write from. Group records carry the same value as `publisher`. Off by default,
-since it adds the principal to every batch.
+write from. Group records carry the same value as `publisher`. It is off by
+default because it adds the principal to every batch.
 
 ```rust
 let mut config = ClientConfig::from_env_or_yaml(quic_client_config(None, false)?, None)?;
@@ -75,7 +75,7 @@ while let Some(event) = inputs.next_event().await? {
 }
 ```
 
-That is the broker vouching that the write came from that principal; it says
+The broker vouches that the write came from that principal. It says
 nothing about the payload's contents. An in-memory stream always reports it. A
 durable stream reports it only for records written once the broker stores
 publishers (the `publisher_principal` fleet feature, or
@@ -101,15 +101,15 @@ tracing::info!(?granted, "subscription queue");
 
 It applies to every subscription the client opens, including the ones a
 `Client` reopens after a move or a lag. A larger queue makes drops
-rarer; it does not change what happens on a drop, which the stream's policy
-decides (see [When a subscription falls behind](#when-a-subscription-falls-behind)).
+rarer. What happens on a drop is still up to the stream's policy (see [When a subscription falls behind](#when-a-subscription-falls-behind)).
 
 ### When an event was written, and replaying from a time
 
 Set `timestamps: true` in the `ClientConfig` and each event from a durable
 stream carries `event.timestamp_micros`: when the broker appended it, in
 microseconds since the Unix epoch. Group records carry the same value as
-`timestamp_micros`. Off by default, since it adds eight bytes to every event.
+`timestamp_micros`. It is off by default because it adds eight bytes to every
+event.
 
 To replay from a time, look up the offset and subscribe there.
 `offset_for_time` works whether or not `timestamps` is set:
@@ -129,10 +129,10 @@ let replay = client
 ```
 
 The answer is the first record on that shard appended at or after the time,
-and the oldest record when the time is older than all of them. Times come from
+or the oldest record when the time is older than all of them. Times come from
 the leading broker's clock, so the search is exact while that clock only moves
-forward, and close otherwise. `client.supports_offset_for_time()` says whether
-the broker answers it. `Client::offset_for_time` asks whichever broker
+forward, and close otherwise. `client.supports_offset_for_time()` tells you
+whether the broker answers it. `Client::offset_for_time` asks whichever broker
 leads the shard, following redirects. The [Python](/clients/python/#replay-from-an-offset-or-a-time) and
 [TypeScript](/clients/typescript/#replay-from-an-offset-or-a-time) bindings wrap it.
 
@@ -158,12 +158,12 @@ while from < end {
 }
 ```
 
-Continue from `next_offset` rather than the last offset plus one, since offsets
+Continue from `next_offset`, not the last offset plus one, since offsets
 that hold no record are passed over. A page holds at most `max_records` (`0`
-for the broker's cap) and is capped in size by the broker. A start below what
+for the broker's cap), and the broker also caps its size. A start below what
 retention kept, or past the tail, fails with `SubscribeCursorError`.
 `Client::read` does the same against whichever broker leads the shard,
-and `client.supports_read()` says whether the broker answers it.
+and `client.supports_read()` tells you whether the broker answers it.
 
 ### Subscribing to a range
 
@@ -188,20 +188,22 @@ if !range.reached_end() {
 
 A range below the committed tail is read from disk and never joins fanout.
 Falling behind ends the range with a `SubscriptionLagged` error, which says
-where to resume, and a shard that moves mid-range surfaces as an error from
-`next_event` too, so resume after the last offset applied. `subscribe_range` fails without sending anything when the broker does not
-advertise `FEATURE_SUBSCRIBE_END`, rather than letting an older broker run on
-into live delivery. `Client::subscribe_range` finds the broker that leads the
-shard but does not follow a move, since a followed subscription would resume
-without its bound.
+where to resume. A shard that moves mid-range also surfaces as an error from
+`next_event`, so resume after the last offset applied. `subscribe_range` fails
+without sending anything when the broker does not advertise
+`FEATURE_SUBSCRIBE_END`, so an older broker never runs on into live delivery.
+`Client::subscribe_range` finds the broker that leads the shard but does not
+follow a move, since a followed subscription would resume without its bound.
 
 ### Offsets are how you notice a drop
 
-Subscriber queues shed under the default policy rather than blocking the
-publisher, so a subscriber can miss records. A durable stream's subscription ends with `subscription_lagged` at its first dropped batch; the rest of this section is how to read the gap. **A jump between
-consecutive offsets is a drop**, with one exception the broker tells you about:
-a leader that takes or reopens the shard writes a generation-start record that
-takes an offset and is never delivered, and the event after it says so in `skipped_before`.
+Under the default policy a full subscriber queue sheds records instead of
+blocking the publisher, so a subscriber can miss records. A durable stream's
+subscription ends with `subscription_lagged` at its first dropped batch. Here is
+how to read the gap. **A jump between consecutive offsets is a drop**, with one
+exception the broker tells you about: a leader that takes or reopens the shard
+writes a generation-start record that takes an offset and is never delivered,
+and the event after it says so in `skipped_before`.
 
 ```rust
 let mut expected: Option<u64> = None;
@@ -218,9 +220,9 @@ while let Some(event) = subscription.next_event().await? {
 }
 ```
 
-Worth writing even if you never resume from offsets. It is the only signal the
-queue overflowed. A broker older than the skip count reports none, so against
-one a leader change reads as a drop of one.
+Write this even if you never resume from offsets, because it is the only signal
+that the queue overflowed. A broker older than the skip count reports none, so
+against one a leader change reads as a drop of one.
 
 ### A consumer that survives a restart
 
@@ -292,7 +294,7 @@ let first = subscription.start_offset(); // Some(1000)
 let live = subscription.live_offset(); // the tail when you subscribed
 ```
 
-Events below `live_offset()` are catch-up; events from it on are new, and none
+Events below `live_offset()` are catch-up. Events from it on are new, and none
 are skipped between the two. A reader that has received an event at
 `live_offset() - 1`, or asked to start at `live_offset()`, has caught up: the
 offset leaves out any generation-start records at the end of the log, which
@@ -312,10 +314,10 @@ owner delivers everything it committed, then ends the subscription with a
 follows the shard on its own: `next_event` resubscribes on the new owner
 and carries on. On a durable stream it resumes at
 `max(last delivered offset + 1, resume_from)`, so nothing is repeated or
-skipped; an in-memory stream resumes at the new owner's tail. `moves()` counts
+skipped. An in-memory stream resumes at the new owner's tail. `moves()` counts
 how often it followed, and `client()` is the connection it is on now.
 
-A `Connection` subscription ends instead, and says why:
+A `Connection` subscription ends instead, and tells you why:
 
 ```rust
 while let Some(event) = subscription.next_event().await? {
@@ -330,7 +332,7 @@ if let Some(moved) = subscription.shard_moved() {
 ```
 
 A `ClusterSubscription` does not follow a deleted stream: `next_event` returns
-`None` and `stream_deleted()` says why.
+`None` and `stream_deleted()` tells you why.
 
 See [Multi-node client](https://github.com/GetFelix/felix/blob/main/docs/multi-node-client.md#when-a-shard-moves).
 
@@ -340,9 +342,9 @@ Under `DropNew` or `DropOld`, a subscriber that cannot keep up loses records,
 in the broker's queue for it or in the client's own. On a durable stream the
 subscription then ends: `next_event` returns the events queued before the drop
 and then a `SubscriptionLagged` error whose `resume_from` is where the
-broker's queue first dropped. It comes as soon as the drop happens, not with
+broker's queue first dropped. It arrives as soon as the drop happens, not with
 the next publish. Resubscribe after the last event you received, not at
-`resume_from`: the broker can also drop a frame on its way out to a slow
+`resume_from`. The broker can also drop a frame on its way out to a slow
 subscriber without reporting it, and that frame can sit below `resume_from`.
 
 ```rust
@@ -370,12 +372,12 @@ let subscription = client
 
 `ClusterSubscription` does this itself, so a slow reader catches up from the
 log instead of losing records. An in-memory stream has no offsets, so it keeps
-dropping as before; `felix_client_sub_queue_dropped_total` and
+dropping as before. `felix_client_sub_queue_dropped_total` and
 `felix_client_sub_dispatch_dropped_total` count those drops.
 
 ### Multiple Subscriptions
 
-Handle multiple streams concurrently:
+To read several streams at once, select over them:
 
 ```rust
 let mut orders = client.subscribe("acme", "prod", "orders").await?;
@@ -407,8 +409,8 @@ loop {
 Slow work inside the read loop holds up the next event, and a reader that
 falls behind loses records (see [When a subscription falls
 behind](#when-a-subscription-falls-behind)). Hand the work to a task over a
-bounded channel instead. A task per event would also keep up, but with no
-limit on how many run at once or on the memory they hold.
+bounded channel instead. A task per event would keep up too, but nothing limits
+how many run at once or how much memory they hold.
 
 ```rust
 use tokio::sync::mpsc;

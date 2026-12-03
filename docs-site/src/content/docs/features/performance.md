@@ -14,12 +14,12 @@ For OS and transport specifics, such as macOS against Linux, see [Platform notes
 
 These factors decide Felix performance, and they interact:
 
-1. **Network transport**: QUIC connection and stream configuration
-2. **Batching**: Message aggregation at publish and delivery stages
-3. **Parallelism**: Connection pools and worker threads
-4. **Buffering**: Queue depths and flow control windows
-5. **Encoding**: Binary wire framing efficiency
-6. **Outbound lanes**: Subscriber writer lane count and lane sharding policy
+1. Network transport: QUIC connection and stream configuration
+2. Batching: how messages are grouped at the publish and delivery stages
+3. Parallelism: connection pools and worker threads
+4. Buffering: queue depths and flow control windows
+5. Encoding: how efficient the binary wire framing is
+6. Outbound lanes: how many subscriber writer lanes there are and how they are sharded
 
 ## Performance Profiles
 
@@ -109,9 +109,9 @@ publish_chunk_bytes: 16384
 ```
 
 **Expected performance**: see [Benchmarks](/features/benchmarks/) for current, measured
-numbers across payload/fanout shapes. The harness runs against this profile. Numbers here are intentionally not duplicated to avoid
-drift; the benchmarks page is regenerated from `latency-demo` and is the
-source of truth.
+numbers across payload/fanout shapes. The harness runs against this profile. This page does not repeat the numbers,
+so they cannot drift; the benchmarks page is regenerated from `latency-demo`
+and is the source of truth.
 
 **Best for**:
 - Mixed pub/sub, cache and consumer-group workloads
@@ -344,14 +344,14 @@ subscriber_lane_queue_depth: 64        # Per-lane outbound writer queue
 pub_workers_per_conn: 4                # Publish workers per connection (ignored when core_shards > 0)
 ```
 
-**Design intent**: defaults are bounded, not deep. `pub_queue_depth` and the
+**Design intent**: the defaults are bounded, not deep. `pub_queue_depth` and the
 lane queues bound how much can queue *before* backpressure or shedding kicks
 in, so overload shows up in drops and counters instead of an unbounded
 backlog. The publish queue (`pub_queue_depth` × `pub_workers_per_conn`, 2048
 jobs by default) is sized to cover the publishes in flight from many
 pipelining publishers: when it fills, the publishing connection stops being
 read and all its streams stall. `pub_inflight_bytes` is a second, independent
-budget on *bytes* rather than item count, so a few large batches can't blow
+budget on *bytes* rather than item count, so a few large batches can't go
 past the ingress memory budget even with a small `pub_queue_depth`.
 
 - **Shallower** (production default direction): lower memory, backpressure/drops surface sooner, bounded tail latency.
@@ -381,16 +381,15 @@ subscriber_lane_shard: auto  # auto | subscriber_id_hash | connection_id_hash | 
 Event batches are now encoded once per publish and the encoded `Bytes`
 handle is shared across every subscriber of a stream (see
 [Wire Protocol: Shared Binary EventBatch](/architecture/wire-protocol/#shared-binary-eventbatch-encoding)).
-Lanes no longer parallelize *encoding* cost. They parallelize the QUIC
-*write* syscalls across subscribers. Older lane-count sweep numbers from
-before this change are not representative of current behavior and have
-been removed; see [Benchmarks](/features/benchmarks/) for current measurements.
+Lanes no longer parallelize encoding. They parallelize the QUIC write
+syscalls across subscribers. Lane-count sweep numbers from before this
+change no longer describe current behavior and have been removed; see [Benchmarks](/features/benchmarks/) for current measurements.
 :::
 Start here:
 1. `subscriber_lane_shard: auto`
 2. `subscriber_writer_lanes: 4`
 3. Increase to `8` only if throughput is still lane-bound
-4. Avoid assuming larger lane counts always help; watch p99/p999
+4. Don't assume larger lane counts always help; watch p99/p999
 5. For multi-stream workloads, also evaluate `core_shards` (thread-per-core
    stream ownership). See [Benchmarks](/features/benchmarks/), which showed larger
    gains there than lane count alone.
@@ -432,8 +431,8 @@ results: latency and throughput profiles across payload sizes and fanout,
 the transport levers behind them (MTU/GSO, congestion window, socket
 buffers), the `core_shards` thread-per-core lever, and how to regenerate the
 numbers yourself with `latency-demo`. That page is generated from the same
-harness referenced throughout this guide and is kept current; numbers are
-intentionally not duplicated here to avoid the two pages drifting apart.
+harness referenced throughout this guide and is kept current. This page does
+not repeat its numbers, so the two cannot drift apart.
 
 ### Cache Performance (Localhost)
 
@@ -452,7 +451,7 @@ These cache numbers predate the transport-layer tuning (MTU discovery,
 congestion window, socket buffers) documented in
 [Benchmarks](/features/benchmarks/). The cache path uses the same QUIC
 transport and likely benefits similarly, but hasn't been re-measured
-since. Treat as directional until re-run with `cache-demo`.
+since. Treat them as directional until you re-run with `cache-demo`.
 :::
 ## Profiling and Diagnostics
 
@@ -481,7 +480,7 @@ disable_timings: false                 # Enable timing measurements
 **Overhead**: 5-15% throughput reduction in high-load scenarios.
 
 :::caution[Production Use]
-Disable telemetry in production for maximum throughput. Enable only for profiling and debugging specific issues.
+Turn telemetry off in production to keep throughput up. Turn it on only to profile or debug a specific issue.
 :::
 ### Performance Debugging
 
@@ -576,19 +575,19 @@ core_shards: 4   # tune to (physical cores - 2)
 
 ### Tuning Workflow
 
-1. **Start with balanced profile**: Use defaults
-2. **Measure baseline**: Run realistic workload, measure latency/throughput
-3. **Identify bottleneck**: CPU? Memory? Network? Queue depths?
-4. **Tune one parameter**: Change single parameter
-5. **Re-measure**: Verify improvement
-6. **Iterate**: Repeat until requirements met
+1. Start with the balanced profile and its defaults.
+2. Run a realistic workload and measure latency and throughput.
+3. Find the bottleneck: CPU, memory, network or queue depths.
+4. Change one parameter.
+5. Measure again to check it helped.
+6. Repeat until you meet your requirements.
 
 :::tip[Measure before and after]
-Tuning without measuring tends to make things worse. Benchmark before and after each change.
+Tuning without measuring tends to make things worse, so benchmark before and after each change.
 :::
 ### Monitoring in Production
 
-**Key metrics to track**:
+**Metrics to track**:
 
 - Publish rate and latency (p50, p99, p999)
 - Subscribe rate and latency
@@ -679,9 +678,8 @@ queueing and flow-control effects.
 
 Felix is CPU-bound for:
 - QUIC encryption (TLS 1.3 AEAD, always on)
-- Wire encoding/decoding: binary by default for unacknowledged publishes
-  and always for event delivery; JSON only for acked publishes and explicit
-  `publish_json`/`publish_batch_json` calls
+- Wire encoding/decoding: binary for every publish, acked or not, and for
+  event delivery
 - Fanout: encoding happens once per publish batch and the encoded frame is
   shared across subscribers (not re-encoded per subscriber), so this scales
   with publish rate rather than `publish rate × fanout`
@@ -724,5 +722,5 @@ Start from the balanced profile, run a realistic workload, and change one
 knob at a time off a measurement. Queue depths tell you where pressure is;
 batching buys throughput at the price of per-message latency; pools buy
 isolation at the price of memory. Leave telemetry off in production, keep
-2–3× headroom above expected load, and write down what you changed and what
+2-3× headroom above expected load, and write down what you changed and what
 it measured.

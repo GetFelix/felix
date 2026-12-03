@@ -271,7 +271,7 @@ Which endpoints share a runtime is load-bearing. Assignment is by role,
 not round-robin: server endpoints spread across every runtime but the last,
 and client endpoints all share the last one. A server endpoint multiplexes
 every connection and drives traffic in both directions, so sharing its
-runtime starves it: measured 5–6× slower when a client endpoint landed
+runtime starves it: measured 5 to 6× slower when a client endpoint landed
 next to it. A client's publish and event endpoints carry the two halves of
 one request/response flow, so *splitting* them across threads makes every
 message pay two cross-thread wakeups. The partition is independent of

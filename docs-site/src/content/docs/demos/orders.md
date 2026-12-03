@@ -11,8 +11,8 @@ title: "Demo: Orders/Payments Pipeline"
 
 ## Notes
 
-- This demo starts an in-process broker and QUIC server on a random local port.
-- You do not need to run the broker separately.
+- The demo starts an in-process broker and QUIC server on a random local port,
+  so you do not need to run a broker yourself.
 
 ## Architecture
 
@@ -67,7 +67,7 @@ Orders processed: 12 (expected 12)
 ## Failure injection
 
 - `--kill-worker=payments`: stops the payments worker mid-run and restarts it.
-- The pipeline continues after restart and cache state remains correct.
+- The pipeline keeps going after the restart, and the cache state stays correct.
 
 ## How to extend
 

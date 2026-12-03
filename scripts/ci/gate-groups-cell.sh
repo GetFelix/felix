@@ -8,6 +8,7 @@
 # <bin dir> holds the side's felix-cluster, felix-broker and felix-loadgen (see gate-perf.yml).
 #   ENGINE=raft   sets FELIX_SHARD_ENGINE and checks the shard directories carry the Raft marker.
 #                 Without it the side must carry none (the v0.7 baseline).
+#   REF=<name>    only printed in the measured-condition line.
 #   kill=1        after the idle window, drive ingest and SIGKILL one broker ten seconds in. The
 #                 survivors' resident memory is sampled every two seconds until the load ends.
 #   The settle runs until per-broker CPU stops falling, capped at <settle cap secs>.
@@ -111,7 +112,7 @@ pids=($(pgrep -P "$cluster_pid" -x felix-broker | sort -n))
 [ "${#pids[@]}" -eq 3 ] || { echo "expected 3 felix-broker children, found ${#pids[@]}" >&2; exit 1; }
 
 markers=$(find "$work" -type f -name engine -exec grep -lx raft {} + 2>/dev/null | wc -l | tr -d ' ')
-echo "measured condition: side=$side engine=${engine:-release default} shards=$shards rf=3 nodes=3 brokers=${pids[*]} up_secs=$up_secs raft_markers=$markers"
+echo "measured condition: side=$side ref=${REF:-unset} engine=${engine:-release default} FELIX_SHARD_ENGINE=${FELIX_SHARD_ENGINE:-unset} cluster=true shards=$shards rf=3 nodes=3 brokers=${pids[*]} up_secs=$up_secs raft_markers=$markers"
 case "${engine:-default}" in
   raft) [ "$markers" -ge $((shards * 3)) ] || { echo "asked for raft: $markers markers is under 3 x $shards members" >&2; exit 1; } ;;
   *) [ "$markers" -eq 0 ] || { echo "baseline carries $markers raft markers" >&2; exit 1; } ;;

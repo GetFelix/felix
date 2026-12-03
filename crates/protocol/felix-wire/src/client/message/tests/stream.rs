@@ -1,4 +1,4 @@
-use crate::{AckMode, Message, StartPosition};
+use crate::{Message, StartPosition};
 
 #[test]
 fn message_event_variants() {
@@ -29,54 +29,6 @@ fn message_event_variants() {
     // Test EventStreamHello
     let message = Message::EventStreamHello {
         subscription_id: 123,
-    };
-    let frame = message.encode().expect("encode");
-    let decoded = Message::decode(frame).expect("decode");
-    assert_eq!(message, decoded);
-}
-
-#[test]
-fn message_publish_with_ack_modes() {
-    // Test Publish with AckMode::None
-    let message = Message::Publish {
-        shard: None,
-        tenant_id: "t1".to_string(),
-        namespace: "ns".to_string(),
-        stream: "stream1".to_string(),
-        payload: b"data".to_vec(),
-        request_id: Some(1),
-        ack: Some(AckMode::None),
-        key: None,
-    };
-    let frame = message.encode().expect("encode");
-    let decoded = Message::decode(frame).expect("decode");
-    assert_eq!(message, decoded);
-
-    // Test Publish with AckMode::PerMessage
-    let message = Message::Publish {
-        shard: None,
-        tenant_id: "t1".to_string(),
-        namespace: "ns".to_string(),
-        stream: "stream1".to_string(),
-        payload: b"data".to_vec(),
-        request_id: Some(2),
-        ack: Some(AckMode::PerMessage),
-        key: None,
-    };
-    let frame = message.encode().expect("encode");
-    let decoded = Message::decode(frame).expect("decode");
-    assert_eq!(message, decoded);
-
-    // Test PublishBatch with AckMode::PerBatch
-    let message = Message::PublishBatch {
-        shard: None,
-        tenant_id: "t1".to_string(),
-        namespace: "ns".to_string(),
-        stream: "stream1".to_string(),
-        payloads: vec![b"data1".to_vec(), b"data2".to_vec()],
-        request_id: Some(3),
-        ack: Some(AckMode::PerBatch),
-        key: None,
     };
     let frame = message.encode().expect("encode");
     let decoded = Message::decode(frame).expect("decode");

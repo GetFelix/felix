@@ -93,10 +93,6 @@ impl Publisher {
     /// past that point are counted as
     /// `felix_client_publish_cancelled_after_enqueue_total`.
     ///
-    /// JSON is reached only as a compatibility fallback, against a broker that
-    /// never advertised the binary frame this call needs. There is no longer a
-    /// way to ask for it: it is strictly more expensive and buys nothing the
-    /// binary frames do not cover.
     pub async fn publish(
         &self,
         tenant_id: &str,
@@ -123,9 +119,8 @@ impl Publisher {
     /// key are ordered with respect to each other; records with different keys
     /// are not, once a stream has more than one shard.
     ///
-    /// Binary against a broker that advertised `FLAG_BINARY_PUBLISH_KEYED`, JSON
-    /// against one that did not. A single keyed publish is a one-item keyed
-    /// batch on the wire, exactly as `publish` is for the unkeyed case.
+    /// A single keyed publish is a one-item keyed batch on the wire, exactly as
+    /// `publish` is for the unkeyed case.
     ///
     /// Returns the record's log offset, when there is one; see [`Self::publish`].
     pub async fn publish_keyed(
@@ -141,11 +136,7 @@ impl Publisher {
             .await
     }
 
-    /// Publish a batch.
-    ///
-    /// Binary, unless the broker never advertised the frame this needs — then
-    /// JSON, which costs throughput and not correctness. That fallback is the
-    /// only way a Felix client emits a JSON publish.
+    /// Publish a batch, as one binary frame.
     ///
     /// Returns the log offset of the batch's first record; the rest follow it
     /// contiguously. `None` when the broker acknowledged before writing the
@@ -243,11 +234,6 @@ impl Publisher {
     /// so the two stay in order. A shard the stream does not have is refused
     /// with `invalid_request`, and nothing is written.
     ///
-    /// Sent as JSON, since the binary frames have no room for a shard. Fails
-    /// without sending anything against a broker that did not advertise
-    /// [`felix_wire::FEATURE_EXPLICIT_SHARD`]: an older broker would ignore
-    /// the shard and write to shard 0.
-    ///
     /// Returns the batch's first log offset, when there is one; see
     /// [`Self::publish_batch`].
     pub async fn publish_batch_on_shard(
@@ -259,7 +245,7 @@ impl Publisher {
         payloads: Vec<Vec<u8>>,
         ack: AckMode,
     ) -> Result<Option<u64>> {
-        self.publish_batch_json_on_shard(tenant_id, namespace, stream, shard, payloads, ack)
+        self.publish_batch_binary_on_shard(tenant_id, namespace, stream, shard, payloads, ack)
             .await
             .map(|acked| acked.offset)
     }
@@ -348,10 +334,7 @@ impl Publisher {
     /// The frame is written with `FLAG_BINARY_PUBLISH_ACKED` and the broker replies
     /// with a binary ack frame.
     ///
-    /// This is the unconditional form: it sends the acked binary frame whether or
-    /// not the broker advertised support. Prefer `publish_batch`, which consults the
-    /// mask negotiated during auth and falls back to JSON when the broker has not
-    /// advertised `0x0008`.
+    /// `publish_batch` with an ack mode other than `None` is this call.
     ///
     /// Returns the batch's first log offset, when there is one; see
     /// [`Self::publish_batch`].
@@ -812,48 +795,8 @@ impl Publisher {
         payloads: Vec<Vec<u8>>,
         ack: AckMode,
     ) -> AckOutcome {
-        self.publish_batch_json_on_shard(tenant_id, namespace, stream, shard, payloads, ack)
+        self.publish_batch_binary_on_shard(tenant_id, namespace, stream, shard, payloads, ack)
             .await
-    }
-
-    /// Publish one payload using the JSON compatibility encoding.
-    #[deprecated(
-        since = "0.5.0",
-        note = "the data path is binary; the binary publish frame carries a routing key \
-                since 0.5.0. JSON is still spoken to a broker that predates the frame, but \
-                the client chooses that itself — see `publish`. Removed in 0.6.0."
-    )]
-    pub async fn publish_json(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        stream: &str,
-        payload: Vec<u8>,
-        ack: AckMode,
-    ) -> Result<()> {
-        self.publish_json_keyed(tenant_id, namespace, stream, payload, None, ack)
-            .await
-            .map(|_| ())
-    }
-
-    /// Publish a batch using the JSON compatibility encoding.
-    #[deprecated(
-        since = "0.5.0",
-        note = "the data path is binary; the binary publish frame carries a routing key \
-                since 0.5.0. JSON is still spoken to a broker that predates the frame, but \
-                the client chooses that itself — see `publish_batch`. Removed in 0.6.0."
-    )]
-    pub async fn publish_batch_json(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        stream: &str,
-        payloads: Vec<Vec<u8>>,
-        ack: AckMode,
-    ) -> Result<()> {
-        self.publish_batch_json_keyed(tenant_id, namespace, stream, payloads, None, ack)
-            .await
-            .map(|_| ())
     }
 }
 

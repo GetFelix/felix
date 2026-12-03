@@ -3,9 +3,9 @@ title: "Choosing a Client"
 description: "Why Felix has one client implementation with bindings over it, what the conformance suite checks, and which client to reach for."
 ---
 
-Felix has Rust, Python and TypeScript clients, a C ABI over the Rust client that other language SDKs bind to, and a C# SDK on that ABI. Every one of them is a cluster client. This page covers
-how they relate to each other, which is worth understanding before you depend
-on one. Each client's own page covers using it.
+Felix has Rust, Python and TypeScript clients, a C ABI over the Rust client that other language SDKs bind to, and a C# SDK on that ABI. Every one of them is a cluster client. This page explains
+how they relate to each other, so you know what you are depending on. Each
+client's own page covers how to use it.
 
 Browsers cannot speak QUIC, so they go through
 [felix-gateway](/clients/browsers/), a WebSocket relay built on the Rust
@@ -15,12 +15,12 @@ client.
 
 A Felix client does more than encode frames. It reconnects when the broker it
 was using disappears, follows redirects to whichever broker owns the shard it
-wants, follows a subscription's shard when a rebalance moves it, decides which failures are worth retrying and which are not, and keeps
-track of offsets precisely enough that a resuming subscriber neither skips a
+wants, follows a subscription's shard when a rebalance moves it, decides which failures are worth retrying and which are not, and tracks
+offsets so exactly that a resuming subscriber neither skips a
 record nor sees one twice.
 
-All of it is easy to get *nearly* right, so Felix writes it once. The Rust client (`felix-client`) holds the
-behaviour; every other language binds to it through a thin wrapper:
+Getting this nearly right is easy and getting it fully right is hard, so Felix writes it once. The Rust client (`felix-client`) holds the
+behaviour, and every other language binds to it through a thin wrapper:
 
 ```mermaid
 flowchart TB
@@ -53,15 +53,15 @@ flowchart TB
 ```
 
 Most systems write a native client per language, each speaking the wire
-protocol directly, and end up with clients that behave subtly differently from
-one another. The differences never show up
-in a demo. They show up when a broker dies at an inconvenient moment and one
-language's client loses records the other would have kept.
+protocol directly, and end up with clients that behave slightly differently from
+one another. The differences do not show up in a demo. They show up when a
+broker dies at a bad moment and one language's client loses records the other
+would have kept.
 
 The cost is that a binding needs a Rust toolchain to build (though not to
 *install*, since wheels and their equivalents ship compiled), and a language
-with poor FFI support is harder to serve. In return, when reconnection is
-improved every language gets the improvement, and no language can drift.
+with poor FFI support is harder to serve. In return, when reconnection improves
+every language gets the improvement, and no language can drift.
 
 ## Every client is a cluster client
 
@@ -79,8 +79,8 @@ language that means the client:
   it delivered, or reports the loss, and never ends it as though the stream had
   finished.
 
-Every client exposes four reconnect options, the attempt count, a deadline for
-one call, and the backoff and max backoff between attempts, and each page has a
+Every client exposes four reconnect options: the attempt count, a deadline for
+one call, and the backoff and max backoff between attempts. Each page has a
 "Reconnecting" section for them. The
 [Rust page](/clients/rust/operations/#clusters) and
 [Multi-node client](https://github.com/GetFelix/felix/blob/main/docs/multi-node-client.md)
@@ -93,10 +93,9 @@ groups and shutdown side by side, with an example in each language.
 
 ## The conformance suite
 
-Sharing an implementation removes most divergence. It does not remove all of
-it, because a binding still decides how to expose things: what an error looks
-like, whether a timeout is an exception or a return value, whether closing
-twice is safe.
+Sharing an implementation removes most divergence, but not all of it. A binding
+still decides how to expose things: what an error looks like, whether a timeout
+is an exception or a return value, whether closing twice is safe.
 
 So there is a catalogue of the semantics a client must implement, and a runner
 that checks a client against it:
@@ -107,9 +106,9 @@ task conformance:fixture       # a cluster to run a suite against
 task conformance:verify -- results.json
 ```
 
-The catalogue (`crates/testing/felix-conformance/scenarios.toml`) is deliberately
-weighted toward the semantics a second client tends to approximate rather than
-implement. Some examples:
+The catalogue (`crates/testing/felix-conformance/scenarios.toml`) concentrates
+on the semantics a second client tends to approximate instead of implementing.
+Some examples:
 
 | Scenario | What goes wrong without it |
 |---|---|
@@ -123,9 +122,9 @@ implement. Some examples:
 
 Each scenario has a stable id. A client's test suite tags its tests with those
 ids, emits a results document, and `verify` reports any **required** scenario
-without a passing result, by name. A skip does not satisfy a requirement, and
-a result naming a scenario that does not exist is reported rather than ignored,
-because a misspelled tag would otherwise look like coverage.
+without a passing result, by name. A skip does not satisfy a requirement. A
+result naming a scenario that does not exist is reported, because a misspelled
+tag would otherwise look like coverage.
 
 Optional scenarios may go unclaimed (a binding is allowed not to wrap a
 surface yet), but may not *fail*. Claiming a semantic and getting it wrong is
@@ -133,7 +132,7 @@ worse than not claiming it.
 
 ### Connection faults
 
-A handful of scenarios break the client's connection on purpose. Each carries a
+A few scenarios break the client's connection on purpose. Each has a
 `step` in the catalogue saying what to break, when, and for how long:
 
 ```toml
@@ -159,11 +158,11 @@ flowchart LR
 | `reset` | kills every connection open through it, for good | the same idle timeout, but a reconnect gets through at once |
 | `stall` | holds every datagram for `hold_ms`, then delivers them in order | a pause shorter than the idle timeout, and nothing lost |
 
-QUIC encrypts everything a middlebox could forge, so there is no RST to inject:
-a client learns of a drop or a reset from its own idle timeout, which is why the
+QUIC encrypts everything a middlebox could forge, so there is no RST to inject.
+A client learns of a drop or a reset from its own idle timeout, which is why the
 drop holds past it.
 
-What passes:
+To pass:
 
 - **Mid-publish**, every publish returns, with an acknowledgement or an error,
   and none hangs. Once the fault is over the client publishes again, and every
@@ -186,8 +185,8 @@ does. That drops the read in flight every 250 ms, and it is what found a
 subscription and reported the end of the stream, and, once that was fixed,
 started a resubscribe that took longer than the timeout over on every call.
 
-New languages are gated on this suite, not on review, because "looks correct"
-is the standard that produces divergence.
+A new language has to pass this suite before it ships, because clients that
+only look correct drift apart.
 
 ### A broker below the baseline
 
@@ -207,15 +206,15 @@ token for the fixture tenant with the same grants as `token`, from 1 to 3600
 seconds. With `"forged": true` it is signed with a key no broker trusts, so it
 looks live to the client and every broker refuses it.
 
-Brokers accept a token for 60 s past its expiry, so "expires" here is the
-client's own reading of `exp`: a 6 s token is due for replacement at 4 s, and
+Brokers accept a token for 60 s past its expiry, so "expires" here means the
+client's own reading of `exp`. A 6 s token is due for replacement at 4 s, and
 the scenarios check that the next stream calls the provider then. They are
 optional until every client passes them.
 
 ### Licensing of the kit
 
 The conformance kit is **AGPL-3.0**, like the broker it links to run its suite.
-That does not reach your client: you run `felix-conformance verify` over a
+That license does not cover your client: you run `felix-conformance verify` over a
 results file your client produced, and nothing from the kit is linked into what
 you ship. The specification itself is Apache-2.0: the wire protocol in
 `felix-wire`, its byte-level test vectors, and `docs/protocol.md`.
@@ -225,7 +224,7 @@ you ship. The specification itself is Apache-2.0: the wire protocol in
 Every client connects with a tenant id and a Felix token. A Felix token is a
 short-lived JWT the control plane mints for one tenant; the broker checks every
 request against the permissions inside it. The client pages use a placeholder
-for it. This is where it comes from.
+for it; here is where the real one comes from.
 
 In production, exchange a token from your identity provider at the control
 plane:
@@ -250,9 +249,9 @@ curl -s -X POST "https://controlplane:8443/v1/tenants/t1/token/exchange" \
 Pass `felix_token` to the client. The control plane works out what RBAC grants
 your principal, and the body can only narrow that: `requested` keeps the listed
 actions, `resources` keeps the listed objects, and the token gets every kept
-action on every kept resource. Leave both out and it carries everything the
-principal has, which a service that only publishes to one stream should not
-hold. [Token Exchange](/security/authentication/#token-exchange-oidc--felix) covers
+action on every kept resource. If you leave both out, the token carries
+everything the principal has, which a service that only publishes to one stream
+should not hold. [Token Exchange](/security/authentication/#token-exchange-oidc--felix) covers
 `permissions`, for different actions on different resources, and
 [the API reference](/api/control-plane-api/) lists every field.
 
@@ -303,33 +302,32 @@ effect at the next refresh. Send `audience` only if you also sent it on the
 exchange; a different one is a `400`.
 
 Presenting a spent token again is treated as theft and ends the whole chain.
-The exception is a short grace window (`FELIX_REFRESH_REUSE_GRACE_SECONDS`, 30
-by default) that covers a retry after a lost answer and two refreshes racing
-each other. So refresh from one place at a time.
+A short grace window (`FELIX_REFRESH_REUSE_GRACE_SECONDS`, 30
+by default) covers a retry after a lost answer and two refreshes racing
+each other. Even so, refresh from one place at a time.
 
 An expired, revoked or unknown refresh token all get the same `403`, as does
 a refresh for a principal whose RBAC grants have all been removed (that also
-ends the chain). There is
-nothing to repair: exchange a fresh identity-provider token again. An
-administrator ends a principal's chains and broker tokens with
+ends the chain). You cannot repair it: exchange a fresh identity-provider token
+again. An administrator ends a principal's chains and broker tokens with
 [`POST /v1/tenants/{tenant_id}/refresh-tokens/revoke`](/api/control-plane-api/#admin-api-refresh-token-revocation-and-signing-keys);
 after that the app has to sign in again too.
 
-A long-running app therefore refreshes before `expires_in` runs out, say after
-two thirds of it, persists the replacement refresh token, and falls back to a
+A long-running app should refresh before `expires_in` runs out, say after
+two thirds of it, save the replacement refresh token, and fall back to a
 new exchange when a refresh answers `403`.
 
 ### When a token expires on an open connection
 
 The broker checks a token when a stream authenticates, and not again while the
 stream is open. A subscription or publish stream that is already running keeps
-working after its token expires, with one exception: a publish forwarded
-through a broker that does not own the shard is checked again by the owner,
-which rejects it once the token has expired or been revoked. What fails is anything that authenticates
-afterwards: a new subscription, a cache or group request, or the streams a
+working after its token expires, with one exception: the owner checks a publish
+forwarded through a broker that does not own the shard again, and rejects it
+once the token has expired or been revoked. Anything that authenticates
+afterwards fails: a new subscription, a cache or group request, or the streams a
 client reopens after losing its connection to a broker. A client that holds one
 fixed token presents that same token every time, so once it has expired those
-are refused. Revoking a principal is how you end streams that are already open.
+are refused. To end streams that are already open, revoke the principal.
 
 Every client can replace the token while it runs: the Rust client through a
 token provider, C through the `token_fetch` callback, Python through
@@ -346,8 +344,8 @@ message. Each client's page has an example that rotates the refresh token.
 
 ## The clients
 
-Each has its own page: what to install, the surface, and the failure modes
-worth writing code for.
+Each has its own page covering what to install, the API, and the failures you
+should write code for.
 
 | | | |
 | --- | --- | --- |
@@ -379,8 +377,8 @@ exports the single-connection `Connection`.
 Python, TypeScript, the C ABI (driven from C) and C# all pass every required
 scenario in the catalogue, and CI is gated on each. That includes the `commit.*`
 scenarios: every client offers [atomic commits](/features/atomic-commits/) with the same typed
-refusals. Each leaves a couple of optional scenarios unclaimed
-rather than passing over them in silence; their pages say which.
+refusals. Each leaves a couple of optional scenarios unclaimed, and its page
+says which.
 
 ## What every client shares
 
@@ -402,7 +400,7 @@ and connect options ask brokers for each record's publisher and append time.
 Driven from C, it passes every required scenario of the conformance suite,
 which gates it in CI as it does Python and TypeScript.
 
-If you want to write one sooner, the things you need are all public: the
+If you want to write one sooner, everything you need is public: the
 [wire protocol](/architecture/wire-protocol/) if you are implementing
 natively, the conformance catalogue either way, and `crates/sdk/felix-python` or
 `crates/sdk/felix-typescript` as worked examples of the binding approach: a few

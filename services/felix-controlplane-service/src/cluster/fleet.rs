@@ -269,9 +269,7 @@ pub(crate) const ELECTION_METADATA_LEVEL_READY: bool = true;
 /// Every implemented feature but `publisher_principal`, which stays the
 /// operator's: it grows every record by its publisher's id and keeps
 /// principal ids in the log, an opt-in a lone broker also leaves off unless
-/// `FELIX_RECORD_PUBLISHERS` asks for it, and `record_generations`, the one-way
-/// move onto segment format v9, kept out until replicated clusters are
-/// measured with it on.
+/// `FELIX_RECORD_PUBLISHERS` asks for it.
 pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 21] = [
     felix_common::fleet::GENERATION_START,
     felix_common::fleet::MAJORITY_ACK,

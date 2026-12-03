@@ -10,9 +10,9 @@ For recommended combinations of settings by workload, see [Choosing a configurat
 
 Felix supports three configuration methods, applied in order (later sources override earlier):
 
-1. **Built-in defaults**: Sensible defaults for development
-2. **Environment variables**: `FELIX_*` variables for quick overrides
-3. **YAML config file**: Structured configuration for production
+1. Built-in defaults: suitable for development
+2. Environment variables: `FELIX_*` variables, for quick overrides
+3. YAML config file: structured configuration, for production
 
 ### Precedence Example
 
@@ -160,9 +160,9 @@ controlplane_sync_interval_ms: 2000
 ```
 
 **Recommendations**:
-- **Fast changes**: `500-1000ms`
-- **Normal operation**: `2000-5000ms`
-- **Stable clusters**: `5000-10000ms`
+- Fast changes: `500-1000ms`
+- Normal operation: `2000-5000ms`
+- Stable clusters: `5000-10000ms`
 
 ## Publishing Configuration
 
@@ -178,9 +178,6 @@ published each durable record. In a cluster, finalizing the
 
 **Environment**: `FELIX_RECORD_PUBLISHERS` (`1`, `true`, `yes` = enabled)
 
-Writing one moves the stream's log to storage format v6, which an older broker
-cannot open.
-
 ### `record_headers`
 
 **Description**: On a broker outside a cluster, accept record headers from
@@ -193,9 +190,8 @@ holds. In a cluster, the `record_headers` fleet feature decides instead.
 
 **Environment**: `FELIX_RECORD_HEADERS` (`1`, `true`, `yes`, `on` = enabled)
 
-Storing one moves the stream's log to storage format v8, which an older broker
-cannot open. Set it to `false` to keep the logs at v7: a publish that carries
-headers is then refused with `feature_not_enabled`. Turning it off later leaves
+Set it to `false` to refuse a publish that carries headers with
+`feature_not_enabled`. Turning it off later leaves
 stored headers readable.
 
 ### `ack_on_commit`
@@ -223,9 +219,9 @@ ack_on_commit: false
 ```
 
 **Values**:
-- **unset**: durable streams ack after commit, in-memory streams on enqueue.
-- **`true`**: every stream acks after commit.
-- **`false`**: ack on accept for every stream: faster, but an acknowledged
+- unset: durable streams ack after commit, in-memory streams on enqueue.
+- `true`: every stream acks after commit.
+- `false`: ack on accept for every stream: faster, but an acknowledged
   record can be lost. The ack is sent when the publish is queued, before it is
   written, so the record is lost if the broker crashes before the write, or if a
   pause outlasts the broker's cluster lease (the write is then refused, since
@@ -362,9 +358,9 @@ event_batch_max_events: 64
 ```
 
 **Tuning**:
-- **Low latency**: `1-16`
-- **Balanced**: `32-64`
-- **High throughput**: `128-256`
+- Low latency: `1-16`
+- Balanced: `32-64`
+- High throughput: `128-256`
 
 ### `event_batch_max_bytes`
 
@@ -408,9 +404,9 @@ event_batch_max_delay_us: 250
 ```
 
 **Tuning**:
-- **Latency first**: `50-100us`
-- **Balanced**: `250-500us`
-- **High throughput**: `1000-5000us`
+- Latency first: `50-100us`
+- Balanced: `250-500us`
+- High throughput: `1000-5000us`
 
 :::caution[Latency Impact]
 Lower values reduce latency but may decrease throughput. Higher values improve batching efficiency but increase tail latency.
@@ -431,9 +427,9 @@ fanout_batch_size: 64
 ```
 
 **Recommendations**:
-- **Low fanout (1-10)**: `16-32`
-- **Medium fanout (10-100)**: `64-128`
-- **High fanout (100+)**: `128-256`
+- Low fanout (1-10): `16-32`
+- Medium fanout (10-100): `64-128`
+- High fanout (100+): `128-256`
 
 ### Event Frame Encoding
 
@@ -619,7 +615,7 @@ subscriber_queue_policy: drop_new
 **Tuning**:
 - `drop_new` (default): sheds the newest event when the queue is full. This bounds latency, and overload becomes visible as drops (`felix_subscribe_dropped_total`).
 - `block`: publish waits for queue space. Strongest delivery guarantee, but a single slow subscriber can add latency to publishers. Used by the benchmark harness's lossless throughput mode alongside `pub_ingress_wait`.
-- `drop_old`: emulated with `drop_new` semantics, and tracked separately in metrics.
+- `drop_old`: behaves like `drop_new`, and is tracked separately in metrics.
 
 #### `subscriber_writer_lanes`
 
@@ -694,10 +690,10 @@ subscriber_lane_shard: auto
 ```
 
 Policy guidance:
-- `auto`: Prefer connection-aware routing when connection id is available, else fall back to subscriber id.
-- `subscriber_id_hash`: Good general distribution independent of connection topology.
-- `connection_id_hash`: Useful when many subscribers share connections and connection-local contention dominates.
-- `round_robin_pin`: Pins lane at subscribe-time. Preserves ordering, but can underperform in skewed workloads.
+- `auto`: uses connection-aware routing when a connection id is available, and falls back to the subscriber id otherwise.
+- `subscriber_id_hash`: spreads subscribers evenly whatever the connection topology.
+- `connection_id_hash`: useful when many subscribers share connections and connection-local contention dominates.
+- `round_robin_pin`: pins the lane at subscribe time. It preserves ordering but can underperform in skewed workloads.
 
 #### `subscriber_single_writer_per_conn`
 
@@ -877,8 +873,8 @@ pub_inflight_bytes: 67108864
 
 **Tuning**:
 - `pub_queue_depth` bounds the number of queued jobs, but a job's payload can be as large as `max_frame_bytes`. `pub_inflight_bytes` bounds actual queued-or-processing bytes regardless of item count.
-- The budget is acquired before a job is handed to a worker queue and released only once the job finishes processing, so it reflects real resident memory, not just admission-time bytes.
-- Should be set well above `max_frame_bytes`. A job larger than the remaining budget waits (and can time out under `EnqueuePolicy::Wait`) rather than being admitted.
+- The budget is acquired before a job is handed to a worker queue and released only once the job finishes processing, so it reflects real resident memory, not only the bytes at admission.
+- Set it well above `max_frame_bytes`. A job larger than the remaining budget waits instead of being admitted, and can time out under `EnqueuePolicy::Wait`.
 - Lower this to shrink worst-case ingress memory under large-payload workloads. Raise it to allow more large batches in flight concurrently.
 
 ### `pub_conn_inflight_bytes`
@@ -1030,8 +1026,8 @@ disable_timings: true
 ```
 
 **Trade-offs**:
-- **`false`**: Detailed latency metrics, slight overhead
-- **`true`**: Maximum performance, no per-stage timings
+- `false`: detailed latency metrics, slight overhead
+- `true`: maximum performance, no per-stage timings
 
 **Recommendations**:
 - Development: `false` (debug performance)
@@ -1099,7 +1095,7 @@ See [Handing shards off](/deployment/graceful-shutdown/#handing-shards-off).
 
 ## Client-Side Configuration
 
-While this reference covers broker configuration, clients also have tunable parameters:
+Clients have tunable parameters too:
 
 ### Event Connection Pool
 
@@ -1253,6 +1249,6 @@ subscriber_lane_shard: auto
 
 ## Next Steps
 
-- **Environment variables reference**: [Environment Variables](/reference/environment-variables/)
-- **Troubleshooting issues**: [Troubleshooting Guide](/reference/troubleshooting/)
-- **Performance tuning**: [Performance Guide](/features/performance/)
+- Environment variables reference: [Environment Variables](/reference/environment-variables/)
+- Troubleshooting issues: [Troubleshooting Guide](/reference/troubleshooting/)
+- Performance tuning: [Performance Guide](/features/performance/)

@@ -17,11 +17,7 @@
 //! the open.
 //!
 //! Format v2 adds the vote's committed flag (openraft's `Vote::committed`).
-//! Only a committed vote is written as v2, and only by a Raft log
-//! ([`DiskLog::save_vote`]) or past the fleet gate for segment format v9,
-//! so every ballot a broker writes today is one the previous release reads. That
-//! release refuses a v2 file at open: its decoder takes only v1. That comes
-//! after the open's torn-tail repair and mark write, which both builds read.
+//! Only a committed vote is written as v2.
 //!
 //! `DiskLog::accept_generation` and the open's reading of the two files live
 //! here, where `scripts/check_spec_pairing.py` pairs them with the formal model.
@@ -213,8 +209,7 @@ impl DiskLog {
     /// standing: the ballot is raised only while the kept set is still
     /// `kept`, checked under the writer's lock that every set raise takes,
     /// so no set lands between the check and the ballot. `None`, with
-    /// nothing written, when the set moved. `Elect`'s guard on the kept set
-    /// in `docs/formal/FelixShard.tla` is atomic with its promise.
+    /// nothing written, when the set moved.
     pub async fn accept_generation_on_set(
         &self,
         generation: u64,
@@ -365,16 +360,8 @@ impl DiskLog {
 
     /// Mark the vote for `leader` at `generation` committed (openraft's
     /// `Vote::committed`), accepting it first if it is new. The ballot is
-    /// then written in format v2, which the previous release refuses, so
-    /// this is refused with [`StorageError::Unsupported`], writing nothing,
-    /// until the log's [`crate::log::GenerationGate`] allows v9: in a
-    /// cluster, once the fleet has finalized `record_generations`.
+    /// then written in format v2.
     pub async fn commit_vote(&self, generation: u64, leader: &str) -> Result<GenerationCheck> {
-        if !self.inner.config.generations.allows() {
-            return Err(StorageError::Unsupported(
-                "a committed vote needs ballot format v2, which this log does not write yet",
-            ));
-        }
         let raised = self
             .raise_ballot(generation, Some(leader), true, None, false)
             .await?;
@@ -392,10 +379,6 @@ impl DiskLog {
     /// nothing. Anything else is refused with nothing written: a vote that
     /// goes back, a second uncommitted vote in a generation, or a second
     /// committed leader in one, can elect two leaders.
-    ///
-    /// A committed vote is written in ballot format v2 whatever the log's
-    /// [`crate::log::GenerationGate`] says, so the caller must know every
-    /// build that may open the directory reads it.
     pub async fn save_vote(&self, generation: u64, leader: &str, committed: bool) -> Result<()> {
         let refused = |why: String| {
             Err(StorageError::Io(std::io::Error::new(
@@ -438,25 +421,6 @@ impl DiskLog {
     /// newer one since. See [`Self::give_up_generation`].
     pub fn gave_up(&self) -> bool {
         self.inner.ballot.read().leader.as_deref() == Some("")
-    }
-}
-
-#[cfg(any(debug_assertions, test, feature = "fault-injection"))]
-impl DiskLog {
-    /// Mark the vote for `leader` at `generation` committed, accepting it
-    /// first if it is new, the way a build past the v9 fleet gate will. The
-    /// ballot is then written in format v2, which the previous release
-    /// refuses. Not an API: tests use it until the gated caller exists.
-    #[doc(hidden)]
-    pub async fn commit_vote_for_tests(
-        &self,
-        generation: u64,
-        leader: &str,
-    ) -> Result<GenerationCheck> {
-        let raised = self
-            .raise_ballot(generation, Some(leader), true, None, false)
-            .await?;
-        Ok(raised.expect("no set to check"))
     }
 }
 
@@ -554,8 +518,9 @@ pub(super) fn load(dir: &Path) -> Result<Option<Ballot>> {
     }
 }
 
-/// Write a shard's ballot durably, as `replica_state::store` writes its state:
-/// a crash leaves the old ballot or the new one.
+/// Write a shard's ballot durably, through a synced temporary renamed over
+/// the old file and a directory sync: a crash leaves the old ballot or the
+/// new one.
 pub(super) fn store(dir: &Path, ballot: &Ballot) -> Result<()> {
     use std::io::Write;
 

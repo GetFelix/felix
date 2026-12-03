@@ -60,16 +60,16 @@ pub(crate) enum Outgoing {
 
 /// Which encoding a pending ack must be answered in.
 ///
-/// The reply has to match the request. A client that sent a JSON `PublishBatch`
-/// is blocked reading a JSON `PublishOk`; a client that sent a binary
-/// `FLAG_BINARY_PUBLISH_ACKED` frame is blocked reading a binary ack frame.
+/// The reply has to match the request. A client that sent a
+/// `publish_idempotent` is blocked reading a JSON `PublishOk`; a client that
+/// sent a binary `FLAG_BINARY_PUBLISH_ACKED` frame is blocked reading a binary
+/// ack frame.
 /// Answering in the wrong one strands the client on a frame it cannot parse,
 /// which is why this is carried all the way to the emit site rather than decided
 /// there — a commit ack is sent by the task that saw the commit, long after
 /// the request frame itself is gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AckEncoding {
-    Json,
     Binary,
     /// A `publish_idempotent`: JSON, with a refusal the producer can act on
     /// answered as `publish_refused` rather than as prose.
@@ -85,10 +85,8 @@ impl AckEncoding {
 
     /// A success ack that names where the batch was forwarded, when it was.
     ///
-    /// Only the binary encoding carries the owner. A JSON `PublishOk` has
-    /// nowhere to put it without changing a message every client parses, and
-    /// the JSON path is compatibility traffic that is not worth optimising -- a
-    /// client on it is already paying more than forwarding costs.
+    /// Only the binary encoding carries the owner. An idempotent batch is never
+    /// forwarded, so its `PublishOk` has no owner to name.
     pub(crate) fn ok_forwarded(
         self,
         request_id: u64,
@@ -96,9 +94,7 @@ impl AckEncoding {
         forwarded_to: Option<felix_wire::binary::PublishOwner>,
     ) -> Outgoing {
         match self {
-            AckEncoding::Json | AckEncoding::Idempotent => {
-                Outgoing::Message(Message::PublishOk { request_id, offset })
-            }
+            AckEncoding::Idempotent => Outgoing::Message(Message::PublishOk { request_id, offset }),
             AckEncoding::Binary => Outgoing::PublishAck {
                 request_id,
                 error: None,
@@ -113,9 +109,7 @@ impl AckEncoding {
     /// Build a failure ack in this encoding.
     pub(crate) fn error(self, request_id: u64, error: ClientError) -> Outgoing {
         match self {
-            AckEncoding::Json | AckEncoding::Idempotent => {
-                Outgoing::Message(error.into_publish_error(request_id))
-            }
+            AckEncoding::Idempotent => Outgoing::Message(error.into_publish_error(request_id)),
             AckEncoding::Binary => Outgoing::PublishAck {
                 request_id,
                 code: Some((error.code().clone(), error.retry())),

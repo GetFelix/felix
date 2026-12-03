@@ -2135,22 +2135,6 @@ async fn the_refusal_names_the_missing_feature() {
     assert!(!reason.contains("head_trim"), "{reason}");
 }
 
-/// A directory that started a v9 segment joins only a fleet that has
-/// finalized `record_generations`.
-#[tokio::test]
-async fn a_directory_with_a_v9_segment_waits_for_record_generations() {
-    let data = tempfile::tempdir().expect("tempdir");
-    felix_storage::run_state::record_generations_written(data.path()).expect("mark");
-    let reason = join_refusal(Some(data.path()), &std::collections::BTreeSet::new())
-        .await
-        .expect("refused");
-    assert!(reason.contains("record_generations"), "{reason}");
-    let finalized = [felix_common::fleet::RECORD_GENERATIONS.name().to_string()]
-        .into_iter()
-        .collect();
-    assert_eq!(join_refusal(Some(data.path()), &finalized).await, None);
-}
-
 /// Registration, the lookup and a lifecycle call each go through the link
 /// alone; an unset reply reads as an outage, not a refusal.
 #[tokio::test]
@@ -2393,6 +2377,85 @@ async fn the_heartbeat_answers_stream_fences_the_check_confirms() {
     let last = after.last().expect("a beat");
     assert_eq!(last["stopped_streams"], json!([fence("gone")]), "{last}");
     assert_eq!(last["stopped_caches"], json!([cache]), "{last}");
+
+    shutdown.cancel();
+    beating.await.expect("heartbeat task");
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
+/// **A broker reports the in-memory shards released from it that it has
+/// closed**, nothing while it has none, in a body the control plane reads.
+#[tokio::test]
+async fn the_heartbeat_reports_released_in_memory_shards() {
+    let calls: Shared = Arc::new(Mutex::new(Calls::default()));
+    let (base_url, stop, handle) = serve(Arc::clone(&calls)).await;
+    let client = build_test_client().expect("client");
+    let registration = register(
+        &link(&client, &base_url),
+        &config(),
+        &crate::cluster::credential::NodeCredential::new("a-node-token"),
+        None,
+    )
+    .await
+    .expect("register");
+    let slot = registration.root.clone();
+    let shutdown = CancellationToken::new();
+    let beating = tokio::spawn(run_heartbeat(
+        link(&client, &base_url),
+        registration,
+        shutdown.clone(),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(crate::cluster::lease::LeaseState::new(
+            std::time::Duration::from_secs(30),
+        )),
+        Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
+    ));
+    let beats = |at_least: usize| {
+        let calls = Arc::clone(&calls);
+        async move {
+            for _ in 0..400 {
+                let bodies = calls.lock().expect("lock").heartbeat_bodies.clone();
+                if bodies.len() >= at_least {
+                    return bodies;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("fewer than {at_least} beats");
+        }
+    };
+    let before = beats(3).await;
+    assert!(
+        before
+            .iter()
+            .all(|body| body.get("released_shards").is_none()),
+        "{before:?}"
+    );
+
+    let released = ReleasedShard {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "ticks".to_string(),
+        shard: 2,
+        generation: 9,
+    };
+    let listed = released.clone();
+    assert!(slot.set_released(Arc::new(move || vec![listed.clone()])));
+    let after = beats(before.len() + 3).await;
+    let last = after.last().expect("a beat").clone();
+    let read: felix_controlplane_service::api::types::NodeHeartbeatRequest =
+        serde_json::from_value(last.clone()).expect("the control plane reads the beat");
+    assert_eq!(
+        read.released_shards,
+        vec![felix_controlplane_service::api::types::ReleasedShard {
+            tenant_id: released.tenant_id,
+            namespace: released.namespace,
+            stream: released.stream,
+            shard: released.shard,
+            generation: released.generation,
+        }],
+        "{last}"
+    );
 
     shutdown.cancel();
     beating.await.expect("heartbeat task");

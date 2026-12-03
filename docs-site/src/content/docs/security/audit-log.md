@@ -133,7 +133,7 @@ nothing but a second way for every write to fail.
 
 The audit log is evidence against a mistaken or careless operator, and
 against an outsider using a stolen credential. It is weaker against a
-compromised control-plane member, and the limits matter:
+compromised control-plane member. The limits:
 
 - A compromised member can leave out records for requests it serves, and can
   add records that never happened. It can also make changes without asking

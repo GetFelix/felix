@@ -4,16 +4,16 @@ title: "QUIC Transport"
 
 Felix clients speak QUIC to the broker. The optional
 [Kafka listener](/features/kafka/) is TCP, and so is the control plane's
-REST API. Every QUIC connection is encrypted (TLS 1.3 is
-part of the protocol, not a layer bolted on top), and many independent streams
-multiplex over one connection without blocking each other. This page explains
-what that buys Felix, how Felix uses QUIC's streams, and which knobs matter.
+REST API. Every QUIC connection is encrypted (TLS 1.3 is built into the
+protocol), and many independent streams share one connection without blocking
+each other. This page covers what that gives Felix, how Felix uses QUIC's
+streams, and which settings to tune.
 
 ## Why QUIC
 
 Two properties do most of the work.
 
-**No head-of-line blocking between streams.** TCP delivers one ordered byte
+No head-of-line blocking between streams. TCP delivers one ordered byte
 stream, so when a packet is lost, everything behind it waits, even bytes that
 belong to unrelated traffic and have already arrived. QUIC orders each stream
 independently: a lost packet stalls only the stream whose data it carried.
@@ -21,24 +21,23 @@ independently: a lost packet stalls only the stream whose data it carried.
 ![The same lost packet under TCP and under QUIC. Three logical streams share one connection and a packet belonging to stream 2 is lost. Under TCP all three streams stop being delivered until the retransmission arrives, because they share one ordered byte stream. Under QUIC only stream 2 stops, because each stream is ordered on its own.](/diagrams/head-of-line.svg)
 
 Nothing was lost for streams 1 and 3 in either case. Under TCP their bytes had
-already arrived and simply could not be handed over, because the transport has
-no way to say which bytes belong to which stream. This is why one Felix
-connection can carry many
-subscriptions without a retransmission on one delaying the others.
+already arrived but could not be handed over, because the transport cannot tell
+which bytes belong to which stream. That is why one Felix connection can carry
+many subscriptions without a retransmission on one delaying the others.
 
-**Encryption and the handshake are combined.** A new QUIC connection is ready
-in one round trip, versus two or three for TCP plus TLS, and there is no
-unencrypted mode to misconfigure. This matters less for Felix than it
-sounds, because clients pool and reuse connections, so the hot path never pays
+Encryption and the handshake are combined. A new QUIC connection is ready in
+one round trip, versus two or three for TCP plus TLS, and there is no
+unencrypted mode to misconfigure. This matters less for Felix than it sounds,
+because clients pool and reuse connections, so the hot path never pays
 connection setup.
 
-QUIC also gives Felix per-stream *and* per-connection flow control (the
-backpressure story below), and connection IDs that survive an IP change.
-Felix does not currently do anything special with connection migration.
+QUIC also gives Felix flow control per stream and per connection (see the
+backpressure notes below), and connection IDs that survive an IP change. Felix
+does not act on connection migration today.
 
 ## How Felix uses streams
 
-**Bidirectional streams** carry request/response traffic:
+Bidirectional streams carry request/response traffic:
 
 - The *control stream*: publish, subscribe, and acknowledgements. A client
   authenticates once on the stream, then multiplexes requests down it.
@@ -47,11 +46,11 @@ Felix does not currently do anything special with connection migration.
   Reusing streams avoids per-request stream setup, which keeps cache tail
   latency flat under concurrency.
 
-**Unidirectional streams** carry one-way event delivery. After a subscribe,
-the broker opens a fresh uni stream to the client and sends events down it,
-one stream per subscription, so each subscription gets its own flow-control
-window and its own backpressure. A slow subscription fills its own window; it
-cannot touch another subscription's.
+Unidirectional streams carry one-way event delivery. After a subscribe, the
+broker opens a fresh uni stream to the client and sends events down it, one
+stream per subscription, so each subscription gets its own flow-control window
+and its own backpressure. A slow subscription fills its own window and cannot
+touch another subscription's.
 
 ```mermaid
 sequenceDiagram
@@ -70,16 +69,16 @@ sequenceDiagram
 
 ## Measured behavior
 
-All measured figures live on one page, [Benchmarks](/features/benchmarks/),
-so they cannot drift page to page.
+All measured figures are on one page, [Benchmarks](/features/benchmarks/).
 
 :::caution[Connection count is not a throughput multiplier]
 Throughput does not scale linearly with connection count. Additional
 connections help only until the I/O runtime saturates, because each endpoint's
 driver is a single task on a single runtime.
 
-Add connections to isolate workloads and avoid head-of-line blocking, not to
-multiply throughput. Measure your own shape with `latency-demo` before sizing.
+Add connections to isolate workloads and avoid head-of-line blocking. They
+will not multiply throughput. Measure your own shape with `latency-demo` before
+sizing.
 :::
 
 ## Tuning
@@ -105,17 +104,17 @@ for isolation.
 
 ### Flow-control windows
 
-Windows bound how much data may be in flight, per connection and per stream.
-Bigger windows favor throughput (more in flight); smaller ones bound memory
-and keep latency predictable. They are set as client config fields or
+Windows limit how much data can be in flight, per connection and per stream.
+Bigger windows favor throughput (more in flight); smaller ones limit memory
+and keep latency predictable. You set them as client config fields or
 environment variables: `FELIX_EVENT_CONN_RECV_WINDOW`,
 `FELIX_EVENT_STREAM_RECV_WINDOW`, `FELIX_EVENT_SEND_WINDOW`, and the
 `FELIX_CACHE_*` equivalents. The full list, with defaults, is in the
 [environment variable reference](/reference/environment-variables/).
 
-The memory bound is roughly what you would expect: the sum of each
-connection's window plus each open stream's window. Size them against the
-memory you are willing to spend on in-flight data.
+Memory use is roughly the sum of each connection's window plus each open
+stream's window. Size the windows against the memory you are willing to spend on
+in-flight data.
 
 The broker's own receive windows decide how much a client may send that the
 broker has not read. Its client listeners use `FELIX_BROKER_PUB_CONN_RECV_WINDOW`
@@ -136,7 +135,7 @@ with a large bandwidth-delay product.
 ### Congestion control and ACK cadence
 
 Felix uses quinn's default congestion controller, **CUBIC** (RFC 8312),
-loss-based and safe on shared networks. Two Felix-level knobs sit on top:
+which is loss-based and safe on shared networks. Two Felix settings sit on top:
 
 - `FELIX_INITIAL_CWND`: optional initial-window override for trusted
   low-loss paths (skips the slow-start ramp). Measured workloads did not
@@ -149,11 +148,10 @@ loss-based and safe on shared networks. Two Felix-level knobs sit on top:
   throughput. Override with `FELIX_ACK_ELICITING_THRESHOLD`, or disable the
   extension with `FELIX_ACK_FREQ_DISABLE=1`.
 
-Where the transport runs matters as much as the algorithm: quinn's
-driver tasks execute on dedicated single-threaded I/O runtimes
-(`FELIX_IO_RUNTIME_THREADS`), isolated from application tasks, because their
-scheduler re-poll latency, not congestion control, was the measured
-throughput ceiling. See
+Where the transport runs matters as much as the algorithm. Quinn's driver tasks
+run on dedicated single-threaded I/O runtimes (`FELIX_IO_RUNTIME_THREADS`),
+separate from application tasks, because scheduler re-poll latency, not
+congestion control, was the measured throughput ceiling. See
 [Concurrency internals](/development/internals-concurrency/#the-quic-io-runtime).
 
 ### Per-connection path stats
@@ -161,14 +159,14 @@ throughput ceiling. See
 Set `FELIX_CONN_STATS_MS` on the broker or in a Rust client's environment to
 log path statistics (MTU, cwnd, RTT, loss, flow-control blocking) for healthy
 connections on an interval.
-This is the data that says whether a throughput problem is transport-side or
-above it; it is off by default and costs nothing when unset.
+It shows whether a throughput problem is in the transport or above it. It is off
+by default and costs nothing when unset.
 
 ## Troubleshooting
 
-**Connection timeout.** QUIC is UDP; the most common cause is a firewall that
-passes TCP and silently drops UDP on the broker port. Check that the UDP port
-is open and the broker is bound where you think it is.
+**Connection timeout.** QUIC is UDP, and the most common cause is a firewall
+that passes TCP and silently drops UDP on the broker port. Check that the UDP
+port is open and the broker is bound where you think it is.
 
 **Certificate validation failure** (`UnknownIssuer`). The client verifies the
 broker's certificate against the platform trust store by default
@@ -177,8 +175,8 @@ certificate needs its CA added to the client's root store; the demos and the
 cluster harness show how.
 
 **A stream blocked on flow control.** The receiver is not draining. For a
-subscription, that usually means the application's receive loop is stuck;
-for larger burst tolerance, raise the stream window. Non-zero
+subscription, that usually means the application's receive loop is stuck. To
+tolerate bigger bursts, raise the stream window. Non-zero
 `stream_data_blocked` counts in the `FELIX_CONN_STATS_MS` output confirm
 flow control is the constraint, and zero rules it out.
 

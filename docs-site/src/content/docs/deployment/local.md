@@ -3,9 +3,9 @@ title: "Local Development Deployment"
 description: "Run a Felix cluster on your own machine, run a broker by hand, tune it, and run the demos."
 ---
 
-Running Felix directly on your machine: a local cluster in one command, a
-broker by hand when you need one, the settings development needs, and the
-demos.
+This page shows how to run Felix directly on your machine. You can start a
+local cluster with one command, run a broker by hand, change the settings
+development needs, and try the demos.
 
 ## Prerequisites
 

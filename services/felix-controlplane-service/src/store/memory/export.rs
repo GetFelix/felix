@@ -127,6 +127,7 @@ impl InMemoryStore {
             placement_holder,
             refresh_tokens,
             principal_revocations: self.revocations.read().await.sorted_rows(),
+            used_jtis: self.used_jtis.read().await.export(),
             stream_tombstones: super::streams::stream_tombstones(self).await,
             cache_tombstones: super::caches::cache_tombstones(self).await,
             deleted_stream_names: super::streams::deleted_stream_names(self).await,
@@ -284,6 +285,7 @@ impl InMemoryStore {
             .collect();
         *self.revocations.write().await =
             super::revocations::Revocations::from_rows(state.principal_revocations);
+        *self.used_jtis.write().await = crate::auth::jti::UsedJtis::import(state.used_jtis);
         // The derived-key cache may hold keys the imported state replaced —
         // an --overwrite restore in a live process would otherwise keep
         // verifying tokens against a world that no longer exists.

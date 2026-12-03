@@ -6,8 +6,8 @@ title: "Rust Client SDK"
 and the cluster client, over multiplexed QUIC connections. This page covers
 setup and configuration; the topic pages below cover the rest.
 
-The Python and TypeScript clients and the C ABI bind to it, and the C# SDK binds the C ABI. See [Choosing a Client](/clients/overview/) for those bindings
-and for how a new language is gated on a conformance suite.
+The Python and TypeScript clients and the C ABI bind to it, and the C# SDK binds the C ABI. [Choosing a Client](/clients/overview/) covers those bindings
+and how a new language has to pass a conformance suite.
 
 ## Topic pages
 
@@ -75,7 +75,7 @@ async fn main() -> Result<()> {
 }
 ```
 
-`subscribe` takes `&Arc<Client>`, because a subscription keeps a handle
+`subscribe` takes `&Arc<Client>` because a subscription keeps a handle
 on the client to follow its shard. The examples below that subscribe assume an
 `Arc<Client>`.
 
@@ -132,7 +132,7 @@ A token lasts 15 minutes by default, and the broker checks it each time a
 stream authenticates, including the streams a reconnect opens. [Getting a
 token](/clients/overview/#getting-a-token) covers where one comes from. A
 process that outlives one gives `ClientConfig` a `token_provider`, and the
-client asks it for a token when it needs one. It asks lazily: when no token is
+client asks it for a token when it needs one. It asks only when no token is
 held, when the held one has passed two thirds of its life, or when a broker has
 just refused it (one refetch per refused stream, retried only if the provider
 returns a different token, then the operation fails with the auth error). If a
@@ -172,12 +172,12 @@ blank token, or does not answer within 30 seconds. While the held token is still
 logs a warning and asks again about five seconds later. Otherwise the operation
 that needed the token fails with `felix_client::AuthError` carrying the
 provider's error message and its causes. A provider failure is final for that
-operation: it is not retried, because each call can rotate a refresh token.
+operation, with no retry, because each call can rotate a refresh token.
 The next operation asks again. The 30 second timeout fails the operations
 waiting on the call, but the call itself keeps running: the client never starts
 a second one while it is outstanding, the next refresh joins it, and a late
 answer is used. A broker's refusal of the credential is an `AuthError` too, so
-recover either with `err.downcast_ref::<AuthError>()`, not by matching the
+recover from either with `err.downcast_ref::<AuthError>()`. Don't match the
 message.
 
 **Cancellation.** `RefreshingToken::new_cancellable` and
@@ -186,13 +186,12 @@ message.
 when the `RefreshingToken` is dropped, which happens once the config and every
 client built from it are gone. A provider that ignores it still
 works: it is not called again while pending, and its late answer is used.
-Cancelling ends nothing by itself; the future decides what to return. A
+Cancelling ends nothing by itself. The future decides what to return. A
 provider that rotates a refresh token is usually better off ignoring it: a
 refresh the control plane answered but the provider abandoned loses the
 replacement refresh token.
 
-**Async variant.** There is no separate one: the provider is async by
-construction, so it awaits its HTTP calls directly.
+**Async variant.** There is no separate one. The provider is async, so it awaits its HTTP calls directly.
 
 The client has no HTTP code of its own, so the exchange and refresh calls are
 yours. This example uses `reqwest` (with its `json` feature) and `serde`:
@@ -344,9 +343,9 @@ Two concurrent refreshes of one token both succeed within the control plane's
 reuse grace window (`FELIX_REFRESH_REUSE_GRACE_SECONDS`), but the older result
 is a replay once the window ends.
 
-A handle opens streams on the gateway's connections, never connections of its
-own: one publish stream, and one cache stream on its first cache request. The
-gateway's pools bound its connection count however many users it serves.
+A handle opens streams on the gateway's connections and never opens connections of its
+own. It gets one publish stream, and one cache stream on its first cache request. The
+gateway's pools cap its connection count however many users it serves.
 One user's token expiring stops only that user's new streams, and revoking the
 user ends only that user's open ones.
 Dropping a handle closes its streams. The gateway's own token only opens the

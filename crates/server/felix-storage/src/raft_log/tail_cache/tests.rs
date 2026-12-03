@@ -12,7 +12,7 @@ fn record(offset: Offset, len: usize) -> LogRecord {
         mark: RecordMark::None,
         publisher: None,
         headers: None,
-        generation: Some(1),
+        generation: 1,
     }
 }
 

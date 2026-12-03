@@ -6,7 +6,8 @@
 //! purge and the vote) and [`LogReader`] its `RaftLogReader`.
 //! [`SnapshotStore`] keeps a group's snapshot for the state machine that
 //! runs beside the log. The design is in `docs/replication-engine.md`,
-//! "Raft log on the segment store".
+//! "Raft log on the segment store". [`memory::MemLog`] is the same contract
+//! kept in memory, for groups whose data does not outlive the process.
 //!
 //! These rules hold everywhere in this module:
 //!
@@ -34,9 +35,16 @@
 
 pub(crate) mod adopted;
 mod codec;
+pub mod entry_frame;
 mod flush_queue;
+pub mod frame_log;
 pub(crate) mod held;
 mod hide;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "memory groups, not built yet, open it")
+)]
+pub(crate) mod memory;
 pub(crate) mod purged;
 mod reader;
 mod removal;
@@ -615,7 +623,7 @@ pub(crate) fn purged_point(dir: &std::path::Path) -> io::Result<Option<LogPoint>
     purged::load(dir)?
         .map(|purged| {
             Ok(LogPoint {
-                term: term_of(Some(purged.generation), purged.index)?,
+                term: term_of(purged.generation, purged.index)?,
                 index: purged.index,
             })
         })
@@ -644,7 +652,7 @@ pub(crate) async fn last_point(log: &DiskLog) -> io::Result<Option<LogPoint>> {
         _ => purged
             .map(|purged| {
                 Ok(LogPoint {
-                    term: term_of(Some(purged.generation), purged.index)?,
+                    term: term_of(purged.generation, purged.index)?,
                     index: purged.index,
                 })
             })
@@ -717,7 +725,7 @@ impl<K> Shared<K> {
             return Ok(None);
         };
         Ok(Some(log_id::<C>(
-            term_of(Some(purged.generation), purged.index)?,
+            term_of(purged.generation, purged.index)?,
             purged.index,
         )))
     }
@@ -747,17 +755,12 @@ pub fn term_of_generation(generation: u64) -> Option<u64> {
 }
 
 /// The term of the record at `offset`, from the generation in its header.
-fn term_of(generation: Option<u64>, offset: Offset) -> io::Result<u64> {
-    match generation {
-        None => Err(invalid(format!(
-            "the record at offset {offset} is in a segment that keeps no generation, so it has no term"
-        ))),
-        Some(generation) => term_of_generation(generation).ok_or_else(|| {
-            invalid(format!(
-                "the writer of the record at offset {offset} is unknown, so it has no term"
-            ))
-        }),
-    }
+fn term_of(generation: u64, offset: Offset) -> io::Result<u64> {
+    term_of_generation(generation).ok_or_else(|| {
+        invalid(format!(
+            "the writer of the record at offset {offset} is unknown, so it has no term"
+        ))
+    })
 }
 
 fn term_at(writer: WriterAt, offset: Offset) -> io::Result<u64> {
@@ -765,8 +768,7 @@ fn term_at(writer: WriterAt, offset: Offset) -> io::Result<u64> {
         WriterAt::Absent => Err(invalid(format!(
             "the log holds no record at offset {offset}"
         ))),
-        WriterAt::Unstamped => term_of(None, offset),
-        WriterAt::Generation(generation) => term_of(Some(generation), offset),
+        WriterAt::Generation(generation) => term_of(generation, offset),
     }
 }
 

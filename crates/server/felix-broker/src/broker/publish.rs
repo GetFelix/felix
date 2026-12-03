@@ -208,8 +208,8 @@ impl Broker {
                 feature: felix_common::fleet::RECORD_HEADERS.name(),
             });
         }
-        // Before the offsets are consumed, so a crash cannot leave a v8
-        // record in a directory that does not say so.
+        // Before the offsets are consumed, so a crash cannot leave a record
+        // with headers in a directory that does not say so.
         if headers.is_some() && handle.state.durable.is_some() {
             self.mark_headers_stored().await?;
         }
