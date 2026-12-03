@@ -70,6 +70,14 @@ on:
         description: "Seconds of idle CPU sampling"
         type: string
         default: "60"
+      member_memory:
+        description: "Instead of the gate: run the in-process idle member memory test three times and print its figure"
+        type: boolean
+        default: false
+      heap_profile:
+        description: "Instead of the gate: heaptrack one idle broker at small_members (issue 3272)"
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       engine: { type: string, default: raft }
@@ -94,7 +102,68 @@ env:
   CARGO_TARGET_DIR_HEAD: /tmp/felix-gate-target-head
 
 jobs:
+  member-memory:
+    if: ${{ inputs.member_memory }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.0"
+      - name: Run the test
+        run: |
+          for i in 1 2 3; do
+            cargo test --locked -p felix-replication --test raft_memory 2>&1 | grep -E "raft_memory:|test result|panicked|budget" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+  heap:
+    if: ${{ inputs.heap_profile }}
+    runs-on: ${{ vars.FELIX_LARGE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.0"
+      - name: Install heaptrack
+        run: sudo apt-get update -q && sudo apt-get install -y -q heaptrack zstd
+      - name: Build
+        run: |
+          set -euo pipefail
+          export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none
+          # The system allocator, so heaptrack sees every allocation; the release broker uses mimalloc.
+          cargo build --locked --release -p felix-broker-service --bin felix-broker --no-default-features --features raft
+          cargo build --locked --release -p felix-cluster --bin felix-cluster
+          mkdir -p /tmp/felix-heap
+          cp target/release/felix-broker /tmp/felix-heap/felix-brk-real
+          cp target/release/felix-cluster /tmp/felix-heap/
+      - name: Profile
+        env:
+          SMALL: ${{ inputs.small_members }}
+          SETTLE: ${{ inputs.settle_secs }}
+        run: |
+          set -uo pipefail
+          sudo prlimit --pid $$ --nofile=1048576:1048576
+          ulimit -n 1048576
+          scripts/ci/gate-groups-heap.sh /tmp/felix-heap "$SMALL" 120 heap-out 2>&1 | tee heap-run.log
+          { echo '### Heap profile'; echo '```'; cat heap-out/rss.txt; head -150 heap-out/heaptrack-flat.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: heap-profile
+          path: |
+            heap-out
+            heap-run.log
+          if-no-files-found: ignore
+          retention-days: 14
+
   measure:
+    if: ${{ !inputs.heap_profile && !inputs.member_memory }}
     runs-on: ${{ vars.FELIX_LARGE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 300
     steps:

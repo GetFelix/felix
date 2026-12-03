@@ -341,6 +341,15 @@ arguments and the environment). Anything the job could not run is
 `unavailable` in the report, never a pass. 10,000 members are not run on a
 hosted runner: three brokers of them do not fit.
 
+To see where a broker's memory goes, dispatch `gate-groups.yml` with
+`heap_profile=true` and `small_members=300`. It runs one idle broker of the
+three under heaptrack, built with the system allocator, and uploads the
+`heap-profile` artifact: `heaptrack-default.txt` and `leaked.folded` (live
+bytes by call stack at the end). Heaptrack slows start-up a lot (500 members
+took 24 minutes to settle), so keep the size small and read the figures per
+member. `member_memory=true` instead runs the in-process idle member test
+three times and prints its figure.
+
 The 0.95 of cells 7, 8 and 12 covers the failure-detection timer, which
 quantizes an outage. Cells 7 to 9 also follow the failover rule: a cost
 blocks the release when its cause can be isolated and fixed, and a cost
