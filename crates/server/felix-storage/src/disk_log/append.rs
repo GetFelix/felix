@@ -470,7 +470,9 @@ pub(super) fn since_start() -> u64 {
 /// writing. Set inside the job, before
 /// its reply, so it is the caller's own and never another job's.
 #[derive(Debug, Default)]
-pub(crate) struct WriteClock {
+// Public through the Raft log's store trait, which only `raft` builds.
+#[cfg_attr(not(feature = "raft"), allow(unreachable_pub))]
+pub struct WriteClock {
     started_after_us: std::sync::atomic::AtomicU64,
     wrote_us: std::sync::atomic::AtomicU64,
 }
@@ -494,7 +496,9 @@ impl WriteClock {
     }
 }
 
-pub(crate) struct Refused {
+// Public through the Raft log's store trait, which only `raft` builds.
+#[cfg_attr(not(feature = "raft"), allow(unreachable_pub))]
+pub struct Refused {
     pub(crate) error: StorageError,
     /// `None` once the records were lost with the append thread's reply.
     #[cfg_attr(not(feature = "raft"), allow(dead_code))]
@@ -981,9 +985,8 @@ impl LogInner {
     pub(super) fn hold_append_at(&self, _at: HoldAt) {}
 
     /// Whether an append of `records` may be tried on its caller's thread.
-    /// Hybrid logs keep the hand-off, as their flush capture does: running
-    /// inline moves the simulator's schedule, and hybrid is frozen until it
-    /// is removed. A test's held append must hold the append thread, never
+    /// A log that is not a Raft member's keeps the hand-off, as its flush
+    /// capture does: running inline would move the simulator's schedule. A test's held append must hold the append thread, never
     /// a runtime worker.
     fn may_append_inline(&self, records: &[AppendRecord]) -> bool {
         #[cfg(test)]

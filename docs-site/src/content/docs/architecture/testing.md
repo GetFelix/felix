@@ -115,12 +115,13 @@ kill of a leader, keeping its state, and brings it back after the hold with
 placement running again. The heal waits for any move it had started to
 finish or be dropped.
 
-A third nemesis tests leader election without the control plane. With the
-`replica_election` fleet feature on, it crashes the control plane, then kills
-a leader while the clients keep writing and the subscribers keep reading.
-Within 20 s, with the control plane still down, another broker must open each
-of the dead leader's shards at a later generation and take a write or answer
-a get. Half the time the killed broker is started again before the control
+A third nemesis tests leader election without the control plane. It crashes
+the control plane, then kills a leader while the clients keep writing and the
+subscribers keep reading. Within 20 s, with the control plane still down, the
+Raft group of each of the dead leader's shards must elect another member that
+takes a write or answers a get at a later generation. The test brokers report
+the retired election features through a debug-build override so the run can
+still finalize them; no release broker reports them. Half the time the killed broker is started again before the control
 plane returns, and nothing waits for it to rejoin until then. A 90-second
 campaign of these runs on every pull request, and a manual run of the nightly
 workflow can pick it with `nemesis=election`.

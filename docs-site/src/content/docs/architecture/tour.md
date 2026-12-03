@@ -144,14 +144,10 @@ shard's replicas (counting the leader) hold the record.
 
 The leader ships records at their offsets; a follower checks each batch begins
 at its tail, and answers a gap or a divergence explicitly instead of accepting
-it. A leader serves only while it holds a lease on the shards it leads, so a
-broker that has been superseded stops acknowledging instead of finding out
-later. Once the fleet has finalized `majority_ack`, a `Quorum` shard acknowledges
-when a majority answers that it holds the write at the leader's generation, and
-neither the lease nor the control-plane report is on the write's path. A
-superseded leader cannot collect that majority, because its successor fenced the
-followers first. With `fenced_caches` finalized too, `Quorum` caches do the same.
-`Leader` streams and caches keep the lease.
+it. A `Quorum` shard acknowledges when a majority of its copies has committed
+the write in the leader's term, and neither the lease nor the control-plane
+report is on the write's path. A superseded leader cannot collect that
+majority, because a majority has already voted for its successor's term.
 
 On failover, only a replica that actually holds the log is promoted. A shard
 whose leader is gone and whose replicas are behind is left unavailable and is
@@ -185,7 +181,6 @@ Several past bugs came from doing things in the order that seemed natural:
 | --- | --- | --- |
 | Register the subscriber, then read history | Read history, then register | A publish landing in between is lost |
 | Take offsets, then wait for durability | Wait, then take offsets | Order would depend on disk timing |
-| Report the replica set, then release the quorum publish (without `majority_ack`) | Release, then report | A leader dying in the gap is replaced by a replica that may not hold the record |
 | Record the dead letter, then advance the cursor | Advance, then record | A crash between leaves the record skipped with nothing saying it was tried |
 
 If you find yourself reordering one of these, it is almost certainly a bug.

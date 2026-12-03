@@ -14,8 +14,8 @@ use crate::StorageError;
 type Flushed = std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 /// Append, returning the callback's receiver once the append has returned.
-pub(crate) async fn append(
-    raft: &mut RaftLog<Types, Codec>,
+pub(crate) async fn append<S: crate::raft_log::RaftStore>(
+    raft: &mut RaftLog<Types, Codec, S>,
     entries: &[TestEntry],
 ) -> io::Result<Flushed> {
     let (tx, rx) = Types::oneshot();
@@ -27,7 +27,10 @@ pub(crate) async fn append(
 
 /// Append a few entries at a time, waiting for each callback. A batch goes
 /// into one segment whole, so several are what spread a log over segments.
-pub(crate) async fn append_flushed(raft: &mut RaftLog<Types, Codec>, entries: &[TestEntry]) {
+pub(crate) async fn append_flushed<S: crate::raft_log::RaftStore>(
+    raft: &mut RaftLog<Types, Codec, S>,
+    entries: &[TestEntry],
+) {
     for batch in entries.chunks(3) {
         let flushed = append(raft, batch).await.expect("append");
         flushed.await.expect("flush");

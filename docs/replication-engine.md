@@ -1,26 +1,25 @@
 # The replication engine interface
 
-Release 0.8 simplifies Felix around one storage engine, the `felix-storage`
-segment log, and one consensus protocol, Raft through openraft (issue #2167).
-Today shards replicate with a protocol of Felix's own, described in
-[`replication-design.md`](replication-design.md). The control plane kept its
-Raft log in redb until 0.8 and now keeps it on the segment store. This page is the design for the first four tracks of
-that work:
+Release 0.8 runs on one storage engine, the `felix-storage` segment log, and
+one consensus protocol, Raft through openraft (issue #2167). Shards replicate
+with one Raft group each. The control plane keeps its Raft log on the segment
+store too. This page is the design of that work, in four tracks:
 
 1. **The replication engine interface.** One boundary between the broker and
-   shard replication, with today's protocol as its first implementation and
-   no change in behaviour.
+   shard replication.
 2. **Raft log storage on `DiskLog`.** One openraft log adapter over the
    segment store, shared by shard groups and the control plane.
-3. **The control plane on the segment store.** redb goes (done in 0.8).
+3. **The control plane on the segment store.** redb is gone.
 4. **Per-shard Raft** behind the engine interface.
 
-Before the bespoke protocol is deleted, Raft must pass a no-regression gate
-against it, written down below before any numbers exist.
+The protocol of Felix's own that shards replicated with before 0.8 ("the
+hybrid", described in [`replication-design.md`](replication-design.md)) was
+deleted once Raft passed the no-regression gate below. The gate is kept
+because the same cells are how a later change to the engine is judged.
 
 Track 4 has its own page, [`per-shard-raft.md`](per-shard-raft.md): the node
-ticker, heartbeat coalescing, sleep and wake, the switch from the hybrid, the
-tests and the pull request split.
+ticker, heartbeat coalescing, sleep and wake, the tests and the pull request
+split.
 
 ## What the engine is
 
@@ -32,11 +31,11 @@ the rest of the broker:
 1. **Append.** The leader made a batch durable on its own disk. Get it to the
    followers.
 2. **Commit mark.** Which offset is held by enough replicas that no later
-   leader can lose it? A `Quorum` write is acknowledged once the mark passes
-   it.
-3. **Leadership and fencing.** Which broker may take writes for a shard, at
-   which generation (the hybrid's word for a Raft term), and when must a
-   broker stop?
+   leader can lose it? A `Quorum` write is acknowledged once the commit index
+   passes it.
+3. **Leadership and fencing.** Which broker may take writes for a shard, in
+   which term (the code calls it the generation), and when must a broker
+   stop?
 4. **Membership change.** The control plane moved a shard to a new replica
    set. Switch without losing an acknowledged record.
 5. **Read bound.** How far may a reader see, and is this broker still the
@@ -45,20 +44,20 @@ the rest of the broker:
 Everything else is outside the engine:
 
 - **Placement.** The control plane decides which brokers hold which shards,
-  plans moves and throttles them. Both engines take the replica set as input.
+  plans moves and throttles them. The engine takes the replica set as input.
 - **Storage.** The segment store in `felix-storage` (`DiskLog`) holds the
-  records, the generation list, the ballot and the replica state. Both
-  engines write through it. See "Raft log on the segment store" below.
+  records, the Raft vote and the membership entries. See "Raft log on the
+  segment store" below.
 - **The write path.** Decoding, the commit order (`begin_append` then
   `commit`), fanout and subscriber queues stay in the broker.
 - **Routing.** The ingress router and the write fence that admits a write to
   a shard stay in the broker service. The engine tells them what changed.
-- **The peer transport.** `felix-replication/src/peer/` carries both
-  engines' messages.
+- **The peer transport.** `felix-replication/src/peer/` carries the engine's
+  messages.
 
 ```mermaid
 flowchart LR
-  W[Publish path] -->|appended| E[Replication engine]
+  W[Publish path] -->|propose| E[Replication engine]
   W -->|await commit| E
   R[Read paths] -->|read bound, confirm read| E
   CP[Control plane placement] -->|replica set| E
@@ -67,58 +66,52 @@ flowchart LR
   E <-->|peer messages| P[Peer transport]
 ```
 
-## Where today's code sits
+## Where the code sits
 
 Paths are relative to `crates/server/felix-replication/src/` unless they start
-with `services/` or `crates/`. Line numbers are as of the commit that added
-this page. The hybrid's files named here were deleted in 0.8 and are cited
-without line numbers; read them at
-[v0.7.0](https://github.com/GetFelix/felix/tree/v0.7.0).
+with `services/` or `crates/`. Line numbers are as of the commit that
+rewrote this section.
 
-### The seams that already exist
+### The seams
 
 The crate does not depend on the broker service. What it needs comes in
-through traits the service implements:
+through one trait the service implements, and what the service needs comes
+out through another:
 
 | Seam | Defined | Implemented by | What it gives the engine |
 | --- | --- | --- | --- |
-| `quorum::ShardServing` | `felix-replication/src/quorum.rs` | `IngressRouter`, `services/felix-broker-service/src/shards/routing.rs` | Is the shard replicated, which generation do I serve, is my lease valid |
-| `driver::WriteFence` | `felix-replication/src/driver.rs` | `ShardFence`, `services/felix-broker-service/src/shards/lifecycle/fence.rs` | Is the shard quiet; callbacks for serving without the lease, deposed, withheld, probed |
-| `reporter::Credential` | `reporter.rs` | `NodeCredential`, `services/felix-broker-service/src/cluster/credential.rs` | The bearer token a replica report carries |
-| `promotion::PromotionGate` | `felix-replication/src/promotion.rs` | `LifecycleGate`, `services/felix-broker-service/src/shards/lifecycle/promotion.rs` | Whether a promoted shard may open |
-| `confirmed::ConfirmedRoutes` | `felix-replication/src/confirmed.rs` | `ControlPlaneRoutes`, `services/felix-broker-service/src/shards/confirmed.rs` | An assignment read no older than the control plane's last acknowledged write |
-| `quorum::LeadershipCheck` | `felix-replication/src/quorum.rs` | `leadership::ReadIndex`, `felix-replication/src/leadership.rs` | A read round: does a majority still answer at my generation |
+| `engine::WriteFence` | `engine/host.rs:12` `WriteFence` | `ShardFence`, `services/felix-broker-service/src/shards/lifecycle/fence.rs` | Is the shard quiet; callbacks for opened and deposed |
+| `engine::Engine` | `felix-replication/src/engine.rs:101` `Engine` | `StreamEngine`, `services/felix-broker-service/src/shards/engine.rs:893` | What the broker asks of replication: commit waits, read bounds, read confirmation, placement, peer messages |
+
+`StreamEngine` (`services/felix-broker-service/src/shards/engine.rs:22`)
+holds the Raft group runtime and answers the broker's `ReadBounds` trait
+through `CommittedReads`. The Raft engine itself is `raft::RaftEngine`
+(`raft/engine.rs`).
 
 ### Wiring
 
-`services/felix-broker-service/src/node/cluster.rs` wires the engine: the
-follower side through `engine::replica_handler` when the peer listener binds,
-the promotion gate, `engine::elections`, and `Hybrid::start`, which spawns the
-reporter, driver, suspicion heartbeat and election driver (step 6 below).
-`node/startup.rs` binds the read rounds through `engine::bind_read_rounds`, and
-`node/peer_dispatch.rs` hands peer replication requests to `Engine::handle`. The
-simulator builds nodes through the same service
-code (`services/felix-broker-service/src/node/sim.rs`).
+`services/felix-broker-service/src/node/cluster.rs` builds the group runtime
+and its `RaftShards` (`shards/raft.rs`). `node/peer_dispatch.rs:114` hands
+peer replication requests to `Engine::handle`, and Raft messages reach the
+runtime on the peer server's own Raft path. The simulator builds nodes
+through the same service code
+(`services/felix-broker-service/src/node/sim.rs`).
 
 ### 1. Append
 
 The broker's publish path takes offsets before it waits on durability
 (`crates/server/felix-broker/src/broker/publish.rs:269`, `begin_append`), then
-`Completion::commit` makes the batch durable and marks the shard in
-`AppendedShards` (`crates/server/felix-broker/src/broker/publish/completion.rs:338` `mark`,
-`crates/server/felix-broker/src/broker/appended.rs:18` `AppendedShards`). That wakes the
-driver, which ships each follower one batch from its cursor (`felix-replication/src/driver.rs`,
-`ship.rs` `ship_once`, `follower.rs` `FollowerCursor`). The follower
-stores it at the leader's offsets (`replica.rs` `apply`, through
-`crates/server/felix-broker/src/durable.rs:594` `append_pending_at`).
+`Completion::commit` makes the batch durable. On a Raft shard the batch then
+goes to the group through `RaftEngine::propose`
+(`raft/engine.rs:74`), which returns once the leader has written it or, for a
+`Quorum` write, the commit index has passed it. openraft replicates it to the
+followers, which store it at the leader's offsets.
 
 ### 2. Commit mark
 
-The driver computes a majority offset over the cursors (`felix-replication/src/quorum.rs`
-`quorum_offset`, `driver/shard.rs`), counted only from the leader's own
-generation start (`felix-replication/src/quorum.rs` `counted_offset`), and publishes it to
-`QuorumMarks` (`felix-replication/src/quorum.rs`). Writers wait in `await_quorum`
-(`felix-replication/src/quorum.rs`), called from the service:
+The commit mark is openraft's commit index. `RaftEngine::await_commit`
+(`raft/engine.rs:190` `await_commit`) waits on it, and the service calls it through
+`Engine::await_commit`:
 
 - QUIC publish: `serving/quic/handlers/publish/worker.rs:946` `await_commit` and `:1036` `await_commit`,
   `serving/quic/handlers/publish/direct.rs:231` `await_commit`
@@ -127,165 +120,114 @@ generation start (`felix-replication/src/quorum.rs` `counted_offset`), and publi
 - Atomic commits: `serving/commit_ops.rs:446` `await_commit`
 - Forwarded writes: `serving/forward/owner.rs:256` `await_commit`
 
-Caches and counters have their own waits: `await_cache_quorum`
-(`felix-replication/src/quorum.rs`), `cache_write_at` (`felix-replication/src/quorum.rs`) and
-`await_counter_quorum` (`felix-replication/src/quorum.rs`), called from
-`serving/cache_routing.rs` and `serving/forward/owner.rs`.
+A `Leader` write is acknowledged on its own log once
+`RaftEngine::admit_local_ack` (`raft/engine.rs:143` `admit_local_ack`) says the lease holds;
+when it refuses, the write waits on the commit index like a `Quorum` write.
+Caches and counters are Raft state machines in the shard's group, so their
+writes wait on the same commit index (`raft/cache.rs`).
 
 ### 3. Leadership and fencing
 
-The control plane assigns a leader and a generation. A promoted leader runs
-the fence before it opens: `felix-replication/src/promotion.rs` `fence_shard` asks a majority to
-promise the generation (the follower answers in `replica.rs` `fence`),
-catches up, appends a generation-start record, and the driver opens it
-(`felix-replication/src/driver.rs` `open_promoted`). A follower refuses a stale leader with
-`FencedEpoch` (`replica.rs` `check_shard_fence`). The engine tells the
-broker through `WriteFence` callbacks (`felix-replication/src/driver.rs` onward): `deposed`,
-`withheld`, `serve_without_lease`, `passed`.
+Raft elects the leader, and a term takes the place of the control plane's
+generation. A new leader opens when its blank entry commits. A follower
+refuses a stale leader's messages by term. The engine tells the broker
+through `WriteFence` callbacks (`engine/host.rs:12` `WriteFence`): `opened`, `deposed`
+and `quiesced`.
 
-Around that core sit the parts that make it safe across crashes and lost
-disks: ballots (`crates/server/felix-storage/src/disk_log/ballot.rs:197` `accept_generation`),
-vouching and copy trust (`replica.rs` `record_vouch`, `follower.rs`),
-unclean starts (`unclean.rs`), reclaim (`reclaim.rs`), and opt-in election
-without the control plane (`felix-replication/src/election.rs`, `election/candidate.rs`,
-`replica/election.rs`), switched on by `FELIX_INTERNAL_ELECTION`
+A leader acknowledges on its own log only under a lease that a majority's
+answers keep alive (`raft/lease.rs`). The rules are the ones
+`docs/formal/FelixRaftLease.tla` checks. Restarting without a copy of the
+log is handled by the copy id and re-forming (`raft/reform.rs`), not by a
+fence.
+
+`FELIX_INTERNAL_ELECTION` is retired with the hybrid: a broker reports an
+election feature of `false` whatever the variable says
 (`services/felix-broker-service/src/config/membership.rs:178` `FELIX_INTERNAL_ELECTION`).
 
 ### 4. Membership change
 
-The control plane picks the new set. A promotion across a set change runs a
-joint fence that needs answers from both the old and the new set
-(`promotion/joint.rs` `JointSets`, `replica.rs` `joint_fence`). A new
-replica joins as a learner that ships but does not count toward the mark
-(`ship.rs`, `driver/shard.rs`), and a follower too far behind is
-rebuilt (`felix-replication/src/rebuild.rs`). The driver learns of a change when the router
-notifies `routes_changed` (`felix-replication/src/driver.rs`).
+The control plane picks the new set. The leader steps its group toward that
+target one membership entry at a time (`raft/membership.rs`), adding a
+learner that replicates without a vote before it becomes a voter. A follower
+too far behind to catch up from the log gets a snapshot (`raft/install.rs`).
+The broker learns of a change through the routing feed, so
+`Engine::placement_changed` has nothing left to do on `StreamEngine`
+(`services/felix-broker-service/src/shards/engine.rs:944` `placement_changed`).
 
 ### 5. Read bound
 
-`read_bound` (`felix-replication/src/quorum.rs`) and `committed_bound` (`felix-replication/src/quorum.rs`) give
-the highest offset a reader may see; `engine::CommittedReads` answers the
-broker's `ReadBounds` trait
-(`crates/server/felix-broker/src/stream/committed.rs:66` `ReadBounds`) from
-`Engine::committed_bound`. A reader confirms the broker still leads either by
-its control-plane lease or by a read round (`felix-replication/src/leadership.rs` `ReadIndex`,
-chosen by `FELIX_QUORUM_READS`). `confirm_state_read` (`felix-replication/src/quorum.rs`) and
-`read_skips_lease` (`felix-replication/src/quorum.rs`) are the entry points. Callers: `serving/kafka.rs:356` `read_bound`,
+`RaftEngine::read_bound` (`raft/engine.rs:238` `read_bound`) gives the highest offset a
+reader may see: the commit index, at every consistency level. The broker
+core's readers take it through `StreamEngine::committed_bound`
+(`services/felix-broker-service/src/shards/engine.rs`), which
+`CommittedReads` hands to the broker's `ReadBounds` trait
+(`crates/server/felix-broker/src/stream/committed.rs:66` `ReadBounds`). A
+reader of a Raft shard's state confirms the broker still leads with one
+read-index round (`RaftEngine::confirm_read`, `raft/engine.rs:263`
+`confirm_read`, `raft/read_rounds.rs`). `Engine::confirm_read` checks the
+lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:356` `read_bound`,
 `serving/group_ops.rs:275` `confirm_read_leader` and `:435` `confirm_read_leader`, `serving/commit_ops.rs:504` `confirm_read_leader`,
 `serving/quic/handlers/cache_watch.rs:703` `confirm_read`.
 
-## The proposed interface
+## The interface
 
 Two traits in `crates/server/felix-replication/src/engine.rs`. `Engine` is
-what the broker asks of replication. `EngineHost` (`engine/host.rs`) is what
-replication asks of the broker, and folds together the seams above.
+what the broker asks of replication. `WriteFence` (`engine/host.rs`) is what
+replication asks of the broker.
 
-The trait is built. It holds what per-shard Raft needs and, until the hybrid
-is deleted, what only the hybrid needs. The Raft pull requests add to it and
-change no method that is there. It narrows once, when the hybrid is deleted.
-
-| Question | `Engine` method | How the hybrid answers |
+| Question | `Engine` method | What the service does |
 | --- | --- | --- |
-| Commit mark | `await_commit(handle, shard, outcome, generation, timeout)` | `quorum::await_quorum`: at once for a `Leader` stream, on the mark and then the lease for `Quorum` |
-| Commit mark | `admit_local_ack(shard, generation)` | Always yes. The hybrid checks the lease when a write enters the write fence, and has no second check when it acknowledges |
-| Read bound | `read_bound(consistency, shard)` | `quorum::read_bound`: the mark at the served generation, for `Quorum` only |
-| Leadership for a read | `confirm_read(shard)` | The lease, or a read round |
-| Membership change | `placement_changed(shard, Placement)` | Wakes the driver, which reads the new set from the routing table, as the routing feed's wake does |
-| Peer messages | `handle(from, caller, request)` | The replica handler |
+| Commit mark | `await_commit(handle, shard, outcome, generation, timeout)` | Waits on the commit index for a `Quorum` stream, returns at once for a stream that does not acknowledge by its replicas |
+| Commit mark | `admit_local_ack(shard, generation)` | Always yes. The lease was checked when the write entered the write fence |
+| Read bound | `read_bound(consistency, shard)` | The commit index, at every level |
+| Leadership for a read | `confirm_read(shard)` | The lease check on the broker's serving state, for an in-memory shard. A Raft shard's reader takes a read-index round instead |
+| Membership change | `placement_changed(shard, Placement)` | Nothing. A Raft group follows its placement through the routing feed |
+| Peer messages | `handle(from, caller, request)` | Refused. Raft messages reach the runtime on their own path |
 
 `Written` is where a write landed: `end`, one past its last record, and the
 `generation` it was written at. `Written::of` builds it from a publish
 outcome. `Placement` is the brokers the control plane placed the shard on.
-`CommitError` is `quorum::QuorumError` under the name the engine uses.
+`CommitError` is what a commit wait refuses with.
 
-The hybrid's own methods (`appended`, `cache_write_at`, `await_cache_quorum`,
-`await_counter_quorum`, `read_skips_lease`, `await_readable`) were removed
-with it. `committed_bound`, the bound the broker core's readers take, is a
-method of the broker service's `StreamEngine` and not of the trait, because
-an in-memory shard's answer still checks the lease.
+`committed_bound`, the bound the broker core's readers take, is a method of
+the broker service's `StreamEngine` and not of the trait, because an
+in-memory shard's answer still checks the lease.
 [`per-shard-raft.md`](per-shard-raft.md), "The engine interface", has the
 trait as it is now.
 
-`EngineHost` has five methods:
+`WriteFence` has three methods:
 
-| Method | Meaning | Hybrid |
-| --- | --- | --- |
-| `generation(shard)` | The generation this broker serves the shard at | The ingress router |
-| `replicated(shard)` | Whether the shard has followers | The ingress router |
-| `quiesced(shard)` | The write fence is closed with no write inside | `ShardFence` |
-| `opened(shard, generation)` | This broker leads the shard and may take writes | Never called. A promoted leader asks the broker to open through `PromotionGate::open`, which writes the generation-start record and can refuse |
-| `deposed(shard, generation)` | A newer leader exists: stop taking writes | `ShardFence` |
+| Method | Meaning |
+| --- | --- |
+| `quiesced(shard)` | The write fence is closed with no write inside |
+| `opened(shard, generation)` | This broker leads the shard and may take writes. The default does nothing |
+| `deposed(shard, generation)` | A newer leader exists: stop taking writes. The default does nothing |
 
-`opened` reaches the broker as `WriteFence::opened`, which does nothing by
-default. The hybrid's other callbacks (`withheld`, `gave_up_at`,
-`refused_at`, `probed`, `opened_since`, `promoting`, the lease) stay on
-`HybridHost`, which extends `EngineHost`, because no other engine has those
-states.
-
-### What calls the new methods
-
-Nothing on a shipping path yet. `appended`, `admit_local_ack`,
-`placement_changed` and `opened` were added so that the Raft engine has them
-from its first pull request. The hybrid implements each with what it already
-does, so calling one changes nothing:
-
-- The broker core still marks the shard itself when a publish becomes
-  durable (`Completion::commit`), and the routing feed still wakes the
-  driver. `Hybrid::wake_driver` hands the engine the same two wakes when
-  replication starts. On a broker with no driver, `appended` and
-  `placement_changed` do nothing.
-- The publish order is unchanged: `begin_append`, then `commit`, then the
-  commit wait, then fanout.
-
-### What later pull requests add
-
-The rest of per-shard Raft fits without changing a method:
-
-- **Sleep and wake.** Every event that wakes a group already enters through
-  the trait: a write through `appended`, a read round through
-  `confirm_read`, a placement change through `placement_changed`, and a Raft
-  message through `handle`. The node ticker, the audit timer and the sleep
-  handshake are inside the engine.
-- **Store liveness.** The liveness heartbeat is a peer message and arrives
-  through `handle`. It replaces `suspicion.rs`, which the hybrid starts
-  itself.
-- **Closing the fence for a membership step.** `EngineHost` gains one
-  method that closes a shard without deposing it. The engine waits on
-  `quiesced` and reopens with `opened` at the same generation.
-- **The switch from the hybrid.** `Placement` gains the shard's engine, its
-  base and its voters. It is `non_exhaustive` for that reason.
+The crate's own `EngineHost` trait (`engine/host.rs:28` `EngineHost`) is the
+two-callback view the engine uses, and `Host` adapts a `WriteFence` to it.
 
 ## Per-shard Raft behind the same traits
 
-One Raft group per shard, with openraft or an equivalent library. The
-control plane still places replicas and chooses the set. Raft elects the
-leader, and its term is the generation. Reads use a Raft read index or a
-leader lease.
+One Raft group per shard, on openraft. The control plane places replicas and
+chooses the set. Raft elects the leader, and its term is the generation.
+Reads use a Raft read index or the leader lease.
 
-- `appended` feeds the Raft leader's replication. `await_commit` waits on the
-  Raft commit index, which is the same thing as the quorum mark.
+- `propose` hands the batch to the Raft leader's replication. `await_commit`
+  waits on the Raft commit index.
 - `opened` and `deposed` come from Raft's role changes.
-- `placement_changed` turns into a Raft membership change toward the new set,
-  with joint consensus covering what the joint fence covers today.
-- `confirm_read` is a read-index round, the same round `ReadIndex` sends
-  today.
-- `handle` routes AppendEntries, Vote and InstallSnapshot over the existing
-  peer transport. Heartbeats are batched per broker pair, since a broker can
-  hold thousands of groups.
+- A placement change turns into a Raft membership change toward the new set
+  (`raft/membership.rs`), one entry at a time.
+- A read-index round confirms a reader's leadership (`RaftEngine::confirm_read`).
+- Raft messages (AppendEntries, Vote and InstallSnapshot) go over the peer
+  transport. Heartbeats are batched per broker pair, since a broker can hold
+  thousands of groups.
 
-The leader's own append is the hardest fit. Felix's publish path appends
-first and then tells replication (`begin_append`, then `commit`, then
-`appended`), which keeps the commit order and the single encode per batch.
-openraft expects to append the leader's entries itself, through
-`client_write` and its log storage. The prototype has two ways to square
-this: the adapter's leader-side `append` finds the entries already durable at
-those indexes and returns at once, so the broker's write path stays as it is;
-or the publish path hands the batch to `client_write` and the adapter calls
-`begin_append` and `commit` from inside it. The first keeps the hot path
-untouched and is what the prototype tries first. If openraft cannot accept
-entries it did not append, the second is the fallback, and its cost shows up
-in the gate's latency cells. Decided since (issue #2167): 0.8 takes the
-second, see Decisions, 2.
+The leader's own append was the hardest fit. Felix's publish path appends
+first and then tells replication (`begin_append`, then `commit`), which keeps
+the commit order and the single encode per batch. openraft expects to append
+the leader's entries itself, through `client_write` and its log storage. The
+publish path hands the batch to `client_write`, and the adapter calls
+`begin_append` and `commit` from inside it. See Decisions, 2.
 
 ### Raft log on the segment store
 
@@ -307,14 +249,14 @@ engine that writes through `DiskLog` keeps all of them.
 **openraft's `RaftLogStorage` maps onto `DiskLog`** (paths in
 `crates/server/felix-storage/src/`):
 
-| Raft storage operation (openraft 0.10) | `DiskLog` today |
+| Raft storage operation (openraft 0.10) | `DiskLog` |
 | --- | --- |
 | `append`, then `IOFlushed` (`LogFlushed` in 0.9, which the control plane uses until it moves) | `append_pending_at` / `append_claimed_at` (`disk_log.rs:667` `append_pending_at`, `:638` `append_claimed_at`), then `disk_log.rs:750` `wait_durable`. Group commit is kept: the callback fires when the shared flush covers the offset. |
 | `truncate_after(Option<LogId>)`, cutting everything after the given id (0.9's `truncate(log_id)` cut from it) | The truncation path (`disk_log.rs:2361` `truncate`), refused below the commit offset with `BelowCommit` (`disk_log.rs:2376` `StorageError::BelowCommit`). `restore_to` (`disk_log.rs:952` `DiskLog::restore_to`) is the offline variant. |
 | `purge(log_id)` of a committed prefix | `trim_before` (`disk_log.rs:864` `DiskLog::trim_before`) and retention (`disk_log/retention.rs`). |
-| `install_snapshot` on the state machine | `reset_to` (`disk_log.rs:882` `DiskLog::reset_to`), which also refuses to drop committed records with `BelowCommit`, then catch-up as a rebuild does today. |
+| `install_snapshot` on the state machine | `reset_to` (`disk_log.rs:882` `DiskLog::reset_to`), which also refuses to drop committed records with `BelowCommit`, then catch-up from the leader. |
 | Term of each entry (`LogId` with `leader_id_std::LeaderId`) | A generation field in every record's header, added in segment version 9 (see "Format version 9" under Decisions). The generation list in `disk_log/epochs.rs` stays a hint for finding truncation points and is never read as the term. |
-| `save_vote` / `read_vote` (`Vote` with its `committed` flag) | Two files, as today: the ballot (`disk_log/ballot.rs`, generation and leader) is written first and the replica state (`replica_state.rs`, generation) second, each by rename (`ballot.rs:524-553` `store`). The open takes the higher generation, so a crash between them never lowers the vote. openraft's `committed` flag on the vote is a new field in the ballot file, which bumps the ballot format (see Format version 9). Storage errors reach openraft as `io::Error`. |
+| `save_vote` / `read_vote` (`Vote` with its `committed` flag) | Two files: the ballot (`disk_log/ballot.rs`, generation and leader) is written first and the replica state (`replica_state.rs`, generation) second, each by rename (`ballot.rs:524` `store`). The open takes the higher generation, so a crash between them never lowers the vote. openraft's `committed` flag on the vote is a new field in the ballot file, which bumps the ballot format (see Format version 9). Storage errors reach openraft as `io::Error`. |
 | `save_committed` / `read_committed` | The commit offset in `replica_state.rs` (`save_committed`, `disk_log.rs:2166` `DiskLog::save_committed`), written at most once a second on a Raft log. |
 
 The offset is the Raft index: one record is one entry. The startup scan, the
@@ -457,7 +399,7 @@ from it.
 happened on (`docs/durable-storage.md`, "A failed fsync poisons the log"):
 the log refuses every later append, flush and state write with
 `StorageError::Poisoned` until it is reopened. The rule for a replicated
-shard is the same under either engine, and it follows from that one error:
+shard follows from that one error:
 
 - **A follower does not acknowledge.** Its append or its flush fails, so it
   answers the leader with an error and its copy stops counting toward a
@@ -479,9 +421,7 @@ shard is the same under either engine, and it follows from that one error:
   (`felixctl raft reform`) and serves nothing meanwhile
   (`docs/per-shard-raft.md`, "A member that stops on a storage error").
 
-On the hybrid, a poisoned process attests no trusted copy to a fence, and a
-promotion does not let it continue as leader, so another copy takes over
-through the usual fence. Under Raft the adapter passes the error on
+The adapter passes the error on
 unchanged: the `IOFlushed` callback of the append carries it, and
 `save_vote`, `append` and `truncate_after` return it from then on. openraft
 treats a storage error as fatal and stops that group's node, which stops
@@ -781,9 +721,9 @@ membership entries. Each would take a shard offset. Consumers see offsets, and
 a jump in offsets is how a subscriber detects a drop, so these cannot be
 ordinary records.
 
-The blank entry already exists. The hybrid writes a generation-start record
-when a leader opens, for the same reason Raft writes its no-op (Raft's Figure
-8, see `replication-design.md`, "The generation-start record"). It takes an
+The blank entry is the generation-start record: a leader writes one when it
+opens, for the reason Raft writes its no-op (Raft's Figure 8, see
+`replication-design.md`, "The generation-start record"). It takes an
 offset, readers skip it (`crates/server/felix-broker/src/durable.rs:707` `is_data`),
 and a client that negotiated `skipped_before` does not count it as a drop
 (`docs/protocol.md`, Event batch offsets). The Raft engine writes its blank
@@ -794,9 +734,8 @@ Membership has two options:
 - **Keep membership in the control plane, outside the Raft log.** No format
   change. But openraft keeps membership as log entries, so this needs a
   library that accepts its configuration from outside, or a group restarted at
-  a new term for each set change. That is close to what the hybrid's joint
-  fence does today, and it brings back part of the code Raft was meant to
-  retire.
+  a new term for each set change. That would keep a bespoke reconfiguration
+  path alive beside Raft.
 - **A typed membership record that readers skip, like the generation-start
   record.** The control plane still chooses the set; the Raft leader commits
   it. The cost is a format change: a new record kind, a new segment version
@@ -812,7 +751,7 @@ nothing measurable.
 Neither the blank entry nor a membership record reaches a consumer: readers
 skip both, and the batch's `skipped_before` covers the offsets they hold. A
 client that did not negotiate event offsets (`0x0800`) still sees a gap at
-each one, as it does at a generation-start record today.
+each one, as it does at a generation-start record.
 
 ### One log adapter for shard groups and the control plane
 
@@ -997,16 +936,17 @@ Checklist for each openraft version change:
 
 A broker can lead thousands of shards. One Raft group each means thousands of
 election timers and, by default, thousands of heartbeat streams per broker
-pair. Multi-Raft systems such as TiKV found two fixes, and Felix needs both:
+pair. Multi-Raft systems such as TiKV found two fixes. Felix takes the first
+and has deferred the second:
 
 - **Coalesce heartbeats per node pair.** One message per peer per interval
-  carries every group's heartbeat. The hybrid already does this kind of
-  batching for ships per follower.
-- **Let idle groups sleep.** A group with no writes stops heartbeating, and
-  its followers do not start an election on silence alone. They start one
-  when node-level liveness says the leader's broker is gone. Felix has that
-  signal already in its broker heartbeats and suspicion (`suspicion.rs`).
-  A sleeping group's lease lapses, which is safe, because the lease is
+  carries every group's heartbeat (`raft/beats.rs`).
+- **Let idle groups sleep.** Not built in 0.8: the node ticker ticks only due
+  groups, with slower idle timers (`per-shard-raft.md`, "Deferred: sleep and
+  wake"). The design is a group with no writes that stops heartbeating, whose
+  followers do not start an election on silence alone. They start one
+  when node-level liveness says the leader's broker is gone. A sleeping
+  group's lease lapses, which is safe, because the lease is
   checked when a write is acknowledged, not kept alive in the background
   (Decisions, 5). The first write after a group wakes runs one quorum round
   before it is acknowledged. That costs one round trip on the first write
@@ -1017,13 +957,10 @@ built-in coalescing or hibernation, but it can be driven from outside: its
 config can turn off the internal heartbeat and election timers
 (`enable_heartbeat`, `enable_elect`, already used in
 `services/felix-controlplane-service/src/raft/handle.rs:158` `enable_elect`), and its trigger
-handle starts a heartbeat or an election on demand. A per-broker driver owns
-the timers for all groups, sends one coalesced heartbeat per peer, and wakes
-an election only on a liveness signal. The network layer then has to accept
-one batched message and fan it out to each group. Whether thousands of
-openraft tasks cost too much memory or scheduling is the first thing the
-prototype measures; if they do, that is a reason to pick a different library,
-not to give up the design.
+handle starts a heartbeat or an election on demand. A per-broker driver
+(`raft/ticker.rs`) owns the timers for all groups and sends one coalesced
+heartbeat per peer (`raft/beats.rs`). The network layer accepts one batched
+message and fans it out to each group.
 
 #### What other multi-Raft systems learned
 
@@ -1038,9 +975,8 @@ do. They also learned four things the design takes on:
    counts only after a disk write, and support is granted for an epoch with
    an expiry. Felix's liveness signal follows the same rule: it comes from
    the brokers, never from the control plane, or a control-plane outage
-   would stop failover. Today's `suspicion.rs` pings peers directly but
-   reports what it finds through the control-plane heartbeat and writes
-   nothing to disk, so it does not meet the rule yet.
+   would stop failover. Felix has no store liveness yet; it is deferred with
+   sleep and wake.
 2. **Liveness keeps leases, not per-group heartbeats.** In CockroachDB's
    leader leases, a group's lease stays valid while its leader's store has
    support from a quorum of the group's stores, and followers promise not to
@@ -1064,7 +1000,7 @@ do. They also learned four things the design takes on:
    overloaded node is fewer groups (TiKV merges regions, YugabyteDB
    measured about 2.8% of a CPU per 100 tablets before batching). Folding
    cache and counters into the shard's group (Decisions, 4) already does
-   this. The prototype also sets and tests a per-broker group budget at
+   this. The runtime also has a per-broker group budget, tested at
    felixd's 1,000-workload scale.
 
 #### How many groups a broker carries
@@ -1101,31 +1037,27 @@ Sleep and wake also get their own simulator nemesis: both CockroachDB and
 TiKV shipped bugs where idle groups failed to sleep or failed to wake.
 The nemesis is specified in [`per-shard-raft.md`](per-shard-raft.md), "Simulator: the sleep nemesis".
 
-### Hybrid behaviour that does not fit cleanly
+### What stays out of the engine interface
 
 - **Control-plane leases.** A `Leader` shard (no `Quorum` acknowledgements)
-  serves only while the broker's lease is valid. Raft has no such mode. The
-  interface keeps the lease on the host side (`Serves::ByLease`), since it also
-  admits unreplicated shards. A Raft engine never returns `ByLease`; it
-  bounds `Leader` writes with a Raft leader lease instead, and delivers only
+  serves only while the broker's lease is valid. The lease stays on the host
+  side, which also admits unreplicated shards. A Raft shard bounds
+  `Leader` writes with a Raft leader lease instead, and delivers only
   committed records (Decisions, 5).
-- **Vouching, copy trust and ballots on a wiped disk.** A copy that lost its
-  storage must not vote. Raft has the same problem when a node loses its vote
-  file. Both engines handle it internally with the storage identity; the
-  interface does not carry it.
-- **Quorum mark semantics.** `counted_offset` is Raft's current-term commit
-  rule. The mark is also kept per incarnation and leaves learners out. Those
-  are engine internals; `await_commit` hides them.
-- **Separate counter and cache logs.** A cache shard has its own counter log
-  with its own mark (`QuorumMarks::counters`). Raft has one log per group, so
+- **Copy trust and votes on a wiped disk.** A copy that lost its storage must
+  not vote. Raft has the same problem when a node loses its vote file. The
+  engine handles it internally with the copy id; the interface does not carry
+  it.
+- **Commit rules.** Raft counts only entries of the current term toward its
+  commit rule and leaves learners out of the majority. Those are engine
+  internals; `await_commit` hides them.
+- **Cache and counter logs.** A cache shard has one log per group, so
   counters fold into the shard's one group (Decisions, 4).
-- **Confirmed reads through the control plane.** `confirmed.rs` reads the
-  assignment from the control plane. Under Raft the leader is not assigned,
-  so this becomes a read-index round and the code goes away.
-- **Halting on conflict.** The hybrid halts a follower on `LogConflict`. Raft
-  truncates the uncommitted suffix and continues. Both still refuse to drop a
-  committed record (`BelowCommit`). Halted replicas stay an operator status
-  only.
+- **Who leads.** The control plane does not assign a Raft leader, so a read
+  confirms leadership with a read-index round (`raft/read_rounds.rs`) or the
+  lease.
+- **Conflicting logs.** Raft truncates a follower's uncommitted suffix and
+  continues. It refuses to drop a committed record.
 
 ## Decisions
 
@@ -1146,7 +1078,7 @@ predates the new ballot cannot open a shard that has one. It falls under the
 same fleet gate and rollback rule as the segment format. With
 openraft's `single-term-leader` feature turned on, a log id is just
 `(term, index)`: the term is the record's generation and the index its
-offset. The leader of a term is kept in the ballot, as today.
+offset. The leader of a term is kept in the ballot.
 
 **Why the term goes in the record.** A Raft voter compares its last entry's
 term with the candidate's, so a wrong term can elect a leader that lacks
@@ -1208,7 +1140,7 @@ kind in the shard's log. The control plane still chooses the set. Readers
 skip the record the way they skip a generation-start record.
 
 **Performance.** The skip is one check of the record's mark, made on records
-already decoded for the read. Today that check sits at several read sites:
+already decoded for the read. That check sits at several read sites:
 `crates/server/felix-broker/src/durable.rs:707` `is_data`, `crates/server/felix-broker/src/queue/reader.rs:409` `is_data`,
 and in the Kafka layer at `felix-kafka/src/records.rs:44` `is_data` and
 `api/list_offsets.rs:139` `is_data`. One predicate on `RecordMark` (in
@@ -1318,10 +1250,9 @@ crash-point tests for both users.
 deletes and counter adds. Stream shards already have one log and do not
 change (`ShardKind`, `crates/server/felix-replication/src/shard.rs:18` `ShardKind`).
 
-**Performance.** Today a cache shard writes two logs, the cache log and the
-counter log, each with its own group commit, fsync and quorum mark
-(`QuorumMarks::counters`, `felix-replication/src/quorum.rs`). One log means one fsync per group
-commit for both kinds of write. Under mixed load that is fewer fsyncs per
+**Performance.** Kept as two logs, a cache shard would pay for the cache log
+and the counter log each with its own group commit, fsync and commit mark.
+One log means one fsync per group commit for both kinds of write. Under mixed load that is fewer fsyncs per
 write, never more. Write amplification does not rise as long as the counter
 store becomes a projection of the group log, rebuilt from a snapshot plus the
 log the way the cache index already is (`crates/server/felix-storage/src/cache/log_cache.rs`).
@@ -1330,12 +1261,12 @@ live records forward to the tail (`docs/cache-on-log.md`, "Compaction"). Under
 Raft there are no copies: each member snapshots the state it has applied and
 purges its log behind the snapshot (`docs/per-shard-raft.md`, "Cache and
 counters"). The snapshot rewrites the live state once per snapshot, which is
-what the copies cost today. The gate adds a cache cell with mixed puts
+what the copies cost. The gate adds a cache cell with mixed puts
 and counter adds, to measure the fsync count.
 
 Counters need more than a move. A counter record is a signed delta, and
 the counter log compacts deltas into a checkpoint of running sums
-(`crates/server/felix-storage/src/counter_log.rs:1-13` `add`), not into the newest
+(`crates/server/felix-storage/src/counter_log.rs:1-8` `add`), not into the newest
 record per key as the cache does. Folding them into the cache shard's log
 needs a counter delta record kind in version 9. The sums live in the
 member's snapshot beside the cache records, so the group log needs no
@@ -1344,7 +1275,7 @@ apart so that a build without counters could still read the cache's logs
 (`counter_log.rs:9-13` `cache`). Every log writes format 9, so that no longer applies.
 
 **Safety.** Puts and counter adds on one shard get one total order, where
-today they are ordered separately. That is a stronger guarantee, and nothing
+two logs would order them separately. That is a stronger guarantee, and nothing
 relied on the two being independent. One commit index replaces two marks,
 which removes the case where counters and cache data were acknowledged at
 different points after a failover.
@@ -1357,8 +1288,17 @@ different points after a failover.
    a majority within the lease period steps down and closes its write fence.
    Followers do not start or grant an election until an election timeout
    longer than the lease plus a clock-drift margin has passed. The
-   control-plane lease goes: lease reads (`FELIX_QUORUM_READS=lease`) and
-   lease admission for `Leader` shards are removed.
+   control-plane lease is not what acknowledges a `Leader` write: the Raft
+   lease does. It is still there as a second gate. It is the time since the
+   broker's last accepted control-plane heartbeat (`cluster/lease.rs`), and a
+   write is refused with `LeaseLapsed` when it has lapsed
+   (`shards/lifecycle/fence.rs:89` `lease_valid`). A read on a Raft shard
+   does not use it: the read bound is the commit index, and a state read
+   confirms leadership with a read-index round. The lease check on reads runs
+   only for a shard with no Raft group, which is an in-memory shard
+   (`shards/engine/local.rs:116` `committed_bound`, `:136` `confirm_read`,
+   `serving/forward/owner.rs:610`). `FELIX_QUORUM_READS` is described in the
+   environment variable reference.
 2. **One delivery rule.** Readers receive only committed records, on
    `Leader` streams as well as `Quorum` ones, through every read path. A
    `Leader` publisher is still acknowledged as soon as the leader has the
@@ -1367,33 +1307,33 @@ different points after a failover.
    9 header, so it comes from the log and never from `epochs.rs` (see
    "Format version 9" above).
 
-**Why.** Today a `Leader` stream reads `ReadBound::Unbounded`
-(`crates/server/felix-broker/src/stream/committed.rs:39` `ReadBound::Unbounded`), so its records
-are delivered before any replica has them. A leader that loses its group
+**Why.** A `Leader` stream that read `ReadBound::Unbounded`
+(`crates/server/felix-broker/src/stream/committed.rs:39` `ReadBound::Unbounded`) would deliver its records
+before any replica has them. A leader that loses its group
 could then deliver records the next leader writes over at the same offsets,
 and a subscriber would hold two records at one offset with no jump to show
 it. Delivering only committed records removes that case outright. The lease
 covers what remains: an old leader must stop acknowledging before a new one
-can be elected, which is the job the control-plane lease does today.
+can be elected, which is the job of the leader lease.
 
-**Every read path goes through `read_bound`.** Today the bound applies only
-to `Quorum` streams: the broker asks for it only for `Quorum`
-(`crates/server/felix-broker/src/stream/committed.rs:15-16` `ReadBounds`), and
-`quorum::read_bound` returns unbounded for any other level
-(`crates/server/felix-replication/src/quorum.rs`). Under the new rule
-`Engine::read_bound` returns the commit offset for every consistency level on
-a replicated shard, and the local durable tail on an RF 1 shard. Each read
+**Every read path goes through `read_bound`.** The broker asks for a bound
+only for `Quorum` streams and for shards bounded at every level
+(`crates/server/felix-broker/src/stream/committed.rs:15-18` `ReadBounds`).
+On a Raft shard `Engine::read_bound` returns the commit offset for every
+consistency level. Each read
 path takes its bound from it:
 
 - QUIC subscribe fanout and cursor replay, through the broker's commit hold
   (`crates/server/felix-broker/src/stream/committed.rs`).
 - Kafka fetch and list-offsets (`services/felix-broker-service/src/serving/kafka.rs:356` `read_bound`).
 - Cache watch (`services/felix-broker-service/src/serving/quic/handlers/cache_watch.rs:703` `confirm_read`).
-- Group reads and atomic-commit state reads, which already use it for `Quorum`
-  (`serving/group_ops.rs:275` `confirm_read_leader` and `:435` `confirm_read_leader`, `serving/commit_ops.rs:504` `confirm_read_leader`).
+- Group reads and atomic-commit state reads take a read-index round on a
+  Raft shard (`serving/group_ops/raft.rs` `confirmed_end`,
+  `serving/commit_ops.rs` `state_get_on_raft`). Only an in-memory shard
+  reaches the lease check (`serving/commit_ops.rs` `confirm_read_leader`).
 
-The refactor routes these callers through `Engine::read_bound` first (plan
-steps 1 to 4), so the rule changes in one place when the Raft engine lands.
+These callers go through `Engine::read_bound`, so the rule changes in one
+place.
 
 **How the lease is checked.** At acknowledgement time, not by a background
 poll. A `Leader` write is acknowledged only if
@@ -1418,8 +1358,7 @@ leader's lease must satisfy
     lease * (1 + ρ) / (1 - ρ) <= election_timeout_max
 
 so that the leader stops before any follower can vote for someone else. The
-engine uses the same `ρ` the control-plane lease uses today and sets the lease
-from it. The config refuses a lease that breaks the inequality.
+engine sets the lease from `ρ` (`RuntimeConfig::clock_drift_ppm`, `raft/runtime.rs:91` `clock_drift_ppm`). The config refuses a lease that breaks the inequality.
 
 **openraft settings.** `heartbeat_interval`, `election_timeout_min` and
 `election_timeout_max`, plus the follower-side vote refusal above. With its
@@ -1438,19 +1377,19 @@ and throughput do not change. Delivery on a replicated `Leader` stream waits
 for commit, which is about one replication round trip after the local append.
 An RF 1 stream pays nothing, because its commit is the local append. The
 gate measures delivered latency on an RF 3 `Leader` stream. A gap of much
-more than one replication round trip over today is a bug to fix, not a cost
-to document. `Quorum` reads already confirm leadership with a shared read
-round (`crates/server/felix-replication/src/leadership.rs`), so a
-deployment that opted into lease reads now pays one majority round trip per
-round. The gate's `Quorum` read p99 measures it. The lease adds no messages
-on a busy group, where appends and heartbeats renew it. The first write after
-a group sleeps pays one quorum round. Lease and election timeout together set
+more than one replication round trip over the baseline is a bug to fix, not a cost
+to document. `Quorum` reads confirm leadership with a shared read-index
+round (`crates/server/felix-replication/src/raft/read_rounds.rs`), which costs
+one majority round trip per round. The gate's `Quorum` read p99 measures it.
+The lease adds no messages on a busy group, where appends and heartbeats
+renew it. Lease and election timeout together set
 the failover time, which the gate's failover cells measure.
 
 **Safety.** Offset jumps stay an exact drop signal, because no subscriber is
-ever given a record that a failover can take back. The control-plane lease
-goes, and with it the class of bug where a broker that has not heard the
-control plane confirms a `Quorum` read by its lease (issue #2161). A clock
+ever given a record that a failover can take back. A broker's control-plane
+lease still gates its reads and writes (see part 1), but a `Quorum` write is
+acknowledged on the commit index and the Raft lease, not on that lease
+(issue #2161). A clock
 assumption stays, but only between members of one group: bounded drift
 between the lease and the election timeout, as Raft leader leases assume. It
 is stated next to the lease in the code and in the TLA+ model. `Leader`
@@ -1461,8 +1400,7 @@ is lost at a failover. It is no longer delivered first.
 **User-visible change.** For the 0.8 changelog and upgrade notes: on a
 replicated `Leader` stream, subscribers see a record about one replication
 round trip later than before, and never see one that a failover later
-discards. Publisher acknowledgements are unchanged. `FELIX_QUORUM_READS=lease`
-is removed.
+discards. Publisher acknowledgements are unchanged.
 
 **Checked by.** A delivered-latency cell for an RF 3 `Leader` stream. A
 history-checker nemesis that partitions a `Leader` stream's leader from its
@@ -1526,7 +1464,7 @@ of durability rules (fsync modes, `F_FULLFSYNC`, torn-tail repair).
   is durable, the log is trimmed behind it with `trim_before`. This replaces
   redb's "check and write in one transaction": the rename is the commit, and
   the one-writer rule comes from a lock in the adapter.
-- **The vote.** Saved as shard replicas save it today, in two files: the
+- **The vote.** Saved in two files: the
   ballot (`disk_log/ballot.rs`, the generation and the leader it was given to)
   is written first and the replica state second, each to a temporary name,
   fsynced and renamed (`ballot.rs:524-553` `store`). The open takes the higher
@@ -1551,7 +1489,7 @@ The redb store and `metadata-raft-design.md` ("Library") gave two reasons
 for redb.
 
 **"The segment store's never-rewritten rule forbids Raft truncation."** It
-does not, today. The rule is that bytes are never rewritten in place, so
+does not. The rule is that bytes are never rewritten in place, so
 recovery can trust that valid bytes end at EOF. Cutting a suffix off is a
 separate, supported operation: `DiskLog`'s truncate
 (`crates/server/felix-storage/src/disk_log.rs:2361` `truncate`) cuts the log back to an
@@ -1612,32 +1550,29 @@ removed. The in-memory backend stays, for tests only.
 What each criterion must prove, with the fault matrix, the perf cells and
 where each check runs, is in [`release-gate.md`](release-gate.md).
 
-Written before any numbers exist. Raft is the target, and this gate is what
-it must pass before the bespoke shard protocol and its models are deleted
-(issue #2167, track 5). It applies to the shard side only; the control-plane
-storage track goes ahead regardless. If Raft misses a criterion, the gap is
-fixed in the Raft engine, or the decision is reopened with the numbers in
-`docs/`. Until it passes, the hybrid stays the protocol that ships.
+The gate applies to the shard side only. Its baseline is the last 0.7
+release (v0.7.3), the last build with the retired protocol; the workflows
+build it from its tag. If Raft misses a criterion, the gap is fixed in the
+Raft engine, or the decision is reopened with the numbers in `docs/`.
 
 1. **Correctness.** No history-checker violation, and no simulator stall the
-   hybrid does not also have on the same seed.
-2. **Throughput** within 10% of the hybrid in every A/B cell.
-3. **p99 latency** within 20% of the hybrid in every A/B cell.
-4. **Failover time** no worse than the hybrid in any cell.
+   baseline does not also have on the same seed.
+2. **Throughput** within 10% of the baseline in every A/B cell.
+3. **p99 latency** within 20% of the baseline in every A/B cell.
+4. **Failover time** no worse than the baseline in any cell.
 5. **Control plane down.** A leader crash while the control plane is down
    still fails over and keeps serving.
 6. **Groups per broker.** 5,000 idle members on one broker with idle CPU
    near zero and Raft resident memory under 1 GB (see
    [How many groups a broker carries](#how-many-groups-a-broker-carries)).
 7. **Size, reported only.** Lines of replication code and TLA+ specs and
-   configs each protocol keeps. Baseline today: `felix-replication/src` has
-   about 26,000 lines of non-test code, and the hybrid's TLA+ specs (since deleted)
-   were about 8,000 lines across 425 configs. This is reported with the results and
-   is not pass or fail.
+   configs. The 0.7 baseline's `felix-replication/src` had about 26,000
+   lines of non-test code, and its TLA+ specs were about 8,000 lines across
+   425 configs. This is reported with the results and is not pass or fail.
 
 ### The test set
 
-Both engines run the same tests, on the same commit, on the same runners:
+The head and the baseline run the same tests, on the same runners:
 
 - **A/B cells** (`perf-env-ab.yml` and the release A/B): single node, RF 3
   steady, RF 3 promotion burst, each at 1 KiB and 64 KiB payloads.
@@ -1648,8 +1583,9 @@ Both engines run the same tests, on the same commit, on the same runners:
 - **Failover scale** (`scale-nightly.yml`) and felixd at its scale.
 - **Cache cell** with mixed puts and counter adds, reporting fsyncs per write
   (Decisions, 4), and `Quorum` read p99 (Decisions, 5).
-- **Delivered latency** on an RF 3 `Leader` stream, against today (Decisions,
-  5). More than about one replication round trip over today fails.
+- **Delivered latency** on an RF 3 `Leader` stream, against the baseline
+  (Decisions, 5). More than about one replication round trip over the
+  baseline fails.
 - **Duplicate-offset nemesis** in the history checker: a `Leader` stream's
   leader is partitioned while it takes writes; no QUIC subscriber, Kafka
   consumer or cache watcher may hold two records at one offset (Decisions, 5).
@@ -1657,16 +1593,16 @@ Both engines run the same tests, on the same commit, on the same runners:
 ### How to run the gate
 
 Everything runs in GitHub Actions, never on a laptop. Start **Gate - no-regression
-report** (`gate.yml`) with "Run workflow", pick the `engine` (`hybrid` or `raft`)
-and leave the sizes at their defaults for the real gate. It calls four parts
+report** (`gate.yml`) with "Run workflow", leave the `engine` at `raft` (the only
+choice) and leave the sizes at their defaults for the real gate. It calls four parts
 and writes one report:
 
 | Workflow | Criterion | What it runs |
 |---|---|---|
 | `gate-history.yml` | 1 | 2000 simulator seeds in each of `off`, `clocks`, `placement` and `power-loss`, split across jobs of at most 50 seeds, then the history campaigns `all`, `adversarial` and `election` (leaders killed while the control plane is down) |
 | `gate-perf.yml` | 2, 3 | RF 1 on one broker and RF 3 on three, 1 KiB and 64 KiB, batch 64 for throughput and batch 1 for p50 and p99, the baseline tag against this commit on one runner |
-| `gate-failover.yml` | 4, 5 | The failover-heal scale test without the hybrid's election switch on both sides (a Raft group always elects, so the switch's variant skips itself), then the `replica_election::` control-plane-down tests on this commit. One test is skipped until #2272 is understood, and the unified-fence restart test runs only in debug CI, since it needs a broker's test fleet features |
-| `gate-groups.yml` | 6 | 5,000 idle members on one broker. A stub until the Raft engine exists |
+| `gate-failover.yml` | 4, 5 | The failover-heal scale test in its `without_election` variant (a Raft group always elects, so the `with_election` variant skips itself), then the `replica_election::` control-plane-down tests on this commit. One test is skipped until #2272 is understood, and the unified-fence restart test runs only in debug CI, since it needs a broker's test fleet features |
+| `gate-groups.yml` | 6 | Three brokers at RF 3 with one stream of N shards, so each broker is a member of N groups: 1,500 and 5,000. Memory and idle CPU against the baseline, then the survivors' memory with one broker killed under load |
 
 Each part also runs alone with its own "Run workflow" button. Small sizes make
 a dry run: for example `seeds: 8`, `shards: 2`, `modes: off`,
@@ -1675,8 +1611,8 @@ for `gate-perf.yml` (it always starts with six rounds).
 
 For a quick A/B, `gate-perf.yml` also takes `cells` (a comma-separated list such as
 `rf3-1k,rf3-1k-b1`, empty for all eight) and `rounds` (`ladder` by default, or a
-fixed `6`, `12` or `24` with no escalation). A baseline built after the hybrid's removal
-needs `baseline_engine: raft`; leave it empty for a v0.7.x baseline.
+fixed `6`, `12` or `24` with no escalation). `baseline_engine` is empty for a
+v0.7.x baseline and `raft` for a baseline built after 0.8.
 
 Three more inputs are for experiments and change nothing when left alone:
 
@@ -1731,127 +1667,26 @@ The history campaigns use the same runners as `history.yml`. A hosted-runner
 perf run is noisy; for numbers that go in the write-up, set `FELIX_LARGE_RUNNER`
 to a dedicated runner label so both sides share one machine.
 
-## Refactor plan
+## Build order
 
-Each step is one small pull request that changes no behaviour. The existing
-unit, integration and simulator seed tests pass unchanged after each.
+The work landed as small pull requests, each held to the checks in the table
+below. All of it is done in 0.8.
 
-1. Add `felix-replication/src/engine.rs` with the `Engine` trait holding
-   `await_commit` and `read_bound`, and a `Hybrid` implementation that calls
-   `quorum::await_quorum` and `quorum::read_bound`. Route the Kafka adapter
-   (`serving/kafka.rs`) through it.
-2. Route the other stream callers (QUIC publish, MQTT, atomic commits,
-   forwarded writes, group reads) through one `Hybrid` built in the node
-   wiring, in place of the `marks` and `ingress` pairs they thread today.
-   Done as built: each caller holds a `Hybrid` (`StreamEngine`) in place of
-   `marks`, built once per publish context (`build_tracked_publish_context`),
-   `BrokerWrites` and
-   `ForwardingHandler` from the `(ingress, marks)` inputs they still take.
-   `ClusterContext` also still takes them.
-3. Cache and counter waits (`await_cache_quorum`, `cache_write_at`,
-   `await_counter_quorum`, `read_skips_lease`, `await_readable`) as engine
-   methods.
-   Done as built: `Hybrid` implements each by calling the function of the
-   same name with its own marks and router, so a caller no longer passes
-   either. The cache and counter handlers (`cache_routing.rs`,
-   `direct_cache.rs`, forwarded cache ops, cache watches and the simulator's
-   direct cache client) take a `StreamEngine` in place of the marks.
-   `Hybrid::marks()` stays for the reads and group waits that are not behind
-   `Engine` yet (step 4).
-4. Read confirmation and bounds: `confirm_state_read` and the `ReadIndex`
-   setup in `node/startup.rs` behind `confirm_read`, and the broker's
-   `ReadBounds` answer (`CommittedReads`, `felix-replication/src/quorum.rs`) behind
-   `read_bound`, so every read path takes its bound from the engine.
-   Done as built: `Engine::confirm_read` calls `confirm_state_read`, and atomic
-   commits, group reads and the simulator's state reads call it.
-   `engine::bind_read_rounds` builds the `ReadIndex` that `node/startup.rs`
-   used to build. The broker's `ReadBounds` answer is a separate method,
-   `Engine::committed_bound`, because it adds the lease check that the commit
-   hold relies on. A broker that may not serve the shard gets `ReadBound::Refused`
-   from it, where `read_bound` returns `Unreadable::NotServed`. `engine::CommittedReads`
-   asks `committed_bound`. The two merge into one `read_bound` with the delivery
-   rule of decision 5, which is a behaviour change of its own. Bounds and lease
-   rules are unchanged.
-5. `EngineHost`: one trait over `ShardServing` and the generic part of
-   `WriteFence`, with the hybrid-only callbacks on an extension trait.
-   Done as built: `engine::EngineHost` holds `generation`, `replicated`,
-   `quiesced` and `deposed`; `engine::HybridHost` extends it with the lease
-   and the fence's other callbacks (`withheld`, `gave_up_at`, `refused_at`,
-   `probed`, `opened_since`, `promoting`, `serve_without_lease`,
-   `sessions_without_lease`, `passed`, `record_ack_refusal`). `engine::Host`
-   pairs an `IngressRouter` with a `ShardFence` and implements both traits, and
-   `ShardServing` and `WriteFence`, by delegating, so those two traits and their
-   implementors are unchanged. `node/cluster.rs` hands the driver the `Host`
-   as its fence.
-6. Construction: one `Hybrid::start` that owns what `node/cluster.rs` spawns
-   today (driver, replica handler, reporter, elections, suspicion), and
-   `peer_dispatch.rs` routes replication requests to `Engine::handle`.
-   Done as built: `Hybrid::start` spawns, in this order, the replica reporter
-   (when the broker is a cluster member), the driver, the suspicion heartbeat
-   and the election driver, and returns the driver's handle. The order is the
-   one `node/cluster.rs` had: the driver is handed the reporter, and the
-   election driver reads the suspicions. Two pieces stay outside it because
-   they must exist earlier. `engine::elections` builds the elected-leadership
-   table before the routing feed starts, since the feed reads it, and
-   `engine::replica_handler` builds the follower side when the peer listener
-   binds, before the shard tasks run. `Hybrid::set_replica` hands that
-   handler to the engine, and `Engine::handle` answers every replication
-   request with it. `BrokerPeerHandler` keeps forwarded writes and sends the
-   fifteen replication kinds to `handle`. The tasks and their arguments are
-   unchanged.
-7. Narrow `pub` items that only the engine now uses to `pub(crate)`.
-   Done as built: 228 `pub` items in `felix-replication` are now `pub(crate)`.
-   What stayed `pub` is what the broker service, the cluster harness or the
-   simulator names, or what a `pub` signature exposes. Items that only tests
-   call are `#[cfg(test)]`. `Elections::local_node_id`, `MarkTable::wait_for`
-   and the `CATCH_UP_BOUND`, `EngineHost` and `HybridHost` re-exports had no
-   user and are removed. No logic changed. No demo uses the crate.
-8. One shared engine: `node.rs` builds a single `Arc<StreamEngine>` and hands
-   it to `ClusterContext`, `BrokerWrites`, `ForwardingHandler`, Kafka, the
-   committed-read bounds and the peer handler.
-   Done as built: the `(ingress, marks)` inputs on `BrokerWrites::new`,
-   `ForwardingHandler::new` and `BrokerCluster::new` are gone, and
-   `ClusterContext` carries the engine in place of `ingress` and `marks`. The
-   replica needs the broker, `unclean` and the confirmed routes, which exist
-   only after the client listeners are built, so `Hybrid` holds it in a
-   `OnceLock` and `cluster.rs` `peer_handler` sets it with `set_replica` once
-   the peer listener binds. A second set is an error. Until then
-   `Engine::handle` refuses a replication request as `Unavailable`, which a
-   peer retries.
-
-9. The additions per-shard Raft needs: `appended`, `Written`,
-   `admit_local_ack` and `placement_changed` on `Engine`, and `opened` on
-   `EngineHost`. Nothing is removed.
-   Done as built: see "The proposed interface". `Hybrid::appended` marks the
-   shard in `AppendedShards`, `Hybrid::placement_changed` notifies the
-   driver's `routes_changed`, and `Hybrid::admit_local_ack` always admits.
-   `node/cluster.rs` binds the two wakes with `Hybrid::wake_driver` where it
-   starts the driver. `EngineHost::opened` forwards to a new
-   `WriteFence::opened` that defaults to nothing. No caller moved, so every
-   lease check and bound is where it was.
-
-After step 7 the Raft prototype can land as a second implementation behind a
-build-time switch that no release enables.
-
-Segment format version 9 (the generation field, the membership record and
-the counter kinds) is a prerequisite of both the control-plane track and the
-shard Raft prototype, and lands as its own stage with its own checks. Brokers
-do not write it until its fleet feature is finalized. The control plane uses
-it from its first record.
-
-The control-plane storage track runs alongside, in its own pull requests,
-none of which touch the engine:
-
-1. Remove the Postgres metadata backend and its tests, configuration and
-   docs (done). It did not depend on anything else here, so it went first.
-2. Format version 9 in `felix-storage`, read and written, gated for brokers.
+1. The engine interface (`Engine`, `WriteFence`), with every caller holding
+   one `StreamEngine`, built once in `node.rs` and handed to `ClusterContext`,
+   `BrokerWrites`, `ForwardingHandler`, Kafka, the committed-read bounds and
+   the peer handler.
+2. Segment format version 9 (the generation field, the membership record and
+   the counter kinds), a prerequisite of both the control-plane track and the
+   shard Raft groups. Brokers do not write it until its fleet feature is
+   finalized. The control plane uses it from its first record.
 3. The `raft_log` adapter in `felix-storage`, passing openraft's storage
-   suite, with no users yet.
-4. The control plane switches from redb to the adapter, with snapshots as
-   files and a refusal to start on an old redb directory (done, 0.8).
-5. Remove redb from the workspace (done, 0.8).
-
-The shard Raft prototype then uses the same adapter.
+   suite.
+4. The control plane on the adapter, with snapshots as files and a refusal to
+   start on an old redb directory. The Postgres metadata backend and redb are
+   removed from the workspace.
+5. Per-shard Raft groups on the same adapter, then the deletion of the
+   retired protocol ([`hybrid-retirement.md`](hybrid-retirement.md)).
 
 ### Performance and safety checks per stage
 
@@ -1860,10 +1695,10 @@ the cells in the test set above, run against the commit before the stage.
 
 | Stage | Benchmark cells | Simulator, history, TLA+ |
 | --- | --- | --- |
-| Engine steps 1 to 7 (behaviour-neutral) | Per-PR perf subset (`perf-pr.yml`); single node and RF 3 steady at 1 KiB must not move | Per-PR seeds and history run; nightly sweep unchanged; TLA+ unaffected (no protocol change) |
+| The engine interface (behaviour-neutral) | Per-PR perf subset (`perf-pr.yml`); single node and RF 3 steady at 1 KiB must not move | Per-PR seeds and history run; nightly sweep unchanged |
 | Remove the Postgres backend | None (no data path) | Control-plane tests on the in-memory and Raft backends |
 | `raft_log` adapter | `felix-storage` group-commit and fan-in tests (`crates/server/felix-storage/tests/group_commit_fanin.rs`) unchanged | openraft storage suite; power-loss crash points at every append, vote, snapshot and purge step; format fuzz |
 | Control plane on the adapter | Metadata write latency and control-plane failover time no worse than redb | `raft_chaos.rs`; history control-plane-down nemesis; simulator restart-after-crash seeds |
 | Format version 9 (prerequisite of both tracks) | 1 KiB single-node and RF 3 steady cells for the 8-byte header field | Power-loss crash points for a torn header and a torn generation field; format fuzz; scan check that generations never fall; rollback refusal by a version 8 reader; no client read returns a membership or counter-checkpoint record |
-| Per-shard Raft prototype | Every A/B cell, the cache mixed cell, `Quorum` read p99, RF 3 `Leader` delivered latency and failover time with the Raft lease, against the gate | 2000 seeds in every simulator mode, `clocks` with drift up to the lease margin; every history nemesis, plus the `Leader` partition nemesis for two records at one offset, read by a QUIC subscriber, a Kafka consumer and a cache watcher; `scale-nightly.yml`; a standard Raft TLA+ model with Felix's log mapping and the leader lease in place of the hybrid's set |
-| Delete the bespoke protocol | Same cells, no change from the prototype result | Same as above; the hybrid's specs and configs retired |
+| Per-shard Raft | Every A/B cell, the cache mixed cell, `Quorum` read p99, RF 3 `Leader` delivered latency and failover time with the Raft lease, against the gate | 2000 seeds in every simulator mode, `clocks` with drift up to the lease margin; every history nemesis, plus the `Leader` partition nemesis for two records at one offset, read by a QUIC subscriber, a Kafka consumer and a cache watcher; `scale-nightly.yml`; a standard Raft TLA+ model with Felix's log mapping and the leader lease |
+| Delete the retired protocol | Same cells, no change from the Raft result | Same as above; its specs and configs retired |

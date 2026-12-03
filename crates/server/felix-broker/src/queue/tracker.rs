@@ -5,10 +5,10 @@
 //! consumer and not yet settled, offsets whose consumer stopped answering, and
 //! the bookkeeping that turns acknowledgements into cursor movement.
 //!
-//! **In memory, on the hybrid.** A hybrid leader that dies loses what was in
-//! flight, and the group resumes from its durable cursor, so those records are
-//! delivered again. On a Raft shard every hand-out and extension is also a
-//! group entry, and a new leader rebuilds the claims with
+//! **In memory.** A leader that dies loses what was in flight, and the group
+//! resumes from its durable cursor, so those records are delivered again.
+//! On a Raft shard every hand-out and extension is also a group entry, and
+//! a new leader rebuilds the claims with
 //! [`GroupTracker::restore_claim`].
 //!
 //! Pure logic with the clock passed in, so every rule here is testable without
