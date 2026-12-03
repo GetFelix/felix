@@ -1088,7 +1088,7 @@ impl CopyMarks {
     /// came after the cut could leave the mark above the log.
     pub(crate) async fn log_while_open(
         &self,
-        copy: &crate::DiskLog,
+        copy: &impl crate::raft_log::RaftStore,
         point: Option<LogPoint>,
     ) -> crate::Result<()> {
         let queued = copy.write_while_open(|| {

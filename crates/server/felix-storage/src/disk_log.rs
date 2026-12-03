@@ -2189,7 +2189,7 @@ impl DiskLog {
 /// What the log holds at one offset, as its record header says.
 #[cfg(feature = "raft")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WriterAt {
+pub enum WriterAt {
     /// No record: the offset is below the oldest segment, or at or past the
     /// tail.
     Absent,
@@ -3256,3 +3256,9 @@ fn now_micros() -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+// At the end, so line citations of this file in the docs do not move.
+#[cfg(feature = "raft")]
+pub(crate) use append::Refused;
+#[cfg(feature = "raft")]
+pub(crate) use ballot::VoteFile;
