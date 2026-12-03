@@ -827,9 +827,17 @@ impl LogInner {
         if at.0 != active.id() {
             *at = (active.id(), 0);
         }
-        if through < at.1 + WRITEBACK_STEP_BYTES
-            || self.writeback_running.swap(true, Ordering::AcqRel)
-        {
+        static STEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let step = *STEP.get_or_init(|| {
+            std::env::var("FELIX_DIAG_WRITEBACK_BYTES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(WRITEBACK_STEP_BYTES)
+        });
+        if step == 0 {
+            return;
+        }
+        if through < at.1 + step || self.writeback_running.swap(true, Ordering::AcqRel) {
             return;
         }
         let (from, file, running) = (
@@ -838,7 +846,11 @@ impl LogInner {
             Arc::clone(&self.writeback_running),
         );
         let submitted = self.writeback.try_detached(move || {
+            let t = std::time::Instant::now();
             crate::io::start_writeback(&file, from, through - from);
+            if t.elapsed() >= std::time::Duration::from_millis(20) {
+                tracing::warn!(target: "diag", took_ms = t.elapsed().as_millis() as u64, len = through - from, "diag slow writeback call");
+            }
             running.store(false, Ordering::Release);
         });
         if submitted {
