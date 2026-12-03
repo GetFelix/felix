@@ -328,8 +328,8 @@ the bootstrap listener, behind a separate operator token.
 **Controls present**
 
 - **Corruption is detected.** Every segment record carries a CRC-32. A torn
-  tail is repaired at startup, and interior corruption stops the broker
-  rather than silently dropping acknowledged records. See
+  tail is repaired at startup, and interior corruption stops the broker,
+  so acknowledged records are never dropped silently. See
   [Durable storage](/architecture/durable-storage/).
 - **Indexes are rebuilt, not trusted.** A missing or stale index is derived
   again from its segment.

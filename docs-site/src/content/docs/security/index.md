@@ -102,7 +102,7 @@ certificate is used on the next connection, and an unrenewed one stops
 working on brokers. The control plane's REST and Raft listeners do not yet
 close an open connection at `notAfter`
 ([#2899](https://github.com/GetFelix/felix/issues/2899)).
-Clients should refresh before expiry and reconnect. Internal broker-to-broker
+Clients should refresh before expiry, then reconnect. Internal broker-to-broker
 connections close the same way when a node certificate expires, each up to 30
 seconds early so they do not all drop at once. A Kafka or MQTT connection
 under its anonymous-tenant development switch closes at its client
@@ -112,7 +112,7 @@ Details:
 
 ### Client-side verification
 
-Client-side, certificate verification is Quinn's:
+Clients verify the broker's certificate with Quinn:
 
 ```rust
 // Production: validate against the platform trust store
@@ -154,7 +154,7 @@ and one source address can hold at most `FELIX_MAX_CONNECTIONS_PER_IP` client
 connections. Each subscriber has its own bounded queue, so a slow reader never
 blocks a publisher. Quotas on subscriptions, cache use and storage are not
 built ([#2804](https://github.com/GetFelix/felix/issues/2804) for storage),
-and publish quotas live in each broker's environment rather than the control
+and publish quotas are set in each broker's environment, not in the control
 plane.
 
 ## Not built

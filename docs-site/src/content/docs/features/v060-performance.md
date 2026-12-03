@@ -57,9 +57,9 @@ batch-1 rows moved between -5.4% and +4.5%, on one trial each
 - **Felix has higher throughput than NATS JetStream in every acked and durable
   comparison**, from 1.2 times for in-memory single messages to 14.8 times for durable
   batches of small messages. The two largest ratios, 14.8 and 9.5 times, are
-  partly the publishers' windows rather than the servers: Felix kept more
-  requests in flight than `nats bench` did in those comparisons, and how much of each
-  ratio that accounts for has not been measured (see
+  partly down to the publishers' windows and not the servers: Felix kept more
+  requests in flight than `nats bench` did in those comparisons, and nobody has measured how much of each
+  ratio that accounts for (see
   [How each comparison is matched](#how-each-comparison-is-matched-and-where-it-still-differs)).
   A rerun with matched windows is tracked in #1507.
   **Core NATS has about 1.35 times Felix's
@@ -103,7 +103,7 @@ Messages per second is payload divided by the payload size.
 ### Two kinds of latency
 
 A latency number means nothing without the load it was measured under. This
-page reports two regimes, and they answer different questions.
+page reports two regimes that answer different questions.
 
 **Service latency.** One publisher sends one publish, waits for the ack, and
 sends the next. Nothing queues. This is how long the broker takes to do the
@@ -125,7 +125,7 @@ Little's law predicts 1.07 / 4.40 = 244 ms, and the measured p50 is 229 ms. The
 durable cell of the same shape completes 1.40 GB/s, so the prediction is 767
 ms, and the measured p50 is 767 ms. Nothing in either cell is slow: the same
 broker answers a lone publish in under 400 µs. The ack time in a saturated
-cell measures how much the load generator chose to keep in flight.
+cell reflects how much the load generator chose to keep in flight.
 
 The same law tells a client how much to keep in flight. Data in flight beyond
 what keeps the broker busy adds no throughput, only waiting: a request waits
@@ -137,7 +137,7 @@ latency at the same throughput. The client's `publish_inflight_bytes` budget,
 
 ![Ack latency p50 against the number of publishes outstanding, log-log, for in-memory and durable streams at 256 B and 4 KiB. Every line rises from 160 to 380 µs with one publish outstanding to 10 to 49 ms with 4,096, and each loaded point sits close to Little's law's prediction.](/charts/v060/latency-regimes.svg)
 
-The chart shows both regimes in one picture. With one publish outstanding, the
+The chart shows both regimes. With one publish outstanding, the
 latency is service time: 160 to 380 µs. Every point to the right is
 queueing, and each sits close to the cross that Little's law predicts from the
 throughput alone. The data is from [Unloaded latency](#unloaded-latency) and
@@ -241,7 +241,7 @@ What the durability settings promise:
   instead of refusing it at once.
 - `FELIX_PUB_INGRESS_WAIT=1`: a fire-and-forget publish waits for ingress room
   instead of being shed when the queue or byte budget is full. It does not
-  affect acked publishes. That is why the
+  affect acked publishes. So the
   fire-and-forget numbers below are what the broker sustained, not what was
   offered. With the default, overload is shed and counted.
 
@@ -308,7 +308,7 @@ SESSION=<name> BUILD_SHA=88a9168148f6fab3245712ea8dee3dc110c9f778 ./campaign-fin
 SESSION=<name> BUILD_SHA=88a9168148f6fab3245712ea8dee3dc110c9f778 nohup ./campaign-final.sh &
 ```
 
-The dry run lists every cell, the expected hours and the cost.
+The dry run lists every cell with the expected hours and cost.
 
 ## Single broker results
 
@@ -491,7 +491,7 @@ within 50% of the p50 in every row.
 
 Delivery to a durable stream's subscriber happens after the record is durable,
 so with `on_commit` a subscriber never sees a record that a crash could take
-back. That is why durable delivery tracks the ack rather than coming before it.
+back. So durable delivery tracks the ack and does not come before it.
 
 ### Latency against offered load
 
@@ -843,7 +843,7 @@ together, about three times payload plus framing:
 ![Durable payload acked after fsync, single broker with one copy against the three-broker cluster with three copies: 53 against 65 MB/s, 482 against 475 MB/s, 327 against 467 MB/s, and 1.4 GB/s against 656 MB/s.](/charts/v060/rf3-throughput.svg)
 
 Three copies on three smaller brokers keep pace with one 8-core broker for
-every shape but the one that is bound by the disk, where the cluster's disks
+every shape except the disk-bound one, where the cluster's disks
 are half as fast.
 
 In-memory, one copy of each record, the shards spread over the three brokers:
@@ -887,8 +887,8 @@ client publishing to the shard's owner. Two trials each:
 
 ![p50 with one operation in flight before finalizing the fleet features: 3.48 ms for a durable 256 B publish, 3.68 ms for 4 KiB, and 3.80 ms for a Quorum cache put.](/charts/v060/rf3-latency.svg)
 
-A durable ack takes about 3.5 ms at either payload, so it is set by neither the
-disk nor the bytes on the network. Without `majority_ack` and
+A durable ack takes about 3.5 ms at either payload, so neither the
+disk nor the bytes on the network set it. Without `majority_ack` and
 `generation_start`, a `Quorum` leader's commit mark moves only when its
 followers' replica report has reached the control plane, so every ack waits
 for that round. With the features finalized, the followers' acknowledgements
@@ -1003,7 +1003,7 @@ has no result.
 
 ## What limits each shape
 
-These are the limits we measured or can explain. They tell you what to expect on
+These are the limits we measured or can explain. Use them to guess what to expect on
 hardware that is not this VM.
 
 **Small messages are bound by CPU per message.** At 256 B the broker spends its
@@ -1092,8 +1092,8 @@ test suites had not. Each one below is fixed on main.
 
 ## How we got here
 
-A performance page that only reports the good outcome hides what the numbers
-depend on. This is what happened between the first single-broker round of measurements and
+A page that only reports the good outcome hides what the numbers
+depend on. Here is what happened between the first single-broker round of measurements and
 this one.
 
 **The first numbers.** An earlier round measured in-memory 256 B batch 1

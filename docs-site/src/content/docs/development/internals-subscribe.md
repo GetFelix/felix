@@ -79,7 +79,7 @@ this order:
    backlog from that point;
 3. computes the disk range still to serve, `[requested, backlog_start)`.
 
-Registering before reading history is the point. Once the subscriber is
+The order matters. Once the subscriber is
 registered, every record from `backlog_start` on is either in the backlog or
 on its channel, so the disk range is closed and cannot lose anything while it
 is read. Reading history first and registering after drops any publish that

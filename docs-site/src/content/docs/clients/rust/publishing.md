@@ -25,17 +25,19 @@ println!("written at {offset:?}");
 ```
 
 An acknowledged publish returns `Option<u64>`: the log offset of the first
-record in the batch. The rest of a batch follow it with no gaps, so record `i`
+record in the batch. The rest of the batch follows with no gaps, so record `i`
 is at `offset + i`. The one exception is a re-sent batch on a Raft shard that a
 leader change cut short: its ack carries the first record's original offset,
 and the later records can lie elsewhere, so do not compute offsets from it. No
-client can start a multi-record batch on Raft yet, so this does not occur today. It is `None` when the broker acknowledged the batch as soon
+client can start a multi-record batch on Raft yet, so this does not occur today.
+
+The offset is `None` when the broker acknowledged the batch as soon
 as it was queued instead of once it was written (an in-memory stream, or a
 broker run with `FELIX_ACK_ON_COMMIT=0`), when the stream has no log, and against a broker older
 than the offset flag. An unacknowledged publish always returns `None`. On a
 `Quorum` stream the offset is where the batch was committed, and a re-sent
 `IdempotentProducer` batch reports where the first copy landed. Only the
-broker that owns the shard acknowledges before writing; a publish forwarded
+broker that owns the shard acknowledges before writing. A publish forwarded
 through another broker is answered after the write and has its offset, so one
 stream can return both.
 
@@ -44,8 +46,8 @@ acknowledged publish, in-memory streams included, without turning
 `FELIX_ACK_ON_COMMIT` on for the whole broker, set `ack_on_commit: true` in the
 `ClientConfig`. That client's connections ask for commit acks
 (`FEATURE_ACK_ON_COMMIT`), and every other client on the broker keeps the
-broker's default. `Connection::supports_ack_on_commit()` says whether the broker
-honours it; one that predates it answers as before.
+broker's default. `Connection::supports_ack_on_commit()` tells you whether the
+broker honours it. A broker that predates it answers as before.
 
 ### The routing key decides the shard
 
@@ -70,10 +72,10 @@ client
 
 Records sharing a key share a shard and stay ordered with respect to each
 other. Records with different keys do not, once a stream has more than one
-shard. A consumer needing total order wants a single-shard stream.
+shard. If a consumer needs total order, use a single-shard stream.
 
-Which shard a key lands on follows the stream's own mapping, modulo or jump
-hash, fixed when the stream was created. `Client` asks for it once per
+The stream's own mapping, modulo or jump hash, decides which shard a key lands
+on. It is fixed when the stream is created. `Client` asks for it once per
 stream along with the shard count (`Connection::stream_routing`), so it computes
 the same shard the broker does.
 
@@ -91,16 +93,16 @@ client
 
 `publish_on_shard` and `publish_batch_on_shard` (on `Publisher` and
 `Client`) use the shard as given. `Client` sends the batch to
-that shard's owner, the way it does for a key's shard, and the batch goes on
+that shard's owner, as it does for a key's shard, and the batch goes on
 the same writer as keyed publishes to that shard, so the two stay in order.
-A shard the stream does not have is refused with `invalid_request` and nothing
-is written; it is never wrapped onto another shard. The same goes for
-`publish_if_on_shard` and the commits below.
+If the stream has no such shard, the publish is refused with `invalid_request`
+and nothing is written. It is never wrapped onto another shard. The same goes
+for `publish_if_on_shard` and the commits below.
 
 The batch is a binary frame that carries the shard in the `EXT_PUBLISH_SHARD`
 extension, so it goes at the same throughput as any other publish. It needs a
-broker that answered that extension when the client connected, and fails
-without sending anything otherwise: a broker that did not would write the
+broker that answered that extension when the client connected, and otherwise
+fails without sending anything: a broker that did not would write the
 batch to the shard its key hashes to, or shard 0. `publish_if_on_shard` and
 the commits below name their shard with `FEATURE_EXPLICIT_SHARD`. Caches take
 no shard: a cache value is found
@@ -108,7 +110,7 @@ by hashing its key on every read.
 
 ### What an ack means
 
-The broker can say what an acknowledged publish to a stream has done by the
+The broker can tell you what an acknowledged publish to a stream has done by the
 time you hear back. Ask before you rely on it:
 
 ```rust
@@ -125,16 +127,16 @@ let survives_a_machine_crash = said.is_some_and(|said| {
 `ack_at` says whether the ack comes before or after the write, `copies` whether
 the leader alone or a majority holds the record, and `fsync` how the log is
 synced. `None` means the broker did not say, which is not the same as no
-guarantee. The answer describes the broker you asked, as it is configured now:
+guarantee. The answer describes the broker you asked, as it is configured now.
 `quorum` with `periodic` means a majority has the record written but not yet
-synced, and the sync policy is each broker's own, so a cluster is expected to
-run one. It says nothing about reads.
+synced. The sync policy is each broker's own, so a cluster is expected to
+run one. The answer says nothing about reads.
 
 ### At-least-once may duplicate
 
-By default a publish whose outcome was ambiguous (the broker may or may not
-have written it before the connection went) is **reported, not re-sent**,
-because nothing downstream can tell two copies apart.
+By default, if the outcome of a publish is ambiguous (the broker may or may not
+have written it before the connection went), the client **reports it and does
+not re-send**, because nothing downstream can tell two copies apart.
 
 ```rust
 client
@@ -144,16 +146,16 @@ client
 
 With this opt-in the record is certain to land and **may land twice**.
 It does not carry a routing key, because the re-send path has nowhere to put
-one. A keyed record that must be re-sent goes through
-`publish_records_at_least_once` as a batch of one, which is what the Python and
+one. To re-send a keyed record, use
+`publish_records_at_least_once` with a batch of one, which is what the Python and
 TypeScript bindings do when `at_least_once` comes with a key.
 
-For at-least-once *without* the duplication, see
+For at-least-once without the duplication, see
 [`IdempotentProducer`](#idempotent-producers).
 
 ### Batch Publishing
 
-Publish multiple messages efficiently:
+Send several messages in one call:
 
 ```rust
 let messages = vec![
@@ -196,31 +198,30 @@ for piece in report.failed() {
 }
 ```
 
-- **Order.** A shard's records go in the order you gave them, as one batch the
+- A shard's records go in the order you gave them, as one batch the
   broker appends contiguously. Different shards have no order between them.
-- **Retries.** As for a single publish: a batch the broker may have written is
-  not sent again, so nothing arrives twice. A batch a cached leader refused
-  without applying (it moved or is draining) is sent through the entry
-  broker, which forwards it and names the new leader. One the entry broker
-  refused without applying (the shard has no leader yet) is sent again with
-  the reconnect policy's backoff.
+- Retries work as for a single publish: the client does not re-send a batch the
+  broker may have written, so nothing arrives twice. If a cached leader refused
+  a batch without applying it (it moved or is draining), the client sends it
+  through the entry broker, which forwards it and names the new leader. If the
+  entry broker refused it without applying it (the shard has no leader yet), the
+  client sends it again with the reconnect policy's backoff.
   `publish_records_at_least_once` also re-sends ambiguous batches after the
   reconnect backoff and **may duplicate**.
-- **Failure is per shard.** `BatchReport` lists each shard's records by their
+- Failure is per shard. `BatchReport` lists each shard's records by their
   position in your input and whether that shard was accepted. A failed shard
   does not stop the others, and no record goes unreported. With `AckMode::None`
   a shard counts as accepted once queued.
-- **Unkeyed.** `publish_batch` puts the whole batch on shard 0, like
-  `publish`.
-- Not idempotent. Use [`IdempotentProducer`](#idempotent-producers) when a
-  re-send must not duplicate.
+- `publish_batch` puts the whole batch on shard 0, like `publish`.
+- Batches are not idempotent. Use [`IdempotentProducer`](#idempotent-producers)
+  when a re-send must not duplicate.
 
 The first publish to a stream asks the cluster who leads each shard (the pieces
-of a batch racing it wait for the answer, up to a second), and the answer is
-refreshed in the background every few seconds or soon after a leader turns out
+of a batch racing it wait for the answer, up to a second). The client refreshes
+the answer in the background every few seconds, or soon after a leader turns out
 wrong, so even the first batch, and a publish that asks for no ack
-(`AckMode::None`), goes to the leader. A cluster that does not answer in time
-costs one wait and the batch is forwarded as before. Leaders are connected on
+(`AckMode::None`), goes to the leader. If the cluster does not answer in time,
+you pay one wait and the batch is forwarded as before. Leaders are connected on
 first use, so an unreachable one only affects its own shards. A write that
 lands while leadership is moving may still be forwarded by the old leader. With
 `AckMode::None`, two calls can reach the broker out of order if the route for a
@@ -280,22 +281,22 @@ while let Some(event) = orders.next_event().await? {
 }
 ```
 
-- **The key does not route.** It belongs to the record. A record goes to the
+- The key does not route. It belongs to the record, and the record goes to the
   shard `publish` would send it to, whatever its key.
-- **Names.** A header name is UTF-8 and not empty, and a name may repeat.
+- A header name is UTF-8 and not empty, and a name may repeat.
   Names starting with `felix.` are reserved for the broker and refused with
   `RecordHeadersError::ReservedName` before anything is sent.
-- **Older brokers.** A publish with headers against a broker that does not
+- A publish with headers against a broker that does not
   accept them (an older one, a single broker run with
   `FELIX_RECORD_HEADERS=false`, or a broker in a cluster whose fleet has not
   finalized `record_headers`) fails with
   `RecordHeadersError::Unsupported` and sends nothing, so headers are never
   dropped quietly. A publish with no headers works
   everywhere. On the read side `event.headers` is `None` there.
-- **Opting out.** `record_headers` in the `ClientConfig` is on by default. Set
+- `record_headers` in the `ClientConfig` is on by default. Set
   it to `false` and the client neither offers nor accepts headers.
 - Idempotent producers and routing keys do not carry headers.
-- **Where headers do not reach.** A clustered broker refuses them until its
+- A clustered broker refuses headers until its
   fleet finalizes `record_headers`. Consumer groups do not deliver them. The
   Kafka listener drops Kafka keys and headers unless `FELIX_KAFKA_RECORD_HEADERS`
   is on. Only the Rust client sends and
@@ -304,7 +305,7 @@ while let Some(event) = orders.next_event().await? {
 ### Publisher API
 
 `Publisher` belongs to the single-connection `Connection`, which applications
-should not need; `Client` publishes through the same workers per broker.
+should not need. `Client` publishes through the same workers per broker.
 For a tool that holds a `Connection`:
 
 ```rust
@@ -341,7 +342,7 @@ same writer, so each stream's publishes reach the broker in order.
 can arrive out of order.
 
 A shard stalled on a quorum does not hold up the other shards on its publish
-stream, against a broker that answers plain acked publishes as they complete
+stream, if the broker answers plain acked publishes as they complete
 (`FEATURE_PUBLISH_ANSWER_ON_COMPLETION`, which current brokers grant with a
 publish window). The client keeps writing to the stream while an answer is
 outstanding, so publishes to healthy shards are answered while the stalled one
@@ -349,10 +350,10 @@ waits. An older broker that grants a window answers every publish in request
 order, so there a stalled shard holds back the answers behind it. The broker
 commits a shard's publishes in the order the stream carried them, so publishes
 you await one after another land in that order. Publishes in flight together
-to one shard need not: one refused before it was applied (the shard was
-between leaders, say) is sent again after a backoff, and lands after any that
-were sent meanwhile. Await each publish, or use an idempotent producer, when
-order within a shard matters.
+to one shard need not. If one is refused before it was applied (the shard was
+between leaders, say), the client sends it again after a backoff, and it lands
+after any that were sent meanwhile. Await each publish, or use an idempotent
+producer, when order within a shard matters.
 Only an idempotent producer's batches are answered in the order they were
 sent; see [idempotent producers](#idempotent-producers).
 
@@ -361,7 +362,7 @@ their own. A stalled shard still holds its slots in the stream's publish
 window, so on a stream of its own it uses up only its own window. Each shard stream
 is placed on the least-loaded connection, so a busy multi-shard stream
 spreads over the client's connections and the broker's listeners instead of
-riding one. The stream opens on the shard's first publish, which pays one
+riding one. The stream opens on the shard's first publish, which costs one
 extra round trip to authenticate it, and stays open. A client keeps at most
 `publish_shard_streams` of them per broker (4 by default,
 `FELIX_PUB_SHARD_STREAMS`); shards past that share the pool.
@@ -377,7 +378,7 @@ older one, it does.
 Four fully isolates streams of up to four shards. Isolation matters when a
 shard can stall on its own, as with quorum waits or a dead follower on a
 replicated stream. On a wide stream any cap protects only the first N shards
-seen, so a high cap buys arbitrary partial protection at a throughput cost: on
+seen, so a high cap gives partial protection at a throughput cost: on
 an 8 vCPU broker with a 48-shard stream and 256 B acked publishes, 16 streams
 measured about 97 MB/s, 4 about 125 MB/s and 0 (everything on the pool) about
 162 MB/s. For wide replicated streams that need isolation, raise
@@ -387,17 +388,17 @@ to on a broker.
 Each broker connection asks for a stream's width on its first keyed publish
 to it (one more round trip) and picks a key's stream from that answer alone,
 whoever publishes: a plain publisher, a `Client` or an idempotent
-producer. So two of them never put one key on two writers. If the width
+producer. So they never put one key on two writers. If the width
 cannot be learned, every keyed publish to that stream goes on shard 0's
 stream, as one writer.
 
-A stream deleted and created again at another width makes the kept width
-stale, and two keys that now share a shard could go out on two writers. A
+If a stream is deleted and created again at another width, the kept width
+goes stale, and two keys that now share a shard could go out on two writers. A
 broker advertising `FEATURE_PUBLISH_WIDTH` is told the width each keyed batch
 was routed by and refuses one routed by a width the stream no longer has, so
 nothing sent that way is written. An acknowledged publish fails with
 `stale_width` (`Retry`), and the client drops the width so a retry asks for
-the new one. A fire-and-forget publish is dropped; the client asks for a
+the new one. A fire-and-forget publish is dropped. The client asks for a
 width again every 5 seconds while it publishes to the stream, so it catches
 up without a refusal to read. A refusal with `not_found` also drops the
 width. Against an older broker the width is kept until `not_found`, as
@@ -409,14 +410,14 @@ asked again the same way, and a batch is routed and declared by the width that
 picked its broker or numbered it, so the broker that takes it checks that
 width. Under a new width a producer starts the stream's sequences again under
 a fresh producer id for that stream, so they never meet sequences a leader
-still holds. While a batch on the stream is in doubt it does not: the batch
+still holds. While a batch on the stream is in doubt it does not restart: the batch
 may have landed, and only a re-send under the width and id it was numbered by
 is answered as a duplicate. Until it settles, a re-send under a width that
 has gone is refused with an error that says so. If the width will not come
 back, `abandon_in_doubt(tenant, namespace, stream)` gives those batches up
-and numbers the stream afresh under a new id; an abandoned batch may land
+and numbers the stream afresh under a new id. An abandoned batch may land
 twice. `IdempotentProducer::producer_id`
-keeps returning the first id; `producer_id_for(tenant, namespace, stream)`
+keeps returning the first id. `producer_id_for(tenant, namespace, stream)`
 returns the one a stream's batches go out under.
 
 The ordering guarantee is per shard: every publish one client makes to one
@@ -427,9 +428,9 @@ stays on one connection per client.
 
 ### Errors you can act on
 
-Calls return `anyhow::Result`, and the cases worth branching on are carried as
-typed errors inside it. Recover them with `downcast_ref`. Matching on the
-message would break the first time one is reworded.
+Calls return `anyhow::Result`, and the cases worth branching on arrive as
+typed errors inside it. Get them out with `downcast_ref`. Matching on the
+message breaks the first time someone rewords it.
 
 [Errors Across Clients](/clients/errors/) maps every broker code and retry class to the type each client raises.
 
@@ -459,11 +460,11 @@ if let Err(err) = result {
 | `PublishRefused` | `downcast_ref` | an idempotent publish the broker would not append, with the reason |
 | `BrokerError` | `downcast_ref` | any other refusal from a broker that sends error codes: the `code`, and a `retry` class saying whether the request may have been applied |
 
-`BrokerError.retry` is the field to branch on. `OutcomeUnknown` (a quorum
+Branch on `BrokerError.retry`. `OutcomeUnknown` (a quorum
 timeout, say) means the publish may have landed, so resending a plain publish
-can write it twice; `Retry`, `RetryAfter` and `Redirect` mean nothing was
+can write it twice. `Retry`, `RetryAfter` and `Redirect` mean nothing was
 applied. A broker that predates error codes returns the same failures as plain
-errors with the same text, so treat a missing `BrokerError` as "no code", not as
+errors with the same text, so a missing `BrokerError` means "no code", not
 success. The codes and their classes are listed under
 [Error codes](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#error-codes).
 
@@ -484,8 +485,8 @@ success. The codes and their classes are listed under
   publish quota) is not slept on: the refusal is returned at once, with
   `retry_after_ms` in its detail, so a publish never blocks for longer than
   the policy's attempts times `max_backoff` in backoff. `not_found` is retried
-  for 5 s from the first one, long enough for a newly promoted broker to hear
-  about the stream from the control plane and no longer.
+  for 5 s from the first one, which is long enough for a newly promoted broker
+  to hear about the stream from the control plane.
 - `publish` replaces its connection only for `draining` or when no broker
   answered; any other coded answer came from a live broker.
 - A publish that runs out of attempts returns the broker's last refusal (still
@@ -516,18 +517,18 @@ It is `None` when retention set the floor.
 
 ## Idempotent producers
 
-At-least-once *without* the duplication. The producer numbers its batches, the
-shard's leader remembers the last few, and a batch carrying a sequence it
-already holds is answered from memory rather than appended, so a re-send after
-a lost acknowledgement lands once.
+This gives you at-least-once without the duplication. The producer numbers its
+batches and the shard's leader remembers the last few. If a batch arrives with a
+sequence the leader already holds, it answers from memory and appends nothing,
+so a re-send after a lost acknowledgement lands once.
 
 The [Python](/clients/python/#idempotent-producers) and
 [TypeScript](/clients/typescript/#idempotent-producers) bindings wrap it too, as
 `producer()`.
 
-The producer keeps a handle on its client, so `idempotent_producer` is called
-on an `Arc<Client>` (or `Arc<Connection>`), and the producer it returns can
-be stored or moved into a task without borrowing anything.
+The producer keeps a handle on its client, so you call `idempotent_producer` on
+an `Arc<Client>` (or `Arc<Connection>`). You can store the producer it returns
+or move it into a task without borrowing anything.
 
 ```rust
 let client = Arc::new(client);
@@ -578,8 +579,7 @@ that were acknowledged are skipped and only the ones in doubt go out. Against a
 broker that grants no window the call sends one batch at a time, with the same
 result.
 
-The sequence is the mechanism, so the failures are about the sequence and are
-worth branching on:
+The failures come from the sequence, and each one is worth branching on:
 
 ```rust
 use anyhow::bail;

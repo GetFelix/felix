@@ -27,11 +27,10 @@ submit would sit behind an HTTP handler.
 ## Prerequisites
 
 A running broker, the env file and the client for your language, all set up as
-the [tutorials overview](/tutorials/overview/#set-up-once) describes. The earlier tutorials introduce each call used here, so
+the [tutorials overview](/tutorials/overview/#set-up-once) describes. The earlier tutorials introduce each call used here, so do
 [Your first stream](/tutorials/first-stream/),
 [A work queue](/tutorials/work-queue/) and
-[Cache, leases and watches](/tutorials/cache-leases-watches/) are worth doing
-first. This tutorial has Rust, Python, TypeScript and C# tabs. The C calls are
+[Cache, leases and watches](/tutorials/cache-leases-watches/) first. This tutorial has Rust, Python, TypeScript and C# tabs. The C calls are
 the same as in the earlier tutorials.
 
 ## 1. Create the stream and the cache
@@ -336,7 +335,7 @@ acknowledgement comes last, after the result is in the cache. If a worker dies
 before acknowledging, the order comes back and the same result is written
 again, which is why writing the result is safe to repeat.
 
-The worker separates two kinds of failure. An order that does not parse, or
+The worker handles two kinds of failure differently. An order that does not parse, or
 whose quantity is outside 1 to 1,000,000, will never succeed, so retrying it
 only delays the orders behind it. The worker acknowledges it and moves on.
 Anything else, such as a cache write that failed, may work on the next attempt,
@@ -905,8 +904,7 @@ order:o-4 = done total=20
 ```
 
 The two workers split the orders between them, as in the work queue, so the
-four orders take about four seconds instead of eight. Stop the dashboard and start
-it again after a few seconds. It prints the current status of each order first,
+four orders take about four seconds instead of eight. Stop the dashboard and start it again after a few seconds. It prints the current status of each order first,
 then follows any new ones.
 
 To see the failure paths, stop a worker with Ctrl-C while it is fulfilling an

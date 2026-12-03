@@ -73,8 +73,8 @@ differently:
 - C waits for each callback with a deadline, and ends the program if the broker
   does not answer in time, because the callback may still run later.
 
-A call that times out may or may not
-have reached the broker, so a write that times out is not known to have failed.
+A call that times out may or may not have reached the broker, so you cannot
+assume a write that times out failed.
 Reads that wait for events by design, such as a subscription or a watch, have
 no limit of their own. Where a tutorial reads with a timeout, it is part of the
 example.
@@ -245,7 +245,8 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install felix-client==0.7.3
 ```
 
-Activate it again in every terminal. The module is `felix`. Each tutorial is one file: `first_stream.py`,
+Activate it again in every terminal. The module is `felix`. Each tutorial is
+one file: `first_stream.py`,
 `work_queue.py`, `cache_leases_watches.py` and `build_an_app.py`. Run one with
 `python3 first_stream.py <mode>`. See the [Python client](/clients/python/).
 

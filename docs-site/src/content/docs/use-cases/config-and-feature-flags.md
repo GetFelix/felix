@@ -48,7 +48,7 @@ A retained watch delivers a key's current value and then every change after it. 
 
 `retained_count()` says how many changes make up the starting state. A proxy can hold off serving traffic until it has exactly that many, and zero is a definite answer for an empty prefix. A poller cannot tell a complete table from a partial one.
 
-A consumer that falls behind is told. The watch ends with `Lagged { resume_from }`, and re-watching from that offset is gapless. After a reconnect, `offset + 1` replays exactly what was missed, or the current value of each key if the cache has compacted past it. The staleness check is part of the API, not a timer you write.
+A consumer that falls behind is told. The watch ends with `Lagged { resume_from }`, and re-watching from that offset is gapless. After a reconnect, `offset + 1` replays exactly what was missed, or the current value of each key if the cache has compacted past it. The API does the staleness check, so you do not write a timer.
 
 Each watcher has its own bounded queue, so thousands of watchers do not each need a stream into a consensus store, and you do not build a watch cache in front of one. A watcher that joins late gets the current state of the keys it watches, then the changes that follow.
 
@@ -75,8 +75,8 @@ etcd gives for a compacted revision.
 A watch cannot detect a drop by looking at offsets, because other keys' writes
 make them sparse. So a watch that falls behind its bounded queue is ended with
 `Lagged { resume_from }` instead of silently skipping changes. Re-watching from
-that offset is gapless. A stale local copy is therefore something the API tells
-you, not something you have to infer.
+that offset is gapless. The API tells you when a local copy is stale, so you
+do not have to infer it.
 
 Writers that edit shared values use conditional writes. `cache_put_if` stores a
 value only if the key is absent or still at the version you read, and the check
