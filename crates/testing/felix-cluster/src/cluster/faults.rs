@@ -99,7 +99,10 @@ impl Cluster {
                     let disk = injected.disks.entry(node.clone()).or_default();
                     match fault {
                         FsyncFault::Delay(delay) => disk.delay = *delay,
-                        FsyncFault::Fail | FsyncFault::FailOnce | FsyncFault::SegmentFailOnce => {
+                        FsyncFault::Fail
+                        | FsyncFault::FailOnce
+                        | FsyncFault::SegmentFailOnce
+                        | FsyncFault::MarkFailOnce => {
                             disk.failure = Some(*fault);
                             disk.generation = generation;
                         }
@@ -193,9 +196,10 @@ impl Cluster {
                     let disk = injected.disks.entry(node.clone()).or_default();
                     match fault {
                         FsyncFault::Delay(_) => disk.delay = Duration::ZERO,
-                        FsyncFault::Fail | FsyncFault::FailOnce | FsyncFault::SegmentFailOnce => {
-                            disk.failure = None
-                        }
+                        FsyncFault::Fail
+                        | FsyncFault::FailOnce
+                        | FsyncFault::SegmentFailOnce
+                        | FsyncFault::MarkFailOnce => disk.failure = None,
                     }
                     self.write_disk(node, disk)?;
                 }
@@ -648,6 +652,7 @@ impl Cluster {
             Some(FsyncFault::Fail) => ("fail", "any"),
             Some(FsyncFault::FailOnce) => ("fail_once", "any"),
             Some(FsyncFault::SegmentFailOnce) => ("fail_once", "segments"),
+            Some(FsyncFault::MarkFailOnce) => ("fail_once", "marks"),
             _ => ("ok", "any"),
         };
         let (write, write_to) = match disk.write {

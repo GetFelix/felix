@@ -132,6 +132,8 @@ pub enum FsyncFault {
     /// As [`Self::FailOnce`], but only the flush that makes segment appends
     /// durable takes it; every other flush goes through.
     SegmentFailOnce,
+    /// As [`Self::FailOnce`], but only a Raft mark flush takes it.
+    MarkFailOnce,
 }
 
 /// How a broker's disk refuses a write.

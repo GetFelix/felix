@@ -311,7 +311,7 @@ cluster.heal_all().await?;
 | `Refuse { node, peers }` | `node`'s own requests to `peers` fail at once | Partition file |
 | `Suspend { node }` | `SIGSTOP`: alive, silent, holding its lease | Signal |
 | `Clock { process, fault }` | Time stepped (`StepMillis`, forward only on a broker) or running at a `Rate` | Clock fault file |
-| `Fsync { node, fault }` | Flushes slow (`Delay`), failing with `EIO` (`Fail`), or failing once: the next flush of any file (`FailOnce`) or the next segment flush (`SegmentFailOnce`) | Storage fault file |
+| `Fsync { node, fault }` | Flushes slow (`Delay`), failing with `EIO` (`Fail`), or failing once: the next flush of any file (`FailOnce`), the next segment flush (`SegmentFailOnce`) or the next mark flush (`MarkFailOnce`) | Storage fault file |
 | `Write { node, fault }` | Segment and Raft mark writes failing with `ENOSPC` (`NoSpace`) or `EIO` (`Io`), or failing once with `EIO`: the next write of either kind (`IoOnce`), the next segment append (`SegmentIoOnce`) or the next mark write (`MarkIoOnce`) | Storage fault file |
 
 An endpoint is a broker (`Endpoint::node(id)`) or the control plane. A fault

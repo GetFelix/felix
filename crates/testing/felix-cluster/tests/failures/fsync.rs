@@ -159,6 +159,107 @@ async fn a_retry_after_a_failed_fsync_is_not_trusted() {
     cluster.shutdown().await;
 }
 
+/// **A failed mark flush stops the member, and what it acknowledges after it
+/// reopens survives a restart.** The mark log is rewritten from the marks it
+/// last synced and the member opens again from a log whose own flushes all
+/// succeeded, so a publish acknowledged before the failure and one
+/// acknowledged after the reopen are both on disk. The restart makes the
+/// replay come from disk.
+#[serial]
+#[tokio::test]
+async fn a_failed_mark_fsync_reopens_the_member_and_loses_no_ack() {
+    const STOPPED: &str = "a Raft member stopped on a storage error";
+    let mut cluster = Cluster::start(on_commit(vec![StreamSpec::new(STREAM, 1)]))
+        .await
+        .expect("start");
+    let owner = cluster.owner(STREAM).await.expect("owner");
+    let log = cluster
+        .node(&owner)
+        .expect("owner node")
+        .data_dir
+        .join("broker.log");
+    let stopped = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains(STOPPED)
+    };
+
+    let fault = Fault::Fsync {
+        node: owner.clone(),
+        fault: FsyncFault::MarkFailOnce,
+    };
+    cluster.inject(&fault).await.expect("inject");
+    // Log marks are written in batches about once a second, so publish until
+    // one of those batches takes the fault and the member stops.
+    let mut acked = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut n = 0;
+    while !stopped() {
+        assert!(
+            Instant::now() < deadline,
+            "no mark flush took the injected failure"
+        );
+        let payload = format!("before-{n}");
+        n += 1;
+        if cluster
+            .publish_via(&owner, STREAM, payload.clone().into_bytes())
+            .await
+            .is_ok()
+        {
+            acked.push(payload);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The member stays closed until a feed pass reopens it, so the first
+    // publishes after the stop may be refused.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut reopened = false;
+    while !reopened {
+        assert!(
+            Instant::now() < deadline,
+            "no publish was acknowledged after the member stopped"
+        );
+        let payload = format!("after-{n}");
+        n += 1;
+        if cluster
+            .publish_via(&owner, STREAM, payload.clone().into_bytes())
+            .await
+            .is_ok()
+        {
+            acked.push(payload);
+            reopened = true;
+        } else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    cluster.heal(&fault).await.expect("heal");
+
+    cluster.stop_node(&owner).await.expect("stop the owner");
+    cluster
+        .restart_node(&owner)
+        .await
+        .expect("restart the owner");
+    cluster.place_shards().await;
+    let held = cluster
+        .whole_replay_on(
+            &owner,
+            STREAM,
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("replay on {owner}: {err:#}"));
+    let held = felix_cluster::replay::payloads(&held);
+    for payload in &acked {
+        assert!(
+            held.contains(payload),
+            "{payload} was acknowledged but is gone after the restart; held {held:?}"
+        );
+    }
+    cluster.shutdown().await;
+}
+
 /// **A slow disk slows the acknowledgement by at least its delay**, and
 /// healing it takes the delay away.
 #[serial]

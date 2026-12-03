@@ -1019,7 +1019,7 @@ impl LogInner {
         let Some(retired) = self.pending_seal.lock().clone() else {
             return Ok(());
         };
-        crate::io::sync_data(&retired).map_err(|err| {
+        crate::io::sync_data_at(crate::io::IoSite::Segment, &retired).map_err(|err| {
             let err = StorageError::SyncFailed(err.to_string());
             self.record_roll_failure(&err);
             err

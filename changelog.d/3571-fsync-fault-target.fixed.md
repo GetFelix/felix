@@ -3,4 +3,5 @@
   mark flush fails, the member stops, its mark log is rewritten from the synced marks,
   and it opens again; the acknowledgements it gives after that are sound. The storage fault file now
   takes `fsync_to=segments|marks` to aim a flush fault, and the test aims its fault at
-  segment flushes.
+  segment flushes. A new cluster test fails a mark flush and checks that every
+  publish acknowledged before the failure and after the reopen survives a restart.

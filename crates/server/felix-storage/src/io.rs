@@ -487,11 +487,16 @@ pub(crate) fn devices_under(
 /// renamed into place (indexes, generation history), where the extra metadata
 /// round trip does not matter.
 pub(crate) fn sync_all(file: &File) -> io::Result<()> {
-    sync_all_unmarked(file).map_err(SyncFailure::mark)
+    sync_all_at(IoSite::Other, file)
 }
 
-fn sync_all_unmarked(file: &File) -> io::Result<()> {
-    before_sync(file, SyncKind::All, IoSite::Other)?;
+/// [`sync_all`] for a flush a test fault can aim at by `site`.
+pub(crate) fn sync_all_at(site: IoSite, file: &File) -> io::Result<()> {
+    sync_all_unmarked(site, file).map_err(SyncFailure::mark)
+}
+
+fn sync_all_unmarked(site: IoSite, file: &File) -> io::Result<()> {
+    before_sync(file, SyncKind::All, site)?;
     #[cfg(feature = "sim")]
     if let Some(mem) = file.as_mem() {
         return mem.sync();
@@ -572,6 +577,8 @@ pub(crate) enum SyncKind {
 fn before_sync(file: &File, kind: SyncKind, site: IoSite) -> io::Result<()> {
     #[cfg(test)]
     SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
+    #[cfg(test)]
+    SYNC_SITES.with(|sites| sites.borrow_mut().push(site));
     injected_fault(site)?;
     #[cfg(all(
         target_os = "linux",
@@ -589,6 +596,10 @@ thread_local! {
     /// How many file and directory syncs this thread issued, for tests that
     /// check a runtime thread issues none.
     pub(crate) static SYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The site of each file sync this thread issued, for tests that check a
+    /// flush is tagged for the fault it should take.
+    pub(crate) static SYNC_SITES: std::cell::RefCell<Vec<IoSite>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
