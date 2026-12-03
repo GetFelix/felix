@@ -178,6 +178,13 @@ fn note_poisoned(shard: &str, reason: &str, raft: bool) {
     }
 }
 
+/// Record that a Raft frame log was poisoned, as a record log's poison does.
+#[cfg(feature = "raft")]
+pub(crate) fn note_poisoned_frames(shard: &str, reason: &str) {
+    note_poisoned(shard, reason, true);
+    ANY_POISONED.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// What [`DiskLog::accept_generation`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenerationCheck {
@@ -967,6 +974,10 @@ impl DiskLog {
     /// leaving no record of that entry to read. With neither, the term
     /// cannot be shown and the restore is refused.
     #[cfg(feature = "raft")]
+    #[allow(
+        dead_code,
+        reason = "groups restore through a frame store; the record-log Raft path goes in a later change"
+    )]
     pub(crate) async fn restore_raft_to(
         &self,
         offset: Offset,

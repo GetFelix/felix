@@ -467,6 +467,7 @@ async fn a_commit_at_the_purged_id_is_kept_at_open() {
     raft.purge(log_id(1, 2)).await.expect("purge");
     let saved = saved_committed(dir.path()).expect("saved");
     assert_eq!(saved.0, 3);
+    raft.frame_store().crash_for_tests();
     drop(raft);
 
     let mut raft = open_frames(&dir);
@@ -480,6 +481,41 @@ async fn a_commit_at_the_purged_id_is_kept_at_open() {
         .await
         .expect("committed");
     assert_eq!(saved_committed(dir.path()).expect("saved"), saved);
+}
+
+/// A commit the interval held back is written once it passes and at close,
+/// so a group that goes quiet leaves the file at its last commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_held_back_by_the_interval_is_written_later_and_at_close() {
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    let entries: Vec<_> = (0..6).map(|index| normal(1, index, "x")).collect();
+    append_flushed(&mut raft, &entries).await;
+    raft.save_committed(Some(log_id(1, 1)))
+        .await
+        .expect("first");
+    raft.save_committed(Some(log_id(1, 3)))
+        .await
+        .expect("second");
+    // The second came inside the interval, so only the first is on disk.
+    assert_eq!(saved_committed(dir.path()).expect("saved").0, 2);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while saved_committed(dir.path()).expect("saved").0 < 4 {
+        assert!(tokio::time::Instant::now() < deadline, "never written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    raft.save_committed(Some(log_id(1, 5)))
+        .await
+        .expect("third");
+    assert_eq!(saved_committed(dir.path()).expect("saved").0, 4);
+    raft.frame_store().close().await.expect("close");
+    assert_eq!(
+        saved_committed(dir.path()).expect("saved").0,
+        6,
+        "the close writes the last commit"
+    );
 }
 
 /// The vote and the commit id come back after a reopen, and a commit id
@@ -497,6 +533,7 @@ async fn the_vote_and_commit_id_survive_a_reopen() {
     raft.save_committed(Some(log_id(1, 2)))
         .await
         .expect("committed");
+    raft.frame_store().crash_for_tests();
     drop(raft);
 
     let mut raft = open_frames(&dir);
@@ -516,6 +553,7 @@ async fn the_vote_and_commit_id_survive_a_reopen() {
         .expect_err("another leader in a committed term");
 
     raft.truncate_after(Some(log_id(1, 0))).await.expect("cut");
+    raft.frame_store().crash_for_tests();
     drop(raft);
     let mut raft = open_frames(&dir);
     assert_eq!(

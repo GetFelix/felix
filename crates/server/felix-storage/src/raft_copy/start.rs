@@ -29,13 +29,14 @@ use super::epoch_file::{self, EpochBase, EpochFile};
 use super::judge::CopyRoot;
 use super::vouch::ReformPlan;
 use super::wire::WireStart;
-use crate::DiskLog;
 use crate::disk_log::carried_floor::{self, CarriedFloor};
 use crate::disk_log::dir_lock::DirLock;
 use crate::disk_log::{crash_point, durable_mark};
-use crate::log::{AppendOnlyLog, LogConfig};
+use crate::log::LogConfig;
 use crate::raft_log::snapshot::{SnapshotId, StoredSnapshot};
-use crate::raft_log::{LogPoint, held, reserved, state_file};
+use crate::raft_log::{
+    FrameStore, FrameStoreConfig, LogPoint, RaftStore, held, reserved, state_file,
+};
 use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, parse_frame_segment_file_name};
 use crate::segment::parse_segment_file_name;
 
@@ -92,7 +93,7 @@ pub trait GapFold: Send + Sync {
     fn fold<'a>(
         &'a self,
         dir: &'a Path,
-        log: &'a DiskLog,
+        log: &'a FrameStore,
         base: Option<LogPoint>,
         gap_end: LogPoint,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<StoredSnapshot>> + Send + 'a>>;
@@ -371,10 +372,6 @@ pub(super) async fn start_with(
     let step = || crash_point::reached(dir);
     let gap_end = base.first_index.checked_sub(1);
 
-    refuse_frames(dir)?;
-    if let Some(kept) = &start.kept {
-        refuse_frames(kept)?;
-    }
     state_file::store(dir, BUILDING, &[])?;
     step()?;
     // Before the first append, so an offset below the first index is never
@@ -691,33 +688,6 @@ pub(super) fn empty_log(dir: &Path) -> io::Result<()> {
     crate::io::sync_dir(dir)
 }
 
-/// Refuse `dir` when it holds a frame log. The saved commit and what the
-/// log holds are read from either store, but a start cuts the log and finds
-/// its tail by opening a record log, and [`copy_kept`] copies only record
-/// segments. They move onto the frame store when Raft groups do.
-pub(super) fn refuse_frames(dir: &Path) -> io::Result<()> {
-    if !crate::fs::try_exists(dir)? {
-        return Ok(());
-    }
-    for entry in crate::fs::read_dir(dir)? {
-        let name = entry?.file_name();
-        if name
-            .to_str()
-            .is_some_and(|name| parse_frame_segment_file_name(name).is_some())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "{}: holds a frame log, and a re-form start or restore cannot cut \
-                     one yet",
-                    dir.display()
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Rebuild `dir`'s log from `kept`'s segments, durable mark, forgotten
 /// batches, carried floor and snapshot. Each file is
 /// copied under a temporary name and synced, and only then are they renamed
@@ -725,7 +695,8 @@ pub(super) fn refuse_frames(dir: &Path) -> io::Result<()> {
 /// file's name. A cut part way leaves the marker, and the start run again
 /// empties the directory and copies again. The saved commit goes to zero
 /// first: it belongs to the log being replaced, and the kept log's claim is
-/// checked by the caller. A kept frame log is refused ([`refuse_frames`]).
+/// checked by the caller. A frame log's sparse indexes are derived, so
+/// they are not copied.
 pub(super) fn copy_kept(
     kept: &Path,
     dir: &Path,
@@ -737,7 +708,6 @@ pub(super) fn copy_kept(
             dir.display()
         )));
     }
-    refuse_frames(kept)?;
     super::commit_id::store(dir, 0, 0)?;
     empty_log(dir)?;
     step()?;
@@ -752,10 +722,7 @@ pub(super) fn copy_kept(
         let Some(name) = name.to_str() else {
             continue;
         };
-        if parse_segment_file_name(name).is_some()
-            || name == durable_mark::mark_file_name()
-            || carried.contains(&name)
-        {
+        if is_segment(name) || name == durable_mark::mark_file_name() || carried.contains(&name) {
             names.push(name.to_owned());
         }
     }
@@ -869,7 +836,7 @@ fn holds_nothing(dir: &Path) -> io::Result<bool> {
 /// Whether `name` is a segment of either store: records or frames. Only a
 /// frame store writes a `.frames` file and a copy's directory holds one
 /// store's log, so a record log's directory never has one to move or remove.
-fn is_segment(name: &str) -> bool {
+pub(super) fn is_segment(name: &str) -> bool {
     parse_segment_file_name(name).is_some() || parse_frame_segment_file_name(name).is_some()
 }
 
@@ -910,12 +877,18 @@ pub(crate) fn adopt_pending(dir: &Path) -> io::Result<bool> {
 }
 
 /// `dir`'s log, opened under `lock`, which the start holds throughout.
-fn open_under(dir: &Path, label: &str, config: &LogConfig, lock: DirLock) -> io::Result<DiskLog> {
-    DiskLog::open_holding(dir, label, config.clone(), None, lock).map_err(io::Error::other)
+fn open_under(
+    dir: &Path,
+    label: &str,
+    config: &LogConfig,
+    lock: DirLock,
+) -> io::Result<FrameStore> {
+    FrameStore::open_holding(dir, label, FrameStoreConfig::from(config), lock)
+        .map_err(io::Error::other)
 }
 
 /// Close `log`, handing back the lock it was opened under.
-async fn close_keeping(log: &DiskLog, dir: &Path) -> io::Result<DirLock> {
+async fn close_keeping(log: &FrameStore, dir: &Path) -> io::Result<DirLock> {
     log.close_keeping_lock()
         .await
         .map_err(io::Error::other)?
@@ -930,7 +903,7 @@ async fn tail_of(
     lock: DirLock,
 ) -> io::Result<(u64, DirLock)> {
     let log = open_under(dir, label, config, lock)?;
-    let tail = log.tail_offset().await.map_err(io::Error::other);
+    let tail = RaftStore::tail_offset(&log).await.map_err(io::Error::other);
     let lock = close_keeping(&log, dir).await?;
     Ok((tail?, lock))
 }
@@ -943,8 +916,18 @@ async fn cut_to(
     end: u64,
     lock: DirLock,
 ) -> io::Result<DirLock> {
+    // An earlier re-form's purged id hides the base on a frame log, and a
+    // cut cannot reach below it. The start stores its own after the cut.
+    if let Some(purged) = crate::raft_log::purged_point(dir)?
+        && purged.index >= end
+    {
+        state_file::remove(dir, crate::raft_log::purged::FILE_NAME)?;
+        crate::io::sync_dir(dir)?;
+    }
     let log = open_under(dir, label, config, lock)?;
-    let cut = log.truncate(end).await.map_err(io::Error::other);
+    let cut = RaftStore::truncate(&log, end)
+        .await
+        .map_err(io::Error::other);
     let lock = close_keeping(&log, dir).await?;
     cut.map(|()| lock)
 }

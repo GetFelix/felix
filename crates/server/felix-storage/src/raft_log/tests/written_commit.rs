@@ -12,6 +12,7 @@ use super::*;
 use crate::raft_log::{LogPoint, reserved, state_file};
 
 type Raft = RaftLog<Types, Codec>;
+type FrameRaft = RaftLog<Types, Codec, crate::raft_log::FrameStore>;
 
 const BOUND: Duration = Duration::from_secs(10);
 /// For a whole run of appends racing syncs, so a slow disk is not read as a
@@ -38,7 +39,10 @@ fn open_under(root: &Path, mode: FsyncMode) -> io::Result<Raft> {
 }
 
 /// Append and wait for the callback, which must not wait for an fsync.
-async fn append(raft: &mut Raft, entries: Vec<TestEntry>) -> io::Result<()> {
+async fn append<S: crate::raft_log::RaftStore>(
+    raft: &mut RaftLog<Types, Codec, S>,
+    entries: Vec<TestEntry>,
+) -> io::Result<()> {
     let (tx, rx) = Types::oneshot();
     raft.append(entries, IOFlushed::signal(tx)).await?;
     tokio::time::timeout(BOUND, rx)
@@ -293,7 +297,7 @@ async fn a_purge_under_none_finishes_with_flushes_queued() {
 async fn queued_under_marks(
     root: &crate::raft_copy::tests::Root,
     mode: crate::raft_copy::LogMarkMode,
-) -> Raft {
+) -> FrameRaft {
     use crate::raft_copy::tests::SHARD;
     begin(root.path(), true);
     let copies = root.open();
@@ -306,7 +310,12 @@ async fn queued_under_marks(
         )
         .await
         .expect("open copy");
-    let mut raft = Raft::new(opened.log.clone(), Codec).expect("a written-commit log");
+    let mut raft = FrameRaft::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a written-commit log");
     raft.mark_with(opened.marks.clone(), mode).expect("marks");
     append(&mut raft, vec![blank(1, 0)]).await.expect("append");
     append(&mut raft, vec![normal(1, 1, "a")])
@@ -338,7 +347,7 @@ async fn a_close_with_flushes_queued_leaves_the_log_unpoisoned() {
     for mode in marks_modes() {
         let root = crate::raft_copy::tests::Root::new();
         let raft = queued_under_marks(&root, mode).await;
-        let log = raft.disk_log().clone();
+        let log = raft.frame_store().clone();
         log.close().await.expect("close");
         tokio::time::timeout(BOUND, raft.shared.flushes.drained())
             .await
@@ -370,7 +379,7 @@ async fn draining_before_the_close_flushes_every_queued_append() {
             Some(1),
             "{mode:?}"
         );
-        let log = raft.disk_log().clone();
+        let log = raft.frame_store().clone();
         log.close().await.expect("close");
         assert!(!log.is_poisoned(), "{mode:?}");
         assert!(!crate::disk_log::durable_mark::left_poisoned(log.dir()).expect("look"));

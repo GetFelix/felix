@@ -89,7 +89,12 @@ async fn a_copy_holding_a_vote_or_entries_is_refused() {
         .open_copy(SHARD, &dir, LABEL, config())
         .await
         .expect("open");
-    let mut log = RaftLog::<Types, Codec>::new(opened.log.clone(), Codec).expect("a Raft log");
+    let mut log = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     append(&mut log, &[normal(1, 0, "a")])
         .await
         .expect("append")
@@ -196,7 +201,7 @@ impl GapFold for Empty {
     fn fold<'a>(
         &'a self,
         _dir: &'a Path,
-        _log: &'a crate::DiskLog,
+        _log: &'a crate::raft_log::FrameStore,
         base: Option<crate::raft_log::LogPoint>,
         gap_end: crate::raft_log::LogPoint,
     ) -> std::pin::Pin<
@@ -277,7 +282,9 @@ async fn an_abandoned_copy_starts_at_the_first_index() {
     assert_eq!(held.purged, Some(ABANDONED_AT - 1));
     assert_eq!(held.last_record, None);
     assert_eq!(
-        crate::disk_log::saved_commit(&dir).expect("commit").0,
+        crate::raft_log::frame_store::saved_committed(&dir)
+            .expect("commit")
+            .0,
         ABANDONED_AT
     );
     assert!(started_in(&dir, 1).expect("started"));
@@ -358,7 +365,9 @@ async fn an_abandon_start_cut_at_any_step_finishes_when_run_again() {
             "cut at {cut_at} was not resumed"
         );
         assert_eq!(
-            crate::disk_log::saved_commit(&dir).expect("commit").0,
+            crate::raft_log::frame_store::saved_committed(&dir)
+                .expect("commit")
+                .0,
             ABANDONED_AT
         );
         assert!(started_in(&dir, 1).expect("started"));

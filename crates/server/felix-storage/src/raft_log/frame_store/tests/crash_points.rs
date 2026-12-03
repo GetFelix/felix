@@ -76,6 +76,7 @@ async fn recover(sim: &Sim, kept: usize, written: &[TestEntry], at: &str) -> usi
     );
     let next = normal(1_000, found.len() as u64, "after the cut");
     append_flushed(&mut raft, std::slice::from_ref(&next)).await;
+    raft.frame_store().crash_for_tests();
     drop(raft);
     let reopened = all(&sim.open(FsyncMode::OnCommit)).await.expect("read");
     assert_eq!(reopened.last(), Some(&next), "{at}");
@@ -136,6 +137,7 @@ async fn a_cut_with_appends_waiting_on_the_sync_keeps_what_was_synced() {
             assert!(flushed.as_mut().now_or_never().is_none(), "{at}");
         }
         store.poison("cut".to_owned());
+        store.crash_for_tests();
         drop(held);
         drop((raft, store, waiting));
         reboot_short(&sim, &landed, &at);
@@ -165,6 +167,7 @@ async fn a_cut_after_the_callback_keeps_the_entries() {
         let torn = append(&mut raft, &written[26..]).await.expect("append");
         let store = raft.frame_store().clone();
         store.poison("cut".to_owned());
+        store.crash_for_tests();
         drop((raft, store, torn));
         reboot_short(&sim, &landed, &at);
 
@@ -200,6 +203,7 @@ async fn a_cut_under_written_commit_keeps_everything_flushed_named() {
         assert_eq!(flushed, Some(19), "{at}: flushed ran ahead of the sync");
         let store = raft.frame_store().clone();
         store.poison("cut".to_owned());
+        store.crash_for_tests();
         drop((raft, store));
         reboot_short(&sim, &landed, &at);
 

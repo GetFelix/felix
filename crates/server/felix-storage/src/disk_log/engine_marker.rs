@@ -110,10 +110,22 @@ pub(crate) fn is_marker(dir: &Path, path: &Path) -> bool {
 #[cfg(feature = "raft")]
 pub(crate) fn holds_segments(dir: &Path) -> Result<bool> {
     match discover_segment_ids(dir) {
-        Ok(ids) => Ok(!ids.is_empty()),
-        Err(StorageError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err),
+        Ok(ids) if !ids.is_empty() => return Ok(true),
+        Ok(_) => {}
+        Err(StorageError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
     }
+    // A Raft group's frame log is a log too.
+    for entry in crate::fs::read_dir(dir)? {
+        if let Some(name) = entry?.file_name().to_str()
+            && crate::segment::frame::parse_frame_segment_file_name(name).is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Refuse to open `dir` as a hybrid log when a Raft member wrote it.

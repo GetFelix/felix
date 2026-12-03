@@ -26,6 +26,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::StorageId;
 use crate::log::{FsyncMode, LogConfig};
+use crate::raft_log::RaftStore;
 use crate::storage_identity;
 
 pub(crate) const SHARD: &str = "t/ns/orders/0/Stream";
@@ -134,6 +135,18 @@ pub(crate) fn config() -> LogConfig {
         raft_log: true,
         ..LogConfig::default()
     }
+}
+
+/// A frame log in `dir` as a group opens one, for a test to fill or read.
+pub(crate) fn frame_open(
+    dir: impl AsRef<Path>,
+    label: &str,
+) -> crate::Result<crate::raft_log::FrameStore> {
+    crate::raft_log::FrameStore::open(
+        dir.as_ref(),
+        label,
+        crate::raft_log::FrameStoreConfig::from(&config()),
+    )
 }
 
 pub(crate) fn vote(generation: u64, leader: &str, committed: bool) -> VoteMark {

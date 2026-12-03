@@ -67,7 +67,7 @@ impl StagingStore for FrameStore {
 }
 
 /// A staging log being filled.
-pub struct Staging<S: StagingStore = DiskLog> {
+pub struct Staging<S: StagingStore = FrameStore> {
     dir: PathBuf,
     log: S,
     next: u64,

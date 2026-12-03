@@ -33,13 +33,14 @@ use super::entry_frame::{frame_from_record, record_from_frame};
 use super::frame_log::{EpochStart, FrameLog, FrameLogConfig, LogStart, offset_after};
 use super::purged;
 use super::store::{Appended, RaftStore};
+use crate::disk_log::dir_lock::DirLock;
 use crate::disk_log::{
     COMMIT_PERSIST_INTERVAL, CarriedFloor, ForgottenCuts, FrameHead, FrameProducers, HeadTrim,
     ProducerSequence, Refused, UnfinishedBatch, VoteFile, WriteClock, WriterAt,
 };
 use crate::log::{
-    AppendRecord, AppendResult, BoxFuture, FsyncMode, LogRecord, Offset, ReadPage, ReadRange,
-    RecordMark, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
+    AppendRecord, AppendResult, BoxFuture, FsyncMode, LogConfig, LogRecord, Offset, ReadPage,
+    ReadRange, RecordMark, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
 };
 use crate::segment::TrimRecords;
 use crate::{Result, StorageError};
@@ -55,6 +56,22 @@ pub(crate) const COMMITTED_FILE: &str = "raft-committed";
 pub struct FrameStoreConfig {
     pub frames: FrameLogConfig,
     pub fsync_mode: FsyncMode,
+}
+
+impl From<&LogConfig> for FrameStoreConfig {
+    /// The settings a frame log takes from a record log's. The one place a
+    /// group's [`LogConfig`] becomes a frame store's.
+    fn from(config: &LogConfig) -> Self {
+        Self {
+            frames: FrameLogConfig {
+                segment_bytes: config.segment_size_bytes,
+                index_spacing_bytes: config.index_spacing_bytes,
+                preallocate: config.preallocate_segments,
+                repair_checksum_tail: config.repair_checksum_tail,
+            },
+            fsync_mode: config.fsync_mode,
+        }
+    }
 }
 
 /// A Raft log of batch frames. Cheap to clone; every clone is the same log.
@@ -96,6 +113,13 @@ struct Inner {
     sync_turn: tokio::sync::Mutex<()>,
     failed: parking_lot::Mutex<Option<String>>,
     closed: AtomicBool,
+    /// Fails the next sync, for a test.
+    fail_next_sync: AtomicBool,
+    /// A write of the commit id waits for its interval.
+    commit_trailing: AtomicBool,
+    /// The lock on `dir`, held while the log is open. Taken out by a close,
+    /// so a log opened after it returns finds the directory free.
+    dir_lock: parking_lot::Mutex<Option<DirLock>>,
     progress: OnceLock<Box<dyn Fn() + Send + Sync>>,
     vote: parking_lot::Mutex<VoteFile>,
     committed: parking_lot::Mutex<Committed>,
@@ -155,8 +179,36 @@ impl FrameStore {
     ///
     /// Under [`FsyncMode::Periodic`] this starts the sync task, so it needs
     /// a Tokio runtime.
+    ///
+    /// The directory is locked for as long as the log is open: another open
+    /// of it, in this process or another, fails with
+    /// [`io::ErrorKind::ResourceBusy`].
     pub fn open(dir: &Path, label: &str, config: FrameStoreConfig) -> Result<Self> {
         crate::fs::create_dir_all(dir)?;
+        let lock = DirLock::take(dir)?;
+        Self::open_holding(dir, label, config, lock)
+    }
+
+    /// [`Self::open`] with the lock on `dir` already held, so whoever took
+    /// it could look at and change the directory first.
+    pub(crate) fn open_holding(
+        dir: &Path,
+        label: &str,
+        config: FrameStoreConfig,
+        lock: DirLock,
+    ) -> Result<Self> {
+        // A peer may have counted entries past what the failed sync left,
+        // so the copy must not come back under its id: the copy root
+        // rotates it before the log opens.
+        if crate::fs::try_exists(&dir.join(crate::disk_log::RAFT_COPY_FILE))?
+            && crate::fs::try_exists(&dir.join(crate::disk_log::durable_mark::poison_file_name()))?
+        {
+            return Err(StorageError::Io(io::Error::other(format!(
+                "{label}: {} holds a Raft copy whose log was poisoned; it opens only \
+                 through its copy root, which gives it a new copy id",
+                dir.display()
+            ))));
+        }
         let purged = purged::load(dir)?.map(|purged| purged.index);
         let epochs = epochs(dir)?;
         let start = purged.map_or(0, |purged| purged.saturating_add(1));
@@ -192,6 +244,9 @@ impl FrameStore {
             sync_turn: tokio::sync::Mutex::new(()),
             failed: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
+            fail_next_sync: AtomicBool::new(false),
+            commit_trailing: AtomicBool::new(false),
+            dir_lock: parking_lot::Mutex::new(Some(lock)),
             progress: OnceLock::new(),
             vote: parking_lot::Mutex::new(vote),
             committed: parking_lot::Mutex::new(Committed {
@@ -224,10 +279,105 @@ impl FrameStore {
     /// Sync what was written and stop: every later call fails with
     /// [`StorageError::Closed`].
     pub async fn close(&self) -> Result<()> {
+        self.close_keeping_lock().await.map(drop)
+    }
+
+    /// [`Self::close`], handing the lock on the directory back instead of
+    /// letting it go. `None` when the log was closed already. On an error
+    /// the lock is let go.
+    pub(crate) async fn close_keeping_lock(&self) -> Result<Option<DirLock>> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let synced = RaftStore::sync(self).await;
-        self.inner.closed.store(true, Ordering::Release);
+        // Under the log's lock, so no write through a stale handle lands
+        // after the lock is given up.
+        let (lock, saved) = {
+            let _log = self.inner.log.write();
+            // The last commit is written at shutdown, whatever the interval.
+            let saved = if self.inner.failed.lock().is_none() {
+                self.inner.persist_commit()
+            } else {
+                Ok(())
+            };
+            self.inner.closed.store(true, Ordering::Release);
+            (self.inner.dir_lock.lock().take(), saved)
+        };
         self.inner.stop();
-        synced
+        synced.and(saved).map(|()| lock)
+    }
+}
+
+/// Cutting a copy back to a backup point, offline.
+impl FrameStore {
+    /// Cut the log back to `point`, an index, and save `point` as one past
+    /// the committed index, raised or lowered: a restore goes back in time
+    /// on purpose. Refused with [`StorageError::OutsideLog`] when the log
+    /// ends before `point` or begins after it, and with nothing written
+    /// unless the entry below `point` was written by `generation`. `purged`
+    /// is the generation of the purged or snapshotted id at `point - 1`,
+    /// which stands in when the log starts at `point`. Running it again is
+    /// a no-op.
+    pub(crate) async fn restore_to(
+        &self,
+        point: Offset,
+        generation: Option<u64>,
+        purged: Option<u64>,
+    ) -> Result<()> {
+        let (base, tail) = (
+            self.inner.base.load(Ordering::Acquire),
+            self.inner.tail.load(Ordering::Acquire),
+        );
+        if point > tail || point < base {
+            return Err(StorageError::OutsideLog {
+                offset: point,
+                base,
+                tail,
+            });
+        }
+        let below = match point.checked_sub(1) {
+            Some(last) if last >= base => match RaftStore::writer_at(self, last).await? {
+                WriterAt::Generation(written) => written,
+                _ => 0,
+            },
+            // The log starts at the point: only the purged or snapshot id
+            // remembers the entry below it.
+            Some(_) => purged.unwrap_or(0),
+            None => 0,
+        };
+        if let Some(expect) = generation
+            && below != expect
+        {
+            let why = if below == 0 {
+                "no record of its term, so this copy cannot show it holds the point".to_string()
+            } else {
+                format!(
+                    "the entry below {point} is of generation {below}, but the point's is {expect}; this copy holds another leader's entries there"
+                )
+            };
+            return Err(StorageError::Io(io::Error::other(format!(
+                "{}: {why}",
+                self.inner.label
+            ))));
+        }
+        // On disk before anything is cut, so a restore interrupted between
+        // the two can be run again.
+        self.blocking(move |inner| {
+            inner.check_usable()?;
+            let mut committed = inner.committed.lock();
+            if committed.on_disk != (point, below) {
+                store_committed(&inner.dir, point, below)?;
+                committed.on_disk = (point, below);
+            }
+            committed.offset = point;
+            committed.generation = below;
+            Ok(())
+        })
+        .await?;
+        if point == tail {
+            return Ok(());
+        }
+        RaftStore::truncate(self, point).await
     }
 }
 
@@ -424,9 +574,62 @@ impl FrameStore {
         self.inner.config.fsync_mode
     }
 
+    /// The directory the log lives in.
+    pub fn dir(&self) -> &Path {
+        &self.inner.dir
+    }
+
+    /// The name the log reports under.
+    pub fn label(&self) -> &str {
+        &self.inner.label
+    }
+
+    /// The settings this log was opened with.
+    pub fn config(&self) -> FrameStoreConfig {
+        self.inner.config
+    }
+
     /// One past the committed index.
     pub fn committed_offset(&self) -> Offset {
         RaftStore::committed(self).0
+    }
+
+    /// Hold every sync of this log until the guard is dropped. Writes still
+    /// land. For tests, in this crate and outside.
+    #[doc(hidden)]
+    pub async fn hold_flushes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.sync_turn.lock().await
+    }
+
+    /// Fail this log's next sync, as a failed fsync would: the log is
+    /// poisoned and leaves its marker. For tests, in this crate and outside.
+    pub fn fail_next_flush(&self) {
+        self.inner.fail_next_sync.store(true, Ordering::Release);
+    }
+
+    /// Stop as a crash does: nothing is synced or saved, and the
+    /// directory is free for another open.
+    #[cfg(test)]
+    pub(crate) fn crash_for_tests(&self) {
+        let _log = self.inner.log.write();
+        self.inner.closed.store(true, Ordering::Release);
+        self.inner.dir_lock.lock().take();
+        self.inner.stop();
+    }
+
+    /// Move the commit offset in memory and leave what is saved, which
+    /// nothing outside a test can do.
+    #[cfg(test)]
+    pub(crate) fn move_commit_offset_for_tests(&self, offset: Offset) {
+        self.inner.committed.lock().offset = offset;
+    }
+
+    /// One past the committed index the commit file holds: what a restart
+    /// reads back. At or below [`Self::committed_offset`], which is saved
+    /// behind the caller.
+    pub fn saved_committed_offset(&self) -> Offset {
+        let committed = self.inner.committed.lock();
+        committed.on_disk.0.min(committed.offset)
     }
 
     /// Everything below this survives a crash.
@@ -476,6 +679,17 @@ impl FrameStore {
 }
 
 impl Inner {
+    /// Write the commit id as it stands, if the file holds another.
+    fn persist_commit(&self) -> Result<()> {
+        let mut committed = self.committed.lock();
+        let now = (committed.offset, committed.generation);
+        if committed.on_disk != now {
+            store_committed(&self.dir, now.0, now.1)?;
+            committed.on_disk = now;
+        }
+        Ok(())
+    }
+
     fn check_usable(&self) -> Result<()> {
         if self.closed.load(Ordering::Acquire) {
             return Err(StorageError::Closed(self.label.clone()));
@@ -490,7 +704,23 @@ impl Inner {
     }
 
     fn poison(&self, reason: String) {
-        self.failed.lock().get_or_insert(reason);
+        // First: a reopen that finds the log stopped must also find the
+        // directory counted, whatever fails below.
+        crate::disk_log::durable_mark::note_poisoned_dir(&self.dir);
+        let reason_for_log = reason.clone();
+        let first = {
+            let mut failed = self.failed.lock();
+            let first = failed.is_none();
+            failed.get_or_insert(reason);
+            first
+        };
+        if first {
+            tracing::error!(shard = %self.label, %reason_for_log, "log stopped; it will reject further appends");
+            crate::disk_log::note_poisoned_frames(&self.label, &reason_for_log);
+            // Not synced, as on a record log: a process restart finds it.
+            let marker = crate::disk_log::durable_mark::poison_file_name();
+            let _ = crate::fs::File::create(self.dir.join(marker));
+        }
         self.stop();
     }
 
@@ -594,7 +824,12 @@ impl Inner {
         };
         #[cfg(test)]
         self.hold_fsync();
-        if let Err(err) = point.sync() {
+        let injected = self.fail_next_sync.swap(false, Ordering::AcqRel);
+        if let Err(err) = if injected {
+            Err(io::Error::other("injected sync failure"))
+        } else {
+            point.sync()
+        } {
             return self.poison_on("a sync", Err(StorageError::SyncFailed(err.to_string())));
         }
         #[cfg(test)]
@@ -752,6 +987,36 @@ impl FrameStore {
                 .await
                 .map_err(|err| StorageError::Io(io::Error::other(err)))?
         }
+    }
+
+    /// A commit the interval held back is written once it passes, so a
+    /// group that goes quiet leaves the file at its last commit.
+    fn write_commit_later(&self) {
+        if self.inner.commit_trailing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let inner = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            tokio::time::sleep(COMMIT_PERSIST_INTERVAL).await;
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            // Before the write, so a commit that lands during it schedules
+            // another.
+            inner.commit_trailing.store(false, Ordering::Release);
+            let store = FrameStore { inner };
+            let _ = store
+                .blocking(|inner| {
+                    // Under the log's lock, so a close cannot hand the
+                    // directory away between the check and the write.
+                    let _log = inner.log.read();
+                    inner.check_usable()?;
+                    inner.persist_commit()?;
+                    inner.committed.lock().saved_at = Some(tokio::time::Instant::now());
+                    Ok(())
+                })
+                .await;
+        });
     }
 
     /// Wait until a sync has covered everything below `target`, syncing if
@@ -1109,17 +1374,12 @@ impl RaftStore for FrameStore {
             due
         };
         if !write {
+            self.write_commit_later();
             return Ok(());
         }
         self.blocking(move |inner| {
             inner.check_usable()?;
-            let (offset, generation) = {
-                let committed = inner.committed.lock();
-                (committed.offset, committed.generation)
-            };
-            store_committed(&inner.dir, offset, generation)?;
-            inner.committed.lock().on_disk = (offset, generation);
-            Ok(())
+            inner.persist_commit()
         })
         .await
     }

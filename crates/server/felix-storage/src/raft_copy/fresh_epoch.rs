@@ -15,7 +15,6 @@ use super::{copy_file, judge, stop_file};
 use crate::disk_log::dir_lock::DirLock;
 use crate::disk_log::{durable_mark, engine_marker};
 use crate::raft_log::{held, state_file};
-use crate::segment::parse_segment_file_name;
 
 /// What [`write_fresh_epoch`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,8 +162,8 @@ impl super::judge::CopyRoot {
 }
 
 /// What `dir` holds beyond its copy id, its epoch and an empty log, if
-/// anything. An open with nothing written leaves an empty segment, its
-/// index and the durable mark; a vote, reservation, saved commit, purged id
+/// anything. An open with nothing written leaves an empty segment and its
+/// index; a vote, reservation, saved commit, purged id
 /// or snapshot is its own file, so any other file counts.
 fn holds_something(dir: &Path, index_spacing_bytes: u64) -> io::Result<Option<&'static str>> {
     if !judge::kept_copies(dir)?.is_empty() {
@@ -191,11 +190,12 @@ fn holds_something(dir: &Path, index_spacing_bytes: u64) -> io::Result<Option<&'
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("");
-        if parse_segment_file_name(name).is_some() {
+        if super::start::is_segment(name) {
             segments = true;
         } else if !(identity.contains(&path)
             || engine_marker::is_marker(dir, &path)
             || name.ends_with(".index")
+            || name.ends_with(".fidx")
             || name == durable_mark::mark_file_name())
         {
             return Ok(Some("it holds a vote, a reservation or log state"));
