@@ -368,7 +368,7 @@ async fn history_across_membership_and_counter_records_reports_the_skip() {
     })
     .collect();
     let appended = log
-        .append_v9_for_tests(&records, 1)
+        .append_at_generation_for_tests(&records, 1)
         .await
         .expect("v9 append");
     broker

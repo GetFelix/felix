@@ -369,45 +369,6 @@ async fn a_reset_past_a_producer_refuses_its_first_batch_again() {
     log.shutdown().await.expect("shutdown");
 }
 
-/// A segment written by a build that could not store marks is rolled before
-/// a marked record goes in, so a downgrade refuses the new segment outright
-/// instead of reading its marks as damage.
-#[tokio::test]
-async fn a_marked_batch_is_never_written_into_a_v2_segment() {
-    let dir = tempdir().expect("dir");
-    {
-        let log = open(&dir, FsyncMode::OnCommit);
-        log.append(&records(&["old"])).await.expect("append");
-        log.shutdown().await.expect("shutdown");
-    }
-    // Rewrite the active segment's header as v2.
-    let active = dir.path().join(crate::segment::segment_file_name(0));
-    let mut bytes = std::fs::read(&active).expect("read");
-    let mut header = crate::segment::SegmentHeader::decode(&bytes).expect("header");
-    header.version = 2;
-    bytes[..crate::segment::SEGMENT_HEADER_LEN as usize].copy_from_slice(&header.encode());
-    std::fs::write(&active, &bytes).expect("write");
-
-    let log = open(&dir, FsyncMode::OnCommit);
-    log.append(&records(&["unmarked"])).await.expect("append");
-    assert_eq!(log.segments().len(), 1, "an unmarked record needs no roll");
-    log.append(&marked(3, 0, &["new"])).await.expect("append");
-    assert_eq!(log.segments().len(), 2, "the marked batch rolled first");
-    log.shutdown().await.expect("shutdown");
-    drop(log);
-
-    let log = open(&dir, FsyncMode::OnCommit);
-    assert_eq!(
-        log.producer_sequence(3, 0),
-        ProducerSequence::Held {
-            first: 2,
-            last: 2,
-            digest: digest(&["new"]),
-        }
-    );
-    assert_eq!(read_all(&log, 0).await, vec!["old", "unmarked", "new"]);
-}
-
 /// The rest of a partial batch is written only while the batch is still the
 /// last thing in the log; once anything follows it, it can never be finished.
 #[tokio::test]
@@ -445,51 +406,6 @@ async fn the_rest_of_a_batch_is_written_only_while_it_is_open_at_the_tail() {
     assert!(refused.is_none());
     assert_eq!(log.tail_offset().await.expect("tail"), 3);
     assert_eq!(log.producer_sequence(4, 0), ProducerSequence::Unknown);
-}
-
-/// A log written before marks existed has no snapshot and cannot hold a mark,
-/// so opening it reads nothing more than recovery always did: a damaged
-/// sealed record goes unnoticed, as it did before.
-#[tokio::test]
-async fn a_log_written_before_marks_is_not_read_to_rebuild_producer_state() {
-    let dir = tempdir().expect("dir");
-    {
-        let log = open(&dir, FsyncMode::OnCommit);
-        for i in 0..20 {
-            log.append(&records(&[&format!("value-{i:02}")]))
-                .await
-                .expect("append");
-        }
-        assert!(log.segments().len() > 3, "expected rollovers");
-        log.shutdown().await.expect("shutdown");
-    }
-    std::fs::remove_file(snapshot_path(&dir)).expect("remove snapshot");
-    // Every segment as a v2 build wrote it, and a damaged record in the oldest.
-    let mut ids: Vec<u64> = std::fs::read_dir(dir.path())
-        .expect("list")
-        .filter_map(|entry| {
-            let name = entry.expect("entry").file_name();
-            name.to_str()?.strip_suffix(".log")?.parse().ok()
-        })
-        .collect();
-    ids.sort_unstable();
-    for id in &ids {
-        let path = dir.path().join(crate::segment::segment_file_name(*id));
-        let mut bytes = std::fs::read(&path).expect("read");
-        let mut header = crate::segment::SegmentHeader::decode(&bytes).expect("header");
-        header.version = 2;
-        bytes[..crate::segment::SEGMENT_HEADER_LEN as usize].copy_from_slice(&header.encode());
-        if *id == ids[0] {
-            let payload_at =
-                (crate::segment::SEGMENT_HEADER_LEN + crate::segment::RECORD_HEADER_LEN) as usize;
-            bytes[payload_at] ^= 0xff;
-        }
-        std::fs::write(&path, &bytes).expect("write");
-    }
-
-    let log = open(&dir, FsyncMode::OnCommit);
-    assert_eq!(log.producer_sequence(1, 0), ProducerSequence::Unknown);
-    assert_eq!(log.tail_offset().await.expect("tail"), 20);
 }
 
 /// The record at `position` of producer 9's batch `sequence` of `len`,
@@ -837,12 +753,11 @@ async fn reads_from(log: &DiskLog, start: Offset) -> usize {
     .len()
 }
 
-/// A Raft log reopened over a producer snapshot older than version 5, which
-/// does not say which cuts were evicted, reads its records again instead.
-/// Otherwise a cut evicted before the upgrade would not be carried once a
-/// purge passed it.
+/// A producer snapshot of an older version is refused, and the open rebuilds
+/// the state from the log, so a cut evicted before the snapshot is still
+/// carried once a purge passes it.
 #[tokio::test]
-async fn a_version_4_snapshot_is_rebuilt_on_a_raft_log() {
+async fn an_older_snapshot_version_is_refused_and_rebuilt() {
     use crate::disk_log::producers::{self, MAX_CUTS};
 
     let dir = tempdir().expect("dir");
@@ -872,8 +787,9 @@ async fn a_version_4_snapshot_is_rebuilt_on_a_raft_log() {
 
     let (state, as_of) = producers::load(dir.path()).expect("a snapshot");
     assert!(as_of > last_cut, "{as_of} <= {last_cut}");
-    let bytes = producers::encode_as(&state, as_of, 4);
-    assert_eq!(producers::decode(&bytes).map(|(_, at)| at), Some(as_of));
+    let mut bytes = producers::encode(&state, as_of);
+    bytes[4..6].copy_from_slice(&4u16.to_be_bytes());
+    assert_eq!(producers::decode(&bytes), None);
     std::fs::write(dir.path().join(producers::snapshot_file_name()), &bytes).expect("write");
 
     let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("reopen");

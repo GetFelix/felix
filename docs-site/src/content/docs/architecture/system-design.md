@@ -41,13 +41,11 @@ Any broker accepts any request. A client connects to whichever broker it can rea
 
 Ownership comes from the control plane, and only from there. Every shard of every stream and cache has exactly one leader, chosen by rendezvous hashing over the live nodes, and its followers are spread across the zones brokers register (`FELIX_NODE_ZONE`) wherever a broker in a missing zone has room. Brokers watch the assignment feed (a snapshot, then a change stream) and never negotiate ownership among themselves. When a shard has to move, because its broker is draining or leads more than its share, the control plane stages the destination as a replica, fences the leader once the copy is level, and only then names the destination, so a shard is never served by a broker that has not seen its log (see [Adding, draining and removing brokers](/deployment/scaling/)).
 
-Brokers agree among themselves only when the control plane cannot name a leader. Placement is deterministic over the rows it reads, and control-plane instances do not coordinate a shared snapshot: every assignment write is conditional on the generation and placement token it was planned from, so a write planned from stale reads is refused. With replica elections turned on, when the control plane is down and a leader dies, the shard's replicas run a Paxos-style election and fence: they exchange durable ballots over generations, and a new leader serves only after a majority has promised it (see [Failover without the control plane](/deployment/failover-without-control-plane/)). Durability across a leader change comes from log shipping, leader leases, and the fence a promoted stream leader takes on a majority of its replicas before it serves. Per-shard Raft was considered and rejected, for reasons set out in [`docs/replication-design.md`](https://github.com/GetFelix/felix/blob/main/docs/replication-design.md).
+Brokers agree among themselves only when the control plane cannot name a leader. Placement is deterministic over the rows it reads, and control-plane instances do not coordinate a shared snapshot: every assignment write is conditional on the generation and placement token it was planned from, so a write planned from stale reads is refused. Every shard is a Raft group of its copies (openraft), so when the control plane is down and a leader dies, the followers elect a new leader themselves (see [Failover without the control plane](/deployment/failover-without-control-plane/#on-raft)). A candidate whose log is behind a voter's is refused, so any majority that elects a later leader includes a copy of every record a majority had written, and a new leader serves only once the first entry of its term has committed ([`docs/per-shard-raft.md`](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md), "Write fence, leases and read bound under Raft").
 
-That rejection applies only to replicating records. Making the control plane's own metadata highly available is a separate problem, and Raft is the answer there: the instances embed a Raft group and hold the metadata themselves, with no external database. See [Metadata Raft](/architecture/metadata-raft/).
+The control plane's own metadata is a separate Raft group: the instances embed it and hold the metadata themselves, with no external database. See [Metadata Raft](/architecture/metadata-raft/).
 
-The control plane is off the data path for reads, subscribes, and `Leader` publishes: brokers read it in the background and serve from what they already hold.
-
-A `Quorum` publish is the exception. It is released by the shard's quorum mark, and the leader sends its replica report to the control plane before moving that mark and waits for the answer. Otherwise a leader could tell a client its record is on a majority while the control plane still knows nothing about which replica holds it, and a leader dying in that window is replaced by whichever replica scores highest, possibly the one without the record. So a quorum acknowledgement costs one control-plane round trip, and an unreachable control plane stalls `Quorum` publishes rather than acknowledging on a report that never landed. Once the fleet finalizes `majority_ack`, a `Quorum` stream drops that round trip: the followers' answers at the leader's generation decide the acknowledgement, the report goes out behind the mark for placement only, and every promoted leader fences a majority before it serves, which is what keeps an acknowledged record without the report.
+The control plane is off the data path: brokers read it in the background and serve from what they already hold, and no publish waits on it. A `Quorum` publish is acknowledged once the shard's commit index has passed it, on the followers' answers and without asking the control plane anything ([`docs/per-shard-raft.md`](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md), "Acknowledging a write").
 
 ### Control plane
 
@@ -246,8 +244,9 @@ Consistency is declared per stream:
   included) hold the record. A record acknowledged this way survives the loss of
   its leader.
 
-A leader serves only while it holds a lease on the shards it leads, so a broker
-that has been superseded stops acknowledging instead of finding out later.
+A broker admits writes to the shards it leads only while it holds a lease from
+the control plane, so a broker that has been superseded stops acknowledging
+instead of finding out later.
 
 ![A lease on one time axis. Broker A may accept writes only until its lease expiry minus epsilon, by its own monotonic clock. The control plane may not grant the next generation to another broker until the expiry plus a margin. The gap between them is a safety interval in which no broker is leader. Below, a write admitted while the lease was valid is delayed past expiry, and the commit-time re-check refuses it.](/diagrams/leader-lease.svg)
 
@@ -263,28 +262,24 @@ so a wall-clock step cannot shorten it.
 The lease is checked twice, on admission and again immediately before the record
 is committed. The second check is needed because a full ingress queue, a slow
 fsync or a stopped VM can take arbitrarily long, and a lease that was valid when
-the request arrived may have expired by the time the bytes reach the disk. On failover, only a replica that actually holds the log is promoted: a
-shard whose leader is gone and whose replicas are behind is left unavailable
-and not reopened empty, because a silently empty shard is the data loss.
-Once the fleet has finalized `generation_start`, every new leader of a durable
-stream shard or a cache shard, promoted or moved in, writes a generation-start record before it
-serves and counts a majority toward its quorum mark only from there, so it never acknowledges an
-inherited record that a later promotion could replace (Raft's Figure 8). Once
-it has also finalized `majority_ack`, a `Quorum` stream's writes need no lease
-at all: admission, commit and acknowledgement go by the followers' answers,
-and with `fenced_caches` too so do a `Quorum` cache's puts and counter adds,
-whose promoted shards fence their cache and counter logs before they serve.
-Only `Leader` streams and caches, and reads, still stop when the lease lapses.
-With `lease_free_reads` finalized as well, `Quorum` cache reads confirm
-leadership read-index style instead: one round of fences at the leader's own
-generation, answered by a majority after the read took its value. Readers of a
-replicated `Quorum` shard (subscriptions, replay, Kafka fetches, cache watches)
-then keep going through a lapsed lease and end only once the broker learns it
-was replaced or loses its majority, and consumer-group writes are confirmed by
-the same round before they are acknowledged. The round
-vouches for leadership, not for the value, so a cache write the leader's
-storage refuses is answered as an error rather than acknowledged. A broker
-started with `FELIX_QUORUM_READS=lease` keeps its reads on the lease.
+the request arrived may have expired by the time the bytes reach the disk.
+
+A `Leader` write is acknowledged from the leader's own log while its Raft
+leader lease holds, and as a `Quorum` write when it does not, so what a lost
+leader acknowledged alone on its lease is lost. A `Quorum` write is
+acknowledged when the commit index passes it: a record a majority has written
+in the leader's term survives a change of leader ([`docs/per-shard-raft.md`](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md),
+"Acknowledging a write").
+
+Reads go up to the commit index at every consistency level. That covers
+subscriptions, replay, Kafka fetches and cache watches. A cache get, a counter
+get and a cache watch also confirm leadership first, with a read-index round:
+the leader asks a majority whether it still leads after the read began, and the
+read takes its value after the answer, so it is linearizable without relying
+on clocks. A consumer-group poll and an atomic-commit state read use the same
+round. Only a shard with no Raft group, an in-memory stream or cache, checks
+the broker's control-plane lease on a read
+([`docs/per-shard-raft.md`](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md), "Reads").
 
 Delivery guarantees:
 

@@ -1,4 +1,4 @@
-//! Where a sealed v9 segment's first and last known generations sit, kept
+//! Where a sealed segment's first and last known generations sit, kept
 //! beside it so an open need not walk the whole segment to find them.
 //!
 //! Derived, never trusted: an open checks the file against the segment's
@@ -82,7 +82,6 @@ impl KnownGenerations {
         dir: &Path,
         id: SegmentId,
         label: &str,
-        version: u16,
         base_offset: Offset,
         segment_len: u64,
     ) -> Option<Self> {
@@ -122,7 +121,7 @@ impl KnownGenerations {
         for (position, generation) in known.first.into_iter().chain(known.last) {
             let holds = position < segment_len
                 && generation != crate::log::UNKNOWN_WRITER
-                && record_generation_at(&path, id, label, version, position)
+                && record_generation_at(&path, id, label, position)
                     .is_ok_and(|found| found == Some(generation));
             if !holds {
                 return None;

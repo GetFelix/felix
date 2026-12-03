@@ -2,8 +2,11 @@
 
 Status: decided. The storage frame (step 2) is built. Of step 3, the log of
 frame segments and the entry-to-frame mapping are built
-(`raft_log::frame_log`, `raft_log::entry_frame`); the Raft log does not
-use them yet.
+(`raft_log::frame_log`, `raft_log::entry_frame`), and the frame log takes a
+re-form epoch's start past its base. `RaftLog` runs over a storage trait
+(`raft_log::store`) with two stores, the record log and a frame store
+(`raft_log::frame_store`) that has its own group commit, vote and commit
+id. Every group still opens on the record log.
 Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk
@@ -504,6 +507,16 @@ its index, so index bounds still cover offsets.
    and an idempotent batch's dedupe would change after a prefix commit.
    The steps cannot be reordered, and v9 freezes only after step 9, so
    the kind never reaches a frozen format.
+   Step 3 lands as four PRs. 3a is the frame log and the entry mapping.
+   3b(i) puts `RaftLog` over a storage backend, with a frame backend, and
+   brings step 5's gap rule forward: a re-form epoch's first entry starts a
+   frame segment past its base, accepted only at an epoch start named from
+   `raft-epoch`, with no header flag. 3b(ii) moves the copy machinery
+   (`raft_copy`, `transfer.rs`) to frames. 3b(iii) opens every Raft group
+   kind (stream and cache) on frames, moves the broker read path,
+   retention, `felix-log-tool` and the position consumers, and deletes the
+   record backend and gap segments for Raft logs. Only 3b(iii) changes what
+   serves.
 4. **Offsets leave indexes.** One PR, never split: count-0 entries stop
    taking offsets, every member decides a conditional from its own derived
    base, and the models swap (`FelixRaftReads`, `FelixRaftWritten`,
@@ -527,7 +540,8 @@ its index, so index bounds still cover offsets.
    offset from the report's next offset, and the broker's copy of it
    (`shards/watch.rs`, `RaftFloor`) gains the field. The folded bounds split
    in `shards/raft/alone_cluster.rs` (`offset_floor`, `request`) and
-   `raft_reform/abandon.rs`. Gap segments removed. Needs a metadata level.
+   `raft_reform/abandon.rs`. Gap segments are already gone from Raft logs
+   (step 3). Needs a metadata level.
 6. **Skip reasons on the wire.** `skip_reason` in the 0.8 event batch layout
    and `skipped_reason` on group records and cache watches, as baseline
    (#3362), the client changes and `docs/protocol.md`. Lands with step 5.

@@ -353,15 +353,16 @@ A broker reports twenty-two features: `generation_start`, `majority_ack`,
 `publisher_principal`, `fenced_caches`, `stream_incarnations`,
 `group_cursor_dependencies`, `cache_incarnations`, `head_trim`,
 `raft_head_trim`, `record_headers`, `raft_record_headers`,
-`record_generations`, `raft_atomic_commit`, `raft_stream_purge`, `raft_consumer_groups`,
-`raft_follower_read`, `raft_written_commit`, `raft_conditional_batches` and `raft_alone_reform`. Two more, `joint_fence` and `replica_election`, are never reported: an operator finalizes them once the
-brokers offer the peer capabilities they need (see
-[Failover without the control plane](/deployment/failover-without-control-plane/#turning-it-on)).
+`raft_atomic_commit`, `raft_stream_purge`, `raft_consumer_groups`,
+`raft_follower_read`, `raft_written_commit`, `raft_conditional_batches`, `raft_alone_reform` and `raft_abandon`. It also reports three capabilities that gate other finalizes: `fences_every_change`, `start_holders` and `non_voting`. The last two, like `peer_election`, are reports an operator cannot finalize.
+`generation_start`, `majority_ack`, `lease_free_reads` and `fenced_caches` change nothing on a Raft shard. They stay reported and finalizable, and a new cluster finalizes them, so a broker that predates them is still refused once they are enabled. `lease_free_reads` is reported unless the broker runs with `FELIX_QUORUM_READS=lease`.
+Two more, `joint_fence` and `replica_election`, belong to the retired 0.7.0 replica election. No broker reports the capability they need, so the finalize is refused (see
+[Failover without the control plane](/deployment/failover-without-control-plane/#fleet-features)).
 
 Support turns nothing on. `POST /v1/fleet/features/{feature}/finalize`
 (`node.manage:cluster:*`) enables a feature, and answers 409 unless every
 live or draining broker supports it. It also answers 409 until the features
-it only works alongside are finalized: `majority_ack` and `record_generations`
+it only works alongside are finalized: `majority_ack`
 before `generation_start`, `raft_head_trim` before `head_trim`,
 `raft_record_headers` before `record_headers`, `raft_atomic_commit` before
 `atomic_commit`, `raft_stream_purge` before `head_trim` and `raft_head_trim`,
@@ -479,10 +480,7 @@ stands is 409 `conflict`; read the shard and retry. A start on an in-memory stre
 shard releases it to the destination, answered with step `owner_released`:
 the owner is named again `draining` with the destination as successor, and
 the destination is named owner once the owner reports the shard closed on a
-heartbeat. The new owner starts empty. Under `replica_election`, a start is
-409 `set_change_pending` while a cut-over's change of replica set waits for
-the leader to report it on both sets; a cancel drops that change and keeps
-the old set (`pending_set_cancelled`).
+heartbeat. The new owner starts empty.
 
 `GET /v1/shard-moves` lists each move's `step` (`staged`, `fenced`,
 `replacing`, `restoring`), `reason` (`drain`, `balance`, `operator`,
@@ -602,8 +600,8 @@ field in place of `stream`, and carried on the cache's `Deleted` change as
 
 A cache takes `consistency` the same way, `"Leader"` when omitted. Under
 `"Quorum"`, puts, deletes and counter adds are acknowledged only once a
-majority of the shard's replicas hold them. How gets confirm the leader is set
-by the broker's `FELIX_QUORUM_READS`.
+majority of the shard's replicas hold them. Gets confirm the leader with a
+read-index round.
 
 ```http
 POST /v1/tenants/t1/namespaces/payments/caches
@@ -781,7 +779,7 @@ The endpoints not covered above:
 | `GET /v1/shard-assignments` | list shard assignments, paged | `node.view:cluster:*` |
 | `GET /v1/shard-assignments/{snapshot,changes}` | the assignment feed brokers follow. A Raft shard's `target` is left out, and the item carries `targets_withheld: true`, while some registered broker has not acknowledged the placement incarnation or a restore landed during the read; the field is absent otherwise | `node.view:cluster:*` |
 | `GET /v1/regions`, `GET /v1/regions/{region_id}` | the region this control plane serves (`FELIX_REGION_ID`, default `local`) | none |
-| `GET /v1/cluster/identity` | the cluster's identity, recorded once when the metadata group forms: `{"group_id": "...", "shard_engine": "hybrid"}`, plus `"adopts_existing": true` when the group recorded it over streams or caches it already held (an in-place upgrade), so brokers with older data adopt the group. 503 `identity_pending` under Raft until the group has recorded it, and 503 `unavailable` from a member catching up after a restart, so a broker retries. The in-memory backend has no group and leaves `group_id` out | `node.view:cluster:*` |
+| `GET /v1/cluster/identity` | the cluster's identity, recorded once when the metadata group forms: `{"group_id": "...", "shard_engine": "raft"}`, plus `"adopts_existing": true` when the group recorded it over streams or caches it already held (an in-place upgrade), so brokers with older data adopt the group. 503 `identity_pending` under Raft until the group has recorded it, and 503 `unavailable` from a member catching up after a restart, so a broker retries. The in-memory backend has no group and leaves `group_id` out | `node.view:cluster:*` |
 | `GET /v1/system/info` | region, API version and feature flags | none |
 | `GET /v1/system/live` | 200 while the process runs | none |
 | `GET /v1/system/ready`, `GET /v1/system/health` | 200 when the instance can serve metadata, 503 `not_ready` otherwise | none |

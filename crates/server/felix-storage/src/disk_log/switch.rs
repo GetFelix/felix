@@ -160,11 +160,8 @@ impl SwitchBase {
         if take(4) != SEAL_MAGIC || take(1) != [SEAL_VERSION] || generation == 0 {
             return None;
         }
-        // The header's generation must agree where the segment keeps one.
-        if record
-            .generation
-            .is_some_and(|stamped| stamped != generation)
-        {
+        // The header's generation must agree.
+        if record.generation != generation {
             return None;
         }
         let start = word(take(8));
@@ -531,7 +528,7 @@ async fn check(
     let is_seal = at_base.first().is_some_and(|record| {
         record.offset == base.offset
             && record.mark == RecordMark::GenerationStart
-            && record.generation == Some(base.generation)
+            && record.generation == base.generation
     });
     if !is_seal {
         return Ok(Err(NotAVoter::NotTheSeal {

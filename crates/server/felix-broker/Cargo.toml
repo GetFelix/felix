@@ -31,7 +31,7 @@ parking_lot = { workspace = true }
 default = []
 telemetry = []
 perf_debug = []
-# Exposes `StreamLog::append_v9_for_tests` to other crates' tests in release.
+# Exposes `StreamLog::append_at_generation_for_tests` to other crates' tests in release.
 fault-injection = ["felix-storage/fault-injection"]
 # Exposes `RaftGroups::tracked` and `timer_probe` to other crates' tests.
 test-support = []

@@ -42,7 +42,20 @@ pub struct FrameScan {
     /// The header of the last whole frame, from which the Raft log derives
     /// the next entry's base offset.
     pub last_header: Option<FrameHeader>,
+    /// The first whole frame that does not start at [`super::offset_after`]
+    /// of the frame before it, or at the segment's base when it is the
+    /// first. The scan accepts any frame past the previous one's end; a
+    /// Raft log, whose base offsets are derived, refuses one.
+    pub underived: Option<Underived>,
     pub(crate) spacing: Spacing,
+}
+
+/// A frame whose base offset is not the derived one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Underived {
+    pub index: u64,
+    pub expected: Offset,
+    pub found: Offset,
 }
 
 /// Validate every frame of the segment at `path` and rebuild its index.
@@ -80,6 +93,7 @@ pub fn scan_frames(
         torn_tail: None,
         last_generation: None,
         last_header: None,
+        underived: None,
         spacing: Spacing::new(index_spacing_bytes),
     };
 
@@ -179,6 +193,17 @@ pub fn scan_frames(
         }
         scan.valid_bytes += total;
         scan.next_index = frame.index + 1;
+        let derived = match &scan.last_header {
+            Some(before) => super::offset_after(before.base_offset, before.count),
+            None => Some(scan.header.base_offset),
+        };
+        if scan.underived.is_none() && derived != Some(frame.base_offset) {
+            scan.underived = Some(Underived {
+                index: frame.index,
+                expected: derived.unwrap_or(Offset::MAX),
+                found: frame.base_offset,
+            });
+        }
         scan.next_offset = end_offset;
         scan.frame_count += 1;
         scan.last_generation = Some(frame.generation);

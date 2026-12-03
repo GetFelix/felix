@@ -21,6 +21,10 @@
 //! - `fsync=fail_once` fails the next flush only, the way Linux reports a
 //!   writeback error once and then lets a retry "succeed". A new
 //!   `generation=<n>` arms it again.
+//! - `fsync_to=segments` or `fsync_to=marks` keeps the flush failure to the
+//!   flush that makes segment appends durable, or to Raft mark flushes. Other
+//!   flushes go through untouched, so a `fail_once` lands on the file a test
+//!   means rather than on whichever flushes first.
 //!
 //! - `write=enospc` or `write=eio` fails every segment write with that error
 //!   until the file changes, and `enospc` fails every preallocation too; `write=eio_once` fails the next one only. A new
@@ -51,7 +55,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::io::WriteSite;
+use crate::io::IoSite;
 
 /// Names the storage root a broker runs under the power-loss model.
 pub const POWER_LOSS_ROOT_VAR: &str = "FELIX_STORAGE_POWER_LOSS_ROOT";
@@ -68,8 +72,10 @@ static WRITE_DELAY_MICROS: AtomicU64 = AtomicU64::new(0);
 static FSYNC_FAILURE: AtomicU8 = AtomicU8::new(FsyncFailure::None as u8);
 /// A [`WriteFailure`], as its discriminant.
 static WRITE_FAILURE: AtomicU8 = AtomicU8::new(WriteFailure::None as u8);
-/// A [`WriteTarget`], as its discriminant.
-static WRITE_TARGET: AtomicU8 = AtomicU8::new(WriteTarget::Any as u8);
+/// An [`IoTarget`] for the flush failure, as its discriminant.
+static FSYNC_TARGET: AtomicU8 = AtomicU8::new(IoTarget::Any as u8);
+/// An [`IoTarget`], as its discriminant.
+static WRITE_TARGET: AtomicU8 = AtomicU8::new(IoTarget::Any as u8);
 /// The rewind after a failed segment write fails.
 static REWIND_FAILURE: AtomicBool = AtomicBool::new(false);
 
@@ -104,24 +110,43 @@ pub(crate) enum WriteFailure {
     IoOnce = 3,
 }
 
-/// Which writes a [`WriteFailure`] fails.
+/// Which writes a [`WriteFailure`] fails, or which flushes a
+/// [`FsyncFailure`] fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum WriteTarget {
-    /// Every write through `io::write_all`, and segment preallocation.
+pub(crate) enum IoTarget {
+    /// Every write through `io::write_all` and segment preallocation, or
+    /// every flush.
     Any = 0,
-    /// Segment appends and their preallocation.
+    /// Segment appends and their preallocation, or the flush that makes the
+    /// appends durable.
     Segments = 1,
-    /// Raft mark writes.
+    /// Raft mark writes, or their flushes.
     Marks = 2,
 }
 
-impl WriteTarget {
-    fn covers(self, site: WriteSite) -> bool {
+impl IoTarget {
+    fn load(target: &AtomicU8) -> Self {
+        match target.load(Ordering::Acquire) {
+            x if x == Self::Segments as u8 => Self::Segments,
+            x if x == Self::Marks as u8 => Self::Marks,
+            _ => Self::Any,
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "segments" => Self::Segments,
+            "marks" => Self::Marks,
+            _ => Self::Any,
+        }
+    }
+
+    fn covers(self, site: IoSite) -> bool {
         match self {
             Self::Any => true,
-            Self::Segments => site == WriteSite::Segment,
-            Self::Marks => site == WriteSite::Mark,
+            Self::Segments => site == IoSite::Segment,
+            Self::Marks => site == IoSite::Mark,
         }
     }
 }
@@ -259,6 +284,9 @@ pub(crate) fn refresh() {
     }
     set_fsync_delay(setting.delay);
     set_write_delay(setting.write_delay);
+    // Before the failure, so a flush between the two never takes a one-off
+    // failure meant for another kind of flush.
+    FSYNC_TARGET.store(setting.fsync_to as u8, Ordering::Release);
     if rearms(follower.applied.as_ref(), &setting) {
         set_fsync_failure(setting.failure);
     }
@@ -272,12 +300,23 @@ pub(crate) fn refresh() {
     follower.applied = Some(setting);
 }
 
-/// The error the next flush should report instead of flushing, if any.
-/// Consumes a [`FsyncFailure::Once`].
-pub(crate) fn injected_failure() -> Option<std::io::Error> {
-    let failing = match FSYNC_FAILURE.load(Ordering::Acquire) {
+/// The error a flush at `site` should report instead of flushing, if any.
+/// Consumes a [`FsyncFailure::Once`] only for a site the flush target covers.
+pub(crate) fn injected_failure(site: IoSite) -> Option<std::io::Error> {
+    take_fsync_failure(&FSYNC_FAILURE, &FSYNC_TARGET, site)
+}
+
+fn take_fsync_failure(
+    failure: &AtomicU8,
+    target: &AtomicU8,
+    site: IoSite,
+) -> Option<std::io::Error> {
+    if !IoTarget::load(target).covers(site) {
+        return None;
+    }
+    let failing = match failure.load(Ordering::Acquire) {
         x if x == FsyncFailure::Always as u8 => true,
-        x if x == FsyncFailure::Once as u8 => FSYNC_FAILURE
+        x if x == FsyncFailure::Once as u8 => failure
             .compare_exchange(
                 FsyncFailure::Once as u8,
                 FsyncFailure::None as u8,
@@ -291,22 +330,17 @@ pub(crate) fn injected_failure() -> Option<std::io::Error> {
 }
 
 /// The error a write at `site` should report, if any. Consumes a
-/// [`WriteFailure::IoOnce`] only for a site the [`WriteTarget`] covers.
-pub(crate) fn injected_write_failure(site: WriteSite) -> Option<std::io::Error> {
+/// [`WriteFailure::IoOnce`] only for a site the [`IoTarget`] covers.
+pub(crate) fn injected_write_failure(site: IoSite) -> Option<std::io::Error> {
     take_write_failure(&WRITE_FAILURE, &WRITE_TARGET, site)
 }
 
 fn take_write_failure(
     failure: &AtomicU8,
     target: &AtomicU8,
-    site: WriteSite,
+    site: IoSite,
 ) -> Option<std::io::Error> {
-    let target = match target.load(Ordering::Acquire) {
-        x if x == WriteTarget::Segments as u8 => WriteTarget::Segments,
-        x if x == WriteTarget::Marks as u8 => WriteTarget::Marks,
-        _ => WriteTarget::Any,
-    };
-    if !target.covers(site) {
+    if !IoTarget::load(target).covers(site) {
         return None;
     }
     match failure.load(Ordering::Acquire) {
@@ -332,7 +366,7 @@ pub(crate) fn injected_rewind_failure() -> Option<std::io::Error> {
 
 /// `ENOSPC` while a full disk is injected, for a reservation of blocks.
 pub(crate) fn injected_no_space() -> Option<std::io::Error> {
-    let segments = WRITE_TARGET.load(Ordering::Acquire) != WriteTarget::Marks as u8;
+    let segments = WRITE_TARGET.load(Ordering::Acquire) != IoTarget::Marks as u8;
     (segments && WRITE_FAILURE.load(Ordering::Acquire) == WriteFailure::NoSpace as u8).then(enospc)
 }
 
@@ -418,9 +452,10 @@ pub(crate) struct FileSetting {
     pub(crate) delay: Duration,
     pub(crate) failure: FsyncFailure,
     pub(crate) generation: u64,
+    pub(crate) fsync_to: IoTarget,
     pub(crate) write: WriteFailure,
     pub(crate) write_generation: u64,
-    pub(crate) write_to: WriteTarget,
+    pub(crate) write_to: IoTarget,
     pub(crate) write_delay: Duration,
     pub(crate) rewind_fails: bool,
 }
@@ -431,9 +466,10 @@ impl Default for FileSetting {
             delay: Duration::ZERO,
             failure: FsyncFailure::None,
             generation: 0,
+            fsync_to: IoTarget::Any,
             write: WriteFailure::None,
             write_generation: 0,
-            write_to: WriteTarget::Any,
+            write_to: IoTarget::Any,
             write_delay: Duration::ZERO,
             rewind_fails: false,
         }
@@ -472,13 +508,8 @@ impl FileSetting {
                         _ => WriteFailure::None,
                     }
                 }
-                "write_to" => {
-                    setting.write_to = match value {
-                        "segments" => WriteTarget::Segments,
-                        "marks" => WriteTarget::Marks,
-                        _ => WriteTarget::Any,
-                    }
-                }
+                "write_to" => setting.write_to = IoTarget::parse(value),
+                "fsync_to" => setting.fsync_to = IoTarget::parse(value),
                 "rewind" => setting.rewind_fails = value == "fail",
                 "write_generation" => setting.write_generation = value.parse().unwrap_or(0),
                 "write_delay_ms" => {

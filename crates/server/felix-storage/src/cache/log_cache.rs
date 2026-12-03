@@ -647,7 +647,7 @@ impl LogCache {
     /// On a store left to engines, still open `name`'s shards at
     /// `incarnation`, or stop with `None`. A name not kept this way stays
     /// refused, so a store holding consumer-group state for both kinds of
-    /// stream opens only the ones the hybrid lifecycle serves (in-memory).
+    /// stream opens only the ones no shard engine serves (in-memory).
     pub fn keep_for_hybrid(
         &self,
         tenant: &str,

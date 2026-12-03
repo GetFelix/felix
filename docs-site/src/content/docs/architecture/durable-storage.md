@@ -189,9 +189,9 @@ new shard's copy skips it once streams carry incarnations: a creation set
 naming the copy's current storage id shows it never held the shard before
 ([#1791](https://github.com/GetFelix/felix/issues/1791)).
 
-A wiped copy that rejoins is a non-voting learner under `joint_fence` until the
-control plane re-admits it, so it counts in no majority and casts no vote while it
-holds nothing. See [Failover without the control plane](/deployment/failover-without-control-plane/).
+On Raft, a wiped copy has a new copy id and joins its group as a non-voting
+learner, so it counts in no majority and casts no vote while it holds nothing.
+See [Failover without the control plane](/deployment/failover-without-control-plane/).
 
 A **follower** that crashed under `periodic` or `none`, or lost its disk, may
 have answered for records it no longer holds. A failover's assignment names

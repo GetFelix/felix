@@ -474,8 +474,6 @@ that ask can be told it. In a cluster this has no effect: finalizing the
 export FELIX_RECORD_PUBLISHERS="true"
 ```
 
-A record with its publisher is storage format v6, which an older broker
-refuses to open, so turning this on is a one-way step for the data directory.
 Each record grows by the principal's length plus one byte.
 
 ### `FELIX_RECORD_HEADERS`
@@ -483,7 +481,7 @@ Each record grows by the principal's length plus one byte.
 **Description**: On a broker outside a cluster, accept record headers (a key
 and named headers) from clients that send them. Set it to `false` to refuse
 every publish that carries headers (`feature_not_enabled`, reason
-`record_headers`), so the logs stay at storage format v7. Subscribers still
+`record_headers`). Subscribers still
 read headers a log already holds, so turning it off later does not hide them.
 In a cluster this has no effect: headers are a fleet feature, and a cluster
 member does not enable them until its fleet has finalized `record_headers`.
@@ -499,10 +497,6 @@ member does not enable them until its fleet has finalized `record_headers`.
 ```bash
 export FELIX_RECORD_HEADERS="false"
 ```
-
-A record with headers is storage format v8, which an older broker refuses to
-open, so the first such publish is a one-way step for the data directory. Turn
-this off first if you may need to run an older broker on the same data.
 
 ### `FELIX_MAX_FRAME_BYTES`
 
@@ -2465,7 +2459,7 @@ absent. They are listed in that script rather than here.
 | `FELIX_KAFKA_DEFAULT_NAMESPACE` | unset | Namespace a topic name without a dot is looked up in. Unset means such a topic names nothing. |
 | `FELIX_KAFKA_MAX_CONNECTIONS` | `1024` | Kafka connections served at once. The next one is closed on arrival and counted in `felix_kafka_refused_total{reason="connection_limit"}`. |
 | `FELIX_KAFKA_MAX_CONNECTIONS_PER_IP` | `128` | Kafka connections one source IP may hold, checked before the total, so one host cannot take every slot. Refusals are counted in `felix_kafka_refused_total{reason="per_ip_limit"}`. `0` is unlimited. |
-| `FELIX_KAFKA_RECORD_HEADERS` | `false` | Store a produced record's key and headers instead of dropping them (counted in `felix_kafka_produce_dropped_total`). `true` or `false` (`1` and `0` also work); anything else fails startup. The first stored one moves the logs to storage format v8, which an older build refuses to open, so this is the one-way step. Needs the broker to accept record headers too: see `FELIX_RECORD_HEADERS` and the `record_headers` fleet feature. |
+| `FELIX_KAFKA_RECORD_HEADERS` | `false` | Store a produced record's key and headers instead of dropping them (counted in `felix_kafka_produce_dropped_total`). `true` or `false` (`1` and `0` also work); anything else fails startup. Needs the broker to accept record headers too: see `FELIX_RECORD_HEADERS` and the `record_headers` fleet feature. |
 | `FELIX_KAFKA_AUTH_TIMEOUT_MS` | `10000` | How long a Kafka connection has to finish SASL. Until it does, each request is capped at 64 KiB. A connection past the deadline is closed and counted under `reason="auth_timeout"`, an oversized unauthenticated request under `reason="unauthenticated_frame_size"`. Does not apply with `FELIX_KAFKA_ANONYMOUS_TENANT`, where every connection starts authenticated. |
 | `FELIX_REGION_BRIDGES` | unset | The same allowlist as the control plane's. A broker forwards a request to a shard's leader only in its own `FELIX_REGION_ID` or a region it has a bridge to, and refuses the rest as `shard_unavailable` with reason `region_not_routable`. Unset forwards within the broker's own region only. A malformed pair fails startup. |
 | `FELIX_NODE_TOKEN` / `FELIX_NODE_TOKEN_FILE` | unset | Access credential this broker presents to the control plane, on every call including the metadata feeds it seeds from (which require `node.view:cluster:*`). Required with `FELIX_NODE_ID`. A standalone broker may omit it, but then its sync is refused and it says so at startup. The file form is re-read every 30s, on a standalone broker as on a cluster member, so whatever mints the credential (a Vault agent, SPIRE, a sidecar) can rotate it without a restart. A replacement that is already expired is declined rather than adopted. A broker joining a cluster refuses to start with an expiring token supplied by value and no refresh file, because nothing could then renew it. |
@@ -2498,7 +2492,7 @@ absent. They are listed in that script rather than here.
 | `FELIX_INTERNAL_RECONNECT_BASE_MS` | `50` | First reconnect backoff after losing a peer. |
 | `FELIX_INTERNAL_RECONNECT_MAX_MS` | `5000` | Backoff ceiling. |
 | `FELIX_PUBLISH_QUORUM_TIMEOUT_MS` | `5000` | Longest a `Quorum` publish waits for a majority before failing. |
-| `FELIX_QUORUM_READS` | `majority` | How a get or counter get on a replicated `Quorum` cache confirms this broker still leads once the fleet has finalized `lease_free_reads`: `majority`, a round of fences its replicas answer (`docs/replication-design.md`, "Reads without the lease"), or `lease`, the faster path that trusts the lease and is only as safe as the clocks. Before the finalize every read is on the lease whatever this says. With `lease` the broker does not report `lease_free_reads`, so the fleet cannot finalize it while the broker serves, and once it is finalized the broker is refused at registration. Also bounds the round by `FELIX_PUBLISH_QUORUM_TIMEOUT_MS`. |
+| `FELIX_QUORUM_READS` | `majority` | Decides whether the broker reports the `lease_free_reads` fleet feature: `majority` reports it, `lease` does not, so the fleet cannot finalize the feature while such a broker serves, and once it is finalized the broker is refused at registration. It picks no read path: on a Raft shard every `Quorum` read confirms leadership with a read-index round. Also bounds the round by `FELIX_PUBLISH_QUORUM_TIMEOUT_MS`. |
 | `FELIX_SHARD_ENGINE` | unset | Retired: durable stream and cache shards run only on Raft, one Raft group per shard (`docs/per-shard-raft.md`). `hybrid` stops startup with a message saying so, and anything else but `raft` is refused too; `raft` or unset start, and a set value is reported at start as retired. A broker with `FELIX_NODE_ID` needs the `raft` cargo feature (on by default) and `FELIX_INTERNAL_BIND`, and refuses to start naming what is missing. One with `FELIX_NODE_ID` and no `FELIX_DURABLE_STORAGE_DIR` starts, runs no Raft group, and is given only in-memory stream shards (`docs/control-plane.md`, "Nodes without durable storage"). A standalone broker, one with no `FELIX_NODE_ID`, runs each durable shard as a Raft group of one; without durable storage it keeps everything in memory and runs no engine. A Raft broker with `FELIX_DURABLE_STORAGE_DIR` set always opens its cache on that directory; one whose cache store keeps no logs refuses to start, since a Raft cluster has no in-memory cache. Every registering broker is compared with the engine the control plane recorded. A broker that shares a durable stream shard with a peer of an older build on the hybrid closes the shard and refuses every request for it with "the shard's brokers run different shard engines", and counts it in `felix_broker_shard_engine_refused_total`. |
 | `FELIX_SHARD_RAFT_LEASE_MS` | `1500` | On a Raft shard, how long after a majority of the group last answered its leader the leader still acknowledges a publish to a `Leader` stream from its own log, without waiting for the followers. A leader that is its group's only voter needs no answer and acknowledges from its own log for as long as it stays the only voter. Outside that time the publish is answered as a publish to a `Quorum` stream is: once a majority has written it under `periodic` fsync, at its commit under `on_commit`. `0` turns the lease acknowledgement off, a sole voter's included, so every `Leader` publish is answered that way; use it on hosts whose VMs can be paused or live-migrated, where a paused leader cannot tell its lease ran out (`docs/per-shard-raft.md`, "Acknowledging a write"). The broker refuses to start with a value over 1636, which could outlast the followers' promise not to elect another leader. A value that is not a whole number is refused too. |
 | `FELIX_SHARD_RAFT_ELECTIONS_AT_ONCE` | `64` | On a broker with Raft shards, how many of its groups may be in an election at once when a storm starts, and where the limit falls back to when elections lose or its vote saves queue up. The rest wait their turn, so when many groups lose their leader together the vote saves of one round finish inside the election timeout. The broker lowers the limit while its vote saves take several times longer than one with the disk to itself, never below 8 (or this value, if lower). While elections win and the saves keep up it may rise to four times this value. Members of groups that took writes go first. `0` takes the bound off (`docs/per-shard-raft.md`, "Many groups electing at once"). A value that is not a whole number is refused. |

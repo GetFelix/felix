@@ -1,0 +1,260 @@
+//! The storage a [`RaftLog`](super::RaftLog) keeps its entries in.
+//!
+//! [`RaftStore`] is every call the adapter makes into its log, at the level
+//! of records: one record per entry, at the offset that is the entry's
+//! index. [`DiskLog`] implements it by handing each call to its own method
+//! of the same name. [`FrameStore`](super::frame_store::FrameStore) keeps the
+//! same records as batch frames.
+
+use std::future::Future;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::disk_log::Refused;
+use crate::disk_log::{PendingAppend, WriteClock, WriterAt};
+use crate::log::{AppendOnlyLog, AppendRecord, FsyncMode, LogRecord, Offset, ReadRange, WrittenBy};
+use crate::{DiskLog, Result};
+
+/// What an append returns: the pending flush and the records back, `None`
+/// when the append does not start at the tail, or the refusal.
+pub(crate) type Appended<P> = std::result::Result<Option<(P, Vec<AppendRecord>)>, Refused>;
+
+/// A log of records that a Raft log can live in.
+///
+/// Positions are record offsets, which equal Raft indexes. An append is
+/// readable when it returns and durable once a flush covers it, and a
+/// flush always covers a prefix of the log.
+pub trait RaftStore: Clone + Send + Sync + 'static {
+    /// An append that was written and not yet known to be durable.
+    type Pending: Send + Sync + 'static;
+
+    fn label(&self) -> &str;
+    fn dir(&self) -> &Path;
+    /// Whether the log was opened to hold a Raft log.
+    fn is_raft_log(&self) -> bool;
+    fn fsync_mode(&self) -> FsyncMode;
+    fn segment_size_bytes(&self) -> u64;
+
+    /// Where the oldest segment starts.
+    fn base_offset(&self) -> Offset;
+    /// The offset the next record gets.
+    fn tail_now(&self) -> Offset;
+    fn tail_offset(&self) -> impl Future<Output = Result<Offset>> + Send;
+    /// Counts cuts and restarts: a read that sees it change may have joined
+    /// records from before one to records from after it.
+    fn cuts(&self) -> u64;
+    fn is_closed(&self) -> bool;
+    fn is_poisoned(&self) -> bool;
+    fn poison(&self, reason: String);
+    /// Run `write`, a change to a file in the log's directory, unless the
+    /// log is closed.
+    fn write_while_open<T>(&self, write: impl FnOnce() -> io::Result<T>) -> Result<T>;
+
+    fn writer_at(&self, offset: Offset) -> impl Future<Output = Result<WriterAt>> + Send;
+    fn last_writer(&self) -> impl Future<Output = Result<Option<(Offset, WriterAt)>>> + Send;
+    fn read_range_with_trims(
+        &self,
+        range: ReadRange,
+    ) -> impl Future<Output = Result<Vec<LogRecord>>> + Send;
+
+    /// Write `records` from `first`. `Ok(None)` when `first` is not the
+    /// tail. A refused write hands the records back when nothing of them
+    /// stayed on disk.
+    fn append_pending_at_timed(
+        &self,
+        first: Offset,
+        records: Vec<AppendRecord>,
+        writers: WrittenBy,
+        clock: Option<&Arc<WriteClock>>,
+    ) -> impl Future<Output = Appended<Self::Pending>> + Send;
+    /// The durable bound that covers `pending` when the log's own syncs are
+    /// all it waits for: not under `OnCommit`, and not for a trim.
+    fn sync_target(&self, pending: &Self::Pending) -> Option<Offset>;
+    /// `pending`'s flush result, if it is known without waiting.
+    fn commit_now(&self, pending: &Self::Pending) -> Option<Result<()>>;
+    /// Wait until the fsync policy is met for `pending`.
+    fn synced(&self, pending: &Self::Pending) -> impl Future<Output = Result<()>> + Send;
+    /// Whether a sync has covered everything below `target`, without
+    /// waiting: `None` while it has not.
+    fn synced_now(&self, target: Offset) -> Option<Result<()>>;
+    /// Call `progress` after every sync that raises the durable bound.
+    /// False when the log does not do that.
+    fn on_durable(&self, progress: impl Fn() + Send + Sync + 'static) -> bool;
+    /// Make everything written durable.
+    fn sync(&self) -> impl Future<Output = Result<()>> + Send;
+
+    /// Remove every record at `offset` and after, durably.
+    fn truncate(&self, offset: Offset) -> impl Future<Output = Result<()>> + Send;
+    /// Drop every record and start again at `base`.
+    fn reset_to(&self, base: Offset) -> impl Future<Output = Result<()>> + Send;
+    /// Keep every record and continue at `first`, past the tail: a re-form
+    /// epoch's start.
+    fn open_gap(&self, first: Offset) -> impl Future<Output = Result<()>> + Send;
+    /// Remove segments wholly below `before`.
+    fn trim_before(&self, before: Offset) -> impl Future<Output = Result<()>> + Send;
+
+    /// The accepted generation, the leader voted for and whether the vote
+    /// is committed.
+    fn accepted_vote(&self) -> (u64, Option<Arc<str>>, bool);
+    fn save_vote(
+        &self,
+        generation: u64,
+        leader: &str,
+        committed: bool,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// The saved commit offset (one past the committed index) and its
+    /// generation.
+    fn committed(&self) -> (Offset, u64);
+    fn save_committed(
+        &self,
+        index: Offset,
+        generation: u64,
+    ) -> impl Future<Output = Result<()>> + Send;
+}
+
+impl RaftStore for DiskLog {
+    type Pending = PendingAppend;
+
+    fn label(&self) -> &str {
+        DiskLog::label(self)
+    }
+
+    fn dir(&self) -> &Path {
+        DiskLog::dir(self)
+    }
+
+    fn is_raft_log(&self) -> bool {
+        self.config().raft_log
+    }
+
+    fn fsync_mode(&self) -> FsyncMode {
+        self.config().fsync_mode
+    }
+
+    fn segment_size_bytes(&self) -> u64 {
+        self.config().segment_size_bytes
+    }
+
+    fn base_offset(&self) -> Offset {
+        DiskLog::base_offset(self)
+    }
+
+    fn tail_now(&self) -> Offset {
+        DiskLog::tail_now(self)
+    }
+
+    fn tail_offset(&self) -> impl Future<Output = Result<Offset>> + Send {
+        AppendOnlyLog::tail_offset(self)
+    }
+
+    fn cuts(&self) -> u64 {
+        DiskLog::cuts(self)
+    }
+
+    fn is_closed(&self) -> bool {
+        DiskLog::is_closed(self)
+    }
+
+    fn is_poisoned(&self) -> bool {
+        DiskLog::is_poisoned(self)
+    }
+
+    fn poison(&self, reason: String) {
+        DiskLog::poison(self, reason);
+    }
+
+    fn write_while_open<T>(&self, write: impl FnOnce() -> io::Result<T>) -> Result<T> {
+        DiskLog::write_while_open(self, write)
+    }
+
+    fn writer_at(&self, offset: Offset) -> impl Future<Output = Result<WriterAt>> + Send {
+        DiskLog::writer_at(self, offset)
+    }
+
+    fn last_writer(&self) -> impl Future<Output = Result<Option<(Offset, WriterAt)>>> + Send {
+        DiskLog::last_writer(self)
+    }
+
+    fn read_range_with_trims(
+        &self,
+        range: ReadRange,
+    ) -> impl Future<Output = Result<Vec<LogRecord>>> + Send {
+        AppendOnlyLog::read_range_with_trims(self, range)
+    }
+
+    fn append_pending_at_timed(
+        &self,
+        first: Offset,
+        records: Vec<AppendRecord>,
+        writers: WrittenBy,
+        clock: Option<&Arc<WriteClock>>,
+    ) -> impl Future<Output = Appended<Self::Pending>> + Send {
+        DiskLog::append_pending_at_timed(self, first, records, writers, clock)
+    }
+
+    fn sync_target(&self, pending: &Self::Pending) -> Option<Offset> {
+        pending.sync_target(self)
+    }
+
+    fn commit_now(&self, pending: &Self::Pending) -> Option<Result<()>> {
+        DiskLog::commit_now(self, pending)
+    }
+
+    fn synced(&self, pending: &Self::Pending) -> impl Future<Output = Result<()>> + Send {
+        DiskLog::synced(self, pending)
+    }
+
+    fn synced_now(&self, target: Offset) -> Option<Result<()>> {
+        DiskLog::synced_now(self, target)
+    }
+
+    fn on_durable(&self, progress: impl Fn() + Send + Sync + 'static) -> bool {
+        DiskLog::on_durable(self, progress)
+    }
+
+    fn sync(&self) -> impl Future<Output = Result<()>> + Send {
+        DiskLog::sync(self)
+    }
+
+    fn truncate(&self, offset: Offset) -> impl Future<Output = Result<()>> + Send {
+        AppendOnlyLog::truncate(self, offset)
+    }
+
+    fn reset_to(&self, base: Offset) -> impl Future<Output = Result<()>> + Send {
+        DiskLog::reset_to(self, base)
+    }
+
+    fn open_gap(&self, first: Offset) -> impl Future<Output = Result<()>> + Send {
+        DiskLog::open_gap(self, first)
+    }
+
+    async fn trim_before(&self, before: Offset) -> Result<()> {
+        DiskLog::trim_before(self, before).await.map(drop)
+    }
+
+    fn accepted_vote(&self) -> (u64, Option<Arc<str>>, bool) {
+        DiskLog::accepted_vote(self)
+    }
+
+    fn save_vote(
+        &self,
+        generation: u64,
+        leader: &str,
+        committed: bool,
+    ) -> impl Future<Output = Result<()>> + Send {
+        DiskLog::save_vote(self, generation, leader, committed)
+    }
+
+    fn committed(&self) -> (Offset, u64) {
+        DiskLog::committed(self)
+    }
+
+    fn save_committed(
+        &self,
+        index: Offset,
+        generation: u64,
+    ) -> impl Future<Output = Result<()>> + Send {
+        DiskLog::save_committed(self, index, generation)
+    }
+}

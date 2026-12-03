@@ -1,17 +1,13 @@
 //! Followers keep the generation that wrote each record, never their own.
-//! The logs here are on segment format v9, where each record carries one.
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use felix_storage::log::{FsyncMode, LogConfig, LogRecord};
+use felix_storage::log::{FsyncMode, LogConfig, LogRecord, UNKNOWN_WRITER};
 use felix_wire::internal::GenerationStart;
 use tempfile::TempDir;
 
 use super::*;
 use crate::durable::DurableStorage;
 
-/// A stream log whose segments are v9 from offset 1.
-async fn v9_log(shard: u32) -> (StreamLog, TempDir) {
+/// A stream log holding one record of an unknown writer at offset 0.
+async fn stream_log(shard: u32) -> (StreamLog, TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let storage = DurableStorage::open(
         dir.path(),
@@ -24,13 +20,9 @@ async fn v9_log(shard: u32) -> (StreamLog, TempDir) {
         },
     )
     .expect("storage");
-    let open = Arc::new(AtomicBool::new(true));
-    storage.record_generations_when(move || open.load(Ordering::Acquire));
     let log = storage
         .open_stream(TENANT, NAMESPACE, STREAM, shard)
         .expect("open the shard log");
-    // Only a segment started after the gate opened is v9. This record fills
-    // the first one, so everything after it lands in v9 segments (offset 0).
     log.append(&[Bytes::from(vec![0u8; 512])])
         .await
         .expect("filler");
@@ -51,7 +43,7 @@ async fn read_all(log: &StreamLog) -> Vec<LogRecord> {
     log.read_from(0, 1 << 20).await.expect("read")
 }
 
-fn stamps(records: &[LogRecord]) -> Vec<Option<u64>> {
+fn stamps(records: &[LogRecord]) -> Vec<u64> {
     records.iter().map(|record| record.generation).collect()
 }
 
@@ -85,10 +77,19 @@ async fn copy(to: &StreamLog, records: &[LogRecord]) -> std::result::Result<Appl
     .expect("apply")
 }
 
+/// A log holding `values` from offset 1, written by `generation`. A log
+/// that is not a Raft log stamps only what a sender names.
 async fn leader_of(values: &[&str], generation: u64) -> (StreamLog, TempDir) {
-    let (log, dir) = v9_log(0).await;
-    lead(&log, generation).await;
-    log.append(&batch(values)).await.expect("append");
+    let (log, dir) = stream_log(0).await;
+    let written: Vec<LogRecord> = batch(values)
+        .into_iter()
+        .zip(1u64..)
+        .map(|(payload, offset)| LogRecord {
+            payload,
+            ..record(offset, generation)
+        })
+        .collect();
+    copy(&log, &written).await.expect("applied");
     (log, dir)
 }
 
@@ -102,9 +103,9 @@ async fn a_follower_keeps_the_generation_that_wrote_the_records() {
     let refs: Vec<&str> = values.iter().map(String::as_str).collect();
     let (leader, _l) = leader_of(&refs, 3).await;
     let led = read_all(&leader).await[1..].to_vec();
-    assert_eq!(stamps(&led), vec![Some(3); 10]);
+    assert_eq!(stamps(&led), vec![3; 10]);
 
-    let (follower, _f) = v9_log(1).await;
+    let (follower, _f) = stream_log(1).await;
     copy(&follower, &led[..5]).await.expect("applied");
     follower
         .accept_generation(4, Some("n"))
@@ -113,7 +114,7 @@ async fn a_follower_keeps_the_generation_that_wrote_the_records() {
     follower.record_generation(4, 6).expect("record");
 
     // The other node holds a copy and ships what the follower lacks.
-    let (node, _n) = v9_log(2).await;
+    let (node, _n) = stream_log(2).await;
     copy(&node, &led).await.expect("applied");
     let held = read_all(&node).await[1..].to_vec();
     copy(&follower, &held[5..]).await.expect("applied");
@@ -121,28 +122,30 @@ async fn a_follower_keeps_the_generation_that_wrote_the_records() {
     assert_eq!(stamps(&read_all(&follower).await[1..]), stamps(&led));
 }
 
-/// A batch that does not say who wrote it is refused by a log that stamps,
-/// and nothing is stored.
+/// A batch that does not say who wrote it is stored as written by an
+/// unknown writer, never by a generation the follower leads: a log that is
+/// not a Raft log stamps nothing it cannot vouch for.
 #[tokio::test]
-async fn a_batch_without_writers_is_refused_by_a_stamping_log() {
-    let (follower, _f) = v9_log(0).await;
-    // It leads a generation of its own, which it must not stamp on the copy.
+async fn a_batch_without_writers_is_stored_as_unknown_writers() {
+    let (follower, _f) = stream_log(0).await;
     lead(&follower, 4).await;
     let payloads = batch(&["a", "b"]);
     let checksum = felix_wire::internal::batch_checksum(&payloads, &[], &[], &[]);
-    let refused = apply(&follower, 1, checksum, &payloads, &[], &[], &[], None, None).await;
-    assert!(
-        matches!(refused, Err(BrokerError::WriterUnknown(_))),
-        "{refused:?}"
+    apply(&follower, 1, checksum, &payloads, &[], &[], &[], None, None)
+        .await
+        .expect("apply")
+        .expect("stored");
+    assert_eq!(
+        stamps(&read_all(&follower).await[1..]),
+        vec![UNKNOWN_WRITER; 2]
     );
-    assert_eq!(follower.tail_offset().await.expect("tail"), 1);
 }
 
 /// A writer below the generation of the record before it is a divergence,
 /// and nothing is stored.
 #[tokio::test]
 async fn a_writer_below_the_floor_is_a_divergence() {
-    let (follower, _f) = v9_log(0).await;
+    let (follower, _f) = stream_log(0).await;
     let payloads = batch(&["a", "b", "c"]);
     let checksum = felix_wire::internal::batch_checksum(&payloads, &[], &[], &[]);
     apply(
@@ -187,7 +190,7 @@ async fn a_writer_below_the_floor_is_a_divergence() {
     assert_eq!(follower.tail_offset().await.expect("tail"), 4);
 }
 
-fn record(offset: u64, generation: Option<u64>) -> LogRecord {
+fn record(offset: u64, generation: u64) -> LogRecord {
     LogRecord {
         offset,
         timestamp_micros: 0,
@@ -204,7 +207,7 @@ fn record(offset: u64, generation: Option<u64>) -> LogRecord {
 fn writers_merge_equal_generations_and_start_at_the_first_record() {
     let records: Vec<_> = [(7, 2), (8, 2), (9, 3), (10, 3), (11, 5)]
         .into_iter()
-        .map(|(offset, generation)| record(offset, Some(generation)))
+        .map(|(offset, generation)| record(offset, generation))
         .collect();
     let (runs, covered) = writers_to_wire(&records);
     assert_eq!(runs, vec![start(2, 7), start(3, 9), start(5, 11)]);
@@ -214,11 +217,11 @@ fn writers_merge_equal_generations_and_start_at_the_first_record() {
 #[test]
 fn unstamped_records_go_as_unknown_writers() {
     let records = vec![
-        record(10, None),
-        record(11, None),
-        record(12, Some(2)),
-        record(13, Some(3)),
-        record(14, None),
+        record(10, UNKNOWN_WRITER),
+        record(11, UNKNOWN_WRITER),
+        record(12, 2),
+        record(13, 3),
+        record(14, UNKNOWN_WRITER),
     ];
     let (runs, covered) = writers_to_wire(&records);
     assert_eq!(
@@ -231,32 +234,32 @@ fn unstamped_records_go_as_unknown_writers() {
     assert_eq!((runs, covered), (vec![start(UNKNOWN_WRITER, 14)], 1));
 }
 
-/// Replicas' histories can disagree about records written before v9: one
+/// Replicas' histories can disagree about records of unknown writers: one
 /// labels offset 12 with 5, another with 4. A follower that stamped 12 at 5
 /// and then hears from a leader whose own copies are unstamped must not be
 /// halted below its floor: the leader sends them as unknown writers, and the
 /// follower stores them as such.
 #[tokio::test]
 async fn inherited_records_never_put_a_healthy_follower_below_its_floor() {
-    let (follower, _f) = v9_log(0).await;
+    let (follower, _f) = stream_log(0).await;
     let stamped: Vec<LogRecord> = batch(&["a", "b"])
         .into_iter()
         .zip(1u64..)
         .map(|(payload, offset)| LogRecord {
             payload,
-            ..record(offset, Some(5))
+            ..record(offset, 5)
         })
         .collect();
     copy(&follower, &stamped).await.expect("applied");
 
-    // The new leader holds 3..5 in an older segment, and its history says
+    // The new leader holds 3..5 unstamped, and its history says
     // generation 4 wrote them.
     let inherited: Vec<LogRecord> = batch(&["c", "d"])
         .into_iter()
         .zip(3u64..)
         .map(|(payload, offset)| LogRecord {
             payload,
-            ..record(offset, None)
+            ..record(offset, UNKNOWN_WRITER)
         })
         .collect();
     copy(&follower, &inherited)
@@ -264,7 +267,7 @@ async fn inherited_records_never_put_a_healthy_follower_below_its_floor() {
         .expect("not below the floor");
     assert_eq!(
         stamps(&read_all(&follower).await[1..]),
-        vec![Some(5), Some(5), Some(UNKNOWN_WRITER), Some(UNKNOWN_WRITER)]
+        vec![5, 5, UNKNOWN_WRITER, UNKNOWN_WRITER]
     );
 
     // The floor is still 5: a known writer below it is refused.
@@ -272,7 +275,7 @@ async fn inherited_records_never_put_a_healthy_follower_below_its_floor() {
         .into_iter()
         .map(|payload| LogRecord {
             payload,
-            ..record(5, Some(4))
+            ..record(5, 4)
         })
         .collect();
     assert!(matches!(
@@ -283,7 +286,7 @@ async fn inherited_records_never_put_a_healthy_follower_below_its_floor() {
 
 #[test]
 fn a_fall_cuts_the_batch_before_it() {
-    let records = vec![record(4, Some(3)), record(5, Some(3)), record(6, Some(2))];
+    let records = vec![record(4, 3), record(5, 3), record(6, 2)];
     let (runs, covered) = writers_to_wire(&records);
     assert_eq!(runs, vec![start(3, 4)]);
     assert_eq!(covered, 2);
