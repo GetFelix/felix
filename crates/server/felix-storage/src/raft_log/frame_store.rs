@@ -76,10 +76,11 @@ struct Inner {
     /// the next instead of each starting its own.
     sync_turn: tokio::sync::Mutex<()>,
     /// Serializes a flush's rename of a sealed segment's successor with
-    /// truncation, purges and resets. Lock order: `sync_turn`, this, `log`.
+    /// truncation, purges and resets. Lock order: `sync_turn`, `syncing`,
+    /// this, `log`.
     seal: parking_lot::Mutex<()>,
     /// Held shared by a flush from its fsyncs until a failed one has
-    /// poisoned the log, and exclusively by a rename, after `seal`. Linux
+    /// poisoned the log, and exclusively by a rename, before `seal`. Linux
     /// reports a writeback error to one fsync, so another flush's fsync of
     /// the same file can pass: it must not rename before the poison lands.
     syncing: parking_lot::RwLock<()>,
@@ -497,11 +498,13 @@ impl Inner {
         #[cfg(test)]
         self.park(SealStep::BeforeRename);
         {
+            // A poisoned log never renames: see `sync_now` and `syncing`.
+            // Taken before `seal`, so truncation and purges never wait out
+            // another flush's fsyncs.
+            let _syncing = self.syncing.write();
             let _seal = self.seal.lock();
             #[cfg(test)]
             self.park(SealStep::InRename);
-            // A poisoned log never renames: see `sync_now` and `syncing`.
-            let _syncing = self.syncing.write();
             self.check_usable()?;
             let mut log = self.log.write();
             if !self.poison_on("a seal", log.rename_sealed(seal))? {

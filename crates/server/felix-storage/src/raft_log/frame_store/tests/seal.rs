@@ -273,7 +273,7 @@ fn a_rename_waits_for_a_failed_seal_sync_to_poison_the_log() {
         })
         .await;
         until("a flush at the rename", || {
-            store.seal_reached(SealStep::InRename) > 0
+            store.seal_reached(SealStep::BeforeRename) > 0
         })
         .await;
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -282,6 +282,15 @@ fn a_rename_waits_for_a_failed_seal_sync_to_poison_the_log() {
             0,
             "renamed before the failed sync poisoned the log"
         );
+        // The waiting rename holds no seal lock.
+        tokio::time::timeout(Duration::from_secs(1), store.truncate(u64::MAX))
+            .await
+            .expect("a truncation waited on the failed flush")
+            .expect("truncate");
+        tokio::time::timeout(Duration::from_secs(1), store.trim_before(1))
+            .await
+            .expect("a purge waited on the failed flush")
+            .expect("purge");
 
         store.release_seal(SealStep::SealSyncFailed);
         for flush in flushes {

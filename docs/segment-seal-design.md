@@ -165,7 +165,11 @@ empty file and deleted.
 
 ### The flush sequence
 
-Lock order, everywhere: `sync_turn`, then the seal lock, then `log`.
+Lock order, everywhere: `sync_turn`, then `syncing`, then the seal lock,
+then `log`. A flush holds `syncing` shared from its fsyncs until a failed
+one has poisoned the log, and the rename takes it exclusively before the
+seal lock, so truncation and purges never wait out another flush's
+fsyncs.
 Nothing takes the seal lock while holding `log`, and nothing takes
 `sync_turn` while holding either.
 
