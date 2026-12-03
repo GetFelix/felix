@@ -1,0 +1,123 @@
+//! How far the newest frame segment is known to be synced: the frame log's
+//! durable mark, kept in `frames.mark`.
+//!
+//! A power cut can drop an unsynced page of the newest segment while a later
+//! one lands. Recovery then finds a bad frame with sound-looking bytes after
+//! it, which without the mark reads as rot. Past the mark nothing was ever
+//! reported synced, so damage there is an unfinished write and is cut.
+//!
+//! The rules are the record log's (`disk_log/durable_mark.rs`): written only
+//! after the sync it describes returns, with no sync of its own, so it can
+//! lag after a power cut but never runs ahead; moved back durably when a
+//! truncation cuts below it. See `docs/storage-format.md`, "A Raft log of
+//! frames".
+
+use std::io;
+use std::path::Path;
+
+use crate::disk_log::durable_mark::DurableMark;
+use crate::fs::{File, OpenOptions};
+use crate::io::{sync_data, sync_dir, write_at};
+use crate::segment::frame::FRAME_SEGMENT_HEADER_LEN;
+
+/// Its own name, so a record log's `durable.mark` left in the directory is
+/// never read as one.
+pub(crate) const FILE_NAME: &str = "frames.mark";
+
+/// The mark as stored, or `None` when it is absent or does not decode. Both
+/// mean the strict rules, as for a log written before the mark existed.
+pub(super) fn load(dir: &Path) -> Option<DurableMark> {
+    let bytes = crate::fs::read(dir.join(FILE_NAME)).ok()?;
+    DurableMark::decode(&bytes)
+}
+
+/// Where damage in the segment that starts at index `first` stops being
+/// possible rot. Only the newest segment is judged by it: every older one
+/// was synced whole before the next was created.
+///
+/// A segment newer than the mark's has had nothing synced but its header,
+/// which its creation syncs. A newest segment older than the mark's is
+/// left by a truncation that removed the segments after it, or by an open
+/// that removed an unfinished one; it was synced whole, so it is judged
+/// strictly.
+pub(super) fn unsynced_from(mark: Option<DurableMark>, first: u64) -> Option<u64> {
+    let mark = mark?;
+    if first == mark.segment {
+        Some(mark.synced_bytes.max(FRAME_SEGMENT_HEADER_LEN))
+    } else if first > mark.segment {
+        Some(FRAME_SEGMENT_HEADER_LEN)
+    } else {
+        None
+    }
+}
+
+/// The open mark file of one frame log.
+#[derive(Debug)]
+pub(super) struct MarkFile {
+    file: File,
+    /// The furthest mark written since the last rewind.
+    last: Option<DurableMark>,
+    /// How many times the mark was moved back. A sync point taken before a
+    /// rewind must not record its mark after it.
+    rewinds: u64,
+}
+
+impl MarkFile {
+    /// Open the mark and set it to `mark`, durably. For an open, which has
+    /// just synced the newest segment through `mark`. A created file's name
+    /// is synced too: the repair rule rests on the mark being there after a
+    /// power cut.
+    pub(super) fn open(dir: &Path, mark: DurableMark) -> io::Result<Self> {
+        let path = dir.join(FILE_NAME);
+        let existed = crate::fs::try_exists(&path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        let mut opened = Self {
+            file,
+            last: None,
+            rewinds: 0,
+        };
+        opened.rewind(mark)?;
+        if !existed {
+            sync_dir(dir)?;
+        }
+        Ok(opened)
+    }
+
+    pub(super) fn rewinds(&self) -> u64 {
+        self.rewinds
+    }
+
+    /// Record that a sync covered `mark`, unless a rewind came since
+    /// `rewinds` was read or the mark is already past it. Called only after
+    /// the sync returned. Best effort: a mark that failed to move is only
+    /// behind, which widens what recovery may cut after a power cut.
+    pub(super) fn note(&mut self, mark: DurableMark, rewinds: u64, label: &str) {
+        if rewinds != self.rewinds || self.last >= Some(mark) {
+            return;
+        }
+        match write_at(&self.file, &mark.encode(), 0) {
+            Ok(()) => self.last = Some(mark),
+            Err(err) => {
+                tracing::warn!(log = label, error = %err, "could not update the frame log's durable mark");
+            }
+        }
+    }
+
+    /// Move the mark to `mark` wherever it falls, and sync it. The caller
+    /// synced the log through `mark` first. Called when a truncation cut
+    /// below the mark, before anything is appended past the cut: a mark left
+    /// past it would make the next open refuse a tail it could repair.
+    pub(super) fn rewind(&mut self, mark: DurableMark) -> io::Result<()> {
+        self.rewinds += 1;
+        self.last = None;
+        write_at(&self.file, &mark.encode(), 0)?;
+        sync_data(&self.file)?;
+        self.last = Some(mark);
+        Ok(())
+    }
+}

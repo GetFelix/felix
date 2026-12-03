@@ -94,6 +94,7 @@ a segment, should be rejected on its first four bytes rather than misparsed.
     raft-reform-alone                        ← a standalone group's own re-form plan
     raft-snapshot                            ← a Raft group's snapshot
     durable.mark                             ← how far the active segment was synced
+    frames.mark                              ← a frame log's durable mark: how far its newest segment was synced
     poisoned                                 ← only after a failed fsync: the mark as of the failure
     producers                                ← producer snapshot, when any producer wrote here
     head                                     ← trim records' head entries, written at every rollover
@@ -933,7 +934,8 @@ to frames instead of records, so the unit kept or dropped is a whole batch:
 - A verified frame of the wrong shape (`FrameShape`) or a falling generation
   is never repaired.
 - A zero-filled tail and damage past the durable mark are repaired, as for
-  records.
+  records. A Raft log of frames keeps its mark in `frames.mark` (see the
+  next section).
 
 The writer repairs the file when it reopens a scanned segment: it cuts the
 file to the last whole frame and syncs before anything is appended. No byte
@@ -967,6 +969,23 @@ named `<first index, 20 digits>.frames` with the index beside it as
   no gap segments.
 - **A segment is synced before the next is created.** So only the newest
   segment can have a torn tail. A sealed segment with one fails the open.
+- **A durable mark says how far the newest segment was synced.**
+  `frames.mark` has the layout of [`durable.mark`](#durablemark-how-far-the-log-was-synced),
+  with the segment named by its first index. It is written after each sync
+  returns, with no sync of its own, so after a power cut it can lag but
+  never runs ahead. The open reads it before the scan. In the newest
+  segment, damage at or past the mark is a torn tail and is cut, even with
+  sound frames after it: a power cut can drop one unsynced page and keep a
+  later one. A newest segment newer than the mark's had only its header
+  synced, and that header is synced when the segment is created. Damage
+  before the mark, damage in any older segment, and a newest segment older
+  than the mark's (left when a truncation removed later segments) follow
+  the strict rules. A missing or unreadable mark also means the strict
+  rules. The open rewrites the mark, synced, once the tail is repaired.
+  A truncation moves it back to the cut, synced, before it returns, so
+  nothing is appended past the cut while the mark is still past it. A
+  separate name keeps a record log's `durable.mark` from being read as
+  one.
 - **Sealed segments open by their tail.** Their index is loaded and only
   the frames after its last entry are checked, as for record segments; a
   missing or stale index, or a tail that does not check out, costs a full
