@@ -62,20 +62,18 @@ pub async fn publish(
    per-connection in `stream_cache: Mutex<StreamShardCache>` so repeat
    publishes to the same stream skip re-hashing.
 
-2. **Encoding.** Publishes are binary-encoded by default, acked or not. With
+2. **Encoding.** Every publish is binary-encoded, acked or not. With
    `ack == AckMode::None` that is `felix_wire::binary::encode_publish_batch`
    (flag `0x0001`). With `PerMessage`/`PerBatch` it is
    `encode_acked_publish_batch_bytes` (flags `0x0001 | 0x0008`), which prefixes
    the same body with a `request_id` and the ack mode. The broker replies with a
-   binary ack frame (`0x0010`) rather than a JSON `PublishOk`/`PublishError`,
-   but only when the broker advertised `0x0008` during the auth handshake.
-   Otherwise the acked publish falls back to `publish_batch_json`. If
-   you want JSON instead (debugging, a client that hasn't implemented the binary
-   decoder), call `publish_json`/`publish_batch_json` explicitly. See
+   binary ack frame (`0x0010`), not a JSON `PublishOk`/`PublishError`. A batch
+   for a named shard (`publish_on_shard`) also sets `EXTENDED` with
+   `EXT_PUBLISH_SHARD`, which the client sends only after the broker answered it
+   in `auth_ok`. See
    [Wire Protocol](/architecture/wire-protocol/#binary-publish-batch-encoding).
 
-   Both encodings converge on the same handler: the binary path decodes the frame
-   and then calls `handle_publish_batch_message` with `AckEncoding::Binary`, so
+   The binary path decodes the frame and calls `handle_publish_batch_message` with `AckEncoding::Binary`, so
    admission, authorization, overload shedding and commit-ack semantics are shared
    and only the reply framing differs. The encoding travels with the publish job
    because a commit ack is sent by the task that settles the job, long after the
@@ -405,7 +403,7 @@ Publishing one message to a stream with 3 active subscribers, unacked,
 
 | You want to... | Look at |
 |---|---|
-| Change how publishes are encoded (binary vs JSON, new wire format) | `crates/sdk/felix-client/src/publish.rs` (`publish`) and `publish/send.rs` (encoding and the JSON fallback), `crates/protocol/felix-wire/src/client/` |
+| Change how publishes are encoded (new wire format) | `crates/sdk/felix-client/src/publish.rs` (`publish`) and `publish/send.rs` (encoding), `crates/protocol/felix-wire/src/client/` |
 | Change client-side publish backpressure | `PublishAdmission` in `crates/sdk/felix-client/src/publish/admission.rs`; `publish_queue_depth`/`publish_inflight_bytes` in `crates/sdk/felix-client/src/config.rs` |
 | Change broker ingest admission/shedding behavior | `EnqueuePolicy` in `handlers/publish/ack.rs` and `enqueue_publish()` in `handlers/publish/ingress.rs` |
 | Change routing or stream resolution/caching | `resolve_route` in `handlers/publish/route.rs`, `StreamHandleCache` in `handlers/publish/stream_cache.rs`; `StreamHandle` and `resolve_stream_handle` in `crates/server/felix-broker/src/broker/shards.rs` |

@@ -920,6 +920,194 @@ scans the active segment in full and rewrites its index, so that costs nothing.
 A torn final entry, the signature of a crash mid-append, is tolerated on load:
 the file is read up to the last whole entry.
 
+## Batch frames
+
+A Raft log will store one frame per Raft entry instead of one record per
+entry. A frame is a whole batch: its Raft index, its leader's generation,
+the offset of its first record and how many records it holds. A record's
+offset is the frame's base offset plus its position in the frame, so the
+offset and the Raft index are separate numbers. The design is in
+[`raft-batch-entries-design.md`](raft-batch-entries-design.md).
+
+The frame format, its scan, reader, writer and index are built
+([`segment/frame.rs`](../crates/server/felix-storage/src/segment/frame.rs)).
+No log writes frames yet: `raft_log` still stores records as described in
+[Records as Raft entries](#records-as-raft-entries).
+
+### Frame segment header (36 bytes)
+
+A frame segment is a version 9 segment with flag bit 1 (`FRAMES_FLAG`) set.
+A build that reads only records refuses the flag as `SegmentFlags`, and the
+frame reader refuses a segment without it.
+
+| Offset | Size | Field | Value |
+| --- | --- | --- | --- |
+| 0 | 4 | `magic` | `0x464C5347` (`"FLSG"`) |
+| 4 | 2 | `version` | `9` |
+| 6 | 2 | `flags` | `2` (`FRAMES_FLAG`); any other value is rejected |
+| 8 | 8 | `base_offset` | no frame in the segment holds an offset below it |
+| 16 | 8 | `created_at_micros` | wall clock at creation, informational |
+| 24 | 8 | `first_index` | Raft index of the segment's first frame |
+| 32 | 4 | `header_crc` | CRC-32 (IEEE) over bytes `0..32` |
+
+The header is synced, with its directory entry, before any frame is
+written. Damage to it is always an error.
+
+### Frame
+
+| Offset | Size | Field | Value |
+| --- | --- | --- | --- |
+| 0 | 4 | `word` | kind code in bits 31..28, bit 27 for a producer tag, bytes after this word in bits 26..0 |
+| 4 | 8 | `index` | Raft index |
+| 12 | 8 | `generation` | the leader's term plus one |
+| 20 | 8 | `base_offset` | offset of the first record; for a frame with none, the next offset |
+| 28 | 4 | `count` | records in the frame |
+| 32 | 4 | `stream` | always `0`; reserved for groups that hold several streams |
+| 36 | t | kind tag | see below |
+| 36+t | 4 | `header_crc` | CRC-32 over bytes `0..36+t` |
+| 40+t | 4 | `checksum` | CRC-32 over bytes `0..40+t` and the body |
+| 44+t | n | body | `count` records, or one opaque body for a kind that holds none |
+
+| Code | Kind | Count | Tag |
+| --- | --- | --- | --- |
+| 1 | data | 1 or more | with bit 27, 16 bytes: producer id and first sequence |
+| 2 | commit | exactly 1 | none |
+| 3 | cache | 1 or more | none |
+| 4 | blank | 0 | none |
+| 5 | membership | 0 | none; the body is the engine's |
+| 6 | trim | 0 | 8 bytes: the floor, an offset |
+| 7 | group | 0 | none |
+| 8 | refused | 0 | 8 bytes: the conditional batch's expected offset |
+| 9 | piece | exactly 1 | 28 bytes: producer id, sequence, position (u32), length (u32), flags (u32, bit 0 conditional) |
+
+A piece frame holds one record of a batch the Raft path still stores as an
+entry per record: an idempotent producer's batch of more than one record,
+or a conditional batch. It keeps the record's place in its batch, so a
+reader still treats a conditional batch as data only once its last piece is
+in. It goes once a publish is one entry, before format v9 freezes. The tag
+has one encoding: a flag bit other than bit 0, a position outside the
+batch, a producer or sequence on a conditional piece, or a producer's batch
+of one record (which is a data frame) is refused when written and when
+read.
+
+Each record in a frame is a 20-byte header and its body:
+
+| Offset | Size | Field | Value |
+| --- | --- | --- | --- |
+| 0 | 4 | `word` | bit 31 publisher, bit 30 key and headers, body length in bits 29..0 |
+| 4 | 4 | `headers_len` | bytes of key and headers at the front of the body; `0` without bit 30 |
+| 8 | 4 | `position` | the record's place in the frame, from 0 |
+| 12 | 8 | `timestamp_micros` | |
+| 20 | n | body | key and headers, payload, then with bit 31 the publisher and its length byte |
+
+Twenty bytes is the smallest record, which is what bounds how many offsets
+one frame can hand out (the restore time line in the design).
+
+A frame is checked whole. The header checksum is verified before the
+length is used, the frame checksum covers every record, and the records
+must fill the body exactly, each at its own position, with the count the
+kind allows. A frame for a stream other than 0 is refused, since its
+offsets would read as this stream's. From frame to frame the index rises by
+exactly one, the base offset never falls below the end of the frame before
+it (it may jump forward, as at a re-form), and the generation never falls.
+
+### Frame index
+
+`<id>.index` beside a frame segment has the record index's 24-byte header
+with `flags` set to `FRAMES_FLAG` and the segment's `first_index` in the
+spare word, and 24-byte entries: `index`, `base_offset`, `position`. Both
+numbers rise along the file, so one index answers a read by Raft index and
+a read by offset. Frames that hold no record share their base offset with
+the next frame, so base offsets only have to not fall. Entries follow the
+record index's spacing rule and are never trusted: an index for another
+segment is not loaded, an entry out of order or at or past the segment's
+last whole frame is dropped, and a scan rebuilds the index from the frames.
+Before a read starts at an entry it checks that a frame with the entry's
+index and base offset begins there; if not, the read walks from the
+segment's first frame instead.
+
+A read by offset seeks to the last entry at or below the offset, steps over
+frames by their headers alone, and reads the frame holding the offset in
+full to verify its checksum. A read that starts inside a frame gets the
+rest of it.
+
+### Recovering a frame segment
+
+The scan applies the rules in [What recovery may repair](#what-recovery-may-repair)
+to frames instead of records, so the unit kept or dropped is a whole batch:
+
+- A file that ends inside a frame whose header verified (between records,
+  or inside the last record) is `Truncated`. So is a file that ends with
+  fewer bytes than the smallest frame (44) left, since no whole frame fits
+  there. The frame and everything after it are dropped, and the log ends at
+  the previous whole frame.
+- A file that ends inside the header the kind bits ask for, with at least
+  44 bytes left, is `FrameHeaderCut`. The kind bits are not verified, so a
+  whole acknowledged frame with a rotted kind looks the same. It is repaired
+  only with `repair_checksum_tail`.
+- An unknown kind code or a bad header checksum (`FrameKind`,
+  `FrameHeaderChecksum`) is repaired only with `repair_checksum_tail` and
+  only when the file ends within the 44 bytes of a header.
+- A frame that is all there and does not verify (`FrameChecksum`), that
+  breaks the index or offset order (`IndexOutOfOrder`, `OffsetOutOfOrder`),
+  or whose offsets would run past `u64::MAX` (`OffsetOverflow`) is repaired
+  only with `repair_checksum_tail` and only as the last frame. The writer
+  refuses a frame whose offsets would wrap.
+- A verified frame of the wrong shape (`FrameShape`) or a falling generation
+  is never repaired.
+- A zero-filled tail and damage past the durable mark are repaired, as for
+  records.
+
+The writer repairs the file when it reopens a scanned segment: it cuts the
+file to the last whole frame and syncs before anything is appended. No byte
+before that point is changed, and no frame's index or offsets are
+rewritten.
+
+### A Raft log of frames
+
+`raft_log::frame_log` keeps a Raft log as a directory of frame segments,
+named `<first index, 20 digits>.frames` with the index beside it as
+`.fidx`. The Raft log does not use it yet; it still writes records.
+
+- **Every base offset is derived.** An entry's base offset is the previous
+  entry's base plus its record count, or plus one when it holds no record,
+  so offsets still equal indexes. An append stamped with any other base is
+  refused before anything is written, and a segment whose header does not
+  start at the previous segment's next index and derived offset fails the
+  open. Only an empty log's start and a restart after a snapshot set a base
+  that is not derived.
+- **A segment is synced before the next is created.** So only the newest
+  segment can have a torn tail. A sealed segment with one fails the open.
+- **Sealed segments open by their tail.** Their index is loaded and only
+  the frames after its last entry are checked, as for record segments; a
+  missing or stale index, or a tail that does not check out, costs a full
+  scan.
+- **Truncation goes from the end.** Segments wholly past the cut are
+  removed newest first, each removal synced, then the segment holding the
+  cut is cut at a frame boundary and synced. A crash leaves a prefix,
+  never a hole, and nothing removed comes back.
+- **Purge goes from the front.** The caller stores its purged id first.
+  Sealed segments whose every entry is at or below it are removed oldest
+  first, each removal synced; frames at or below it left in a kept segment
+  are never read. The open finishes an interrupted purge the same way.
+- **A restart follows a purge past the end.** The new segment, at the
+  snapshot's next index and next offset, is created and synced before the
+  old ones go, and it must not start below the log's next offset. A gap
+  between segments is accepted only when the purged id covers it. An open
+  whose log ends at or below the purged id restarts it at the start the
+  caller gives (the snapshot's), so a crash before the restart began does
+  not leave a log that refuses the next entry.
+- **A read by offset returns a conditional batch only whole.** A read that
+  starts inside one goes back to its first piece, and one whose first
+  pieces were purged reads as trimmed. A page that ends inside one reads
+  only the rest of that batch. A batch cut short by a leader change is
+  never returned, and one whose last piece is not in the log yet is held
+  back.
+- **A newest segment whose creation never finished is removed.** A
+  segment's header is synced before any frame goes after it, so a newest
+  file shorter than a header, or exactly a header that does not decode,
+  holds no frame. Any other segment like it fails the open.
+
 ## Known-generations file
 
 `<id>.gen` names where a sealed v9 segment's first and last known
@@ -971,6 +1159,14 @@ delete the file and sync the directory first.
 | A publisher or a key-and-headers block that does not fit its body | `RecordPublisher`, `RecordHeaders` |
 | Offset gap within a segment | `OffsetOutOfOrder` |
 | A v9 record whose generation is below the record before it, in its segment or the one before | `GenerationFell` |
+| A frame segment header without exactly `FRAMES_FLAG` | `SegmentFlags` |
+| An unknown frame kind code | `FrameKind`: the header length is unknown, so its checksum cannot be checked |
+| Bad frame header CRC, bad frame CRC | `FrameHeaderChecksum`, `FrameChecksum` |
+| A frame over `MAX_FRAME_BYTES` | `FrameTooLarge`, raised before any allocation |
+| A verified frame whose records do not fill it, whose count does not fit its kind, or whose stream is not 0 | `FrameShape` |
+| A frame whose index is not one past the frame before | `IndexOutOfOrder` |
+| A file ending inside the header an unverified kind asks for, with a whole frame's worth of bytes left | `FrameHeaderCut` |
+| A frame whose offsets would run past `u64::MAX` | `OffsetOverflow` |
 
 Every error carries a `CorruptionSite` naming the shard, segment id and byte
 position, because "corruption detected" is not enough to act on at 3am.
@@ -1147,7 +1343,7 @@ encode_record(offset = 7, timestamp = 9, trim payload = "hi", trim floor = 5):
 | 6 | Publishers: bit 27 and a trailer on the body. Written only to hold a record with one, once publishers are enabled; every older segment is read unchanged, and a record without a publisher is byte for byte a v5 record. |
 | 7 | Trim records: bits 29 and 28 together, and an 8-byte floor tag. Written only to hold one; every older segment is read unchanged, and every other record is byte for byte what v6 wrote. |
 | 8 | Keys and headers: bit 26 and a length-prefixed block at the front of the body. Written only to hold a record with one; every older segment is read unchanged, and a record without a key or headers is byte for byte what v7 wrote. |
-| 9 | Generations: an 8-byte generation in every record header (28 → 36 bytes). Membership, counter delta, counter checkpoint and group records. Batch pieces (bits 31 and 30, a 24-byte tag), written only by a Raft log, as are group records. Written by stream logs once the fleet finalizes `record_generations`; membership and counter records are not written yet. Every older segment is read unchanged. Conditional pieces (bits 31 and 28, an 8-byte tag), Raft logs only, not written yet. |
+| 9 | Generations: an 8-byte generation in every record header (28 → 36 bytes). Membership, counter delta, counter checkpoint and group records. Batch pieces (bits 31 and 30, a 24-byte tag), written only by a Raft log, as are group records. Written by stream logs once the fleet finalizes `record_generations`; membership and counter records are not written yet. Every older segment is read unchanged. Conditional pieces (bits 31 and 28, an 8-byte tag), Raft logs only, not written yet. | Frame segments (flag bit 1): one batch frame per Raft entry, written by nothing yet.
 
 A v1 segment is rejected on open with `CorruptionKind::SegmentVersion`, naming
 the version found. v1 was only ever written by unreleased builds, so the
@@ -1172,6 +1368,7 @@ would misparse every field after the length.
 | Limit | Value | Why |
 | --- | --- | --- |
 | `MAX_PAYLOAD_BYTES` | 64 MiB | Bounds the allocation a corrupt length field can request |
+| `MAX_FRAME_BYTES` | 64 MiB | Bounds the allocation a corrupt frame length can request; a Raft append is capped lower, at 32 MiB |
 | `MAX_PUBLISHER_BYTES` | 255 | The publisher's length is one byte; it is a principal id, never a token |
 | Body of a record with a key and headers | `MAX_PAYLOAD_BYTES` − 1 | Bit 26 over a zero length is the legacy 2^26-byte body, so a body with headers never reaches it |
 | Max records per segment | `u64` offsets, so effectively unbounded | Rollover is driven by size, not count |
@@ -1281,7 +1478,8 @@ acknowledged, and whether retention is held at that offset.
 24   4  crc          u32  crc32 over bytes 0..24
 ```
 
-Written through a temporary, an fsync, a rename and a directory sync. A raised
+Written through a temporary, an fsync, a rename and a directory sync, except
+for a Raft log's version 3 below. A raised
 generation is on disk before the batch that raised it is stored or
 acknowledged, so a leader this broker has seen replaced is refused after a
 restart too, whatever the routing view says by then.
@@ -1314,6 +1512,29 @@ generation of the committed record before the checksum:
 Every other log, and a Raft log with no committed id yet, writes version 1,
 so those files are unchanged for older builds.
 See "Records as Raft entries" above for how an open uses the generation.
+
+From its first saved committed id on, a Raft log writes version 3 instead:
+two slots, at bytes 0 and 4096, each in a block of its own. The file is
+created whole through a temporary as above. After that, a write overwrites
+the slot that does not hold the highest sequence, in place, with one
+higher, and syncs only the file's data. The size and blocks never change,
+so the write needs no rename, no directory sync and no journal commit.
+An open reads the slot that decodes with the higher sequence. A torn write
+damages only the slot it was writing, which holds an older state, so the
+open reads the state before it, which was synced. A file where neither
+slot decodes fails the open. A build that predates version 3 cannot read
+it.
+
+```text
+ 0   4  magic        u32  "FLRS"
+ 4   2  version      u16  3
+ 6   2  flags        u16  bit 0: retention held at the commit offset
+ 8   8  generation   u64  highest generation accepted
+16   8  commit       u64  one past the last record known committed
+24   8  committed    u64  generation of the record at commit - 1, zero if none
+32   8  sequence     u64  rises by one per write
+40   4  crc          u32  crc32 over bytes 0..40
+```
 
 The flags were a reserved zero before the hold was recorded, and no build
 checked them, so a file without the flag reads as not held and an older build

@@ -263,6 +263,47 @@ fn binary_publish_batch_frame(
     Frame::decode(bytes).expect("decode frame")
 }
 
+/// One record in an acked batch, answered with a binary ack for `request_id`.
+fn binary_acked_publish_frame(
+    request_id: u64,
+    tenant_id: &str,
+    namespace: &str,
+    stream: &str,
+    payload: &[u8],
+) -> Frame {
+    let bytes = felix_wire::binary::encode_acked_publish_batch_bytes(
+        request_id,
+        felix_wire::AckMode::PerBatch,
+        tenant_id,
+        namespace,
+        stream,
+        &[payload.to_vec()],
+    )
+    .expect("encode acked batch");
+    Frame::decode(bytes).expect("decode frame")
+}
+
+async fn write_acked_publish(
+    send: &mut quinn::SendStream,
+    request_id: u64,
+    stream: &str,
+    payload: &[u8],
+) -> Result<()> {
+    let frame = binary_acked_publish_frame(request_id, "t1", "default", stream, payload);
+    crate::serving::quic::codec::write_frame(send, &frame).await
+}
+
+async fn read_publish_ack(
+    recv: &mut quinn::RecvStream,
+    max_frame_bytes: usize,
+    scratch: &mut crate::serving::quic::FrameScratch,
+) -> Result<felix_wire::binary::PublishAck> {
+    let frame = crate::serving::quic::read_frame_limited_into(recv, max_frame_bytes, scratch)
+        .await?
+        .context("the stream ended before the publish was answered")?;
+    Ok(felix_wire::binary::decode_publish_ack(&frame)?)
+}
+
 async fn run_control_loop_with_frames(
     broker: Arc<Broker>,
     auth: Arc<BrokerAuth>,

@@ -447,10 +447,18 @@ async fn serve_stream(
                 .lock()
                 .unwrap()
                 .push(batch.batch.record_headers.clone().unwrap_or_default());
-            seen.batches
-                .lock()
-                .unwrap()
-                .push((batch.batch.key.clone(), batch.batch.payloads.clone()));
+            if batch.batch.shard.is_some() {
+                seen.named.lock().unwrap().push((
+                    "publish_batch",
+                    batch.batch.shard,
+                    batch.batch.payloads.iter().map(|p| p.to_vec()).collect(),
+                ));
+            } else {
+                seen.batches
+                    .lock()
+                    .unwrap()
+                    .push((batch.batch.key.clone(), batch.batch.payloads.clone()));
+            }
             if let Some(producer) = batch.producer {
                 seen.batch_streams
                     .lock()
@@ -498,6 +506,10 @@ async fn serve_stream(
                     felix_wire::KNOWN_FLAGS,
                     if seen.record_headers.load(Ordering::SeqCst) {
                         felix_wire::EXT_RECORD_HEADERS
+                    } else {
+                        0
+                    } | if seen.explicit_shard.load(Ordering::SeqCst) {
+                        felix_wire::EXT_PUBLISH_SHARD
                     } else {
                         0
                     },
@@ -556,29 +568,6 @@ async fn serve_stream(
                     producer_id: seen.next_producer.fetch_add(1, Ordering::SeqCst),
                 };
                 write_message(&mut *send.lock().await, answer).await?;
-            }
-            // The script's error is the answer; anything else is success.
-            Message::PublishBatch {
-                payloads,
-                shard,
-                request_id,
-                ..
-            } => {
-                seen.publishes.fetch_add(1, Ordering::SeqCst);
-                seen.named
-                    .lock()
-                    .unwrap()
-                    .push(("publish_batch", shard, payloads));
-                if let Some(request_id) = request_id {
-                    let answer = match script(request_id) {
-                        error @ Message::PublishError { .. } => error,
-                        _ => Message::PublishOk {
-                            request_id,
-                            offset: None,
-                        },
-                    };
-                    write_message(&mut *send.lock().await, answer).await?;
-                }
             }
             // The script's `not_leader` or error is the answer; anything else
             // commits at offset 7.

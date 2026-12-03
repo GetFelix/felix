@@ -134,8 +134,9 @@ one more layout. The word's first bit puts a block holding a record's key and
 headers in front of each record of a publish or event batch. It is negotiated
 with `client_flags_ext` on `auth` and `server_flags_ext` on `auth_ok`. A single
 broker serves it, and a cluster does once its fleet finalizes `record_headers`
-(see [Upgrades and compatibility](/deployment/upgrades/#record_headers)). The block layout and the rules are in
-`docs/protocol.md`, under "Extended frames and record headers".
+(see [Upgrades and compatibility](/deployment/upgrades/#record_headers)). The second
+bit lets a publish batch name its shard, and a broker always serves it. The block layout
+and the rules are in `docs/protocol.md`, under "Extended frames and record headers".
 
 **length (u32, big-endian)**
 
@@ -161,63 +162,24 @@ groups, idempotent producers and shard queries, is in
 
 #### Publish
 
-Single-message publish.
+A publish is not a JSON message. Every publish is a
+[binary batch frame](#binary-publish-batch-encoding), plain, keyed,
+acknowledged or idempotent. A broker answers a JSON `publish` or `publish_batch`
+with `unsupported`, naming the `request_type` and `request_id`, and keeps the
+stream open.
 
-```json
-{
-  "type": "publish",
-  "tenant_id": "string",
-  "namespace": "string",
-  "stream": "string",
-  "payload": "base64",
-  "key": "base64 | absent",
-  "shard": "number | absent",
-  "request_id": "number | absent",
-  "ack": "none | per_message | per_batch | absent"
-}
-```
+An acknowledged publish is answered once for the whole batch, with a binary ack
+that carries its `request_id`. Answers can arrive out of order unless the
+connection negotiated [pipelined publishes](#pipelined-publishes).
 
-**Fields**:
-- `tenant_id`, `namespace`, `stream`: the stream to publish to
-- `payload`: the message bytes
-- `key`: routing key that picks the shard. Absent means shard 0
-- `shard`: the shard to write to, used instead of hashing `key`. Sent only to a
-  broker that advertised `FEATURE_EXPLICIT_SHARD`; one the stream does not have
-  is refused with `invalid_request`. `publish_if`, `commit` and `state_get` take
-  it too. See [Named shards](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#named-shards)
-- `request_id`: u64 correlation id, required whenever `ack` is not `none`
-- `ack`: absent or `none` is fire-and-forget
-
-**Semantics**:
-- An acked publish is answered with `publish_ok` or `publish_error`, both
-  carrying its `request_id`
-- Answers can arrive out of order unless the connection negotiated
-  [pipelined publishes](#pipelined-publishes)
-- Current clients send publishes as [binary frames](#binary-publish-batch-encoding)
-  and use this JSON form only as a fallback, and for a publish that names its
-  shard, which the binary frames have no room for
-
-#### PublishBatch
-
-Batch publish. Same fields as `publish`, with `payloads` in place of `payload`.
-
-```json
-{
-  "type": "publish_batch",
-  "tenant_id": "string",
-  "namespace": "string",
-  "stream": "string",
-  "payloads": ["base64", "base64"],
-  "key": "base64 | absent",
-  "shard": "number | absent",
-  "request_id": "number | absent",
-  "ack": "none | per_message | per_batch | absent"
-}
-```
-
-**Semantics**:
-- The batch is appended in order, and one `publish_ok` or `publish_error`
-  answers it
+A batch goes to the shard its routing key hashes to, or to shard 0 without one.
+To pick the shard directly, the batch sets `EXT_PUBLISH_SHARD` in the
+[extension word](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#naming-a-shard-in-a-binary-batch)
+and carries the shard as a `u32`. A shard the stream does not have is refused
+with `invalid_request`. See
+[Named shards](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#named-shards).
+`publish_idempotent`, `publish_if`, `commit` and `state_get` stay JSON and take a
+`shard` field.
 
 #### Subscribe
 
@@ -603,7 +565,7 @@ can then be refused on a `Quorum` shard that is still settling (`not_ready`) or
 refuses reads (`fenced`), both retryable. A `ClusterSubscription` that loses
 its connection resumes an idle plain subscription from that `start_offset`, so
 without a gap, and can fail with a `too_old` cursor if retention passed it in
-the meantime. `publish_ok` answers an acked publish and `cache_ok` a
+the meantime. `publish_ok` answers an acked `publish_idempotent` and `cache_ok` a
 cache write that carried a `request_id`. Plain `ok` answers a cache write
 without a `request_id`.
 
@@ -647,19 +609,17 @@ For high-throughput publish workloads, Felix supports binary encodings that redu
 
 ### When to Use Binary Mode
 
-Binary mode is enabled by setting flag bit 0 (`flags | 0x0001`). **All client
-publishes use binary encoding by default**, acknowledged or not. The Rust client's
-`Publisher::publish`/`publish_batch` methods select it automatically. Call
-`publish_json`/`publish_batch_json` explicitly to opt into JSON instead (e.g. for
-debugging or a non-Rust client that hasn't implemented the binary decoder yet).
+Binary mode is enabled by setting flag bit 0 (`flags | 0x0001`). **Every client
+publish is a binary frame**, acknowledged or not. The Rust client's
+`Publisher::publish`/`publish_batch` methods build it.
 
 An acknowledged publish additionally sets bit 3 (`flags | 0x0008`), which prefixes
 the batch with a `request_id` and an ack mode, and the broker replies with a binary
-ack frame (bit 4) instead of a JSON `publish_ok`/`publish_error`.
+ack frame (bit 4).
 
 :::note[Negotiated, not assumed]
 A client uses bits 3 and 4 only once the broker advertises them on the auth
-handshake. Against a broker that does not, it falls back to the JSON encoding. See
+handshake, and every 0.8 broker does. See
 [Capability negotiation](#capability-negotiation).
 :::
 
@@ -802,12 +762,10 @@ A successful ack can carry where the batch landed:
   answers after the write, so an ack sent when the batch was queued, or for a
   stream with no log, has none. A duplicate idempotent batch gets the offset of
   the copy already in the log. A client that offered the bit also gets `offset`
-  on a JSON `publish_ok`; one that did not gets the same frames as before.
+  on the JSON `publish_ok` that answers a `publish_idempotent`.
 
 With both, it carries exactly the information the JSON `publish_ok` /
-`publish_error` messages do. A client that published with the JSON encoding still
-receives those JSON messages instead: the reply always matches the encoding of the
-request.
+`publish_error` messages do, which answer `publish_idempotent`.
 
 ## Capability negotiation
 
@@ -916,8 +874,8 @@ as `publish_window` in `auth_ok`:
 {"type":"auth_ok","server_flags":2047,"server_features":196132,"publish_window":256}
 ```
 
-The grant covers every acked publish on the connection, JSON or binary,
-including `publish_idempotent`. The broker answers publishes in the order each
+The grant covers every acked publish on the connection, binary batches and
+`publish_idempotent`. The broker answers publishes in the order each
 stream carried them, holding an answer back until everything before it on that
 stream is answered. At most `publish_window` publishes may be unanswered on each
 stream. At that depth the broker stops reading that stream's publishes, so a
@@ -1048,9 +1006,9 @@ sequenceDiagram
     participant S as Server
     
     Note over C: Open bidirectional control stream
-    C->>S: publish_batch (request_id: 1, ack: per_batch)
+    C->>S: binary publish batch (request_id: 1, ack: per_batch)
     Note over S: Validate & enqueue
-    S->>C: publish_ok (request_id: 1)
+    S->>C: binary publish ack (request_id: 1)
 ```
 
 ### Subscribe and Receive Events
@@ -1242,10 +1200,10 @@ Test vectors are located in `crates/protocol/felix-wire/tests/vectors/`. Each
 case is a pair: a `.json` file describing the frame and a `.hex` file with its
 exact bytes.
 
-- JSON control messages: `auth_ok`, `auth_with_capabilities`, `publish`,
+- JSON control messages: `auth_ok`, `auth_with_capabilities`,
   `subscribe`, `event`, `cache_put`, `cache_get`, `cache_value`, `ok`, `error`
 - Binary publish batches: `binary_publish_keyed`, `binary_publish_acked`,
-  `binary_publish_acked_keyed`
+  `binary_publish_acked_keyed`, `binary_publish_headers`, `binary_publish_shard`
 - Binary publish acks: `binary_publish_ack_ok`, `binary_publish_ack_error`
 
 ### Conformance Runner

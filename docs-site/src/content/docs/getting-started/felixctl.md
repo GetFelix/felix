@@ -413,7 +413,7 @@ broker's own retention bounds:
 | `--durable` | `true` | `false` keeps records in memory only |
 | `--retention-secs`, `--retention-bytes` | broker's bound | Age and per-shard size bounds |
 | `--region` | anywhere | Region the stream's data stays in, fixed at creation |
-| `--routing` | `modulo` | `jump-hash` once the `jump_hash_routing` fleet feature is finalized |
+| `--routing` | cluster default | `modulo` or `jump-hash`. Without the flag a stream gets `jump-hash` once the `jump_hash_routing` fleet feature is finalized, `modulo` before |
 
 `cache create` takes `--shards`, `--replication`, `--consistency` and
 `--display-name`. Creating a stream or cache that already exists with the

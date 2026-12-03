@@ -72,64 +72,29 @@ If authentication fails, the broker rejects the connection or returns an unautho
 
 ## Publish Operations
 
-The JSON `publish` and `publish_batch` messages below are the compatibility
-path. Current clients publish with binary frames and fall back to JSON only
-against a broker that did not advertise the frame they need. The binary forms
-also carry a routing key, a request id for acks, and an idempotent producer's
-sequence. See [Binary PublishBatch](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#binary-publishbatch)
+Every publish is a binary batch frame, plain, keyed, acknowledged or
+idempotent. There is no JSON `publish` or `publish_batch` message: a broker
+answers one with `unsupported`, naming its `request_type` and `request_id`, and
+keeps the stream open. The frame layouts are in
+[Binary PublishBatch](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#binary-publishbatch)
 and the keyed, acked and idempotent variants after it in `docs/protocol.md`.
 
-### Single Message Publish
+### Batch Publish
 
-Publish a single message to a stream.
+Publish one or more messages in a single operation. A single message is a batch
+of one.
 
-**Request**:
+| Parameter | Description |
+|-----------|-------------|
+| tenant, namespace, stream | The stream to publish to |
+| payloads | The message bytes, in order |
+| key | Optional routing key. Picks the shard; absent means shard 0 |
+| ack | `none` for fire-and-forget, or `per_batch` to be answered once for the whole batch |
 
-```json
-{
-  "type": "publish",
-  "tenant_id": "string",
-  "namespace": "string",
-  "stream": "string",
-  "payload": "base64-encoded-bytes",
-  "key": "base64-encoded-bytes",
-  "request_id": 1,
-  "ack": "none" | "per_message"
-}
-```
-
-**Parameters**:
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `tenant_id` | string | Yes | Tenant identifier (must exist in broker) |
-| `namespace` | string | Yes | Namespace within tenant |
-| `stream` | string | Yes | Target stream name |
-| `payload` | base64 | Yes | Message payload (base64-encoded binary) |
-| `key` | base64 | No | Routing key; picks the shard on a sharded stream |
-| `request_id` | u64 | With an ack | Echoed in the answer |
-| `ack` | enum | No | Acknowledgement mode (default: `none`) |
-
-With `ack: "none"` the broker sends nothing back. With `per_message` it answers
-once the publish is committed, or with the reason it was refused:
-
-```json
-{ "type": "publish_ok", "request_id": 1 }
-```
-
-```json
-{
-  "type": "publish_error",
-  "request_id": 1,
-  "message": "stream not found: tenant=acme namespace=prod stream=events",
-  "code": "not_found",
-  "retry": "retry_after",
-  "detail": null
-}
-```
-
-`code`, `retry` and `detail` are sent only to a client that offered
-`FEATURE_ERROR_CODES`. See [Error Handling](#error-handling).
+An acknowledged batch carries a `request_id` and is answered with a binary ack
+that names it. To pick the shard directly instead of hashing a key, a client
+that negotiated `EXT_PUBLISH_SHARD` sends the shard in the frame; a shard the
+stream does not have is refused with `invalid_request`.
 
 **Example usage**:
 
@@ -212,7 +177,7 @@ Larger batches raise throughput and add latency. See
 
 ### Binary Batch Publish
 
-For maximum throughput, use binary encoding.
+The frame every publish uses.
 
 **Frame flags**: Set bit 0 (`flags | 0x0001`)
 
@@ -241,8 +206,8 @@ publisher
     .await?;
 ```
 
-The Rust client uses this frame for every publish once the broker advertises
-it, so `publish` and `publish_batch` already take this path.
+The Rust client uses this frame for every publish, so `publish` and
+`publish_batch` already take this path.
 
 ### Conditional Publish
 

@@ -177,6 +177,11 @@ pub(crate) fn write_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Resu
     if let Some(mem) = file.as_mem() {
         return mem.write_at(buf, offset);
     }
+    #[cfg(all(
+        target_os = "linux",
+        any(test, debug_assertions, feature = "fault-injection")
+    ))]
+    let _written = WriteNoted(file, Some(offset));
     let file = os(file);
     while !buf.is_empty() {
         #[cfg(unix)]
@@ -560,6 +565,8 @@ pub(crate) enum SyncKind {
 /// An injected failure returns before the flush and before the power-loss
 /// layer sees it: a flush that reported `EIO` made nothing durable.
 fn before_sync(file: &File, kind: SyncKind) -> io::Result<()> {
+    #[cfg(test)]
+    SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
     injected_fault()?;
     #[cfg(all(
         target_os = "linux",
@@ -574,6 +581,13 @@ fn before_sync(file: &File, kind: SyncKind) -> io::Result<()> {
 
 #[cfg(test)]
 thread_local! {
+    /// How many file and directory syncs this thread issued, for tests that
+    /// check a runtime thread issues none.
+    pub(crate) static SYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Every directory this thread flushed, with the names in it at the
     /// time, for tests that check what a flush covered.
     pub(crate) static DIR_SYNCS: std::cell::RefCell<Vec<(std::path::PathBuf, Vec<String>)>> =
@@ -582,6 +596,8 @@ thread_local! {
 
 /// [`before_sync`] for a directory flush.
 fn before_sync_dir(path: &std::path::Path) -> io::Result<()> {
+    #[cfg(test)]
+    SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
     #[cfg(test)]
     DIR_SYNCS.with(|syncs| {
         let mut names: Vec<String> = crate::fs::read_dir(path)
@@ -623,6 +639,16 @@ pub(crate) fn write_all(file: &File, buf: &[u8]) -> io::Result<()> {
 /// without `fault-injection` is compiled out. An injected failure writes half
 /// of `buf` before it reports, like a disk that fills mid-batch.
 pub(crate) fn write_all_at(site: WriteSite, mut file: &File, buf: &[u8]) -> io::Result<()> {
+    #[cfg(all(
+        target_os = "linux",
+        any(test, debug_assertions, feature = "fault-injection")
+    ))]
+    let start = os_file(file).and_then(|os| io::Seek::stream_position(&mut &*os).ok());
+    #[cfg(all(
+        target_os = "linux",
+        any(test, debug_assertions, feature = "fault-injection")
+    ))]
+    let _written = WriteNoted(file, start);
     #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
     {
         crate::fault::refresh();
@@ -637,6 +663,28 @@ pub(crate) fn write_all_at(site: WriteSite, mut file: &File, buf: &[u8]) -> io::
     #[cfg(not(any(debug_assertions, test, feature = "fault-injection")))]
     let _ = site;
     file.write_all(buf)
+}
+
+/// Tells the power-loss model where a write began once it has landed, on
+/// every way out, so a file overwritten in place is captured from there.
+/// After the write rather than before: a capture between the two would
+/// otherwise take the note and read the bytes from before the write.
+#[cfg(all(
+    target_os = "linux",
+    any(test, debug_assertions, feature = "fault-injection")
+))]
+struct WriteNoted<'a>(&'a File, Option<u64>);
+
+#[cfg(all(
+    target_os = "linux",
+    any(test, debug_assertions, feature = "fault-injection")
+))]
+impl Drop for WriteNoted<'_> {
+    fn drop(&mut self) {
+        if let (Some(file), Some(start)) = (os_file(self.0), self.1) {
+            power_loss::observe_write(file, start);
+        }
+    }
 }
 
 /// A slow or failing device, from `crate::fault`.

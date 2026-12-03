@@ -68,7 +68,7 @@ async def main() -> None:
 - Asking a broker about itself: `inspect_shard`, `list_subscriptions`, `topology`, `shard_owners`, `stream_routing`, `cache_shards`, `supports`
 - Token refresh, cluster discovery, failover and following a shard that moves
 
-Two things in the Rust client are not wrapped: `publish_json` (Python serializes JSON itself) and a custom `quinn` transport. A publish without `key=` puts every record on shard 0.
+One thing in the Rust client is not wrapped: a custom `quinn` transport. A publish without `key=` puts every record on shard 0.
 
 ## Configuration
 

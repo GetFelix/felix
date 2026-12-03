@@ -671,8 +671,7 @@ async fn a_promotion_waits_while_a_majority_of_the_old_set_is_down() {
 /// its page cache kept the record, and it restarts under the identity the
 /// failover's report named (#1367), so the promoted follower counts it
 /// (#1335). A machine crash would rotate the identity and the shard would wait
-/// for an operator; the harness cannot crash a machine, and
-/// `FelixShardFencedCrash.cfg` checks that case.
+/// for an operator; the harness cannot crash a machine.
 #[serial]
 #[tokio::test]
 async fn under_periodic_a_promotion_counts_a_holder_back_in_the_same_boot() {

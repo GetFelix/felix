@@ -2,30 +2,10 @@
 
 use bytes::Bytes;
 
-use crate::{AckMode, Message};
+use crate::Message;
 
 fn writes(shard: Option<u32>) -> Vec<Message> {
     vec![
-        Message::Publish {
-            tenant_id: "t1".to_string(),
-            namespace: "ns".to_string(),
-            stream: "city".to_string(),
-            payload: b"tick".to_vec(),
-            key: Some(Bytes::from_static(b"d02")),
-            shard,
-            request_id: Some(1),
-            ack: Some(AckMode::PerMessage),
-        },
-        Message::PublishBatch {
-            tenant_id: "t1".to_string(),
-            namespace: "ns".to_string(),
-            stream: "city".to_string(),
-            payloads: vec![b"tick".to_vec()],
-            key: None,
-            shard,
-            request_id: Some(2),
-            ack: Some(AckMode::PerBatch),
-        },
         Message::PublishIdempotent {
             tenant_id: "t1".to_string(),
             namespace: "ns".to_string(),

@@ -113,3 +113,78 @@ async fn a_floor_report_with_new_voters_requests_a_pass() {
         assert_eq!(woken().await.is_ok(), wakes_placement, "{voters}");
     }
 }
+
+/// **A beat that reports a released in-memory shard closed names its
+/// successor owner**, and only from the node's current process.
+#[tokio::test]
+async fn a_reported_release_names_the_successor() {
+    use crate::model::{ShardKey, ShardKind, ShardState, Stream};
+    use crate::store::ControlPlaneStore;
+
+    let (store, keys) = one_shard_cluster().await;
+    let orders = store.list_streams("t1", "ns").await.expect("streams");
+    store
+        .create_stream(Stream {
+            stream: "ticks".to_string(),
+            durable: false,
+            replication_factor: 1,
+            ..orders[0].clone()
+        })
+        .await
+        .expect("stream");
+    let key = ShardKey {
+        stream: "ticks".to_string(),
+        kind: ShardKind::Stream,
+        ..shard_zero()
+    };
+    let placed = store
+        .put_shard_assignment(crate::cluster::placement::assignment_for(
+            &key,
+            "broker-x",
+            Vec::new(),
+        ))
+        .await
+        .expect("placed");
+    let mut release = placed.clone();
+    release.replicas = vec!["broker-y".to_string()];
+    release.successor = Some("broker-y".to_string());
+    release.state = ShardState::Draining;
+    let release = store.put_shard_assignment(release).await.expect("released");
+
+    let state = app_state_ready(Arc::clone(&store) as _);
+    let beat = |incarnation: u64| {
+        let body = serde_json::json!({
+            "incarnation": incarnation,
+            "released_shards": [{
+                "tenant_id": "t1",
+                "namespace": "ns",
+                "stream": "ticks",
+                "shard": 0,
+                "generation": release.generation,
+            }],
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/nodes/broker-x/heartbeat")
+            .header(
+                "authorization",
+                format!("Bearer {}", token(&keys, &["node.manage:node:broker-x"])),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        let router = crate::api::build_router(state.clone());
+        async move { router.oneshot(request).await.expect("response").status() }
+    };
+
+    // From above the record, as a process that has not registered yet.
+    assert_eq!(beat(1).await, StatusCode::OK);
+    let still = store.get_shard_assignment(&key).await.expect("read");
+    assert_eq!(still.generation, release.generation);
+
+    assert_eq!(beat(0).await, StatusCode::OK);
+    let moved = store.get_shard_assignment(&key).await.expect("read");
+    assert_eq!(moved.leader, "broker-y");
+    assert!(moved.successor.is_none());
+    assert!(moved.generation > release.generation);
+}

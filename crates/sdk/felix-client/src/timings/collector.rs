@@ -23,8 +23,6 @@ struct TimingCollector {
     publish_enqueue_wait_ns: Mutex<Vec<u64>>,
     encode_ns: Mutex<Vec<u64>>,
     binary_encode_ns: Mutex<Vec<u64>>,
-    text_encode_ns: Mutex<Vec<u64>>,
-    text_batch_build_ns: Mutex<Vec<u64>>,
     write_ns: Mutex<Vec<u64>>,
     send_await_ns: Mutex<Vec<u64>>,
     sub_read_wait_ns: Mutex<Vec<u64>>,
@@ -62,8 +60,6 @@ pub fn enable_collection(sample_every: usize) {
         publish_enqueue_wait_ns: Mutex::new(Vec::new()),
         encode_ns: Mutex::new(Vec::new()),
         binary_encode_ns: Mutex::new(Vec::new()),
-        text_encode_ns: Mutex::new(Vec::new()),
-        text_batch_build_ns: Mutex::new(Vec::new()),
         write_ns: Mutex::new(Vec::new()),
         send_await_ns: Mutex::new(Vec::new()),
         sub_read_wait_ns: Mutex::new(Vec::new()),
@@ -125,11 +121,6 @@ pub fn take_samples() -> Option<ClientTimingSamples> {
         .binary_encode_ns
         .lock()
         .expect("binary encode lock");
-    let mut text_encode = collector.text_encode_ns.lock().expect("text encode lock");
-    let mut text_batch_build = collector
-        .text_batch_build_ns
-        .lock()
-        .expect("text batch build lock");
     let mut write = collector.write_ns.lock().expect("write lock");
     let mut send_await = collector.send_await_ns.lock().expect("send await lock");
     let mut sub_read = collector.sub_read_wait_ns.lock().expect("sub read lock");
@@ -167,8 +158,6 @@ pub fn take_samples() -> Option<ClientTimingSamples> {
         std::mem::take(&mut *publish_enqueue_wait),
         std::mem::take(&mut *encode),
         std::mem::take(&mut *binary_encode),
-        std::mem::take(&mut *text_encode),
-        std::mem::take(&mut *text_batch_build),
         std::mem::take(&mut *write),
         std::mem::take(&mut *send_await),
         std::mem::take(&mut *sub_read),

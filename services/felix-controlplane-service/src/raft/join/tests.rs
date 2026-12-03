@@ -466,11 +466,8 @@ async fn an_announce_is_recorded_only_by_the_member_it_is_for() {
         )
         .await
         .expect("enter group");
-    let client = second
-        .handle
-        .security
-        .client(Duration::from_secs(5))
-        .expect("client");
+    let client =
+        PeerClients::new(&second.handle.security, Duration::from_secs(5)).expect("clients");
     let base = format!("http://{}", second.addr);
     let forming = Forming {
         member: 1,
@@ -585,7 +582,7 @@ async fn answering(body: &'static str) -> (String, tokio::task::JoinHandle<()>) 
 /// has not been asked. An answer that names nobody counts for nobody.
 #[tokio::test]
 async fn an_empty_answer_counts_only_for_the_member_that_gave_it() {
-    let client = reqwest::Client::new();
+    let client = PeerClients::insecure();
     let (second, server) = answering(r#"{"last_log_index":null,"member":2}"#).await;
     assert_eq!(probe(&client, 1, 2, Some(&second)).await, Answer::Empty);
     let misdirected = probe(&client, 1, 3, Some(&second)).await;
@@ -627,7 +624,7 @@ async fn an_empty_answer_counts_only_for_the_member_that_gave_it() {
 /// unknown, and until it is known no leader is served (#2365).
 #[tokio::test]
 async fn the_floor_waits_for_every_member_and_takes_the_highest_term() {
-    let client = reqwest::Client::new();
+    let client = PeerClients::insecure();
     let (second, s2) = answering(r#"{"last_log_index":4,"member":2,"term":3}"#).await;
     let (withheld, s3) = answering(r#"{"last_log_index":null,"member":3}"#).await;
     assert_eq!(
@@ -680,7 +677,7 @@ async fn the_floor_waits_for_every_member_and_takes_the_highest_term() {
 /// does not count.
 #[tokio::test]
 async fn a_member_that_says_it_is_withheld_answers_with_no_term() {
-    let client = reqwest::Client::new();
+    let client = PeerClients::insecure();
     let (second, s2) = answering(r#"{"last_log_index":4,"member":2,"term":3}"#).await;
     let (withheld, s3) = answering(r#"{"last_log_index":null,"member":3,"withheld":true}"#).await;
     let (both, s4) = answering(r#"{"member":3,"term":7,"withheld":true}"#).await;
@@ -787,7 +784,7 @@ async fn answering_changing(
 /// serves no waiver route.
 #[tokio::test]
 async fn past_the_failure_tolerance_the_floor_blocks_until_waived() {
-    let client = reqwest::Client::new();
+    let client = PeerClients::insecure();
     let (second, s2) = answering(r#"{"member":2,"term":3}"#).await;
     let (withheld, s3) =
         answering(r#"{"last_log_index":null,"member":3,"withheld":true,"withheld_term":0}"#).await;
@@ -805,7 +802,7 @@ async fn past_the_failure_tolerance_the_floor_blocks_until_waived() {
     );
     let admin = handle
         .security
-        .client(Duration::from_secs(5))
+        .client_to(1, Duration::from_secs(5))
         .expect("client");
     let waive = |members: &[u64], reason: &str| {
         handle.waive_lost(members.iter().copied().collect(), reason.to_string())
@@ -867,7 +864,7 @@ async fn past_the_failure_tolerance_the_floor_blocks_until_waived() {
 /// no waiver (#2365).
 #[tokio::test]
 async fn the_block_lifts_once_a_withheld_member_reports_a_term() {
-    let client = reqwest::Client::new();
+    let client = PeerClients::insecure();
     let (second, s2) = answering(r#"{"member":2,"term":3}"#).await;
     let third_says = Arc::new(std::sync::Mutex::new(
         r#"{"last_log_index":7,"member":3,"withheld":true,"withheld_term":3}"#,
@@ -915,7 +912,7 @@ async fn the_block_lifts_once_a_withheld_member_reports_a_term() {
 /// for it to report a term, so it does not block (#2365).
 #[tokio::test]
 async fn a_resumed_catch_up_does_not_block_past_the_tolerance() {
-    let client = reqwest::Client::new();
+    let client = PeerClients::insecure();
     let (second, s2) = answering(r#"{"member":2,"term":3}"#).await;
     let (withheld, s3) = answering(r#"{"last_log_index":null,"member":3,"withheld":true}"#).await;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -982,7 +979,7 @@ fn waive_on(member: &Served, members: &[u64]) -> Result<(), String> {
 /// later leader truncates (#2824).
 #[tokio::test]
 async fn a_waived_floor_takes_the_term_a_withheld_member_follows() {
-    let client = reqwest::Client::new();
+    let client = PeerClients::insecure();
     let (deposed, s2) = answering(r#"{"member":2,"term":1}"#).await;
     let (following, s3) =
         answering(r#"{"last_log_index":1,"member":3,"withheld":true,"withheld_term":2}"#).await;
@@ -1034,7 +1031,7 @@ async fn a_waived_floor_takes_the_term_a_withheld_member_follows() {
 /// as high, so this only checks that the term is taken.
 #[tokio::test]
 async fn a_withheld_members_term_raises_a_proven_floor() {
-    let client = reqwest::Client::new();
+    let client = PeerClients::insecure();
     let (second, s2) = answering(r#"{"member":2,"term":1}"#).await;
     let (third, s3) = answering(r#"{"member":3,"withheld":true,"withheld_term":4}"#).await;
     let (fourth, s4) = answering(r#"{"member":4,"term":1}"#).await;
@@ -1069,7 +1066,7 @@ async fn a_withheld_members_term_raises_a_proven_floor() {
 /// comes once it gives the term.
 #[tokio::test]
 async fn past_the_tolerance_a_withheld_member_must_give_its_term() {
-    let client = reqwest::Client::new();
+    let client = PeerClients::insecure();
     let (second, s2) = answering(r#"{"member":2,"term":1}"#).await;
     let third_says = Arc::new(std::sync::Mutex::new(r#"{"member":3,"withheld":true}"#));
     let (third, s3) = answering_changing(Arc::clone(&third_says)).await;

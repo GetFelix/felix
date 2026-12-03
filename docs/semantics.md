@@ -84,8 +84,8 @@ The suite's faults do not reach one interleaving: a leader that acknowledges and
 dies before its next report, leaving a fresh report that names a replica without
 the record. The leader closes it by ordering: it waits for the report naming who
 holds a record to land before moving the quorum mark that releases the
-acknowledgement (#268). The model check (`FelixShard.cfg`) verifies that design,
-and `FelixShardNoReportOrder.cfg` shows the loss without the ordering. See
+acknowledgement (#268). The hybrid's model check verified that design and showed the loss without the
+ordering (deleted with the engine; the v0.7.0 tag holds it). See
 `docs/replication-design.md` under "Who may be promoted". The guarantee rests on
 "landed" meaning the control plane recorded the report; it now answers each
 shard's report on its own merits rather than success for the whole batch, so a
@@ -306,6 +306,19 @@ stopped growing, and only then does the destination lead.
 `docs/replication-design.md` ("Planned handoff") has the mechanism; this is
 what a client sees.
 
+An in-memory stream has no log to copy, so its shard is released instead.
+The old owner stops taking writes, closes the shard and says so on its next
+heartbeat, and only then is the new owner named, which starts empty. Two
+brokers never take writes for the shard at once, during a drain, an
+operator move or a change of region or role. A move costs about one
+heartbeat interval, during which publishes are held as below. A write still
+unanswered two seconds after the old owner closed is refused rather than
+acknowledged, though it may already have reached the old owner's
+subscribers, so sent again it can reach a subscriber twice.
+
+> `a_drained_owner_whose_feed_lags_is_the_only_one_that_admits` and
+> `a_write_unanswered_at_the_close_is_refused_at_its_answer`.
+
 - **Nothing acknowledged is lost, and nothing is stored twice.** Every write
   the old leader accepted lands in its log before it reports drained, and the
   new owner holds it before it leads. A write that finds the fence closed is
@@ -372,9 +385,7 @@ before keys existed and what a single-shard stream does regardless.
 > `an_unkeyed_publish_still_lands_on_shard_zero`.
 
 Keyed publishes use the binary encoding, like unkeyed ones. The key rides in the
-frame under `FLAG_BINARY_PUBLISH_KEYED` (`0x0040`), negotiated on the handshake;
-a broker that predates the bit gets the JSON encoding instead, which costs
-throughput rather than correctness.
+frame under `FLAG_BINARY_PUBLISH_KEYED` (`0x0040`), negotiated on the handshake.
 
 > `a_keyed_publish_negotiates_the_binary_frame`,
 > `an_unacked_keyed_publish_reaches_its_shard`.

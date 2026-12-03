@@ -164,8 +164,8 @@ moves only after that report has landed. The leader also re-checks its lease
 before it answers. The ordering closes the one interleaving a model check of
 the promotion protocol (`task tla:check`) finds and no injected fault reaches:
 a leader that acknowledges a write and dies before the control plane learns
-who holds it. The hybrid engine's model of this design (`FelixShard.tla`, deleted with
-the engine and kept in the v0.7.0 tag) explored 5.38M distinct states
+who holds it. The hybrid engine's model of this design (deleted with the engine and
+kept in the v0.7.0 tag) explored 5.38M distinct states
 without a violation. With the ordering removed it loses an acknowledged record
 in a second.
 
@@ -388,7 +388,7 @@ sequenceDiagram
     participant S1 as Fast Subscriber
     participant S2 as Slow Subscriber
     
-    P->>B: publish_batch
+    P->>B: publish batch
     B-->>P: ack (immediate)
     B->>F: dequeue for fanout
     par Independent fanout
@@ -609,11 +609,11 @@ watch the key (`watch_cache`); see [Cache](/features/cache/).
 
 ```json
 {
-  "type": "publish",
+  "type": "subscribe",
   "tenant_id": "acme-corp",
   "namespace": "production",
   "stream": "orders",
-  "payload": "..."
+  "start": "latest"
 }
 ```
 
@@ -779,6 +779,12 @@ and clients see less of it than of one:
   `Connection` watch must be reopened by the caller.
 - **Nothing acknowledged is lost.** Group positions, dead letters, counters
   and idempotent producers' sequences move with the shard.
+- **An in-memory stream is never served by two brokers.** It has nothing to
+  copy, so the old owner stops taking writes, closes the shard and says so,
+  and only then does the new owner open it, empty. That costs about one
+  heartbeat interval, during which publishes are held. A write still
+  unanswered two seconds after the close is refused, though it may already
+  have reached the old owner's subscribers.
 
 See [Adding, draining and removing brokers](/deployment/scaling/#what-clients-see).
 

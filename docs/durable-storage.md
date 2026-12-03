@@ -280,6 +280,15 @@ thread cannot be started, the flush falls back to the blocking pool.
 [storage-performance.md](storage-performance.md#9-each-log-flushes-on-its-own-thread)
 has the measurements.
 
+The small files a Raft log keeps beside its segments (the ballot, the replica
+state, the mark log, the purged id, the snapshot) are synced on the blocking
+pool. The caller awaits that sync, so a vote is still answered only after its
+ballot and vote mark are on disk. A vote, an append and its flush, a commit
+save, a truncation and a purge issue no sync on the thread that polls them
+(`the_raft_write_path_syncs_nothing_on_the_runtime_thread`). In a profile, the
+broker renames runtime workers to `felix-rt-worker` when they first park, so
+syncs on threads still named `tokio-rt-worker` are on the blocking pool.
+
 ### Periodic timers
 
 The `Periodic` flush and the retention pass do not get a task per log. Each
@@ -984,6 +993,27 @@ torn tail like any other. A stream log moves onto v9 at its next segment once
 the fleet has finalized `record_generations`, and the floor that keeps its
 generations from falling survives a roll, a reopen and a truncation. See
 `docs/storage-format.md`, "Generations".
+
+### Batch frames
+
+A Raft log will store each entry as one batch frame (`docs/storage-format.md`,
+"Batch frames"). The format, its scan and a log of frame segments
+(`docs/storage-format.md`, "A Raft log of frames") are built; the Raft log
+does not write them yet.
+Recovery treats a frame the way it treats a record above, so the unit it
+keeps or drops is a whole batch. A cut anywhere inside a frame drops that
+frame and everything after it, and the log ends at the previous whole frame.
+No recovery keeps part of a batch. A frame that is all there and fails its
+checksum, with anything after it, is interior corruption and stops the open.
+Recovery never renumbers: it only cuts the file at a frame boundary, and each
+kept frame carries its own Raft index and base offset.
+
+Under `OnCommit` a member counts an entry only after the fsync that covers
+its last byte, so an acknowledged frame is never a torn tail; damage to it is
+rot and is fatal. A copy that counts entries before their fsync (relaxed
+fsync) can lose its last frames to a power cut. The scan drops them whole,
+and the Raft layer's reservations keep their offsets from being given out
+again (`docs/raft-batch-entries-design.md`).
 
 ### What is validated at startup
 
@@ -2020,6 +2050,14 @@ so both resume when the disk does. Restoring a single shard
 directory is unsupported for that reason. See `docs/per-shard-raft.md`, "What
 this does not catch".
 
+The file is grown with zeros 64 KiB at a time, in the same write and sync as
+the frame that needs the room, and later frames are written over the zeros.
+Most mark syncs then change neither the size nor the blocks, so they flush
+data without a journal commit, and the segment flushes do not wait behind
+one (`writes_land_on_zeros_ahead_of_the_frames`). Zeros never decode as a
+frame, so an open reads them as the end of the frames and keeps them. A
+torn write over them is cut as before (`a_torn_last_write_is_cut`).
+
 ## Restoring to a backup point
 
 A backup point (see
@@ -2090,6 +2128,10 @@ itself. Whatever writes inside a log directory holds it while it writes:
   for it before letting go. A broker stopping,
   a shard closing and a store shutting down all close their logs, so an
   open in the same process right after never finds the directory busy.
+  Code that serves a `Broker` itself must call `Broker::shutdown_storage`
+  before opening its directory again. Aborting the serve loop is not
+  enough: each client connection it spawned keeps the broker, and so its
+  logs, until that client goes.
 - a Raft copy's open, from the first look at its copy file through any
   rotation into the open log.
 - a re-form's stop, its start, and a group of one's re-form, from the

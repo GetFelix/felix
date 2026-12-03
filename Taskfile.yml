@@ -552,7 +552,7 @@ tasks:
           mkdir -p corpus/{{.ITEM}} &&
           cargo +nightly fuzz run {{.ITEM}} corpus/{{.ITEM}}
           -- -max_total_time={{.SECONDS}}
-      - for: ["segment_record", "segment_recovery", "sparse_index",
+      - for: ["segment_record", "segment_recovery", "segment_frame", "sparse_index",
               "cache_record", "counter_record", "sidecar_state"]
         cmd: >
           cd crates/server/felix-storage/fuzz &&

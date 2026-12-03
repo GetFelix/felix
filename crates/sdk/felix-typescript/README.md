@@ -114,9 +114,8 @@ Node 18 or newer. The native binary comes in a per-platform package that npm ins
 
 ## What is not wrapped
 
-The Rust client has two things this binding leaves out on purpose:
+The Rust client has one thing this binding leaves out on purpose:
 
-- `publish_json` and `publish_batch_json`. Publish `Buffer.from(JSON.stringify(value))`.
 - A custom `quinn` transport (`connect_with_policy`, `connect_any_with_transport`). It takes a Rust transport object a Node program cannot build.
 
 ## Documentation

@@ -537,9 +537,9 @@ offset = client.publish_on_shard("t1", "default", "orders", 2, [b"a", b"b"])
 
 The batch is one frame and the call returns the first record's offset, or `None`
 as `publish` does. A shard the stream does not have is refused with
-`invalid_request` and nothing is written. It needs a broker that advertises
-`FEATURE_EXPLICIT_SHARD`; against one that does not, it raises without sending
-anything. Like `publish`, it is not idempotent: a failure that may have
+`invalid_request` and nothing is written. It needs a broker that answered the
+`EXT_PUBLISH_SHARD` extension when the client connected; against one that did
+not, it raises without sending anything. Like `publish`, it is not idempotent: a failure that may have
 applied is reported, not re-sent. `AsyncClient.publish_on_shard` is a coroutine.
 
 ### Batches
@@ -1593,9 +1593,8 @@ with its own connection pool, and they do not share discovery.
 
 ## What is not wrapped
 
-The [Rust client](/clients/rust/) has two things this binding does not wrap:
+The [Rust client](/clients/rust/) has one thing this binding does not wrap:
 
-- **`publish_json` and `publish_batch_json`.** Python serializes JSON itself, so `client.publish(..., json.dumps(value).encode())` is the whole call.
 - **A custom `quinn` transport** (`connect_with_policy`, `connect_any_with_transport`). The binding builds the QUIC configuration from `ca_file`, the client certificate options and `offer_alpn`; a transport of your own is for Rust programs that embed the client.
 
 ## Conformance

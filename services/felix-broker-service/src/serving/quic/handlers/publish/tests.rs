@@ -7,7 +7,6 @@ mod admission;
 mod commit_ack;
 mod control_batch;
 mod control_binary;
-mod control_message;
 mod declared_width;
 mod direct;
 mod durable_default_ack;

@@ -89,16 +89,9 @@ async fn control_loop_rejects_publish_batch_forbidden() -> Result<()> {
     let auth = auth_fixture("t1", vec!["stream.subscribe:stream:t1/*/*".to_string()]);
     let frames = vec![
         Ok(Some(frame_from_message(auth_message(&auth)))),
-        Ok(Some(frame_from_message(Message::PublishBatch {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "updates".to_string(),
-            payloads: vec![b"a".to_vec()],
-            request_id: Some(9),
-            ack: Some(felix_wire::AckMode::None),
-            key: None,
-        }))),
+        Ok(Some(binary_acked_publish_frame(
+            9, "t1", "default", "updates", b"a",
+        ))),
     ];
     let (result, messages) = run_control_loop_with_frames(
         Arc::clone(&broker),
@@ -107,72 +100,36 @@ async fn control_loop_rejects_publish_batch_forbidden() -> Result<()> {
         BrokerConfig::default(),
     )
     .await?;
-    assert!(!result);
+    assert!(result, "an acked refusal keeps the stream open");
     assert!(messages.iter().any(|message| matches!(
         message,
-        Outgoing::Message(Message::PublishError { request_id: 9, message, .. }) if message.contains("forbidden")
+        Outgoing::PublishAck { request_id: 9, error: Some(message), .. } if message.contains("forbidden")
     )));
     Ok(())
 }
 
 #[tokio::test]
-async fn control_loop_publish_without_auth_sends_error() -> Result<()> {
-    let broker = Arc::new(Broker::new(EphemeralCache::new().into()));
-    let auth = auth_fixture("t1", default_perms());
-    let frames = vec![Ok(Some(frame_from_message(Message::Publish {
-        shard: None,
-        tenant_id: "t1".to_string(),
-        namespace: "default".to_string(),
-        stream: "updates".to_string(),
-        payload: b"payload".to_vec(),
-        request_id: Some(10),
-        ack: Some(felix_wire::AckMode::PerMessage),
-        key: None,
-    })))];
-    let (result, messages) = run_control_loop_with_frames(
-        broker,
-        Arc::clone(&auth.auth),
-        frames,
-        BrokerConfig::default(),
-    )
-    .await?;
-    assert!(!result);
-    assert!(messages.iter().any(|message| matches!(
-        message,
-        Outgoing::Message(Message::Error { message, .. }) if message.contains("auth required")
-    )));
-    Ok(())
-}
-
-#[tokio::test]
-async fn control_loop_publish_forbidden_without_request_id_sends_error() -> Result<()> {
+async fn control_loop_unacked_publish_forbidden_ends_the_stream() -> Result<()> {
     let broker = Arc::new(Broker::new(EphemeralCache::new().into()));
     let auth = auth_fixture("t1", vec![]);
     let frames = vec![
         Ok(Some(frame_from_message(auth_message(&auth)))),
-        Ok(Some(frame_from_message(Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "updates".to_string(),
-            payload: b"payload".to_vec(),
-            request_id: None,
-            ack: Some(felix_wire::AckMode::PerMessage),
-            key: None,
-        }))),
+        Ok(Some(binary_publish_batch_frame(
+            "t1",
+            "default",
+            "updates",
+            &[Bytes::from_static(b"payload")],
+        ))),
     ];
-    let (result, messages) = run_control_loop_with_frames(
+    let err = run_control_loop_with_frames(
         broker,
         Arc::clone(&auth.auth),
         frames,
         BrokerConfig::default(),
     )
-    .await?;
-    assert!(!result);
-    assert!(messages.iter().any(|message| matches!(
-        message,
-        Outgoing::Message(Message::Error { message, .. }) if message.contains("forbidden")
-    )));
+    .await
+    .expect_err("an unacked refusal has no answer to carry it");
+    assert!(err.to_string().contains("forbidden"), "{err:#}");
     Ok(())
 }
 
@@ -182,16 +139,9 @@ async fn control_loop_publish_tenant_mismatch_sends_error() -> Result<()> {
     let auth = auth_fixture("t1", default_perms());
     let frames = vec![
         Ok(Some(frame_from_message(auth_message(&auth)))),
-        Ok(Some(frame_from_message(Message::Publish {
-            shard: None,
-            tenant_id: "t2".to_string(),
-            namespace: "default".to_string(),
-            stream: "updates".to_string(),
-            payload: b"payload".to_vec(),
-            request_id: Some(12),
-            ack: Some(felix_wire::AckMode::PerMessage),
-            key: None,
-        }))),
+        Ok(Some(binary_acked_publish_frame(
+            12, "t2", "default", "updates", b"payload",
+        ))),
     ];
     let (result, messages) = run_control_loop_with_frames(
         broker,
@@ -200,10 +150,10 @@ async fn control_loop_publish_tenant_mismatch_sends_error() -> Result<()> {
         BrokerConfig::default(),
     )
     .await?;
-    assert!(!result);
+    assert!(result, "an acked refusal keeps the stream open");
     assert!(messages.iter().any(|message| matches!(
         message,
-        Outgoing::Message(Message::Error { message, .. }) if message.contains("tenant mismatch")
+        Outgoing::PublishAck { request_id: 12, error: Some(message), .. } if message.contains("tenant mismatch")
     )));
     Ok(())
 }

@@ -291,7 +291,10 @@ the bootstrap listener, behind a separate operator token.
   router, and each certificate names one member
   (`felix:principal:raft-member:<cluster_id>:<member_id>`). A vote, append,
   snapshot or forming record that speaks for another member is refused, so a
-  stolen member key speaks only as that member. A single certificate can be
+  stolen member key speaks only as that member. The dialling side checks the
+  same: a connection to member `N` completes only if the server's certificate
+  names member `N`, so a host that takes over a member's address cannot
+  answer for it with another member's certificate. A single certificate can be
   revoked with `FELIX_RAFT_TLS_REVOKED`. See
   [Raft member certificates](/security/hardening/#raft-member-certificates).
 - **A peer token without TLS.** Without certificates, every request must carry
@@ -305,9 +308,6 @@ the bootstrap listener, behind a separate operator token.
 
 - **Token-only groups have no per-member identity.** Without Raft mTLS, every
   member holds the same peer token, and any holder can speak as any member.
-- **The dialling side does not check which member answered**, only that the
-  certificate names a member of this cluster
-  ([#2912](https://github.com/GetFelix/felix/issues/2912)).
 - **No incarnation in the vote record.** A member wiped and rejoined under the
   same id is told apart from its old self only by issuing a new certificate
   and revoking the old one

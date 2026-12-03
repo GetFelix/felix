@@ -180,6 +180,7 @@ pub async fn publish_direct(
         |result| answer = Some(result),
     )
     .await;
+    let answer = answer.map(|result| fence::answer(ingress, shard.as_ref(), generation, result));
     match answer {
         Some(Ok(first)) => Ok(first),
         Some(Err(err)) => Err(DirectPublishError::OutcomeUnknown(err)),

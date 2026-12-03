@@ -9,6 +9,7 @@ mod flush_queue;
 mod install_crash_points;
 mod machine;
 mod marks;
+mod off_runtime;
 mod positions;
 mod purge;
 mod receive;
@@ -142,7 +143,7 @@ pub(crate) fn normal(term: u64, index: u64, data: &str) -> TestEntry {
     TestEntry::new_normal(log_id(term, index), data.to_string())
 }
 
-fn membership(term: u64, index: u64) -> TestEntry {
+pub(crate) fn membership(term: u64, index: u64) -> TestEntry {
     let voters = [(1, Default::default()), (2, Default::default())];
     TestEntry::new_membership(
         log_id(term, index),
