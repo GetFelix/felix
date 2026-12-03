@@ -111,3 +111,96 @@ async fn a_carried_floor_applies_at_once_and_only_rises() {
     assert_eq!(store.readable_base(), 4);
     assert_eq!(store.carried_floor(), Some(carried(6, 4)));
 }
+
+/// `count` entries from `first` stamped now.
+async fn put_now(store: &FrameStore, first: u64, count: u64) {
+    let records = (0..count)
+        .map(|_| AppendRecord {
+            payload: bytes::Bytes::from_static(b"x"),
+            timestamp_micros: now_micros(),
+            mark: RecordMark::None,
+            publisher: None,
+            headers: None,
+        })
+        .collect();
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    let appended = store
+        .append_pending_at_timed(first, records, writers, None)
+        .await
+        .map_err(|_| "refused")
+        .expect("append");
+    assert!(appended.is_some());
+}
+
+fn bounds(bytes: Option<u64>, age: Option<Duration>) -> Retention {
+    Retention { bytes, age }
+}
+
+/// **Retention names a sealed segment boundary and deletes nothing.** The
+/// age bound reads each segment's newest entry; the size bound keeps the
+/// newest segments that fit.
+#[tokio::test]
+async fn retention_cuts_at_a_sealed_boundary() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 30).await;
+    put_now(&store, 30, 30).await;
+    let (sealed, _) = store.inner.log.read().sealed_sizes();
+    let boundaries: Vec<u64> = sealed.iter().map(|(next, _)| *next).collect();
+    assert!(boundaries.len() > 2, "{boundaries:?}");
+
+    assert_eq!(
+        store.retention_cut(bounds(None, None)).await.expect("cut"),
+        None
+    );
+    let old = store
+        .retention_cut(bounds(None, Some(Duration::from_secs(3600))))
+        .await
+        .expect("cut")
+        .expect("the old segments go");
+    assert!(
+        boundaries.contains(&old) && old <= 30,
+        "{old} in {boundaries:?}"
+    );
+    let all = store
+        .retention_cut(bounds(Some(1), None))
+        .await
+        .expect("cut");
+    assert_eq!(all, boundaries.last().copied());
+    assert_eq!(
+        store
+            .retention_cut(bounds(Some(u64::MAX), None))
+            .await
+            .expect("cut"),
+        None
+    );
+    assert_eq!(store.base_offset(), 0, "nothing was deleted");
+}
+
+/// **Segments a head trim hides count as gone.** They are taken whatever
+/// their age, so the cut can pass them.
+#[tokio::test]
+async fn retention_passes_what_a_trim_hides() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put_now(&store, 0, 40).await;
+    trim(&store, 40, 40).await;
+    store.save_committed(40, 1).await.expect("commit");
+    RaftStore::sync(&store).await.expect("sync");
+    assert_eq!(store.readable_base(), 40);
+    let (sealed, _) = store.inner.log.read().sealed_sizes();
+    let below = sealed
+        .iter()
+        .map(|(next, _)| *next)
+        .filter(|next| *next <= 40)
+        .max()
+        .expect("a sealed segment below the floor");
+    let cut = store
+        .retention_cut(bounds(None, Some(Duration::from_secs(3600))))
+        .await
+        .expect("cut");
+    assert_eq!(cut, Some(below));
+}

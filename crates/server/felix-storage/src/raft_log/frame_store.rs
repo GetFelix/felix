@@ -38,7 +38,8 @@ use crate::disk_log::{
     ProducerSequence, Refused, UnfinishedBatch, VoteFile, WriteClock, WriterAt,
 };
 use crate::log::{
-    AppendRecord, FsyncMode, LogRecord, Offset, ReadRange, RecordMark, UNKNOWN_WRITER, WrittenBy,
+    AppendRecord, FsyncMode, LogRecord, Offset, ReadRange, RecordMark, Retention, UNKNOWN_WRITER,
+    WrittenBy,
 };
 use crate::{Result, StorageError};
 
@@ -336,6 +337,47 @@ impl FrameStore {
         self.inner.head.lock().carried()
     }
 
+    /// See [`DiskLog::retention_cut`](crate::DiskLog::retention_cut): where
+    /// `bounds` would start the log, always a segment boundary. The leader
+    /// hides what it names with a head trim; only a purge removes segments.
+    pub async fn retention_cut(&self, bounds: Retention) -> Result<Option<Offset>> {
+        if !bounds.is_set() {
+            return Ok(None);
+        }
+        let hidden_below = self.inner.head_floor();
+        self.blocking(move |inner| {
+            inner.check_usable()?;
+            let (sealed, active) = inner.log.read().sealed_sizes();
+            let mut total = sealed.iter().map(|(_, bytes)| bytes).sum::<u64>() + active;
+            let max_age = bounds
+                .age
+                .map(|age| age.as_micros().min(u128::from(u64::MAX)) as u64);
+            let now = now_micros();
+            let mut cut = None;
+            for (next, bytes) in sealed {
+                let hidden = next <= hidden_below;
+                let over_size = bounds.bytes.is_some_and(|max| total > max);
+                // The newest entry decides, so nothing younger than the
+                // bound goes; a segment whose last entry cannot be read is
+                // kept.
+                let too_old = !hidden
+                    && match max_age {
+                        Some(max_age) => inner
+                            .newest_timestamp(next)?
+                            .is_some_and(|newest| now.saturating_sub(newest) > max_age),
+                        None => false,
+                    };
+                if !hidden && !over_size && !too_old {
+                    break;
+                }
+                total = total.saturating_sub(bytes);
+                cut = Some(next);
+            }
+            Ok(cut)
+        })
+        .await
+    }
+
     pub fn carry_floor(&self, carried: CarriedFloor) -> Result<HeadTrim> {
         // Held so a close cannot land between the check and the write.
         let _log = self.inner.log.read();
@@ -505,6 +547,19 @@ impl Inner {
             return Some(Ok(()));
         }
         self.check_usable().err().map(Err)
+    }
+
+    /// The time of the entry just below `next`.
+    fn newest_timestamp(&self, next: Offset) -> Result<Option<u64>> {
+        let Some(last) = next.checked_sub(1) else {
+            return Ok(None);
+        };
+        let frame = self.log.read().read_held(last, next)?.into_iter().next();
+        frame
+            .filter(|frame| frame.index == last)
+            .map(|frame| record_from_frame(frame).map(|record| record.timestamp_micros))
+            .transpose()
+            .map_err(StorageError::Io)
     }
 
     /// Keep the trims of what `log` still holds.
@@ -1028,6 +1083,12 @@ async fn sync_every(inner: Weak<Inner>, interval: Duration) {
         // A failure poisons the log, which ends this task next time round.
         let _ = store.sync_through(tail).await;
     }
+}
+
+fn now_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64)
 }
 
 /// Save `offset` and its generation as `dir`'s commit id, whether or not a

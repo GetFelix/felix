@@ -695,6 +695,18 @@ impl FrameLog {
             .map_or(self.active.header().first_index, |pair| pair[0])
     }
 
+    /// Every sealed segment, oldest first, as the index after its last
+    /// entry and its size in bytes, and the active segment's size: what a
+    /// retention pass weighs.
+    pub(crate) fn sealed_sizes(&self) -> (Vec<(u64, u64)>, u64) {
+        let sealed = self
+            .sealed
+            .iter()
+            .map(|sealed| (sealed.next_index, sealed.end))
+            .collect();
+        (sealed, self.active.size_bytes())
+    }
+
     /// Drop every entry up to and including `index`.
     ///
     /// The caller stores `index` as its purged id before calling: from then
