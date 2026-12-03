@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796308971259,
+  "lastUpdate": 1796314498157,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -78728,6 +78728,58 @@ window.BENCHMARK_DATA = {
             "range": "98825.65",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1281029.68\nmean: 1241748.13\nstdev: 98825.65\ncv: 7.96%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "81da042ce7c3e0d7678958d052b92b26a1f8dc31",
+          "message": "test(raft): drive the flaky peer down and back deterministically in the wake walk test (#3584) (#3589)\n\nAlternating answers reset the down streak, so whether the peer was marked\ndown depended on call interleaving (12 of 30 local runs saw 0 walks). The\ntest now cuts the peer off until it is marked down, then lets it answer,\nand repeats for the window.\n\nSpec-Unaffected: tests only",
+          "timestamp": "2026-12-03T08:07:05-08:00",
+          "tree_id": "97d4c0686b7687bb560593272eba941d7c685261",
+          "url": "https://github.com/GetFelix/felix/commit/81da042ce7c3e0d7678958d052b92b26a1f8dc31"
+        },
+        "date": 1796314497386,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 534758.14,
+            "range": "17660.74",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 534758.14\nmean: 535372.37\nstdev: 17660.74\ncv: 3.30%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 534758.14,
+            "range": "17660.74",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 534758.14\nmean: 535372.37\nstdev: 17660.74\ncv: 3.30%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 129104.14,
+            "range": "7030.07",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 129104.14\nmean: 126691.05\nstdev: 7030.07\ncv: 5.55%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1291041.43,
+            "range": "70300.66",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1291041.43\nmean: 1266910.54\nstdev: 70300.66\ncv: 5.55%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
