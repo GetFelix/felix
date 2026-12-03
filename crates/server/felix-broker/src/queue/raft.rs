@@ -396,8 +396,21 @@ impl<C: GroupConsensus> RaftGroups<C> {
     /// with every earlier one, so this ack's last entry applied means all the
     /// leader proposed before it did too. A cut entry fails the wait.
     pub async fn ack(&self, key: &GroupKey, offset: u64, deadline: Instant) -> Result<()> {
-        let (_fresh, mut guard, read) = self.current_with(key, Await::Own, deadline).await?;
+        let (fresh, mut guard, read) = self.current_with(key, Await::Own, deadline).await?;
         check_handed_out(&guard.as_ref().expect("current hydrates").tracker, offset)?;
+        // A dead letter is not settled by an ack: answering OK would let a
+        // redrive hand out a record the consumer was told is settled. An ack
+        // names only the offset, so it cannot drop the letter either, which
+        // takes `group.manage` (#3595).
+        if fresh
+            .groups
+            .read()
+            .table()
+            .group(&key.group)
+            .is_some_and(|state| state.dead.contains(&offset))
+        {
+            return Err(BrokerError::GroupClaimLapsed { offset });
+        }
         let pending = self
             .propose_settled(key, &mut guard, offset, Settled::Acked)
             .await?;
@@ -787,21 +800,15 @@ impl<C: GroupConsensus> RaftGroups<C> {
         // a rebuilt tracker settles a dead letter above the cursor without an
         // advance, and a redrive of it is then below the tracker only. A dead
         // letter is on disk already.
-        let (cursor, dead) = held
+        let cursor = held
             .groups
             .read()
             .table()
             .group(&key.group)
-            .map_or((0, false), |state| {
-                (state.cursor, state.dead.contains(&offset))
-            });
+            .map_or(0, |state| state.cursor);
         let ahead =
             how == Settled::Acked && offset >= cursor && advanced.is_none_or(|to| to <= offset);
-        // An acked dead letter leaves the list, or a redrive would hand out
-        // a record the consumer was told is settled.
-        let unlist = how == Settled::Acked && dead;
         let ops: Vec<GroupOp> = [
-            unlist.then_some(GroupOp::Discard { cre, offset }),
             redriven.then_some(GroupOp::FinishRedrive { cre, offset }),
             ahead.then_some(GroupOp::Ack { cre, offset }),
             advanced.map(|to| GroupOp::Advance { cre, to }),

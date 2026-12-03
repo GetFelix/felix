@@ -469,12 +469,11 @@ impl GroupReader {
     pub async fn ack(&self, key: &GroupKey, offset: u64) -> Result<()> {
         let (held, locked) = self.current(key).await?;
         check_handed_out(&locked, offset)?;
-        // An ack of no standing claim may be of a dead letter: it leaves the
-        // list, or a redrive would hand out a record the consumer was told is
-        // settled. Under the tracker lock, as a redrive is. A redriven entry
-        // is not listed, and discard leaves it.
-        if !locked.holds_claim(offset) {
-            self.dead_letters.discard(key, offset).await?;
+        // A dead letter is not settled by an ack, as on Raft (#3595). Only an
+        // ack of no standing claim can name one, so only those read the list.
+        // Under the tracker lock, as a redrive is.
+        if !locked.holds_claim(offset) && self.dead_letters.list(key).await?.contains(&offset) {
+            return Err(BrokerError::GroupClaimLapsed { offset });
         }
         drop(locked);
         self.settle(key, &held, offset).await

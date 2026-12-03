@@ -534,31 +534,23 @@ async fn a_finished_redrive_is_not_redelivered_after_a_restart() {
     );
 }
 
-/// An ack answered OK settles the record: a dead letter acked late leaves
-/// the list and is not redriven (#3595).
+/// An ack of a dead letter is refused and leaves it listed, as on Raft
+/// (#3595); the record can still be redriven and delivered.
 #[tokio::test]
-async fn an_acked_dead_letter_is_not_redriven() {
+async fn an_ack_of_a_dead_letter_is_refused() {
     let dir = tempfile::tempdir().expect("tempdir");
     let fx = open_with_attempts(dir.path(), 1);
     let key = key();
     let base = Instant::now();
     dead_letter_the_only_record(&fx, &key, base).await;
 
-    fx.reader.ack(&key, 0).await.expect("late ack");
-    assert!(
-        fx.reader
-            .dead_lettered(&key)
-            .await
-            .expect("list")
-            .is_empty(),
-        "the acked record is still listed",
-    );
-    fx.reader.ack(&key, 0).await.expect("retried ack");
-    assert!(
-        !fx.reader.redrive(&key, 0).await.expect("redrive"),
-        "an acked record was redriven",
-    );
-    assert!(poll_at(&fx, &key, base, 62).await.is_empty());
+    assert!(matches!(
+        fx.reader.ack(&key, 0).await,
+        Err(BrokerError::GroupClaimLapsed { offset: 0 })
+    ));
+    assert_eq!(fx.reader.dead_lettered(&key).await.expect("list"), vec![0]);
+    assert!(fx.reader.redrive(&key, 0).await.expect("redrive"));
+    assert_eq!(poll_at(&fx, &key, base, 62).await.len(), 1);
 }
 
 /// A redriven record that fails again goes back on the list, and is neither

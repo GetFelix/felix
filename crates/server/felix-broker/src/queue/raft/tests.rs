@@ -441,10 +441,11 @@ async fn a_dead_letter_is_written_before_the_advance_over_it() {
     );
 }
 
-/// An ack answered OK settles the record, so a dead letter acked late is no
-/// longer listed and a redrive does not hand it out again (#3595).
+/// An ack of a dead letter is refused and leaves it listed: answered OK, a
+/// redrive would hand out a record the consumer was told is settled (#3595).
+/// A duplicate ack of a settled record is still answered OK.
 #[tokio::test]
-async fn an_acked_dead_letter_is_not_redriven() {
+async fn an_ack_of_a_dead_letter_is_refused() {
     let fx = fixture(1);
     publish(&fx.log, 2).await;
     assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
@@ -452,25 +453,22 @@ async fn an_acked_dead_letter_is_not_redriven() {
     assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![1]);
     fx.groups.ack(&key(G), 1, later()).await.expect("ack");
     assert_eq!(fx.dead(G), vec![0]);
-    fx.groups.ack(&key(G), 0, later()).await.expect("late ack");
-    assert!(fx.dead(G).is_empty(), "the acked record is still listed");
-    // A retry of the ack is answered OK too.
+    assert!(matches!(
+        fx.groups.ack(&key(G), 0, later()).await,
+        Err(BrokerError::GroupClaimLapsed { offset: 0 })
+    ));
+    assert_eq!(fx.dead(G), vec![0], "an ack dropped a dead letter");
     fx.groups
-        .ack(&key(G), 0, later())
+        .ack(&key(G), 1, later())
         .await
-        .expect("retried ack");
+        .expect("duplicate ack");
     assert!(
-        !fx.groups
+        fx.groups
             .redrive(&key(G), 0, later())
             .await
-            .expect("redrive"),
-        "an acked record was redriven"
+            .expect("redrive")
     );
-    assert_eq!(
-        fx.poll(G, 1).await.expect("poll"),
-        Vec::<u64>::new(),
-        "an acked record was delivered again"
-    );
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
 }
 
 /// Req (e): a redrive whose wait timed out is applied before a tracker
