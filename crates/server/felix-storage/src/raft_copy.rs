@@ -88,7 +88,7 @@ pub use restore::restore_copy;
     reason = "the re-form command, not built yet, uses them"
 )]
 pub(crate) use rotated_by::RotatedBy;
-pub use staging::{Staging, discard as discard_staged};
+pub use staging::{Staging, StagingStore, discard as discard_staged};
 pub use start::{ADOPTING, GapFold, adopt_staged, start_due, started_in};
 #[allow(
     unused_imports,
