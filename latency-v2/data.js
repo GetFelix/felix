@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796263058749,
+  "lastUpdate": 1796265184668,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -99000,6 +99000,72 @@ window.BENCHMARK_DATA = {
             "range": "244.67",
             "unit": "us",
             "extra": "trials: 5\nmedian: 348.00\nmean: 426.40\nstdev: 244.67\ncv: 57.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9ba5f3d25a0f10d5547fde67ab7bb4bac3b508d6",
+          "message": "controlplane: a single-use token's jti is recorded through the metadata log (#2844) (#3547)\n\n* fix(controlplane): record single-use jti values through the metadata log (#2844)\n\nEach control plane replica kept the upstream jti values it had accepted in\nits own memory, so a single-use token replayed to another replica, or after\na restart or leader change, exchanged again.\n\nAn exchange for an issuer with single_use_jti now proposes a ClaimJti entry\n(metadata level 58) and answers only once it has applied. The first claim of\na jti to apply wins on every member; a failed or timed-out write refuses the\nexchange. Expired entries are dropped on apply by the clock the claim carries,\nbehind a horizon that only moves forward, and a claim behind the horizon is\nrefused, so pruning never opens a replay. The record rides in the snapshot.\nIssuers without single use write nothing.\n\nSpec-Unaffected: the jti record is control plane auth state; no TLA model covers token exchange or the metadata store's auth commands\n\n* fix(controlplane): carry used jti values in the store-trait export (#2844)\n\nA backup or import built on export_state_from would otherwise lose the\nrecord and let a token used against the source exchange again. Also say\nplainly that switching single_use_jti on takes effect per replica once\nit applies the change, like every other issuer setting.\n\nSpec-Unaffected: the jti record is control plane auth state; no TLA model covers token exchange or the metadata store's auth commands",
+          "timestamp": "2026-12-03T02:23:30Z",
+          "tree_id": "83d0291617e29522ed9df9d51d3c3b46e3f78559",
+          "url": "https://github.com/GetFelix/felix/commit/9ba5f3d25a0f10d5547fde67ab7bb4bac3b508d6"
+        },
+        "date": 1796265173000,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 58,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 58.00\nmean: 58.00\nstdev: 0.71\ncv: 1.22%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 82,
+            "range": "2.77",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 82.00\nmean: 83.20\nstdev: 2.77\ncv: 3.34%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 182,
+            "range": "384.94",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 182.00\nmean: 412.00\nstdev: 384.94\ncv: 93.43%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 73,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 73.00\nmean: 73.40\nstdev: 0.55\ncv: 0.75%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 167,
+            "range": "17.98",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 167.00\nmean: 170.80\nstdev: 17.98\ncv: 10.53%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 257,
+            "range": "789.59",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 257.00\nmean: 624.60\nstdev: 789.59\ncv: 126.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
