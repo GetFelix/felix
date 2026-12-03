@@ -634,21 +634,23 @@ AckPlan(o) ==
 \* the redrive with no delivery. Where refusals are modelled, an ack this
 \* tracker already took can come again, as a client retries a refused one;
 \* it settles nothing new and proposes only what the table still lacks.
-\* An ack names only the offset, so with redrives an ack of any settled
-\* record below the tracker's position is taken too, as a duplicate: that
-\* is what can name a dead letter, which AckRefusesDead refuses. The code
-\* also takes an ack of an unsettled record no consumer was given; that
-\* only settles it early, and is left out.
+\* An ack names only the offset, so the code takes an ack of any settled
+\* record below the tracker's position as a duplicate. Only one of a dead
+\* letter is modelled: any other settled record was settled by an ack
+\* already answered, so a duplicate adds nothing to check. AckRefusesDead
+\* refuses it, which changes nothing, so only the broken rule needs the
+\* step. The code also takes an ack of an unsettled record no consumer was
+\* given; that only settles it early, and is left out.
 CanAck(o) ==
     LET t == Lead IN
     /\ ~t.none
     /\ Claims => ~Busy
     /\ \/ Unsettled(t, o) /\ (o \in t.out \/ seen[o].d > 0)
        \/ Unsettled(t, o) /\ ~RefuseStaleRedrive /\ Claims /\ o \in t.owed
-       \/ /\ ~Unsettled(t, o)
-          /\ \/ MaxRefusals > 0 /\ t.hyd \in acks[o]
-             \/ "redrive" \in UserOps /\ o < t.pos
+       \/ /\ MaxRefusals > 0 /\ ~Unsettled(t, o) /\ t.hyd \in acks[o]
           /\ AckRefusesDead => o \notin Fold(Full).dead
+       \/ /\ ~AckRefusesDead /\ "redrive" \in UserOps
+          /\ ~Unsettled(t, o) /\ o < t.pos /\ o \in Fold(Full).dead
 
 \* The acknowledgement is answered once what it proposed has applied (see
 \* Answer), and so has everything the leader decided before it: the code
