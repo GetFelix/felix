@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796277000059,
+  "lastUpdate": 1796283481220,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -99396,6 +99396,72 @@ window.BENCHMARK_DATA = {
             "range": "847.55",
             "unit": "us",
             "extra": "trials: 5\nmedian: 487.00\nmean: 1001.00\nstdev: 847.55\ncv: 84.67%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "df5204515d754c6c38dd8e98ee323ac5b87e7c38",
+          "message": "spec(raft): refuse a conditional write before it is appended, with expect_last_log_id (#3498) (#3553)\n\n* design: refuse a Raft conditional publish before it is appended (#3498)\n\nSpec-Unaffected: design document only\n\n* design(#3498): record the decisions, the batching cost and the leader id type\n\nSpec-Unaffected: design document only\n\n* design(#3498): a refusal keeps the ring, never times out as unknown, and the model's mismatch check bites\n\nSpec-Unaffected: design document only\n\n* spec(raft): a conditional publish refused before it is appended, in FelixRaftCond (#3498)\n\nAdds RaftCore's last-log-id precondition (Pre), a backstop switch, the\nrefusal answer after the checked log commits, RefusedNeverAppended and\nMismatchCommitted, two broken twins (a merged write, an early answer) and a\nwitness that a refusal is answered.\n\n* spec(raft): the precondition refuses only real misses, and expect_leader is checked across a term change (#3498)\n\nThe propose queue now keeps each write's admission term across a change of\nterm. RefusedOnlyOnMismatch, a witness that a conditional publish is\nanswered ok, and two twins: a check that never matches and one without\nexpect_leader, both violating RefusedOnlyOnMismatch.\n\n* spec(raft): three terms for the stale-term twin, and three-term precondition configs (#3498)\n\nA member that led term 1 leads again only after another term, so the stale\ntwin needs MaxTerm 3 to reach a write admitted at term 1.\n\n* spec(raft): plainer comments on the precondition configs (#3498)\n\n* spec(raft): smaller three-term precondition configs, each with a stale-term twin at its size (#3498)\n\n* spec(raft): measured weights for the precondition configs (#3498)\n\n* spec(raft): measured weights for the three-term precondition configs (#3498)",
+          "timestamp": "2026-12-03T07:06:54Z",
+          "tree_id": "580015bf34766a3cd09fa523f8ff270cfd9c671f",
+          "url": "https://github.com/GetFelix/felix/commit/df5204515d754c6c38dd8e98ee323ac5b87e7c38"
+        },
+        "date": 1796283465853,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 93,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 93.00\nmean: 92.80\nstdev: 0.45\ncv: 0.48%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 126,
+            "range": "1.79",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 126.00\nmean: 126.20\nstdev: 1.79\ncv: 1.42%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 171,
+            "range": "605.47",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 171.00\nmean: 477.20\nstdev: 605.47\ncv: 126.88%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 123,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 123.00\nmean: 123.40\nstdev: 0.55\ncv: 0.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 255,
+            "range": "13.54",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 255.00\nmean: 261.80\nstdev: 13.54\ncv: 5.17%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 405,
+            "range": "545.23",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 405.00\nmean: 779.80\nstdev: 545.23\ncv: 69.92%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
