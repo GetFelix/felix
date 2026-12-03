@@ -348,14 +348,24 @@ lives: one predicate inside the engine, instead of a gate every write path has
 to remember to enter.
 
 As built, the runtime reads the lease through a `BrokerLease` handed to
-`open_memory`, which the broker will implement over `LeaseState`'s clock
-check. A write reads it before it is proposed and again before it is
-answered. Refused at admission, nothing is appended. Refused at the answer,
-the write is in the log but is not acknowledged, and the client is told the
-outcome is unknown
-(`a_memory_group_stops_admitting_when_the_broker_lease_lapses`). Without the
-second read, a write admitted just before the lapse could be acknowledged
-while a successor on another broker already serves the shard.
+`open_memory`, which `LeaseState` implements over its clock check. The group
+reads it before a write is proposed and again before `write_memory` returns.
+Refused at admission, nothing is appended. Refused at that second read, the
+write is in the group's log, `write_memory` reports the outcome unknown, and
+the client is told so
+(`a_memory_group_stops_admitting_when_the_broker_lease_lapses`).
+
+Until step 5 the group's answer is not the client's. The broker's write
+paths call `write_memory` first and then append to the stream's ring, fan
+out and acknowledge, so the group's second read comes before the client is
+answered. The read that guards the acknowledgement is the fence's
+`answer_lease`, which every in-memory answer path makes right before it
+answers (#3568): `fence::answer` for QUIC and direct publishes, and the
+forwarded and MQTT paths call it themselves. So an in-memory write is
+acknowledged only if the lease held when the group admitted it, when the
+group took it, and right before the answer. A write can still reach the ring
+and be fanned out after a lapse, and its publisher is then told the outcome
+is unknown.
 `memory_reads` refuses a new reader with `LeaseLapsed`
 (`a_lapsed_memory_group_refuses_a_new_subscribe`).
 
@@ -620,16 +630,19 @@ their last reader. Retiring the bits themselves stays with #3362's baseline.
 **Can an acknowledged record be lost while its broker is up?** Not by this
 change. Under `Leader` and `Quorum` alike the answer comes once the entry is
 in the memory log, which at one voter is committed, and only while the group
-may admit (the lease holds and no release has been read). It is applied and
-fanned out in log order. Three things lose an acknowledged record, all as
+may admit (the lease holds and no release has been read). Once step 5 fans
+out from the group's apply, it is applied and fanned out in log order. Until
+then the broker appends to the ring after the group answers, so ring order
+and group order can differ between lanes. Three things lose an acknowledged record, all as
 today: the owner dies or restarts; the subscriber's queue overflows (dropped
 silently, as documented); or the owner's lease lapses, or a release arrives,
 after the answer and before the fanout reached a subscriber, which ends that
 subscription with the reason. `FELIX_ACK_ON_COMMIT=0` still answers before the
 write, and such an answer can be for a write that is then refused.
 
-**Can records be reordered?** Within one group, no: every subscriber sees log
-order. This is stronger than today, where two racing publishers can fan out
+**Can records be reordered?** Within one group, not once step 5 fans out
+from the group's apply: every subscriber then sees log order. Until then
+subscribers see ring order, as today. This is stronger than today, where two racing publishers can fan out
 in different orders to different subscribers. Across a move there is no
 order, as today: the new group starts empty.
 
