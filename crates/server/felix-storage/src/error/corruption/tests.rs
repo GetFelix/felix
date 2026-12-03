@@ -51,7 +51,7 @@ fn a_newer_segment_version_says_a_newer_build_wrote_it() {
     assert!(message.contains("refuses to open the log"), "{message}");
 
     let older = CorruptionKind::SegmentVersion { found: 0 }.to_string();
-    assert_eq!(older, "unsupported segment version 0");
+    assert!(older.contains("older than this build reads"), "{older}");
 }
 
 /// **Each decode failure names the invariant and the values it found**, so a

@@ -181,7 +181,7 @@ tests for the move:
 Nothing openraft can use. `RaftLog` is a `DiskLog` read as an openraft log
 (`raft_log.rs:132` `RaftLog`, `raft_log.rs:190` `DiskLog`). The
 `AppendOnlyLog` trait has one implementation, the disk log
-(`felix-storage/src/log.rs:28` `AppendOnlyLog`), and `RaftLog` holds the
+(`felix-storage/src/log.rs:26` `AppendOnlyLog`), and `RaftLog` holds the
 concrete type, not the trait.
 
 The memory filesystem the issue names, `fs/mem.rs`, is the simulator's. It

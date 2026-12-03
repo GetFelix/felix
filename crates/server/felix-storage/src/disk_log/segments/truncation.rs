@@ -12,8 +12,8 @@ use crate::segment::known::known_file_name;
 use crate::segment::scan::record_generation_at;
 use crate::segment::writer::ResumeState;
 use crate::segment::{
-    ScanStart, SegmentReader, SegmentWriter, SparseIndex, index_file_name, read_segment_header,
-    scan_segment, segment_file_name,
+    ScanStart, SegmentReader, SegmentWriter, SparseIndex, index_file_name, scan_segment,
+    segment_file_name,
 };
 use crate::{Result, metrics_names};
 
@@ -135,7 +135,6 @@ impl SegmentSet {
                 next_offset: outcome.next_offset,
                 record_count: outcome.record_count,
                 index: outcome.index,
-                version: outcome.header.version,
                 // A full scan, so its last generation is the segment's.
                 generation_floor: outcome
                     .last_generation
@@ -183,8 +182,15 @@ impl SegmentSet {
         if offset <= self.active.base_offset() {
             return Ok(self.sealed.last().and_then(|entry| entry.last_generation));
         }
-        if !self.active.holds_generations() {
-            return Ok(None);
+        let before = || self.sealed.last().and_then(|entry| entry.last_generation);
+        // A segment with no record of a known writer, such as any segment of
+        // a log that is not a Raft log, has no floor of its own to find.
+        if self
+            .active
+            .known_generations()
+            .is_some_and(|known| known.last.is_none())
+        {
+            return Ok(before());
         }
         let position = self.active_reader.position_of(
             self.active.index(),
@@ -192,13 +198,8 @@ impl SegmentSet {
             self.active.size_bytes(),
             &self.label,
         )?;
-        let generation = record_generation_at(
-            self.active.path(),
-            self.active.id(),
-            &self.label,
-            self.active.version(),
-            position,
-        )?;
+        let generation =
+            record_generation_at(self.active.path(), self.active.id(), &self.label, position)?;
         if generation != Some(crate::log::UNKNOWN_WRITER) {
             return Ok(generation);
         }
@@ -219,9 +220,7 @@ impl SegmentSet {
             ScanStart::Full,
             crate::segment::scan::TailRepair::default(),
         )?;
-        Ok(kept
-            .last_generation
-            .or_else(|| self.sealed.last().and_then(|entry| entry.last_generation)))
+        Ok(kept.last_generation.or_else(before))
     }
 
     /// Swap in an active writer over segment `id`, either reopened at
@@ -260,7 +259,6 @@ impl SegmentSet {
                     // A truncation invalidates every index entry past the cut;
                     // rebuild from the surviving prefix rather than trusting it.
                     index: rebuild_index_prefix(index, valid_bytes),
-                    version: read_segment_header(&path, id, &self.label)?.version,
                     generation_floor,
                     known,
                 },
@@ -268,14 +266,13 @@ impl SegmentSet {
                 self.config.index_spacing_bytes,
             )?
         } else {
-            let mut created = SegmentWriter::create_at_version(
+            let mut created = SegmentWriter::create(
                 &self.dir,
                 id,
                 base_offset,
                 now_micros(),
                 self.config.reserve_limit_bytes(),
                 self.config.index_spacing_bytes,
-                self.config.first_segment_version(),
             )?;
             created.continue_generations(generation_floor);
             created

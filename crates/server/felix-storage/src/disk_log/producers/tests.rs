@@ -258,8 +258,8 @@ fn the_snapshot_round_trips_and_refuses_damage() {
     batch(&mut state, 1, 0, 0, 2);
     batch(&mut state, 2, 4, 2, 1);
     state.observe(3, RecordMark::for_batch(1, 1, 3).next().expect("first"), 5);
-    // A batch known only from a version 1 snapshot has no digest, and has to
-    // keep having none rather than read back as some value.
+    // A batch with no digest has to keep having none rather than read back
+    // as some value.
     state
         .producers
         .get_mut(&2)
@@ -297,13 +297,11 @@ fn the_snapshot_round_trips_and_refuses_damage() {
     assert_eq!(decode(&[]), None);
 }
 
-/// A snapshot written before digests were kept still opens without a rescan,
-/// and every batch in it reads as having no digest, which the broker answers
-/// the way it always did.
+/// Only the current snapshot version is read. A version 1 file, laid out by
+/// hand as a build without digests wrote it, and the current layout under
+/// any other version number are refused, so the open rebuilds from the log.
 #[test]
-fn a_version_1_snapshot_reads_as_batches_without_digests() {
-    // Laid out by hand, as a build without digests wrote it: one open batch
-    // and one producer holding two batches.
+fn a_snapshot_of_another_version_is_refused() {
     let mut body = vec![1u8];
     body.extend_from_slice(&1u64.to_be_bytes()); // producer_id
     body.extend_from_slice(&1u64.to_be_bytes()); // sequence
@@ -317,52 +315,26 @@ fn a_version_1_snapshot_reads_as_batches_without_digests() {
         body.extend_from_slice(&first.to_be_bytes());
         body.extend_from_slice(&len.to_be_bytes());
     }
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&SNAPSHOT_MAGIC.to_be_bytes());
-    bytes.extend_from_slice(&1u16.to_be_bytes());
-    bytes.extend_from_slice(&0u16.to_be_bytes());
-    bytes.extend_from_slice(&6u64.to_be_bytes()); // as_of
-    bytes.extend_from_slice(&1u32.to_be_bytes()); // producers
-    bytes.extend_from_slice(&crate::segment::format::crc32(&[&body]).to_be_bytes());
-    bytes.extend_from_slice(&body);
+    let mut version_1 = Vec::new();
+    version_1.extend_from_slice(&SNAPSHOT_MAGIC.to_be_bytes());
+    version_1.extend_from_slice(&1u16.to_be_bytes());
+    version_1.extend_from_slice(&0u16.to_be_bytes());
+    version_1.extend_from_slice(&6u64.to_be_bytes()); // as_of
+    version_1.extend_from_slice(&1u32.to_be_bytes()); // producers
+    version_1.extend_from_slice(&crate::segment::format::crc32(&[&body]).to_be_bytes());
+    version_1.extend_from_slice(&body);
+    assert_eq!(decode(&version_1), None);
 
-    let (state, as_of) = decode(&bytes).expect("a version 1 snapshot decodes");
-    assert_eq!(as_of, 6);
-    assert_eq!(
-        state.classify(7, 0),
-        ProducerSequence::Held {
-            first: 0,
-            last: 1,
-            digest: None
-        }
-    );
-    assert_eq!(
-        state.classify(7, 1),
-        ProducerSequence::Held {
-            first: 2,
-            last: 2,
-            digest: None
-        }
-    );
-    assert_eq!(
-        state.classify(1, 1),
-        ProducerSequence::Partial {
-            first: 3,
-            held: 1,
-            len: 3,
-            digest: None
-        }
-    );
-    assert_eq!(state.classify(7, 2), ProducerSequence::Next);
-
-    // Written back, it is the current version, still without digests.
-    let rewritten = encode(&state, as_of);
-    assert_eq!(&rewritten[4..6], &SNAPSHOT_VERSION.to_be_bytes());
-    assert_eq!(decode(&rewritten), Some((state, as_of)));
-
-    let mut unknown = bytes;
-    unknown[4..6].copy_from_slice(&(SNAPSHOT_VERSION + 1).to_be_bytes());
-    assert_eq!(decode(&unknown), None);
+    let mut state = ProducerState::default();
+    batch(&mut state, 7, 0, 0, 2);
+    let current = encode(&state, 2);
+    assert_eq!(&current[4..6], &SNAPSHOT_VERSION.to_be_bytes());
+    assert!(decode(&current).is_some());
+    for version in (1..SNAPSHOT_VERSION).chain([SNAPSHOT_VERSION + 1]) {
+        let mut other = current.clone();
+        other[4..6].copy_from_slice(&version.to_be_bytes());
+        assert_eq!(decode(&other), None, "version {version}");
+    }
 }
 
 /// Observe the records of `producer`'s batch `sequence` of `len` at the
@@ -510,33 +482,6 @@ fn a_piece_of_a_forgotten_batch_does_not_lift_the_refusal() {
     state.prune(3);
     pieces(&mut state, 3, 0, 3, &[(2, 3)]);
     assert_eq!(state.classify(3, 0), ProducerSequence::Expired);
-}
-
-/// A version 3 snapshot has cut batches and no forgotten ones.
-#[test]
-fn a_version_3_snapshot_reads_with_nothing_forgotten() {
-    let mut state = ProducerState::keeping_cuts();
-    pieces(&mut state, 3, 0, 3, &[(0, 0), (1, 1)]);
-    state.observe(2, RecordMark::None, 0);
-    let current = encode(&state, 3);
-    // With no producers the forgotten, evicted and carried counts are the
-    // last twelve bytes.
-    let body = &current[SNAPSHOT_HEADER_LEN..current.len() - 12];
-    let mut bytes = current[..4].to_vec();
-    bytes.extend_from_slice(&3u16.to_be_bytes());
-    bytes.extend_from_slice(&current[6..20]);
-    bytes.extend_from_slice(&crate::segment::format::crc32(&[body]).to_be_bytes());
-    bytes.extend_from_slice(body);
-
-    let (mut read, as_of) = decode(&bytes).expect("a version 3 snapshot decodes");
-    read.keeps_cuts = true;
-    assert_eq!(as_of, 3);
-    assert_eq!(read, state);
-    assert!(read.forgotten().is_empty());
-    assert!(
-        read.unfinished(3, 0)
-            .is_some_and(|cut| cut.first == Some(0))
-    );
 }
 
 /// Forgotten batches round trip through the snapshot and through their own
@@ -707,72 +652,6 @@ fn a_log_that_writes_no_pieces_keeps_no_cut_batch() {
     pieces(&mut state, 3, 0, 3, &[(0, 0)]);
     state.observe(1, RecordMark::None, 0);
     assert_eq!(state, ProducerState::default());
-}
-
-/// A snapshot written before cut batches were kept still opens without a
-/// rescan: its batches are one run each, and nothing in it is cut.
-#[test]
-fn a_version_2_snapshot_reads_as_batches_in_one_run() {
-    let digest = |body: &mut Vec<u8>, bits: u64| {
-        body.push(1);
-        body.extend_from_slice(&bits.to_be_bytes());
-    };
-    let mut body = vec![1u8];
-    body.extend_from_slice(&1u64.to_be_bytes()); // producer_id
-    body.extend_from_slice(&1u64.to_be_bytes()); // sequence
-    body.extend_from_slice(&3u32.to_be_bytes()); // len
-    body.extend_from_slice(&5u64.to_be_bytes()); // first
-    body.extend_from_slice(&2u32.to_be_bytes()); // held
-    digest(&mut body, 11);
-    body.extend_from_slice(&7u64.to_be_bytes()); // producer id
-    body.extend_from_slice(&0u64.to_be_bytes()); // last_sequence
-    body.extend_from_slice(&1u16.to_be_bytes()); // batches
-    body.extend_from_slice(&2u64.to_be_bytes()); // first
-    body.extend_from_slice(&3u32.to_be_bytes()); // len
-    digest(&mut body, 12);
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&SNAPSHOT_MAGIC.to_be_bytes());
-    bytes.extend_from_slice(&2u16.to_be_bytes());
-    bytes.extend_from_slice(&0u16.to_be_bytes());
-    bytes.extend_from_slice(&7u64.to_be_bytes()); // as_of
-    bytes.extend_from_slice(&1u32.to_be_bytes()); // producers
-    bytes.extend_from_slice(&crate::segment::format::crc32(&[&body]).to_be_bytes());
-    bytes.extend_from_slice(&body);
-
-    let (mut state, as_of) = decode(&bytes).expect("a version 2 snapshot decodes");
-    assert_eq!(as_of, 7);
-    assert_eq!(
-        state.classify(7, 0),
-        ProducerSequence::Held {
-            first: 2,
-            last: 4,
-            digest: Some(PayloadDigest::from_bits(12)),
-        }
-    );
-    assert_eq!(
-        state.classify(1, 1),
-        ProducerSequence::Partial {
-            first: 5,
-            held: 2,
-            len: 3,
-            digest: Some(PayloadDigest::from_bits(11)),
-        }
-    );
-    // Its open batch continues where the old layout said it would.
-    state.observe(7, RecordMark::Continues, 0);
-    assert!(matches!(
-        state.classify(1, 1),
-        ProducerSequence::Held {
-            first: 5,
-            last: 7,
-            ..
-        }
-    ));
-
-    let (state, _) = decode(&bytes).expect("decodes");
-    let rewritten = encode(&state, as_of);
-    assert_eq!(&rewritten[4..6], &SNAPSHOT_VERSION.to_be_bytes());
-    assert_eq!(decode(&rewritten), Some((state, as_of)));
 }
 
 /// A cut batch evicted past the bound is forgotten at once, but carried only

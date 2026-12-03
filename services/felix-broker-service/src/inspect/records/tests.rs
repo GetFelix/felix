@@ -11,9 +11,13 @@ use crate::inspect::parse_shard;
 /// 2023-11-14T22:13:20Z.
 const WHEN: u64 = 1_700_000_000_000_000;
 
+/// A record with the 9-byte payloads `write_shard` writes.
+const RECORD_LEN: usize = RECORD_HEADER_LEN as usize + 9;
+
 fn config() -> LogConfig {
     LogConfig {
-        segment_size_bytes: 200,
+        // Room for four records, and not a fifth.
+        segment_size_bytes: SEGMENT_HEADER_LEN + 4 * RECORD_LEN as u64 + RECORD_LEN as u64 / 2,
         index_spacing_bytes: 32,
         fsync_mode: FsyncMode::None,
         preallocate_segments: false,
@@ -369,9 +373,9 @@ async fn a_rotted_record_exits_seven_at_the_right_offset() {
     let dir = write_shard(data.path(), 6).await;
     let active = active_segment(&dir);
     let mut bytes = std::fs::read(&active).expect("read");
-    // Segments hold four 37-byte records, so offset 5 is the second record of
+    // Segments hold four records, so offset 5 is the second record of
     // the second segment.
-    let position = SEGMENT_HEADER_LEN as usize + 37;
+    let position = SEGMENT_HEADER_LEN as usize + RECORD_LEN;
     bytes[position + RECORD_HEADER_LEN as usize + 3] ^= 0xFF;
     std::fs::write(&active, &bytes).expect("write");
 
@@ -453,7 +457,7 @@ async fn rot_record_5(data: &Path) -> PathBuf {
     let dir = write_shard(data, 6).await;
     let active = active_segment(&dir);
     let mut bytes = std::fs::read(&active).expect("read");
-    let position = SEGMENT_HEADER_LEN as usize + 37;
+    let position = SEGMENT_HEADER_LEN as usize + RECORD_LEN;
     bytes[position + RECORD_HEADER_LEN as usize + 3] ^= 0xFF;
     std::fs::write(&active, &bytes).expect("write");
     dir

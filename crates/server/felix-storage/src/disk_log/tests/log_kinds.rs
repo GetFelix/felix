@@ -1,11 +1,10 @@
-//! Membership, counter, group and conditional piece records: v9 only,
-//! refused by a stream log's append, and read back at their own offsets.
+//! Membership, counter, group and conditional piece records: refused by a
+//! stream log's append, and read back at their own offsets.
 
 use super::*;
 use crate::log::{CondPiece, RecordMark};
-use crate::segment::{GENERATION_VERSION, read_segment_header, segment_file_name};
 
-const V9_KINDS: [RecordMark; 5] = [
+const LOG_KINDS: [RecordMark; 5] = [
     RecordMark::Membership,
     RecordMark::CounterDelta,
     RecordMark::CounterCheckpoint,
@@ -16,31 +15,15 @@ const V9_KINDS: [RecordMark; 5] = [
     }),
 ];
 
-fn versions(dir: &TempDir, log: &DiskLog) -> Vec<u16> {
-    log.segments()
-        .iter()
-        .map(|segment| {
-            read_segment_header(
-                &dir.path().join(segment_file_name(segment.id)),
-                segment.id,
-                "t",
-            )
-            .expect("header")
-            .version
-        })
-        .collect()
-}
-
-/// A stream log writes none of the v9 kinds. An append holding one is refused before
-/// it can roll the log onto v9, alone or behind other records, and the log
-/// takes ordinary appends afterwards.
+/// A stream log writes none of these kinds. An append holding one is
+/// refused, alone or behind other records, and the log takes ordinary
+/// appends afterwards.
 #[tokio::test]
-async fn an_append_refuses_the_v9_kinds_without_moving_the_log() {
+async fn an_append_refuses_the_log_kinds() {
     let dir = tempdir().expect("dir");
     let log = open(&dir, FsyncMode::OnCommit);
     log.append(&records(&["a"])).await.expect("append");
-    let before = versions(&dir, &log);
-    for mark in V9_KINDS {
+    for mark in LOG_KINDS {
         for batch in [
             vec![AppendRecord {
                 mark,
@@ -56,7 +39,7 @@ async fn an_append_refuses_the_v9_kinds_without_moving_the_log() {
         ] {
             assert!(
                 matches!(
-                    log.append(&batch).await.expect_err("v9 kind"),
+                    log.append(&batch).await.expect_err("log kind"),
                     StorageError::Unsupported(_)
                 ),
                 "{mark:?}"
@@ -64,28 +47,29 @@ async fn an_append_refuses_the_v9_kinds_without_moving_the_log() {
         }
     }
     assert_eq!(log.tail_offset().await.expect("tail"), 1);
-    assert_eq!(versions(&dir, &log), before);
     log.append(&records(&["b"])).await.expect("append");
     assert_eq!(read_all(&log, 0).await, ["a", "b"]);
 }
 
-/// In a v9 segment the kinds hold consecutive offsets between ordinary
+/// The kinds hold consecutive offsets between ordinary
 /// records, a read returns them with their marks, and a reopen scans them as
 /// valid records.
 #[tokio::test]
-async fn the_v9_kinds_keep_their_offsets_and_survive_a_reopen() {
+async fn the_log_kinds_keep_their_offsets_and_survive_a_reopen() {
     let dir = tempdir().expect("dir");
     let log = open(&dir, FsyncMode::OnCommit);
     log.append(&records(&["a"])).await.expect("append");
     let mut batch = vec![record("b")];
-    batch.extend(V9_KINDS.map(|mark| AppendRecord {
+    batch.extend(LOG_KINDS.map(|mark| AppendRecord {
         mark,
         ..record("x")
     }));
     batch.push(record("c"));
-    let appended = log.append_v9_for_tests(&batch, 2).await.expect("v9 append");
+    let appended = log
+        .append_at_generation_for_tests(&batch, 2)
+        .await
+        .expect("append");
     assert_eq!((appended.first_offset, appended.last_offset), (1, 7));
-    assert_eq!(versions(&dir, &log).last(), Some(&GENERATION_VERSION));
 
     let expected = vec![
         (0, RecordMark::None),
@@ -94,7 +78,7 @@ async fn the_v9_kinds_keep_their_offsets_and_survive_a_reopen() {
         (3, RecordMark::CounterDelta),
         (4, RecordMark::CounterCheckpoint),
         (5, RecordMark::Group),
-        (6, V9_KINDS[4]),
+        (6, LOG_KINDS[4]),
         (7, RecordMark::None),
     ];
     let marks = |records: Vec<LogRecord>| -> Vec<(Offset, RecordMark)> {
@@ -172,5 +156,4 @@ async fn a_raft_log_takes_group_and_conditional_records() {
             (3, piece(1).mark),
         ]
     );
-    assert_eq!(versions(&dir, &log), [GENERATION_VERSION]);
 }

@@ -529,8 +529,8 @@ the tail. The paths that read the raw log for a client (the replay ring,
 consumer groups, Kafka, cache watches) apply the same predicate. Skipped
 offsets stay taken: a reader sees the offset after one follow the offset
 before it, and a subscriber with skip counts is told the gap held no event.
-The membership and counter records of format v9 are skipped the same way;
-nothing writes them yet (`docs/storage-format.md`, "Record kinds").
+Membership and counter records are skipped the same way
+(`docs/storage-format.md`, "Record kinds").
 
 Clients reach this read directly through `stream_read`
 ([protocol](protocol.md#streamread)), which `Broker::read_range` serves with
@@ -794,7 +794,7 @@ Four properties:
 
    - *Node records* under the durable root: the storage id, `run-state`,
      the registration, `head-trimmed`, `record-headers`,
-     `record-generations`, `replaced-storage`, `lost-copy`, `rotated-ids`,
+     `replaced-storage`, `lost-copy`, `rotated-ids`,
      `relaxed-crash-id`,
      `last-rotation`, `registered-at`,
      `copy-trust`, `copy-trust-kept`, `run-token`, `controlplane.view`
@@ -986,13 +986,16 @@ stale one is replaced by reading the sealed segments' marks, which
 `felix_storage_producer_state_rebuilt_total` counts. See
 the producer snapshot section of `docs/storage-format.md`.
 
-From segment format v9 each record also carries a generation, and the open
-refuses a log whose generations fall, inside a segment or from one segment to
-the next. A crash that cuts the longer v9 header, generation included, is a
-torn tail like any other. A stream log moves onto v9 at its next segment once
-the fleet has finalized `record_generations`, and the floor that keeps its
+Each record also carries a generation, and the open refuses a log whose
+known generations fall, inside a segment or from one segment to the next. A
+crash that cuts the 36-byte header, generation included, is a torn tail like
+any other. A Raft log stamps the generation its leader leads at; every other
+log stamps 0, an unknown writer that is never compared. The floor that keeps
 generations from falling survives a roll, a reopen and a truncation. See
 `docs/storage-format.md`, "Generations".
+
+A segment of any version other than 9 is refused at open, before any record
+is read, so recovery never cuts it as a torn tail.
 
 ### Batch frames
 
@@ -1913,9 +1916,8 @@ for `ballot` and `replica`.
 
 A ballot can also mark its vote committed, meaning a majority granted it.
 That bit is format v2 of the file, written only for a committed vote, and
-`DiskLog::commit_vote` refuses one until the log's gate allows segment format
-v9 (in a cluster, `record_generations` finalized). Nothing in a broker commits
-a vote yet. A save writes the
+`DiskLog::commit_vote` waits for no gate. Nothing in a broker commits a vote
+yet. A save writes the
 ballot before `replica` (a Raft log's `save_vote` leaves `replica` to its next
 commit write), so a crash at any step of it opens with the vote
 from before the save or the vote it saved, never a mark on a vote that did
@@ -2456,17 +2458,17 @@ segment is still on disk.
 
 The floor is derived, like the indexes. Each trim record the log holds is one
 entry `(record offset, floor, headers)`, kept in memory. The `head` file
-saves an open from reading the sealed segments for them. It is written at each
-roll once the log holds a v7 segment, as of the new segment's base, after the
+saves an open from reading the sealed segments for them. Every log writes it
+at each roll, as of the new segment's base, after the
 retired segment is sealed, like the producer snapshot, and not flushed (format
 in `docs/storage-format.md`).
 
 At open, the file is used only if its checksum holds, it is not from past the
 tail, and every entry at or above the base names the trim record the log
 holds at that offset. Entries below the base were deleted with their records.
-The trims after the file's offset come from the sealed v7 segments in
+The trims after the file's offset come from the sealed segments in
 between, read header by header, and from recovery's scan of the active
-segment. Without a usable file the open reads every v7 segment the same way
+segment. Without a usable file the open reads every segment the same way
 and saves a fresh file. A truncation forgets the entries it cuts and removes
 the file durably before anything is written past the cut, and a reset
 forgets every entry.
@@ -2589,11 +2591,10 @@ of broker tokens until the fleet has finalized `head_trim`, because a broker
 that predates the action refuses a token naming it (see `docs/auth.md`,
 "Head trims").
 
-The new kind needs a segment format version 7, which a cluster writes only
-once the fleet has finalized `head_trim`, since an older broker cannot read
-it. A lone broker trims from the start, so its data directory could later
-join a fleet that has not finalized it, and an older leader promoted over
-those logs would fail to read them. So before its first trim writes anything
+A trim record goes into the log's segment like any other record. A cluster
+writes one only once the fleet has finalized `head_trim`. A lone broker trims
+from the start, so its data directory could later join a fleet that has not
+finalized it. So before its first trim writes anything
 the broker records a `head-trimmed` marker in the data directory
 (`run_state::record_head_trimmed`), synced with the directory, and a trim
 whose marker cannot be written is refused with nothing written. A broker

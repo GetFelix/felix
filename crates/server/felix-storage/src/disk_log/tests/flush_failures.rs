@@ -483,13 +483,12 @@ async fn a_failed_node_record_sync_is_not_retried() {
     use crate::storage_identity::StorageId;
 
     type Write = fn(&std::path::Path) -> Result<()>;
-    let records: [(&str, Write); 15] = [
+    let records: [(&str, Write); 14] = [
         ("registration", |root| {
             run_state::record_registration(root, 7)
         }),
         ("head-trimmed", run_state::record_head_trimmed),
         ("record-headers", run_state::record_headers_stored),
-        ("record-generations", run_state::record_generations_written),
         ("replaced", |root| {
             run_state::record_replaced(root, StorageId::from_bytes([1; 16]), 3)
         }),
