@@ -651,4 +651,28 @@ async fn a_small_append_is_written_inline_and_the_rest_on_the_pool() {
         "an append that finds the lock taken goes to the pool"
     );
     assert_eq!(store.inner.log.read().next_index(), 6);
+
+    // The producers table is held through an fsync by a snapshot install,
+    // so an inline append that finds it taken goes to the pool as well.
+    let held = store.inner.producers.lock();
+    let waiting = tokio::spawn({
+        let store = store.clone();
+        async move { put(&store, 6, 1).await }
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !waiting.is_finished(),
+        "the append waits for the producers on the pool"
+    );
+    drop(held);
+    tokio::time::timeout(BOUND, waiting)
+        .await
+        .expect("the append lands once the producers are free")
+        .expect("task");
+    assert_eq!(
+        inline(),
+        1,
+        "an append that finds the producers taken goes to the pool"
+    );
+    assert_eq!(store.inner.log.read().next_index(), 7);
 }

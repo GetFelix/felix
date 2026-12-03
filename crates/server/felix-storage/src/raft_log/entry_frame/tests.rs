@@ -209,8 +209,13 @@ fn a_borrowed_frame_encodes_as_the_frame_built_from_its_record() {
             len: 3,
         }),
     ];
-    for mark in marks {
-        let marked = matches!(
+    // A record-holding mark goes once with headers and a publisher, once
+    // with neither.
+    for (mark, bare) in marks
+        .into_iter()
+        .flat_map(|mark| [(mark, false), (mark, true)])
+    {
+        let holds_record = matches!(
             mark,
             RecordMark::None
                 | RecordMark::Commit
@@ -222,12 +227,12 @@ fn a_borrowed_frame_encodes_as_the_frame_built_from_its_record() {
             payload: Bytes::from_static(b"payload"),
             timestamp_micros: 77,
             mark,
-            publisher: marked.then(|| Bytes::from_static(b"me")),
-            headers: marked.then(|| Box::new(Bytes::from_static(b"hdr"))),
+            publisher: (holds_record && !bare).then(|| Bytes::from_static(b"me")),
+            headers: (holds_record && !bare).then(|| Box::new(Bytes::from_static(b"hdr"))),
         };
         let built = frame_from_record(record.clone(), 3, 11, 40).expect("frame");
         let borrowed = frame_ref(&record, 3, 11, 40).expect("frame");
-        assert_eq!(borrowed.check(), Ok(()), "{mark:?}");
+        assert_eq!(borrowed.check(), Ok(()), "{mark:?} bare {bare}");
         assert_eq!(
             (borrowed.count(), WriteFrame::encoded_len(&borrowed)),
             (built.count(), built.encoded_len()),
@@ -236,6 +241,6 @@ fn a_borrowed_frame_encodes_as_the_frame_built_from_its_record() {
         let (mut want, mut got) = (Vec::new(), Vec::new());
         encode_frame(&mut want, &built);
         borrowed.encode(&mut got);
-        assert_eq!(got, want, "{mark:?}");
+        assert_eq!(got, want, "{mark:?} bare {bare}");
     }
 }

@@ -145,7 +145,8 @@ struct Inner {
     /// until the change is done, and taken exclusively by
     /// [`RaftStore::poison`] once the poison is set. So once that returns,
     /// nothing changes the directory: a crash test reboots right after one.
-    /// Taken before every other lock, and never twice by one thread.
+    /// Taken after `sync_turn` or `trims` and `spare_build`, before
+    /// `syncing`, `seal` and `log`, and never twice by one thread.
     fence: parking_lot::RwLock<()>,
     /// The log's settled seal (see [`FrameLog::settled`]), for appends that
     /// wait for one at the ceiling.
@@ -786,7 +787,9 @@ impl FrameStore {
     /// directory is free for another open.
     #[cfg(test)]
     pub(crate) fn crash_for_tests(&self) {
-        // The fence first, so no change that passed its check lands after.
+        // A spare build in flight finishes first, then the fence, so no
+        // change that passed its check lands after the lock is let go.
+        let _build = self.inner.spare_build.lock();
         let _fence = self.inner.fence.write();
         let _log = self.inner.log.write();
         self.inner.closed.store(true, Ordering::Release);
@@ -1025,7 +1028,7 @@ impl Inner {
             Ok(frames) => frames,
             Err(err) => return Err(refusal(StorageError::Io(err), None)),
         };
-        match self.write_frames(&mut log, &frames, &records, &digests) {
+        match self.write_frames(&mut log, None, &frames, &records, &digests) {
             Ok(written) => Ok(written.step(&log, records)),
             Err((error, kept)) => Err(refusal(error, kept.then_some(records))),
         }
@@ -1068,8 +1071,13 @@ impl Inner {
         if !log.fits_active(&frames) {
             return Err((records, writers));
         }
+        // Taken now, so the write never waits on it after landing: a
+        // snapshot install holds it through an fsync.
+        let Some(producers) = self.producers.try_lock() else {
+            return Err((records, writers));
+        };
         let began = std::time::Instant::now();
-        let written = self.write_frames(&mut log, &frames, &records, &digests);
+        let written = self.write_frames(&mut log, Some(producers), &frames, &records, &digests);
         self.inline.note_write(began.elapsed());
         #[cfg(test)]
         self.inline_appends.fetch_add(1, Ordering::Relaxed);
@@ -1085,6 +1093,7 @@ impl Inner {
     fn write_frames(
         &self,
         log: &mut FrameLog,
+        producers: Option<parking_lot::MutexGuard<'_, FrameProducers>>,
         frames: &[FrameRef<'_>],
         records: &[AppendRecord],
         digests: &[u64],
@@ -1143,8 +1152,8 @@ impl Inner {
         };
         // The whole append is in the tables from here: a failure writing
         // the rest of it poisons the log.
-        self.producers
-            .lock()
+        producers
+            .unwrap_or_else(|| self.producers.lock())
             .observe(first_offset, records, digests);
         let holds_trim = records
             .iter()
