@@ -239,7 +239,7 @@ Raft log from Felix's write path and format.
 `crates/server/felix-storage/src/log/config.rs:406` `FsyncMode`), group commit
 (`disk_log/sync.rs`, one flush serves every waiter), the flush itself
 (`disk_log/flush.rs:27` `flush`), the io_uring flusher (`io/uring_fsync.rs`),
-`F_FULLFSYNC` on macOS (`io.rs:325` `F_FULLFSYNC`) and preallocation (`io.rs:209` `preallocate`) all live
+`F_FULLFSYNC` on macOS (`io.rs:330` `F_FULLFSYNC`) and preallocation (`io.rs:209` `preallocate`) all live
 under `DiskLog`. These `disk_log` and `io` paths are in
 `crates/server/felix-storage/src/`. Nothing in `felix-replication` writes a
 file itself: a follower stores records through the broker's `DurableLog`

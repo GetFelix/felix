@@ -231,10 +231,16 @@ pub enum Refused {
     /// one would purge records it was never sent. No member takes one.
     #[error("{0} takes no snapshot: a shard's records are only in its log")]
     NoSnapshots(Box<Addressee>),
-    /// Sent with other groups' heartbeats, the member had not answered by
-    /// the time the others had. Its broker is up; the member may be busy.
-    #[error("{0} did not answer while the other heartbeats sent with it did")]
+    /// Its broker is up but the message got no answer: sent with other
+    /// groups' heartbeats, the member had not answered by the time the
+    /// others had, or the peer's listener had no room for it.
+    #[error("{0} did not answer, though its broker is up")]
     Slow(Box<Addressee>),
+    /// Never sent: this broker's in-flight budget to the member's broker
+    /// stayed full. Raised and consumed on the sending side, so it never
+    /// crosses the wire.
+    #[error("{0} was not sent: too many requests already in flight to its broker")]
+    Shed(Box<Addressee>),
 }
 
 /// The member a message was for. Boxed in [`Refused`] to keep the error
@@ -492,6 +498,9 @@ impl Router {
             }
             // The broker answered for the other groups in the batch.
             Ok(Err(Refused::Slow(_))) => self.reach.answered(&to.broker),
+            // Nothing was sent, so the peer said nothing either way. Its
+            // requests already in flight answer or time out and move `reach`.
+            Ok(Err(Refused::Shed(_))) => {}
             Ok(_) => {
                 self.reach.answered(&to.broker);
                 if self.refusals.answered(&to.broker, self.reach.now()) {
@@ -566,7 +575,7 @@ fn wrong_reply() -> RPCError<ShardTypes> {
 /// past openraft's backoff threshold, `Network` does not).
 pub(crate) fn refusal_error(refused: &Refused) -> RPCError<ShardTypes> {
     match refused {
-        Refused::Slow(_) => NetworkError::new(refused).into(),
+        Refused::Slow(_) | Refused::Shed(_) => NetworkError::new(refused).into(),
         _ => Unreachable::new(refused).into(),
     }
 }
@@ -715,7 +724,12 @@ impl RaftNetworkFactory<ShardTypes> for Network {
     async fn new_client(&mut self, target: MemberId, _node: &EmptyNode) -> Self::Network {
         let router = self.router.toward(&target, &self.group);
         Client {
-            adapter: GroupNetworkAdapter::new(router, target, self.group.clone()),
+            adapter: GroupNetworkAdapter::new(router.clone(), target.clone(), self.group.clone()),
+            target: Arc::new(client::Target {
+                router,
+                to: target,
+                group: self.group.clone(),
+            }),
             hold: self.commit_hold,
         }
     }

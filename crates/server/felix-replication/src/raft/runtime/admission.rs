@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use super::GroupRuntime;
 use crate::ShardKey;
+use crate::peer::Turn;
 use crate::raft::group::Group;
 use crate::raft::network::{Addressee, RaftReply, RaftRequest, Refused, Request};
 use crate::raft::types::{GroupId, MemberId};
@@ -78,8 +79,19 @@ impl GroupRuntime {
         from: &str,
         request: RaftRequest,
     ) -> Result<RaftReply, Refused> {
+        self.handle_in_turn(from, request, None).await
+    }
+
+    /// As [`Self::handle_from`], with an append's `turn` in the order its
+    /// leader sent it (`peer/order.rs`).
+    pub(crate) async fn handle_in_turn(
+        &self,
+        from: &str,
+        request: RaftRequest,
+        turn: Option<Turn>,
+    ) -> Result<RaftReply, Refused> {
         let admitted = self.admit_message(from, &request).await?;
-        self.deliver(admitted, request).await
+        self.deliver(admitted, request, turn).await
     }
 
     /// As [`Self::handle_from`] with no check of the sender: what a test's
@@ -91,7 +103,21 @@ impl GroupRuntime {
             Some(member) => Admitted::Member(member),
             None => Admitted::Absent { placed: true },
         };
-        self.deliver(admitted, request).await
+        self.deliver(admitted, request, None).await
+    }
+
+    /// As [`Self::handle_unchecked`], with an append's turn.
+    #[cfg(test)]
+    pub(crate) async fn handle_unchecked_in_turn(
+        &self,
+        request: RaftRequest,
+        turn: Option<Turn>,
+    ) -> Result<RaftReply, Refused> {
+        let admitted = match self.addressed(&request) {
+            Some(member) => Admitted::Member(member),
+            None => Admitted::Absent { placed: true },
+        };
+        self.deliver(admitted, request, turn).await
     }
 
     /// The one admission check for a Raft message from broker `from`. A
@@ -138,6 +164,7 @@ impl GroupRuntime {
         &self,
         admitted: Admitted,
         request: RaftRequest,
+        turn: Option<Turn>,
     ) -> Result<RaftReply, Refused> {
         let RaftRequest {
             group,
@@ -150,7 +177,7 @@ impl GroupRuntime {
         } = request;
         match admitted {
             Admitted::Member(member) if member.member == to => {
-                member.handle(body, beat, report).await.map(RaftReply)
+                member.handle(body, beat, report, turn).await.map(RaftReply)
             }
             Admitted::Member(member) => {
                 let copy = member.member.copy;
