@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796325070539,
+  "lastUpdate": 1796334839875,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -79040,6 +79040,58 @@ window.BENCHMARK_DATA = {
             "range": "5188.29",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 836892.35\nmean: 835206.29\nstdev: 5188.29\ncv: 0.62%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cbe86e48db8a1ed4af396659723b96b638622909",
+          "message": "test(raft): kill the old leader and the destination inside a seat move's voter change (#3590)\n\n* test(raft): kill the old leader and the destination inside a seat move's voter change\n\nA seat move grows the voters by one, and the window between the leader\nwriting that set and a majority holding it is too short to kill into.\nFault::WithholdVoter holds it open: whichever broker leads sends the\nnamed member no membership entry with the named voter among its voters,\nand nothing after one, until the fault is healed. The hook is in\nfelix-replication's raft/withhold.rs, read from FELIX_RAFT_WITHHOLD_FILE,\nand compiled only into debug and fault-injection builds.\n\nraft_shards/window.rs kills the old leader and the destination while\nthe grown set is uncommitted, once with only the destination holding it\nand once with only a survivor holding it, beside a follower missing\nacknowledged records. It checks that the right survivor leads (or that\nnone can), no acknowledged record is lost, the in-window publish is held\nat most once, and both brokers rejoin (#3330).\n\nSpec-Unaffected: test harness and a test-only fault hook; no modelled behaviour changes.\n\n* docs: list the Raft withhold hook metrics on the metrics page\n\nSpec-Unaffected: metrics docs",
+          "timestamp": "2026-12-03T21:46:34Z",
+          "tree_id": "5ac8975aa84c2811b3c04deeaf570a9e2e96304d",
+          "url": "https://github.com/GetFelix/felix/commit/cbe86e48db8a1ed4af396659723b96b638622909"
+        },
+        "date": 1796334838965,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 516233.92,
+            "range": "36019.09",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 516233.92\nmean: 525597.72\nstdev: 36019.09\ncv: 6.85%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 516233.92,
+            "range": "36019.09",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 516233.92\nmean: 525597.72\nstdev: 36019.09\ncv: 6.85%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 129478.04,
+            "range": "1238.42",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 129478.04\nmean: 129080.35\nstdev: 1238.42\ncv: 0.96%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1294780.38,
+            "range": "12384.18",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1294780.38\nmean: 1290803.46\nstdev: 12384.18\ncv: 0.96%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
