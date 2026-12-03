@@ -72,10 +72,10 @@ new owner starts empty.
 
 A publish to an in-memory shard is dispatched by the routes and the servable
 set (`shards/routing.rs:508` `dispatch_write_by`), takes its place in the
-fence (`shards/lifecycle/fence.rs:155` `admit`), and is written by
-`publish_in_memory` (`publish/worker.rs:852` `publish_in_memory`). It enters
+fence (`shards/lifecycle/fence.rs:159` `admit`), and is written by
+`publish_in_memory` (`publish/worker.rs:859` `publish_in_memory`). It enters
 the fence again at its claim, which is where the lease is read from the clock
-(`publish/worker.rs:872` `enter_or_keep`). It is answered once it is in
+(`publish/worker.rs:879` `enter_or_keep`). It is answered once it is in
 the stream's ring, before the fanout, and the lane is held until the fanout is
 done.
 
@@ -107,7 +107,7 @@ owner's `MemoryShards` closes it and lists it in the heartbeat's
 `released_shards`, and `place_released` names the successor on that beat.
 
 Every write path that reaches the fence is refused once the lease has lapsed
-(`shards/lifecycle/fence.rs:165` `check_lease`). The lease is bound to the
+(`shards/lifecycle/fence.rs:169` `check_lease`). The lease is bound to the
 fence at startup (`felix-broker-service/src/node.rs:271` `bind_lease`). On a
 lapse, `watch_leadership` ends the readers of every shard the lifecycle holds
 and every shard `MemoryShards` serves
@@ -130,7 +130,7 @@ one is seeded from the restore incarnation and the change sequence
 | Code | Users on a Raft cluster today | After this design |
 | --- | --- | --- |
 | `ShardFence` gates and phases | In-memory shards only. A Raft shard never enters it: its dispatch is answered by the engine before the fence is read (`shards/routing.rs:514` `engine_dispatch`) | Deleted |
-| The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:128-129` `reader_and_log`, `serving/group_ops.rs:694` `require_lease`). The cache, counter and backup branches serve only shards the lifecycle opened (`observability/backup.rs:136` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
+| The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:128-129` `reader_and_log`, `serving/group_ops.rs:697` `require_lease`). The cache, counter and backup branches serve only shards the lifecycle opened (`observability/backup.rs:136` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
 | `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2301` `head`, `shards/raft.rs:2304` `placement`) | Kept, reduced (see "The fence") |
 | `ShardReaders::watch_leadership` | In-memory shards and the lifecycle's active shards | Deleted |
 | `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine and `MemoryShards` take every stream and cache shard before it, as #3362's review suspected | Deleted |
@@ -284,7 +284,7 @@ assignment's generation beside it: its dispatch answers
 `Dispatch::Local { generation }` with the generation, not the term, a handoff
 names the generation, and a forwarded write carrying a different nonzero
 generation is refused, as the fence refuses one today
-(`shards/lifecycle/fence.rs:162` `open_at`). The generation is the same
+(`shards/lifecycle/fence.rs:166` `open_at`). The generation is the same
 monotonic per-shard number the control plane writes now.
 
 The same owner at the next generation keeps its group and raises the
