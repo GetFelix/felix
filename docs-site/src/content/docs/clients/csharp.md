@@ -978,10 +978,8 @@ field a broker leaves out is null, or an empty list.
 
 ## What is not wrapped
 
-The [Rust client](/clients/rust/) has two things this binding leaves out on purpose:
+The [Rust client](/clients/rust/) has one thing this binding leaves out on purpose:
 
-- **`publish_json` and `publish_batch_json`.** C# serializes JSON itself: publish
-  `JsonSerializer.SerializeToUtf8Bytes(value)`.
 - **A custom `quinn` transport** (`connect_with_policy`, `connect_any_with_transport`). It is Rust-only by
   design: it takes a Rust transport object a .NET program cannot build. TLS, the server name and client
   certificates are options on `FelixClientOptions`.

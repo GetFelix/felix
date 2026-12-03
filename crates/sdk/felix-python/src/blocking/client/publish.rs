@@ -116,7 +116,7 @@ impl Client {
     /// rather than the shard a key would hash to. For a producer that does its
     /// own partitioning. A shard the stream does not have is refused with
     /// `invalid_request` and nothing is written; a broker that does not
-    /// advertise explicit shards fails the call without sending anything.
+    /// answer `EXT_PUBLISH_SHARD` fails the call without sending anything.
     /// Returns the batch's first log offset, or `None` as `publish` does.
     #[pyo3(signature = (tenant_id, namespace, stream, shard, payloads, *, ack="per_message"))]
     fn publish_on_shard(

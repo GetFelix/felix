@@ -6,6 +6,7 @@
 //! segments into a log is `crate::disk_log`'s job.
 
 pub mod format;
+pub mod frame;
 
 pub(crate) mod index;
 pub(crate) mod known;

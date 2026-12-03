@@ -18,26 +18,18 @@ async fn uni_loop_publish_and_errors() -> Result<()> {
     let frames = vec![
         Ok(Some(frame_from_message(auth_message(&auth)))),
         Ok(Some(binary)),
-        Ok(Some(frame_from_message(Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "updates".to_string(),
-            payload: b"payload".to_vec(),
-            request_id: Some(1),
-            ack: Some(felix_wire::AckMode::None),
-            key: None,
-        }))),
-        Ok(Some(frame_from_message(Message::PublishBatch {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "updates".to_string(),
-            payloads: vec![b"a".to_vec(), b"b".to_vec()],
-            request_id: Some(2),
-            ack: Some(felix_wire::AckMode::None),
-            key: None,
-        }))),
+        Ok(Some(binary_publish_batch_frame(
+            "t1",
+            "default",
+            "updates",
+            &[Bytes::from_static(b"payload")],
+        ))),
+        Ok(Some(binary_publish_batch_frame(
+            "t1",
+            "default",
+            "updates",
+            &[Bytes::from_static(b"a"), Bytes::from_static(b"b")],
+        ))),
         Ok(None),
     ];
     let mut source = TestFrameSource::new(frames);
@@ -157,16 +149,12 @@ async fn uni_loop_breaks_on_enqueue_error() -> Result<()> {
 
     let mut source = TestFrameSource::new(vec![
         Ok(Some(frame_from_message(auth_message(&auth)))),
-        Ok(Some(frame_from_message(Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "updates".to_string(),
-            payload: b"payload".to_vec(),
-            request_id: Some(1),
-            ack: Some(felix_wire::AckMode::None),
-            key: None,
-        }))),
+        Ok(Some(binary_publish_batch_frame(
+            "t1",
+            "default",
+            "updates",
+            &[Bytes::from_static(b"payload")],
+        ))),
     ]);
     run_uni_loop(
         &mut source,
@@ -185,16 +173,12 @@ async fn uni_loop_breaks_on_enqueue_error() -> Result<()> {
 
     let mut source = TestFrameSource::new(vec![
         Ok(Some(frame_from_message(auth_message(&auth)))),
-        Ok(Some(frame_from_message(Message::PublishBatch {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "updates".to_string(),
-            payloads: vec![b"a".to_vec()],
-            request_id: Some(2),
-            ack: Some(felix_wire::AckMode::None),
-            key: None,
-        }))),
+        Ok(Some(binary_publish_batch_frame(
+            "t1",
+            "default",
+            "updates",
+            &[Bytes::from_static(b"a")],
+        ))),
     ]);
     run_uni_loop(
         &mut source,

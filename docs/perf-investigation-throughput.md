@@ -220,9 +220,9 @@ target is "user-space scheduling and synchronization."
 Recorded deliberately, because several are plausible enough to be re-proposed.
 
 1. **The redundant payload copy is not the bottleneck.** `decode_publish_batch`
-   does `bytes.to_vec()` per payload (`crates/protocol/felix-wire/src/client/binary/publish.rs:267` `decode_publish_batch`) and
+   does `bytes.to_vec()` per payload (`crates/protocol/felix-wire/src/client/binary/publish.rs:273` `decode_publish_batch`) and
    every caller immediately converts back with `Bytes::from(vec)`
-   (`handlers/publish/uni.rs:300` `Bytes::from`, the control-stream publish path), a genuine
+   (the control-stream publish path at the time), a genuine
    `Bytes`→`Vec`→`Bytes` round trip caused only by `PublishBatch.payloads` being
    `Vec<Vec<u8>>`. Measured: **6.8 µs per 64 × 4 KiB frame (38.3 GB/s)** versus
    0.2 µs for a refcount clone. At 73 MB/s that is ~0.2% of one core. Worth
@@ -237,7 +237,7 @@ Recorded deliberately, because several are plausible enough to be re-proposed.
    It reuses correctly.
    This no longer holds by design: decoded records now share the frame's
    buffer, so each frame gets its own exactly-sized allocation (#902).
-3. **Replay-ring retention is not the cause.** `latency_demo.rs:733` `log_capacity` sizes the
+3. **Replay-ring retention is not the cause.** `latency_demo.rs:727` `log_capacity` sizes the
    ring to the whole run (`warmup + total + 1`) instead of the production
    default of 1024 (`DEFAULT_LOG_CAPACITY` in `crates/server/felix-broker/src/broker.rs`), and RSS climbs
    13 → 410 MB during a run without plateauing. A/B against a 1024-entry ring:

@@ -2,28 +2,35 @@
 //! window stops the reads when it is full.
 
 use super::*;
+use crate::serving::quic::handlers::publish::AckEncoding;
 use crate::serving::quic::handlers::publish::AckOrder;
 
 fn pipelining_auth(fixture: &AuthFixture) -> Message {
     felix_wire::baseline_auth(&fixture.tenant_id, &fixture.token)
 }
 
-fn acked_publish(request_id: u64) -> Message {
-    Message::Publish {
-        shard: None,
-        tenant_id: "t1".to_string(),
-        namespace: "default".to_string(),
-        stream: "updates".to_string(),
-        payload: format!("record-{request_id}").into_bytes(),
-        key: None,
-        request_id: Some(request_id),
-        ack: Some(felix_wire::AckMode::PerMessage),
-    }
+fn acked_publish(request_id: u64) -> Frame {
+    binary_acked_publish_frame(
+        request_id,
+        "t1",
+        "default",
+        "updates",
+        format!("record-{request_id}").as_bytes(),
+    )
+}
+
+/// A successful binary ack, as the publish path queues it.
+fn ack_ok(request_id: u64) -> Outgoing {
+    AckEncoding::Binary.ok(request_id, None)
 }
 
 fn answered(outgoing: &Outgoing) -> Option<u64> {
     match outgoing {
-        Outgoing::Message(Message::PublishOk { request_id, .. }) => Some(*request_id),
+        Outgoing::PublishAck {
+            request_id,
+            error: None,
+            ..
+        } => Some(*request_id),
         _ => None,
     }
 }
@@ -152,9 +159,9 @@ async fn a_full_window_stops_reading_until_an_answer_frees_a_slot() -> Result<()
     let connection = idle_connection().await?;
     let frames = vec![
         frame_from_message(pipelining_auth(&auth)),
-        frame_from_message(acked_publish(1)),
-        frame_from_message(acked_publish(2)),
-        frame_from_message(acked_publish(3)),
+        acked_publish(1),
+        acked_publish(2),
+        acked_publish(3),
     ];
     let (control, mut out_ack_rx, order) =
         spawn_pipelining_stream(&broker, &connection, &auth, &publish_ctx, frames);
@@ -173,13 +180,7 @@ async fn a_full_window_stops_reading_until_an_answer_frees_a_slot() -> Result<()
 
     // What the writer does once it has written the answer to 1.
     let mut ready = Vec::new();
-    order.release(
-        Outgoing::Message(Message::PublishOk {
-            request_id: 1,
-            offset: None,
-        }),
-        &mut ready,
-    );
+    order.release(ack_ok(1), &mut ready);
     let third = timeout(Duration::from_secs(5), out_ack_rx.recv())
         .await
         .context("the freed slot did not let the third publish in")?
@@ -204,9 +205,9 @@ async fn a_stuck_stream_does_not_stall_another_on_the_same_connection() -> Resul
 
     let stuck_frames = vec![
         frame_from_message(pipelining_auth(&auth)),
-        frame_from_message(acked_publish(1)),
-        frame_from_message(acked_publish(2)),
-        frame_from_message(acked_publish(3)),
+        acked_publish(1),
+        acked_publish(2),
+        acked_publish(3),
     ];
     let (stuck, mut stuck_rx, _stuck_order) =
         spawn_pipelining_stream(&broker, &connection, &auth, &publish_ctx, stuck_frames);
@@ -223,8 +224,8 @@ async fn a_stuck_stream_does_not_stall_another_on_the_same_connection() -> Resul
 
     let healthy_frames = vec![
         frame_from_message(pipelining_auth(&auth)),
-        frame_from_message(acked_publish(1)),
-        frame_from_message(acked_publish(2)),
+        acked_publish(1),
+        acked_publish(2),
     ];
     let (_healthy, mut healthy_rx, _healthy_order) =
         spawn_pipelining_stream(&broker, &connection, &auth, &publish_ctx, healthy_frames);
@@ -253,11 +254,12 @@ async fn answers_as_read() -> Result<(QuicConnection, tokio::task::JoinHandle<Re
         let (_send, mut recv) = connection.accept_bi().await?;
         let mut scratch = crate::serving::quic::FrameScratch::new();
         let mut ids = Vec::new();
-        while let Some(message) =
-            crate::serving::quic::read_message_limited(&mut recv, 1 << 20, &mut scratch).await?
+        while let Some(frame) =
+            crate::serving::quic::read_frame_limited_into(&mut recv, 1 << 20, &mut scratch).await?
         {
-            if let Message::PublishOk { request_id, .. } = message {
-                ids.push(request_id);
+            let ack = felix_wire::binary::decode_publish_ack(&frame)?;
+            if ack.error.is_none() {
+                ids.push(ack.request_id);
             }
         }
         Ok(ids)
@@ -295,12 +297,7 @@ async fn the_writer_answers_a_pipelining_stream_in_request_order() -> Result<()>
         cancel_rx,
     ));
     for id in [3, 1, 4, 2] {
-        out_ack_tx
-            .send(Outgoing::Message(Message::PublishOk {
-                request_id: id,
-                offset: None,
-            }))
-            .await?;
+        out_ack_tx.send(ack_ok(id)).await?;
     }
     drop(out_ack_tx);
     writer.await?;
@@ -332,12 +329,7 @@ async fn a_lost_answer_closes_a_pipelining_stream() -> Result<()> {
         cancel_tx,
         cancel_rx,
     ));
-    out_ack_tx
-        .send(Outgoing::Message(Message::PublishOk {
-            request_id: 2,
-            offset: None,
-        }))
-        .await?;
+    out_ack_tx.send(ack_ok(2)).await?;
     timeout(Duration::from_secs(5), cancelled.wait_for(|cancel| *cancel))
         .await
         .context("the stalled stream was never closed")??;
@@ -371,12 +363,7 @@ async fn a_lost_answer_closes_a_stream_that_answers_on_completion() -> Result<()
         cancel_tx,
         cancel_rx,
     ));
-    out_ack_tx
-        .send(Outgoing::Message(Message::PublishOk {
-            request_id: 2,
-            offset: None,
-        }))
-        .await?;
+    out_ack_tx.send(ack_ok(2)).await?;
     timeout(Duration::from_secs(5), cancelled.wait_for(|cancel| *cancel))
         .await
         .context("the stream with a lost answer was never closed")??;
@@ -452,32 +439,26 @@ async fn pipelined_commit_acks_each_reach_the_client() -> Result<()> {
     assert!(matches!(authed, Some(Message::AuthOk { .. })), "{authed:?}");
 
     for request_id in 1..=PUBLISHES {
-        crate::serving::quic::write_message(
-            &mut send,
-            Message::Publish {
-                shard: None,
-                tenant_id: "t1".to_string(),
-                namespace: "default".to_string(),
-                stream: format!("s{}", request_id % 4),
-                payload: format!("record-{request_id}").into_bytes(),
-                key: None,
-                request_id: Some(request_id),
-                ack: Some(felix_wire::AckMode::PerMessage),
-            },
-        )
-        .await?;
+        let frame = binary_acked_publish_frame(
+            request_id,
+            "t1",
+            "default",
+            &format!("s{}", request_id % 4),
+            format!("record-{request_id}").as_bytes(),
+        );
+        crate::serving::quic::codec::write_frame(&mut send, &frame).await?;
     }
     let mut answered = Vec::new();
     while answered.len() < PUBLISHES as usize {
-        let message = timeout(
+        let frame = timeout(
             Duration::from_secs(10),
-            crate::serving::quic::read_message_limited(&mut recv, max_frame_bytes, &mut scratch),
+            crate::serving::quic::read_frame_limited_into(&mut recv, max_frame_bytes, &mut scratch),
         )
-        .await??;
-        match message {
-            Some(Message::PublishOk { request_id, .. }) => answered.push(request_id),
-            other => panic!("expected publish_ok, got {other:?}"),
-        }
+        .await??
+        .context("the stream ended before every publish was answered")?;
+        let ack = felix_wire::binary::decode_publish_ack(&frame)?;
+        assert_eq!(ack.error, None, "publish {} was refused", ack.request_id);
+        answered.push(ack.request_id);
     }
     answered.sort_unstable();
     assert_eq!(answered, (1..=PUBLISHES).collect::<Vec<_>>());

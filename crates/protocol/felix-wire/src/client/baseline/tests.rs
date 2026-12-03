@@ -121,7 +121,7 @@ fn an_unknown_layout_bit_is_still_rejected() {
     // The extension word is where the next layout bit goes; one this version
     // does not know fails the frame rather than being read past.
     let mut payload = Vec::new();
-    payload.extend_from_slice(&0x0000_0002u32.to_be_bytes());
+    payload.extend_from_slice(&0x0000_0004u32.to_be_bytes());
     let frame = Frame::new(
         FLAG_BINARY_PUBLISH_BATCH | FLAG_EXTENDED,
         Bytes::from(payload),
@@ -129,7 +129,7 @@ fn an_unknown_layout_bit_is_still_rejected() {
     .expect("frame");
     assert!(matches!(
         decode_publish_batch(&frame),
-        Err(Error::UnknownExtension(0x2))
+        Err(Error::UnknownExtension(0x4))
     ));
 }
 

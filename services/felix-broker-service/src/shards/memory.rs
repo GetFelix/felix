@@ -38,6 +38,9 @@ pub(crate) struct MemoryShards {
     readers: ShardReaders,
     /// Shards serving here, and what they serve at.
     served: parking_lot::Mutex<HashMap<ShardKey, Served>>,
+    /// Shards the control plane released from this broker and that are
+    /// closed here, by the release's generation. The heartbeat reports them.
+    released: parking_lot::Mutex<HashMap<ShardKey, u64>>,
 }
 
 impl MemoryShards {
@@ -53,7 +56,23 @@ impl MemoryShards {
             fence,
             readers,
             served: parking_lot::Mutex::default(),
+            released: parking_lot::Mutex::default(),
         }
+    }
+
+    /// The releases this broker has carried out: each shard released from
+    /// it and closed here, with the release's generation. Listed only once
+    /// the close is done, writes in flight abandoned included, so the
+    /// control plane may name the successor on reading it.
+    pub(crate) fn released(&self) -> Vec<(ShardKey, u64)> {
+        let mut released: Vec<_> = self
+            .released
+            .lock()
+            .iter()
+            .map(|(key, generation)| (key.clone(), *generation))
+            .collect();
+        released.sort();
+        released
     }
 
     /// The shards serving here and the generation each serves at.
@@ -168,6 +187,16 @@ impl MemoryShards {
         for (key, wanted) in after {
             self.open(&key, wanted).await;
         }
+        // After every close above has finished, so a release is never
+        // reported for a shard that can still answer a write.
+        let released = assignments
+            .iter()
+            .filter(|(key, assignment)| {
+                is_release(assignment, &self.local) && !self.served.lock().contains_key(*key)
+            })
+            .map(|(key, assignment)| (key.clone(), assignment.generation))
+            .collect();
+        *self.released.lock() = released;
     }
 
     /// Whether `key` is a shard of a stream registered here in memory, at
@@ -227,6 +256,9 @@ impl MemoryShards {
                 "closing an in-memory shard with writes still in flight",
             );
         }
+        // A write still unanswered now is refused at its answer: the
+        // successor may open as soon as this close is reported.
+        self.fence.abandon(key, served.generation);
         if let Err(err) = self.readers.close(key, Some(to)).await {
             tracing::warn!(
                 stream = %key.stream,
@@ -258,6 +290,14 @@ impl Served {
     fn continues_to(self, next: Served) -> bool {
         self.incarnation == next.incarnation && next.generation == self.generation + 1
     }
+}
+
+/// Whether `assignment` releases the shard from `local`: the control plane
+/// names a successor and waits for this broker to report the shard closed
+/// before it places it there. `docs/memory-groups-design.md`, "Moving a live
+/// owner's shard".
+fn is_release(assignment: &ShardAssignment, local: &str) -> bool {
+    assignment.leader == local && assignment.is_draining() && assignment.successor.is_some()
 }
 
 /// Where a reader of a shard this broker stops serving resumes, by the

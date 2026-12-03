@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 
 use super::moves::MovePolicy;
-use super::plan::{assignment_for, plan_with};
+use super::plan::plan_with;
 use super::{Blocked, CaughtUp, Decision, MoveStep, Unplaceable, zones};
 use crate::model::{
     AbandonEpochStart, AbandonError, Cache, MoveReason, Node, NodeLifecycle, ShardAssignment,
@@ -299,11 +299,11 @@ pub fn start_move(
     raft_leader_move(catalog, existing, destination, replication_factor, home)
 }
 
-/// Name `destination` an in-memory shard's owner, in one write at the next
-/// generation, as placement re-places one. Nothing is copied and no report
-/// is read, and the write is never in flight, so it takes no move slot. The
-/// old owner must be live, as for any move: one that is not is placement's
-/// to replace.
+/// Release an in-memory shard from its owner to `destination`, as placement
+/// releases one from a draining owner: `destination` is named owner once the
+/// old owner reports the shard closed. Nothing is copied, so it takes no move
+/// slot. The old owner must be live, as for any move: one that is not is
+/// placement's to replace.
 fn in_memory_move(
     catalog: &Catalog<'_>,
     existing: &ShardAssignment,
@@ -328,11 +328,16 @@ fn in_memory_move(
         return Err(Refused::AtCapacity(destination.to_string()));
     }
     Ok(OperatorStep {
-        step: MoveStep::OwnerReplaced {
+        step: MoveStep::OwnerReleased {
             from: existing.leader.clone(),
             to: destination.to_string(),
         },
-        assignment: assignment_for(&existing.key, destination, Vec::new()),
+        assignment: super::in_memory::release_of(
+            &existing.key,
+            &existing.leader,
+            destination,
+            crate::model::MoveReason::Operator,
+        ),
         expected_generation: existing.generation,
         zones: None,
     })
@@ -515,8 +520,8 @@ pub fn cancel_move(catalog: &Catalog<'_>, key: &ShardKey) -> Result<OperatorStep
     refuse_switched(existing)?;
     placeable_of(catalog, key).ok_or(Refused::UnknownShard)?;
     // A Raft group's set step is one membership change its leader commits,
-    // and an in-memory move is one write, so neither is left in flight for
-    // an operator to take back.
+    // and an in-memory release ends on its owner's next heartbeat, so
+    // neither is left in flight for an operator to take back.
     Err(Refused::NotMoving)
 }
 

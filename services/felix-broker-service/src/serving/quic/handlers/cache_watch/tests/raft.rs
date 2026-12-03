@@ -90,13 +90,35 @@ impl RaftCache {
     /// Write `op` and return the entry it applied at.
     async fn write(&self, op: CacheOp) -> u64 {
         use felix_replication::raft::CacheReply;
+        // A removal's answer names the value it removed, not its own entry.
+        let removed = match &op {
+            CacheOp::Delete { key, .. } => Some(key.clone()),
+            _ => None,
+        };
+        let before = removed.as_ref().map(|_| self.edge());
         match self
             .raft()
             .write_cache(&cache_key(), op, None, TIMEOUT)
             .await
         {
             Ok(CacheReply::Written { version, .. }) => version,
-            Ok(CacheReply::Removed { .. }) => self.edge() - 1,
+            Ok(CacheReply::Removed { .. }) => {
+                // Other entries (a watch's mark) can land around the delete,
+                // so find its entry in the changes since `before`.
+                let key = removed.expect("a removal answers a delete");
+                let replay = self
+                    .raft()
+                    .cache_replay(&cache_key(), before.expect("read for a delete"), &|_| true)
+                    .await
+                    .expect("a cache group");
+                let changes = replay.changes.expect("changes since the delete");
+                let mut gone = changes
+                    .iter()
+                    .filter(|change| change.key == key && change.value.is_none());
+                let entry = gone.next().expect("the delete's change");
+                assert!(gone.next().is_none(), "one delete of {key}: {changes:?}");
+                entry.offset
+            }
             other => panic!("write: {other:?}"),
         }
     }
@@ -284,8 +306,9 @@ impl Events {
 async fn a_raft_cache_shard_serves_a_watch() -> Result<()> {
     let cache = RaftCache::start().await;
     let first = cache.write(RaftCache::put("k", b"one")).await;
-    cache.write(RaftCache::put("other", b"x")).await;
+    let other = cache.write(RaftCache::put("other", b"x")).await;
 
+    let before = cache.edge();
     let (started, events) = cache.watch(true, None).await?;
     let Message::CacheWatchStarted {
         resume_offset,
@@ -298,7 +321,18 @@ async fn a_raft_cache_shard_serves_a_watch() -> Result<()> {
     };
     assert_eq!(retained_count, Some(1));
     assert!(!resnapshot);
-    assert_eq!(resume_offset, cache.edge());
+    // The watch has the group append a mark that lands after this
+    // confirmation and takes one index, so the edge read later may be one
+    // past `resume_offset`. The resume point is the edge at the open or that
+    // mark's: past every write made before it (none repeated) and, by the
+    // `<= second` check below, at or below every write made after (none
+    // skipped).
+    assert!(resume_offset > other, "{resume_offset} <= {other}");
+    assert!(
+        (before..=before + 1).contains(&resume_offset),
+        "resume {resume_offset}, edge before the watch {before}"
+    );
+    assert!(resume_offset <= cache.edge());
     let mut events = events.expect("events");
     assert_eq!(events.change().await?, (Some(b"one".to_vec()), first));
 

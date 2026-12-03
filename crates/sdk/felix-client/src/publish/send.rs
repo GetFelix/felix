@@ -1,18 +1,17 @@
 //! Encoding a publish, admitting it, and handing it to a stream's writer.
 //!
-//! Binary frames are the data path. JSON is sent only when the caller asks
-//! for it, or for a request that has no binary form.
+//! Every publish is a binary batch frame.
 
 use std::sync::atomic::Ordering;
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
-use felix_wire::{AckMode, FrameHeader, Message};
+use anyhow::Context;
+use felix_wire::AckMode;
 use tokio::sync::oneshot;
 
 use super::widths::Width;
-use super::writer::{PublishRequest, PublishWorker};
+use super::writer::PublishRequest;
 use super::{AckOutcome, Publisher};
 #[cfg(feature = "telemetry")]
 use crate::telemetry::frame_counters;
@@ -177,108 +176,9 @@ impl Publisher {
         answer
     }
 
-    pub(super) async fn publish_json_keyed(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        stream: &str,
-        payload: Vec<u8>,
-        key: Option<bytes::Bytes>,
-        ack: AckMode,
-    ) -> AckOutcome {
-        let worker = self
-            .route(tenant_id, namespace, stream, key.as_deref(), None)
-            .await?;
-        let payload = maybe_append_publish_ts(payload, self.inner.bench_embed_ts);
-        // Enqueue publish on the single-writer publisher task.
-        let (response_tx, response_rx) = oneshot::channel();
-        let request_id = if ack == AckMode::None {
-            None
-        } else {
-            Some(worker.request_counter.fetch_add(1, Ordering::Relaxed))
-        };
-        let message = Message::Publish {
-            tenant_id: tenant_id.to_string(),
-            namespace: namespace.to_string(),
-            stream: stream.to_string(),
-            payload,
-            key,
-            shard: None,
-            request_id,
-            ack: Some(ack),
-        };
-        let permit = self
-            .inner
-            .admission
-            .acquire(estimate_text_publish_bytes(&message))
-            .await?;
-        #[cfg(feature = "telemetry")]
-        let sample = crate::telemetry::t_should_sample();
-        #[cfg(not(feature = "telemetry"))]
-        let sample = false;
-        #[cfg(not(feature = "telemetry"))]
-        let _ = sample;
-        #[cfg(feature = "telemetry")]
-        let enqueue_start = crate::telemetry::t_now_if(sample);
-        worker
-            .tx
-            .send(PublishRequest::Message {
-                message,
-                ack,
-                request_id,
-                _permit: permit,
-                response: response_tx,
-            })
-            .await
-            .context("enqueue publish")?;
-        #[cfg(feature = "telemetry")]
-        if let Some(start) = enqueue_start {
-            let enqueue_ns = start.elapsed().as_nanos() as u64;
-            timings::record_publish_enqueue_wait_ns(enqueue_ns);
-            t_histogram!("client_pub_enqueue_wait_ns").record(enqueue_ns as f64);
-        }
-        let cancelled = CancelledAfterEnqueue::armed();
-        let answer = response_rx.await.context("publish response dropped")?;
-        cancelled.answered();
-        answer
-    }
-
-    pub(super) async fn publish_batch_json_keyed(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        stream: &str,
-        payloads: Vec<Vec<u8>>,
-        key: Option<bytes::Bytes>,
-        ack: AckMode,
-    ) -> Result<Option<u64>> {
-        let worker = self
-            .route(tenant_id, namespace, stream, key.as_deref(), None)
-            .await?;
-        let payloads = maybe_append_publish_ts_batch(payloads, self.inner.bench_embed_ts);
-        let request_id = if ack == AckMode::None {
-            None
-        } else {
-            Some(worker.request_counter.fetch_add(1, Ordering::Relaxed))
-        };
-        let message = Message::PublishBatch {
-            tenant_id: tenant_id.to_string(),
-            namespace: namespace.to_string(),
-            stream: stream.to_string(),
-            payloads,
-            key,
-            shard: None,
-            request_id,
-            ack: Some(ack),
-        };
-        self.send_message(&worker, message, ack, request_id)
-            .await
-            .map(|acked| acked.offset)
-    }
-
-    /// A batch to the shard the caller named, on that shard's writer. JSON,
-    /// because the binary publish frames have no room for a shard.
-    pub(super) async fn publish_batch_json_on_shard(
+    /// A batch to the shard the caller named, on that shard's writer, under
+    /// `EXT_PUBLISH_SHARD`.
+    pub(super) async fn publish_batch_binary_on_shard(
         &self,
         tenant_id: &str,
         namespace: &str,
@@ -290,69 +190,45 @@ impl Publisher {
         let worker = self
             .route_to_shard(tenant_id, namespace, stream, shard)
             .await?;
+        // Without the extension the broker would refuse the frame and close
+        // the stream, so nothing is sent.
+        if !worker.takes_named_shard {
+            anyhow::bail!("this broker does not accept a named shard; nothing was sent");
+        }
         let payloads = maybe_append_publish_ts_batch(payloads, self.inner.bench_embed_ts);
-        let request_id = if ack == AckMode::None {
-            None
-        } else {
-            Some(worker.request_counter.fetch_add(1, Ordering::Relaxed))
-        };
-        let message = Message::PublishBatch {
-            tenant_id: tenant_id.to_string(),
-            namespace: namespace.to_string(),
-            stream: stream.to_string(),
-            payloads,
-            key: None,
-            shard: Some(shard),
-            request_id,
-            ack: Some(ack),
-        };
-        self.send_message(&worker, message, ack, request_id).await
-    }
-
-    /// Queue a JSON publish on `worker` and wait for its answer.
-    pub(super) async fn send_message(
-        &self,
-        worker: &PublishWorker,
-        message: Message,
-        ack: AckMode,
-        request_id: Option<u64>,
-    ) -> AckOutcome {
-        // Batch publish uses the same queue/writer as single messages.
+        let request_id =
+            (ack != AckMode::None).then(|| worker.request_counter.fetch_add(1, Ordering::Relaxed));
+        let bytes = felix_wire::binary::encode_publish_batch_bytes_with_headers(
+            request_id.map(|id| (id, ack)),
+            None,
+            Some(shard),
+            None,
+            tenant_id,
+            namespace,
+            stream,
+            &payloads,
+            &vec![None; payloads.len()],
+        )?;
+        let permit = self.inner.admission.acquire(bytes.len()).await?;
         let (response_tx, response_rx) = oneshot::channel();
-        let permit = self
-            .inner
-            .admission
-            .acquire(estimate_text_publish_bytes(&message))
-            .await?;
-        #[cfg(feature = "telemetry")]
-        let sample = crate::telemetry::t_should_sample();
-        #[cfg(not(feature = "telemetry"))]
-        let sample = false;
-        #[cfg(not(feature = "telemetry"))]
-        let _ = sample;
-        #[cfg(feature = "telemetry")]
-        let enqueue_start = crate::telemetry::t_now_if(sample);
         worker
             .tx
-            .send(PublishRequest::Message {
-                message,
+            .send(PublishRequest::BinaryBytes {
+                bytes,
+                item_count: payloads.len(),
+                sample: false,
+                declaration: None,
                 ack,
                 request_id,
                 _permit: permit,
                 response: response_tx,
             })
             .await
-            .context("enqueue publish batch")?;
-        #[cfg(feature = "telemetry")]
-        if let Some(start) = enqueue_start {
-            let enqueue_ns = start.elapsed().as_nanos() as u64;
-            timings::record_publish_enqueue_wait_ns(enqueue_ns);
-            t_histogram!("client_pub_enqueue_wait_ns").record(enqueue_ns as f64);
-        }
+            .context("enqueue publish to a named shard")?;
         let cancelled = CancelledAfterEnqueue::armed();
         let answer = response_rx
             .await
-            .context("publish batch response dropped")?;
+            .context("publish to a named shard response dropped")?;
         cancelled.answered();
         answer
     }
@@ -389,16 +265,4 @@ impl Drop for CancelledAfterEnqueue {
             t_counter!("felix_client_publish_cancelled_after_enqueue_total").increment(1);
         }
     }
-}
-
-fn estimate_text_publish_bytes(message: &Message) -> usize {
-    let payload_bytes = match message {
-        Message::Publish { payload, .. } => payload.len(),
-        Message::PublishBatch { payloads, .. } => payloads.iter().map(Vec::len).sum(),
-        _ => 0,
-    };
-    // JSON byte arrays can require up to four characters per byte including separators.
-    FrameHeader::LEN
-        .saturating_add(payload_bytes.saturating_mul(4))
-        .saturating_add(1024)
 }

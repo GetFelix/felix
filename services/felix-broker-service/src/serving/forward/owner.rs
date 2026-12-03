@@ -280,6 +280,18 @@ impl ForwardingHandler {
                     };
                     return error(correlation_id, code, err.to_string());
                 }
+                // Closed and reported since this write came in: a successor
+                // may be answering for the shard now.
+                if !self
+                    .ingress
+                    .fence()
+                    .answerable(&key, publish.shard.generation)
+                {
+                    return self
+                        .fenced(correlation_id, &key, &publish.shard, Fenced::NotServing)
+                        .await
+                        .into_publish_answer(correlation_id);
+                }
                 metrics::record_served(metrics::OUTCOME_OK);
                 InternalMessage::ForwardPublishOk(ForwardPublishOk::new(
                     correlation_id,

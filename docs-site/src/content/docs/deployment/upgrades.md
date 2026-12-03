@@ -79,6 +79,16 @@ an old broker against a new control plane simply does not use what it cannot
 see. Neither direction fails, so the order is a preference rather than a
 requirement.
 
+**Draining a broker that serves in-memory streams during a roll.** A control
+plane on this release moves an in-memory stream's shard off a broker that is
+still up in two steps: it releases the shard, and names the new owner only once
+the broker reports on a heartbeat that it closed it. A broker on an older
+release closes the shard but never sends that report, so the shard stays
+unavailable until the broker is marked down. While some brokers are older than
+the control plane, either upgrade the brokers before the control plane, or stop
+an older broker rather than drain it: once it is marked down its shards are
+placed elsewhere at once.
+
 **Storage identities during a roll.** A broker now registers the identity of
 its data directory, and its replica reports name the identity each follower
 was counted under. Placement never promotes a follower whose two identities

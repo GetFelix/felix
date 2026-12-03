@@ -15,7 +15,7 @@ use crate::TokenFuture;
 use crate::auth::TokenProvider;
 use crate::cache::{CacheRequest, run_cache_worker_with_limit};
 use crate::connection::{Credentials, NodeConnections, NodeLimits};
-use crate::frame_io::{read_message_with_limit, write_message};
+use crate::frame_io::{read_frame_into_with_limit, read_message_with_limit, write_message};
 use crate::publish::TestPublishRequest as PublishRequest;
 use crate::publish::run_publisher_writer_with_limit;
 use crate::test_support::{build_server_config, quinn_client_config};
@@ -105,9 +105,14 @@ async fn serve(mut send: quinn::SendStream, mut recv: quinn::RecvStream, seen: S
         return Ok(());
     };
     write_message(&mut send, felix_wire::baseline_auth_ok()).await?;
-    while let Some(message) = read_message_with_limit(&mut recv, &mut scratch, MAX_FRAME).await? {
-        let (kind, answer) = match message {
-            Message::Publish { .. } => ("publish", None),
+    while let Some(frame) =
+        read_frame_into_with_limit(&mut recv, &mut scratch, false, MAX_FRAME).await?
+    {
+        if frame.header.flags & felix_wire::FLAG_BINARY_PUBLISH_BATCH != 0 {
+            seen.lock().unwrap().push((token.clone(), "publish"));
+            continue;
+        }
+        let (kind, answer) = match Message::decode(frame)? {
             Message::CachePut {
                 request_id: Some(request_id),
                 ..
@@ -146,23 +151,24 @@ async fn open(
     Ok((node, opened))
 }
 
-fn publish() -> Message {
-    Message::Publish {
-        tenant_id: "t1".into(),
-        namespace: "default".into(),
-        stream: "s".into(),
-        payload: b"x".to_vec(),
-        key: None,
-        shard: None,
-        request_id: None,
-        ack: None,
-    }
-}
-
 async fn send_publish(tx: &mpsc::Sender<PublishRequest>) -> Result<()> {
     let (response, answer) = oneshot::channel();
-    tx.send(PublishRequest::Message {
-        message: publish(),
+    let bytes = felix_wire::binary::encode_publish_batch_bytes_with_headers(
+        None,
+        None,
+        None,
+        None,
+        "t1",
+        "default",
+        "s",
+        &[b"x".as_slice()],
+        &[None],
+    )?;
+    tx.send(PublishRequest::BinaryBytes {
+        bytes,
+        item_count: 1,
+        sample: false,
+        declaration: None,
         ack: AckMode::None,
         request_id: None,
         _permit: Arc::new(tokio::sync::Semaphore::new(1))

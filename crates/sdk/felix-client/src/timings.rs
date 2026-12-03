@@ -17,13 +17,10 @@ pub use collector::*;
 pub use noop::*;
 
 /// Publish and subscribe samples, in nanoseconds, one `Vec` per stage:
-/// publish enqueue wait, encode, binary encode, text encode, text batch
-/// build, write, send await, subscriber read wait, read await, queue wait,
-/// decode, dispatch, consumer gap, poll gap, time in queue, runtime gap,
+/// publish enqueue wait, encode, binary encode, write, send await, subscriber read wait, read await,
+/// queue wait, decode, dispatch, consumer gap, poll gap, time in queue, runtime gap,
 /// delivery channel wait, end-to-end latency, ack read wait, ack decode.
 pub type ClientTimingSamples = (
-    Vec<u64>,
-    Vec<u64>,
     Vec<u64>,
     Vec<u64>,
     Vec<u64>,

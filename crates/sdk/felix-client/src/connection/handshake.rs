@@ -40,7 +40,8 @@ impl Credentials {
             flags: felix_wire::KNOWN_FLAGS
                 & !felix_wire::FLAG_EVENT_BATCH_PUBLISHER
                 & !felix_wire::FLAG_EVENT_BATCH_TIMESTAMPS,
-            flags_ext: 0,
+            // Costs nothing until a publish names a shard.
+            flags_ext: felix_wire::EXT_PUBLISH_SHARD,
         }
     }
 

@@ -11,6 +11,7 @@ in this decoder is a remote crash.
 | --- | --- | --- |
 | `segment_record` | one record's bytes | decoding never panics; a successful decode reports exactly the bytes it consumed and re-encodes identically |
 | `segment_recovery` | a whole segment file | recovery returns a contiguous, self-consistent prefix or a typed error — never a log with a hole |
+| `segment_frame` | one batch frame, and the same bytes as a frame segment | a decoded frame re-encodes to exactly the bytes it used; a scan keeps only whole frames, ends on a frame boundary, and indexes only kept frames |
 | `sparse_index` | an index file | a malformed index loads as `None`; entries stay strictly ascending; every seek lands at or after the segment header |
 | `cache_record` | one cache log record | decodes or is refused as corruption; a put re-encodes identically, a delete round-trips |
 | `counter_record` | one counter log record, or a forwarded sum | decodes or is refused; a record re-encodes identically |
