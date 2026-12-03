@@ -1,15 +1,19 @@
 //! The shards of in-memory streams on a broker whose durable shards run on
 //! Raft.
 //!
-//! An in-memory stream has no log, so no Raft group runs it. Each shard has
-//! one owner, the broker the control plane names leader. It serves at the
-//! assigned generation while the routes name that generation and the broker
-//! holds its control-plane lease; nothing is replicated, a publish is
-//! acknowledged on enqueue, and a new owner starts empty.
+//! Each shard has one owner, the broker the control plane names leader. It
+//! serves at the assigned generation while the routes name that generation
+//! and the broker holds its control-plane lease; nothing is replicated, a
+//! publish is acknowledged on enqueue, and a new owner starts empty. On a
+//! broker that runs the Raft engine each served shard is a memory group, a
+//! single-voter Raft group over a log kept in memory, which every write
+//! passes through and which reads the lease itself
+//! (`docs/memory-groups-design.md`).
 //!
 //! The routing feed hands this module every stream shard the Raft engine left
 //! (`Durable::No` in `shards/raft.rs`). There is no fence round, no disk log
-//! and no replication pass: the lease and the generation are the whole fence.
+//! and no replication pass: the lease, the generation and the release are the
+//! whole fence.
 //! A broker that loses its lease refuses at the write fence
 //! ([`ShardFence::admit`]) and its readers are ended
 //! ([`ShardReaders::watch_leadership`]); the control plane places the shard
@@ -41,7 +45,23 @@ pub(crate) struct MemoryShards {
     /// Shards the control plane released from this broker and that are
     /// closed here, by the release's generation. The heartbeat reports them.
     released: parking_lot::Mutex<HashMap<ShardKey, u64>>,
+    /// The memory groups served shards run as. `None` on a broker without
+    /// the Raft engine, where the fence alone gates the writes.
+    #[cfg(feature = "raft")]
+    groups: Option<MemoryGroups>,
 }
+
+/// Where a served shard's memory group is opened, and the lease it reads.
+#[cfg(feature = "raft")]
+pub(crate) struct MemoryGroups {
+    pub(crate) runtime: felix_replication::raft::GroupRuntime,
+    pub(crate) lease: Arc<dyn felix_replication::raft::BrokerLease>,
+}
+
+/// The applied entries a memory group's log keeps. Nothing reads them back:
+/// subscribers read the stream's ring, and its records share their buffers.
+#[cfg(feature = "raft")]
+const GROUP_KEEPS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64).expect("nonzero");
 
 impl MemoryShards {
     pub(crate) fn new(
@@ -57,7 +77,16 @@ impl MemoryShards {
             readers,
             served: parking_lot::Mutex::default(),
             released: parking_lot::Mutex::default(),
+            #[cfg(feature = "raft")]
+            groups: None,
         }
+    }
+
+    /// Run every shard served here as a memory group on `groups.runtime`.
+    #[cfg(feature = "raft")]
+    pub(crate) fn with_groups(mut self, groups: MemoryGroups) -> Self {
+        self.groups = Some(groups);
+        self
     }
 
     /// The releases this broker has carried out: each shard released from
@@ -135,6 +164,7 @@ impl MemoryShards {
                 // The next generation on the same owner: nobody served in
                 // between, so it carries on with what it holds.
                 Some(served) if served.continues_to(wanted) => {
+                    self.continue_group(key, wanted.generation);
                     self.fence.open(key, wanted.generation);
                     self.fence
                         .record_phase(key, Phase::Active, wanted.generation);
@@ -213,6 +243,12 @@ impl MemoryShards {
     }
 
     async fn open(&self, key: &ShardKey, wanted: Served) {
+        // Before the fence opens, so no write is admitted that the group
+        // cannot take. A shard whose group did not open is not served, and
+        // the next pass tries again.
+        if !self.open_group(key, wanted.generation).await {
+            return;
+        }
         // A new owner starts empty; group state from an earlier term goes.
         self.readers.begin_term(key).await;
         self.fence.open(key, wanted.generation);
@@ -259,6 +295,9 @@ impl MemoryShards {
         // A write still unanswered now is refused at its answer: the
         // successor may open as soon as this close is reported.
         self.fence.abandon(key, served.generation);
+        // Stops admitting and answering before it is dropped, so a write
+        // still inside it is not acknowledged either.
+        self.close_group(key).await;
         if let Err(err) = self.readers.close(key, Some(to)).await {
             tracing::warn!(
                 stream = %key.stream,
@@ -274,6 +313,65 @@ impl MemoryShards {
             "in-memory shard closed",
         );
     }
+}
+
+#[cfg(feature = "raft")]
+impl MemoryShards {
+    /// Open `key`'s memory group at `generation`. True when there is
+    /// nothing to open: no Raft engine here.
+    async fn open_group(&self, key: &ShardKey, generation: u64) -> bool {
+        let Some(groups) = &self.groups else {
+            return true;
+        };
+        let group = felix_replication::raft::GroupId::new(key.clone(), 0);
+        match groups
+            .runtime
+            .open_memory(group, generation, GROUP_KEEPS, Arc::clone(&groups.lease))
+            .await
+        {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(
+                    stream = %key.stream,
+                    shard = key.shard,
+                    generation,
+                    error = %err,
+                    "could not open an in-memory shard's memory group",
+                );
+                false
+            }
+        }
+    }
+
+    fn continue_group(&self, key: &ShardKey, generation: u64) {
+        if let Some(groups) = &self.groups
+            && !groups.runtime.continue_memory(key, generation)
+        {
+            tracing::warn!(
+                stream = %key.stream,
+                shard = key.shard,
+                generation,
+                "an in-memory shard carried on without its memory group",
+            );
+        }
+    }
+
+    async fn close_group(&self, key: &ShardKey) {
+        if let Some(groups) = &self.groups {
+            groups.runtime.close(key).await;
+        }
+    }
+}
+
+#[cfg(not(feature = "raft"))]
+impl MemoryShards {
+    async fn open_group(&self, _key: &ShardKey, _generation: u64) -> bool {
+        true
+    }
+
+    fn continue_group(&self, _key: &ShardKey, _generation: u64) {}
+
+    async fn close_group(&self, _key: &ShardKey) {}
 }
 
 /// What one shard serves at here.

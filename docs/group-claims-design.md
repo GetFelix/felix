@@ -346,7 +346,7 @@ term lasts**. Every place on `main` that drops a tracker or forgets it:
 | `ShardGroups::apply`, `queue/table.rs:480` `apply` | a dropped entry carried our token | Safe: the fold-dropped case, seen through `locked`. |
 | `ShardGroups::reset`, `raft/machine.rs:141` `reset`, `:1253` `reset` | open, snapshot install | A leader must not reset its live table mid-term. Open precedes leading; a stream member refuses installs today. Assert it. |
 | `ShardGroups::end_term`, `queue/table.rs:509` `end_term` | no caller outside tests | Keep it that way or call it only from `deposed`. |
-| `step_down` from `deposed`, `shards/raft.rs:2672` `step_down` | term over | Safe. |
+| `step_down` from `deposed`, `shards/raft.rs:2677` `step_down` | term over | Safe. |
 | `saw_term`, `queue/raft.rs:1116` `saw_term` | trackers of an older term | Safe. |
 | `evict_idle`, `queue/raft.rs:1097` `evict_idle` | idle | Safe: keeps any tracker with a standing claim. |
 
@@ -369,7 +369,7 @@ gone. The snapshot-build fold at `raft/machine.rs:823` `reset` resets a private
 `ShardGroups`, not the live one. Any new drop site needs the same review, and
 the model's `KeepTrackerInTerm` knob covers all three unsafe rows.
 
-The comment at `shards/raft.rs:2670-2672` `step_down` ("a successor starts without them and
+The comment at `shards/raft.rs:2677-2679` `step_down` ("a successor starts without them and
 hands the records out again once they lapse") is stale for durable claims
 today and becomes true only for `leader` groups; it changes with PR 4.
 

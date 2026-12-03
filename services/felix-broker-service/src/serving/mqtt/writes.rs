@@ -419,6 +419,19 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
             (Dispatch::Unavailable(_), _) if on_raft => return Sent::Leaderless,
             (Dispatch::Unavailable(_), _) => return Sent::Refused(Refusal::NotOwner),
         };
+        if !handle.is_durable()
+            && let Err(err) = self
+                .engine
+                .write_in_memory(Some(key), generation, payloads, Some(headers))
+                .await
+        {
+            return match err {
+                CommitError::NotAppended { .. } => Sent::Refused(Refusal::NotOwner),
+                // In the memory group but not acknowledged: the same sequence
+                // sent again is settled by whoever owns the shard then.
+                _ => Sent::Unanswered("memory_group_unanswered"),
+            };
+        }
 
         let claimed = match self
             .broker

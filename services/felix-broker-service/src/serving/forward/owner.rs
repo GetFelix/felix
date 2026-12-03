@@ -225,6 +225,28 @@ impl ForwardingHandler {
                     .into_publish_answer(correlation_id);
             }
         };
+        if !handle.is_durable()
+            && let Err(err) = self
+                .engine
+                .write_in_memory(
+                    Some(&key),
+                    publish.shard.generation,
+                    &publish.payloads,
+                    publish.headers.as_deref(),
+                )
+                .await
+        {
+            drop(fenced);
+            metrics::record_served(metrics::OUTCOME_REFUSED);
+            return match err {
+                // Nothing written: refused as the fence refuses.
+                CommitError::NotAppended { .. } => self
+                    .fenced(correlation_id, &key, &publish.shard, Fenced::NotServing)
+                    .await
+                    .into_publish_answer(correlation_id),
+                _ => error(correlation_id, ErrorCode::LeadershipLost, err.to_string()),
+            };
+        }
         let published = match publish.producer {
             // A re-send of a batch this log already holds is answered with the
             // held batch's offsets, and still waits for the quorum below: the

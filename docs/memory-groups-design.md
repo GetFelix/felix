@@ -1,7 +1,10 @@
 # In-memory stream shards as single-voter Raft groups: design
 
 Status: decided. `MemLog` (step 2 of the pull request sequence) and the
-runtime's memory groups (step 3) are built; the broker opens none yet. The
+runtime's memory groups (step 3) are built. The broker runs each in-memory
+shard it serves as a memory group and passes every write through it, still
+under `shards::memory` and the fence; step 5's switch to `RaftShards::take`
+and the deletion are not done yet. The
 release in "Moving a live owner's shard" runs on
 today's in-memory path
 ([#3526](https://github.com/GetFelix/felix/issues/3526)). `FelixRaftReplace`
@@ -51,22 +54,22 @@ and says how to build it. Three findings shape it:
 On a Raft broker every shard assignment passes through one feed. The Raft
 engine takes the durable stream shards and every cache shard first. For a
 stream, `durable_rf` reads the stream's registration and answers `Durable::No`
-for one that is not durable (`shards/raft.rs:1012` `durable_rf`,
-`shards/raft.rs:1025` `Durable`), and `take` skips it
-(`shards/raft.rs:1660` `Durable`). The in-memory path then takes every stream
+for one that is not durable (`shards/raft.rs:1017` `durable_rf`,
+`shards/raft.rs:1030` `Durable`), and `take` skips it
+(`shards/raft.rs:1665` `Durable`). The in-memory path then takes every stream
 shard left (`shards/routing.rs:1100` `in_memory`), and anything left after
 that goes to the old shard lifecycle.
 
-`MemoryShards` (`shards/memory.rs:32` `MemoryShards`) serves a shard when the
+`MemoryShards` (`shards/memory.rs:36` `MemoryShards`) serves a shard when the
 assignment names this broker as leader, the shard is not draining, and the
 stream is registered here in memory at the assignment's incarnation
-(`shards/memory.rs:120-122` `in_memory_at`). It opens the shard's write fence
-at the assigned generation (`shards/memory.rs:215` `open`). The next
+(`shards/memory.rs:149-151` `in_memory_at`). It opens the shard's write fence
+at the assigned generation (`shards/memory.rs:245` `open`). The next
 generation on the same owner carries on with what it holds
-(`shards/memory.rs:290` `continues_to`); any other change closes the shard,
+(`shards/memory.rs:388` `continues_to`); any other change closes the shard,
 waits up to `QUIESCE_BOUND` for writes in flight, and ends every reader with
 the generation it moved at and the next owner if one is known
-(`shards/memory.rs:242` `finish_close`, `shards/memory.rs:305` `handoff`). A
+(`shards/memory.rs:278` `finish_close`, `shards/memory.rs:403` `handoff`). A
 new owner starts empty.
 
 ### Writing
@@ -132,7 +135,7 @@ one is seeded from the restore incarnation and the change sequence
 | --- | --- | --- |
 | `ShardFence` gates and phases | In-memory shards only. A Raft shard never enters it: its dispatch is answered by the engine before the fence is read (`shards/routing.rs:514` `engine_dispatch`) | Deleted |
 | The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:128-129` `reader_and_log`, `serving/group_ops.rs:694` `require_lease`). The cache, counter and backup branches serve only shards the lifecycle opened (`observability/backup.rs:136` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
-| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2301` `head`, `shards/raft.rs:2304` `placement`) | Kept, reduced (see "The fence") |
+| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2306` `head`, `shards/raft.rs:2309` `placement`) | Kept, reduced (see "The fence") |
 | `ShardReaders::watch_leadership` | In-memory shards and the lifecycle's active shards | Deleted |
 | `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine and `MemoryShards` take every stream and cache shard before it, as #3362's review suspected | Deleted |
 | `placement/in_memory.rs` and the generation bump | In-memory shards only once #2262 lands | Kept as the placement rule; see "The control plane" |
@@ -271,7 +274,7 @@ that carry offsets" says how the paths that would show one are kept shut.
 ### The ordering key is the generation, not the term
 
 Clients order owners by generation. A Raft shard's dispatch reports its term
-as the generation (`shards/raft.rs:2179` `generation`), and the client keeps a
+as the generation (`shards/raft.rs:2184` `generation`), and the client keeps a
 cached owner unless a newer answer has a higher generation
 (`felix-client/src/cluster/routing.rs:164-171` `replaces`). A new memory group
 on another broker starts again at term 1, so its term would lose to a dead
@@ -296,10 +299,10 @@ monotonic per-shard number the control plane writes now.
 
 The same owner at the next generation keeps its group and raises the
 generation it reports and admits at, as `continues_to` keeps the shard today
-(`shards/memory.rs:137` `continues_to`, `shards/memory.rs:290` `continues_to`),
+(`shards/memory.rs:166` `continues_to`, `shards/memory.rs:388` `continues_to`),
 unless that generation is a release (see "Moving a live owner's shard"). Any
 other generation change on the same broker closes the group and opens a new,
-empty one, as `apply` does today (`shards/memory.rs:145-148` `closes`). A
+empty one, as `apply` does today (`shards/memory.rs:175-178` `closes`). A
 restart that the control plane did not see reopens at the same generation, as
 today.
 
@@ -324,14 +327,14 @@ admission into `propose` (next to the term check) and the answer
 
 Reads follow the lease too. Today a new read on a lapsed lease is refused
 (`handlers/redirect.rs:170` `lease_valid`). A lapsed memory group would still
-answer `Leads` and so `Local` (`shards/raft.rs:2179` `Leads`) and report that
+answer `Leads` and so `Local` (`shards/raft.rs:2184` `Leads`) and report that
 it serves reads while it hears its own leader
-(`shards/raft.rs:2210-2211` `serves_reads`), so a new subscribe would be
+(`shards/raft.rs:2215-2216` `serves_reads`), so a new subscribe would be
 accepted and then hang. For a memory group both answers read the lease: on a
 lapse dispatch answers unavailable with the lease reason, `serves_reads` is
 false, and a new subscribe gets the same `LeaseLapsed` refusal it gets today.
 Existing subscribers are ended the way the engine ends a leaderless member's
-(`shards/raft.rs:1628` `end_deposed_subscriptions`), naming no owner. As
+(`shards/raft.rs:1633` `end_deposed_subscriptions`), naming no owner. As
 built, the group serves again as soon as the lease holds. Checking that the
 assignment still names this broker at its generation, and closing the group
 if it does not, is the broker's job and is not built yet.
@@ -366,7 +369,7 @@ such a shard elsewhere in one write, and the old and new owners act on it
 independently (see "The lease and the generation"). The Raft engine would
 make that worse, not better: `RaftShards::take` keeps leading a group whose
 placement names another broker and only counts it
-(`shards/raft.rs:2162-2166` `LED_OFF_PLACEMENT`), so the old group would admit
+(`shards/raft.rs:2167-2171` `LED_OFF_PLACEMENT`), so the old group would admit
 beside the new one until something closed it. A memory group is therefore
 moved in two control-plane writes, with a report from the old owner between
 them.
