@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796307203230,
+  "lastUpdate": 1796307657970,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -78624,6 +78624,58 @@ window.BENCHMARK_DATA = {
             "range": "6941.28",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1013143.50\nmean: 1017356.35\nstdev: 6941.28\ncv: 0.68%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a8bdb79aa0d4d2d38652a791aff100f1672096cb",
+          "message": "test(raft): count the wake's walks of a flaky peer, not its calls (#3573) (#3579)\n\nThe flaky-peer test compared call totals with and without the wake. How\nfar openraft's backoff grows depends on how the late answers interleave\nwith its other calls, so under load the run without the wake dropped from\nabout 34 calls to 23 while the run with the wake stayed at 32 to 37.\n\nThe test now counts walks, which the ticker limits by its own clock, and\na paused-clock ticker test checks that a peer coming back every heartbeat\nis walked once per CEILING.\n\nSpec-Unaffected: tests only",
+          "timestamp": "2026-12-03T14:09:19Z",
+          "tree_id": "c56e5c3befd5d3bc657b9837f3d8e47e1e21a42f",
+          "url": "https://github.com/GetFelix/felix/commit/a8bdb79aa0d4d2d38652a791aff100f1672096cb"
+        },
+        "date": 1796307656716,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 519634.57,
+            "range": "5302.25",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 519634.57\nmean: 522147.35\nstdev: 5302.25\ncv: 1.02%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 519634.57,
+            "range": "5302.25",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 519634.57\nmean: 522147.35\nstdev: 5302.25\ncv: 1.02%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 129314.65,
+            "range": "1186.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 129314.65\nmean: 129278.91\nstdev: 1186.35\ncv: 0.92%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1293146.51,
+            "range": "11863.50",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1293146.51\nmean: 1292789.12\nstdev: 11863.50\ncv: 0.92%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
