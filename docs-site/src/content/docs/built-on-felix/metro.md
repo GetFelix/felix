@@ -84,11 +84,11 @@ district.
 
 ## What it demonstrates
 
-- **History as the product.** The timeline is a range read and a subscription, not a second datastore of snapshots.
-- **Seeking that stays fast.** A keyframe every city hour bounds a seek to one keyframe and an hour of events per district.
-- **Rewind, then follow live with no gap**, across many shards at once.
-- **One writer per city**, fenced at the broker by expected-offset commits.
-- **Forks from the past.** A branch timeline starts from a keyframe of the parent and owes it nothing after that. The simulator forks a city this way; the page does not offer it yet.
+- The timeline is a range read and a subscription. There is no second datastore of snapshots.
+- Seeking stays fast. A keyframe every city hour bounds a seek to one keyframe and an hour of events per district.
+- You can rewind, then follow live with no gap, across many shards at once.
+- Each city has one writer, fenced at the broker by expected-offset commits.
+- Forks start from the past. A branch timeline starts from a keyframe of the parent and owes it nothing after that. The simulator forks a city this way; the page does not offer it yet.
 
 ## More
 

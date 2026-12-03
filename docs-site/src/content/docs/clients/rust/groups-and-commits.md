@@ -7,7 +7,7 @@ Part of the [Rust client guide](/clients/rust/). Setup and configuration are on 
 
 ## Consumer Groups
 
-The other way to read a stream. `subscribe` pushes every record to every
+A consumer group is the other way to read a stream. `subscribe` pushes every record to every
 subscriber; a **consumer group** hands each record to one consumer and takes it
 back if nobody says it was handled.
 
@@ -43,7 +43,7 @@ loop {
 }
 ```
 
-An empty batch means nothing was available. It is not an error.
+An empty batch means nothing was available, and is not an error.
 
 ### Dead letters
 
@@ -64,8 +64,8 @@ for offset in offsets {
 }
 ```
 
-A dead letter is a **pointer, not a copy**: the record is still in the stream's
-log at that offset, readable by an ordinary replay.
+A dead letter points at the record and does not copy it. The record stays in
+the stream's log at that offset, so an ordinary replay can read it.
 
 ### Creating, moving and deleting a group
 
@@ -166,15 +166,15 @@ bindings wrap all of them: `group_poll` takes a `visibility` in place of `group_
 
 ### What a group needs
 
-- **Durable storage on the broker.** A group's position lives in a log, so a
+- The broker needs durable storage. A group's position lives in a log, so a
   broker without `FELIX_DURABLE_STORAGE_DIR` serves no groups and does not
   advertise `FEATURE_CONSUMER_GROUP`.
-- **The shard's leader.** A poll is refused rather than forwarded, because
+- Polls go to the shard's leader. Another broker refuses a poll instead of forwarding it, because
   relaying would put the claim and the acknowledgement on different brokers.
-  Another broker answers with `NotLeaderError`, and so does the old leader once
+  It answers with `NotLeaderError`, and so does the old leader once
   a shard move cuts over. `Connection` hands that back; the same calls on
   `Client` (`group_poll`, `group_ack`, ...) follow it to the leader.
-- **Idempotent handling.** This is at-least-once: a crash after handling and
+- Your handler must be idempotent. Delivery is at-least-once: a crash after handling and
   before acknowledging is indistinguishable from a crash before handling, so the
   record comes back.
 
@@ -244,7 +244,7 @@ for tick in ticks {
 }
 ```
 
-A refusal is an answer, not an error, and writes nothing. Both need
+A refusal comes back as an answer, not an error, and writes nothing. Both need
 `FEATURE_PUBLISH_CONDITIONAL`, and fail without sending anything against a
 broker that did not advertise it. `Client` follows the leader; neither
 is forwarded between brokers. Do not resend one whose answer was lost: read
@@ -317,7 +317,7 @@ match trimmed {
 
 `ConditionalTrim::Trimmed` carries where the trim record landed, absent when
 the floor already stood at or past `before` and nothing was written, and the
-oldest offset reads start at now. A stale tail is an answer, `Refused`, and
+oldest offset reads start at now. A stale tail comes back as `Refused` and
 writes nothing. `trim_before` is not retried on it.
 
 Every other refusal is a `BrokerError`:
@@ -330,7 +330,7 @@ Every other refusal is a `BrokerError`:
 | `forbidden` | the token lacks `stream.trim` | never |
 | `unacknowledged` | the broker stopped waiting for the trim to commit (`trim_timed_out`) | outcome unknown |
 
-Do not send a timed-out trim again as it is. If it landed, the same call is
+Don't send a timed-out trim again as it is. If it landed, the same call is
 refused with a tail one past the trim, which looks like a lost race. Read the
 shard's earliest offset, or read below the floor you asked for, to tell the two
 apart. `Client` follows the leader and asks again only after a coded

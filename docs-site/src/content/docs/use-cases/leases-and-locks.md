@@ -283,12 +283,12 @@ to see what happened.
 The common answer is Redis. `SET lease:reconcile <worker-id> NX PX 30000`
 claims a name for 30 seconds if nobody holds it, and the holder renews it
 with a script that checks the value before extending. It is one round trip
-and almost everyone already runs Redis. The weak points are known. With a
+and almost everyone already runs Redis. It has two weak points. With a
 primary and an asynchronously replicated replica, a failover can promote a
 replica that never saw the claim, and two clients then hold the same lock.
 Redlock tries to fix that by claiming on a majority of independent
-instances, but it still relies on clocks and offers no monotonic token, so a
-holder that stalls past its expiry (a long GC pause, a stopped VM) can write
+instances, but it still relies on clocks and offers no monotonic token. A
+holder that stalls past its expiry (a long GC pause, a stopped VM) can still write
 after its lease has passed to someone else. Martin Kleppmann's critique of it
 is the standard reference.
 

@@ -136,9 +136,8 @@ version; see below. `Client::commit_if` follows the leader the way
 the client refuses to send the request otherwise. See
 [Conditional writes](semantics.md#conditional-writes).
 
-On a shard that runs on Raft a refused `commit_if` still takes one offset,
-which readers skip, so the `tail` it answers is one past it. Re-read from
-`tail` as usual. See "Atomic commits" in the
+On a shard that runs on Raft a refused `commit_if` appends nothing and takes
+no offset, as anywhere else. Re-read the state and retry at `tail`. See "Atomic commits" in the
 [per-shard Raft design](per-shard-raft.md).
 
 ## A commit to a named shard
