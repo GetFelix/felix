@@ -18,11 +18,11 @@
 //!
 //! An issuer may carry its keys inline, in which case nothing is fetched for
 //! it, and may ask for single-use tokens (`jti`) and a bound on their
-//! lifetime; see [`jti`].
+//! lifetime. Validation only reads the `jti`; the exchange records it through
+//! the store, see [`crate::auth::jti`].
 //!
 //! Construct an [`UpstreamOidcValidator`] and call
 //! [`UpstreamOidcValidator::validate`].
-mod jti;
 mod keys;
 
 use std::sync::Arc;
@@ -36,7 +36,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde_json::Value;
 
 use crate::auth::idp_registry::IdpIssuerConfig;
-use jti::JtiStore;
+use crate::auth::jti::{self, SingleUse};
 use keys::{
     CachedDiscovery, CachedJwks, JWKS_REFRESH_FLOOR, JwksFetchGate, ensure_jwk_matches_algorithm,
     find_jwk,
@@ -61,7 +61,6 @@ pub struct UpstreamOidcValidator {
     allowed_algorithms: Arc<Vec<Algorithm>>,
     allow_insecure_http: bool,
     allow_private: bool,
-    jtis: Arc<JtiStore>,
 }
 
 /// The upstream algorithms accepted when none are configured.
@@ -129,13 +128,7 @@ impl UpstreamOidcValidator {
             allowed_algorithms: Arc::new(allowed_algorithms),
             allow_insecure_http: crate::auth::idp_registry::allow_insecure_http_from_env(),
             allow_private,
-            jtis: Arc::new(JtiStore::new()),
         }
-    }
-
-    /// Drop the record of used `jti` values held for `issuer`.
-    pub fn forget_issuer_jtis(&self, issuer: &str) {
-        self.jtis.forget_issuer(issuer);
     }
 
     /// Whether IdP URLs may name private addresses. Read once, from
@@ -253,25 +246,26 @@ impl UpstreamOidcValidator {
         {
             return Err(OidcError::InvalidClaim("lifetime too long".to_string()));
         }
-        // Last, so a token refused for any other reason does not use up its
-        // `jti`.
-        if issuer_cfg.single_use_jti {
+        // The caller records the `jti` through the store, after every other
+        // check, so a token refused for any other reason does not use it up.
+        let single_use = if issuer_cfg.single_use_jti {
             let jti = extract_string_claim(&token.claims, "jti")
                 .filter(|jti| !jti.is_empty() && jti.len() <= jti::MAX_JTI_BYTES)
                 .ok_or_else(|| OidcError::InvalidClaim("jti".to_string()))?;
-            self.jtis.claim(
-                &issuer,
-                &jti,
-                iat,
-                exp.saturating_add(self.clock_skew_seconds as i64),
-            )?;
-        }
+            Some(SingleUse {
+                jti,
+                until: exp.saturating_add(self.clock_skew_seconds as i64),
+            })
+        } else {
+            None
+        };
 
         Ok(ValidatedToken {
             issuer,
             subject,
             groups,
             issued_at: iat,
+            single_use,
         })
     }
 
@@ -296,6 +290,9 @@ pub struct ValidatedToken {
     /// The token's `iat`, seconds since the epoch. A token without one does
     /// not validate.
     pub issued_at: i64,
+    /// Set when the issuer asks for single use: the `jti` the exchange must
+    /// record before it answers.
+    pub single_use: Option<SingleUse>,
 }
 
 /// Upstream validation failures. Messages never include token contents.
@@ -327,10 +324,6 @@ pub enum OidcError {
     Jwt(#[from] jsonwebtoken::errors::Error),
     #[error("invalid claim: {0}")]
     InvalidClaim(String),
-    #[error("token already used")]
-    TokenReplayed,
-    #[error("too many single-use tokens in flight")]
-    ReplayStoreFull,
 }
 
 /// Resolves IdP hostnames, refusing any that lead to a private address.

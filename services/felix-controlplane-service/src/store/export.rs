@@ -83,6 +83,15 @@ pub struct ExportedState {
     /// for `moves_paused`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) principal_revocations: Vec<crate::auth::revocation::PrincipalRevocation>,
+    /// Upstream `jti` values accepted from single-use issuers, and the
+    /// horizon behind which none is kept (level 58). In a Raft snapshot so a
+    /// member that installs one refuses the same replays as the leader.
+    /// Absent from older snapshots and left out while empty.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::auth::jti::UsedJtiState::is_empty"
+    )]
+    pub(super) used_jtis: crate::auth::jti::UsedJtiState,
     /// Stream tombstones, ordered by name. Kept across a restore or
     /// migration, or a broker that missed a delete would keep the deleted
     /// stream's data. Absent from older snapshots and left out while empty,
@@ -407,6 +416,9 @@ pub async fn export_state_from(
         declared_dead: store.declared_dead().await?,
         audit: crate::audit::AuditLog::default(),
         principal_revocations: all_principal_revocations(store).await?,
+        // Dropping them would let a token used against the source store
+        // exchange again within its lifetime.
+        used_jtis: store.used_jtis().await?,
         stream_tombstones: store.stream_tombstones().await?,
         cache_tombstones: store.cache_tombstones().await?,
         deleted_stream_names: store.deleted_stream_names().await?,

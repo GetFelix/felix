@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use felix_controlplane_service::auth::jti::JtiClaim;
 use felix_controlplane_service::model::{
     Node, NodeCapacity, NodeLifecycle, NodeSpec, NodeStatus, Tenant,
 };
@@ -22,7 +23,7 @@ use felix_controlplane_service::store::identity::GroupIdentity;
 use felix_controlplane_service::store::memory::InMemoryStore;
 use felix_controlplane_service::store::raft::RaftStore;
 use felix_controlplane_service::store::raft::state_machine::MetadataStateMachine;
-use felix_controlplane_service::store::{ControlPlaneStore, StoreConfig};
+use felix_controlplane_service::store::{AuthStore, ControlPlaneStore, StoreConfig};
 
 struct TestNode {
     handle: RaftHandle,
@@ -661,6 +662,124 @@ async fn a_follower_answering_a_delete_reads_the_leaders_fence() {
     assert_eq!(confirmed[0].key(), key);
 
     shutdown.cancel();
+    for node in &nodes {
+        let _ = node.handle.shutdown().await;
+        node.server.abort();
+    }
+}
+
+/// Starts a three-member group and waits for its leader.
+async fn start_group(dirs: &[tempfile::TempDir]) -> Vec<TestNode> {
+    let mut nodes = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        nodes.push(start_node((i + 1) as NodeId, dir.path()).await);
+    }
+    let members: BTreeMap<NodeId, String> = nodes
+        .iter()
+        .map(|n| (n.handle.status().id, n.addr.to_string()))
+        .collect();
+    nodes[0]
+        .handle
+        .initialize(members)
+        .await
+        .expect("initialize");
+    wait_for_leader(&nodes).await;
+    nodes
+}
+
+const IDP: &str = "https://idp.invalid";
+
+async fn claim(node: &TestNode, jti: &str) -> JtiClaim {
+    let now = chrono::Utc::now().timestamp();
+    node.store
+        .claim_jti(IDP, jti, now, now + 120, now)
+        .await
+        .expect("the claim commits")
+}
+
+/// **A single-use token is accepted once across the group** (#2844). A
+/// replay sent to another member is refused, whichever member took the
+/// first exchange, and of two exchanges of one token racing on two
+/// members exactly one wins: the log orders them and the first to apply
+/// takes the `jti`.
+#[tokio::test]
+#[serial_test::serial(raft_cluster)]
+async fn a_single_use_token_is_accepted_once_across_members() {
+    let dirs: Vec<tempfile::TempDir> = (0..3)
+        .map(|_| tempfile::tempdir().expect("tempdir"))
+        .collect();
+    let nodes = start_group(&dirs).await;
+
+    assert_eq!(claim(&nodes[0], "a").await, JtiClaim::Claimed);
+    // Straight away, on every other member: nothing waits for it to apply
+    // there first, so this is the replay a per-member record lets through.
+    for node in &nodes[1..] {
+        assert_eq!(claim(node, "a").await, JtiClaim::Replayed);
+    }
+
+    for round in 0..5 {
+        let jti = format!("race-{round}");
+        let (left, right) = tokio::join!(claim(&nodes[1], &jti), claim(&nodes[2], &jti));
+        let won = [left, right]
+            .iter()
+            .filter(|claim| **claim == JtiClaim::Claimed)
+            .count();
+        assert_eq!(won, 1, "round {round}: {left:?} and {right:?}");
+    }
+
+    for node in &nodes {
+        let _ = node.handle.shutdown().await;
+        node.server.abort();
+    }
+}
+
+/// **A leader change keeps the record** (#2844). Routing every exchange to
+/// the leader would not: a new leader would know nothing of the `jti`
+/// values the old one accepted. The record is replicated state, so the new
+/// leader refuses the replay.
+#[tokio::test]
+#[serial_test::serial(raft_cluster)]
+async fn a_single_use_token_is_refused_after_a_leader_change() {
+    let dirs: Vec<tempfile::TempDir> = (0..3)
+        .map(|_| tempfile::tempdir().expect("tempdir"))
+        .collect();
+    let nodes = start_group(&dirs).await;
+    let leader_id = nodes
+        .iter()
+        .find_map(|n| n.handle.status().leader)
+        .expect("leader");
+    let leader = nodes
+        .iter()
+        .position(|n| n.handle.status().id == leader_id)
+        .expect("leader position");
+    assert_eq!(claim(&nodes[leader], "a").await, JtiClaim::Claimed);
+
+    let _ = nodes[leader].handle.shutdown().await;
+    nodes[leader].server.abort();
+    let survivors: Vec<&TestNode> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != leader)
+        .map(|(_, node)| node)
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let new_leader = loop {
+        let elected = survivors.iter().find(|node| {
+            let status = node.handle.status();
+            status.leader == Some(status.id)
+        });
+        if let Some(node) = elected {
+            break *node;
+        }
+        assert!(Instant::now() < deadline, "no new leader elected");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_ne!(new_leader.handle.status().id, leader_id);
+    assert_eq!(claim(new_leader, "a").await, JtiClaim::Replayed);
+    for node in survivors {
+        assert_eq!(claim(node, "a").await, JtiClaim::Replayed);
+    }
+
     for node in &nodes {
         let _ = node.handle.shutdown().await;
         node.server.abort();
