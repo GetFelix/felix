@@ -787,15 +787,21 @@ impl<C: GroupConsensus> RaftGroups<C> {
         // a rebuilt tracker settles a dead letter above the cursor without an
         // advance, and a redrive of it is then below the tracker only. A dead
         // letter is on disk already.
-        let cursor = held
+        let (cursor, dead) = held
             .groups
             .read()
             .table()
             .group(&key.group)
-            .map_or(0, |state| state.cursor);
+            .map_or((0, false), |state| {
+                (state.cursor, state.dead.contains(&offset))
+            });
         let ahead =
             how == Settled::Acked && offset >= cursor && advanced.is_none_or(|to| to <= offset);
+        // An acked dead letter leaves the list, or a redrive would hand out
+        // a record the consumer was told is settled.
+        let unlist = how == Settled::Acked && dead;
         let ops: Vec<GroupOp> = [
+            unlist.then_some(GroupOp::Discard { cre, offset }),
             redriven.then_some(GroupOp::FinishRedrive { cre, offset }),
             ahead.then_some(GroupOp::Ack { cre, offset }),
             advanced.map(|to| GroupOp::Advance { cre, to }),

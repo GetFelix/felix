@@ -441,6 +441,38 @@ async fn a_dead_letter_is_written_before_the_advance_over_it() {
     );
 }
 
+/// An ack answered OK settles the record, so a dead letter acked late is no
+/// longer listed and a redrive does not hand it out again (#3595).
+#[tokio::test]
+async fn an_acked_dead_letter_is_not_redriven() {
+    let fx = fixture(1);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    fx.groups.nack(&key(G), 0, later()).await.expect("nack");
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![1]);
+    fx.groups.ack(&key(G), 1, later()).await.expect("ack");
+    assert_eq!(fx.dead(G), vec![0]);
+    fx.groups.ack(&key(G), 0, later()).await.expect("late ack");
+    assert!(fx.dead(G).is_empty(), "the acked record is still listed");
+    // A retry of the ack is answered OK too.
+    fx.groups
+        .ack(&key(G), 0, later())
+        .await
+        .expect("retried ack");
+    assert!(
+        !fx.groups
+            .redrive(&key(G), 0, later())
+            .await
+            .expect("redrive"),
+        "an acked record was redriven"
+    );
+    assert_eq!(
+        fx.poll(G, 1).await.expect("poll"),
+        Vec::<u64>::new(),
+        "an acked record was delivered again"
+    );
+}
+
 /// Req (e): a redrive whose wait timed out is applied before a tracker
 /// hydrated afresh in the same term reads the table, so the redriven record
 /// is owed rather than lost.

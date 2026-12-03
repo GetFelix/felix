@@ -249,8 +249,10 @@ answered only while it led. `durable`: today's one-record `Claim`.
 
 Unchanged in both modes. An ack writes the `Advance` it closes, or an `Ack`
 when it is above a gap (and `FinishRedrive` for a redriven record), and
-answers once applied, so an acknowledged ack is never handed out again. Nacks stay leader memory. A dead letter
-is written before the advance over it. Seek and delete are durable and void
+answers once applied, so an acknowledged ack is never handed out again. An
+ack of a listed dead letter also writes a `Discard`, so a redrive cannot hand
+out a record the consumer was told is settled (#3595). Nacks stay leader
+memory. A dead letter is written before the advance over it. Seek and delete are durable and void
 every claim, leader-held or durable.
 
 A seek on a `leader` group also drops the `attempts` map, as it drops claims.
