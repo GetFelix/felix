@@ -14,7 +14,11 @@
 //! operator's bootstrap route only, and `propose` refuses one.
 //!
 //! A Raft RPC also names the member it is meant for, and a member answers
-//! only its own ([`require_target`]).
+//! only its own ([`require_target`]). The dialler checks the same from its
+//! side: a connection to a member completes only if the server certificate
+//! names that member ([`MemberServerVerifier`]), and every outbound client
+//! is built for one member ([`PeerClients`]), so a pooled connection never
+//! carries a request to another.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -210,15 +214,20 @@ pub(super) fn fingerprint(der: &[u8]) -> String {
     hex::encode(Sha256::digest(der))
 }
 
-/// The client side of peer mTLS: this member's certificate, and a verifier
-/// that trusts only the cluster CA and refuses a revoked member's server.
-/// Both follow rotation.
-fn client_tls(live: Arc<live::LivePeerTls>, cluster_id: &str) -> Result<rustls::ClientConfig> {
+/// The client side of peer mTLS for connections to `member`: this member's
+/// certificate, and a verifier that trusts only the cluster CA and accepts
+/// only `member`'s unrevoked certificate. Both follow rotation.
+fn client_tls(
+    live: Arc<live::LivePeerTls>,
+    cluster_id: &str,
+    member: super::NodeId,
+) -> Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let identity = Arc::clone(&live) as Arc<dyn rustls::client::ResolvesClientCert>;
     let verifier = MemberServerVerifier {
         live,
         cluster_id: cluster_id.to_string(),
+        member,
     };
     // Only the cluster CA: a peer certificate from a public CA must not be
     // enough to receive the log.
@@ -233,18 +242,21 @@ fn client_tls(live: Arc<live::LivePeerTls>, cluster_id: &str) -> Result<rustls::
 }
 
 /// Verifies a peer's server certificate as the CA does, then refuses one
-/// that is revoked or names no member of this cluster, so a wiped member's
-/// old key cannot answer for it. Which member it names is not checked
-/// against the target yet (#2912).
+/// that is revoked or does not name `member` of this cluster. Any member's
+/// certificate chains to the CA, so without the member check whoever holds
+/// one and takes over another member's address could answer for it.
 struct MemberServerVerifier {
     live: Arc<live::LivePeerTls>,
     cluster_id: String,
+    /// The member this connection was opened to reach.
+    member: super::NodeId,
 }
 
 impl std::fmt::Debug for MemberServerVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MemberServerVerifier")
             .field("cluster_id", &self.cluster_id)
+            .field("member", &self.member)
             .finish()
     }
 }
@@ -272,8 +284,20 @@ impl rustls::client::danger::ServerCertVerifier for MemberServerVerifier {
                 rustls::CertificateError::Revoked,
             ));
         }
-        member_of(end_entity, &self.cluster_id)
-            .map_err(|why| rustls::Error::General(format!("raft peer server: {why}")))?;
+        let named = member_of(end_entity, &self.cluster_id).map_err(|why| {
+            metrics::counter!("felix_meta_raft_peer_rejected_total", "reason" => "server_identity")
+                .increment(1);
+            rustls::Error::General(format!("raft peer server: {why}"))
+        })?;
+        if named != self.member {
+            metrics::counter!("felix_meta_raft_peer_rejected_total", "reason" => "server_member")
+                .increment(1);
+            return Err(rustls::Error::General(format!(
+                "raft peer server: the certificate is issued to raft member {named}, but this \
+                 connection is to member {}",
+                self.member
+            )));
+        }
         Ok(verified)
     }
 
@@ -315,14 +339,20 @@ impl PeerSecurity {
         if self.tls.is_some() { "https" } else { "http" }
     }
 
-    /// An HTTP client that authenticates as a peer on every request.
-    pub fn client(&self, timeout: Duration) -> Result<reqwest::Client> {
+    /// An HTTP client for talking to raft member `member` only, that
+    /// authenticates as a peer on every request. Under peer mTLS a
+    /// connection completes only if the server's certificate names `member`
+    /// in this cluster. The connection pool belongs to the client, so use
+    /// one client per member: a connection it opened is never checked
+    /// against another member.
+    pub fn client_to(&self, member: super::NodeId, timeout: Duration) -> Result<reqwest::Client> {
         let mut builder = reqwest::Client::builder()
             .timeout(timeout)
             .default_headers(self.peer_headers()?);
         if let Some(tls) = &self.tls {
             let live = tls.live(&self.cluster_id)?;
-            builder = builder.tls_backend_preconfigured(client_tls(live, &self.cluster_id)?);
+            builder =
+                builder.tls_backend_preconfigured(client_tls(live, &self.cluster_id, member)?);
         }
         builder.build().context("build raft peer client")
     }
@@ -443,6 +473,62 @@ impl PeerSecurity {
             .as_ref()
             .and_then(|tls| tls.live(&self.cluster_id).ok())
             .is_some_and(|live| live.is_revoked(der))
+    }
+}
+
+/// Outbound peer clients, one per member and built on first use, so every
+/// request to a member goes through a client (and a pool) that only ever
+/// accepted that member's certificate.
+#[derive(Clone)]
+pub(super) struct PeerClients {
+    security: PeerSecurity,
+    timeout: Duration,
+    clients: Arc<std::sync::Mutex<std::collections::BTreeMap<super::NodeId, reqwest::Client>>>,
+}
+
+impl PeerClients {
+    /// Fails when the peer headers or TLS files are unusable, so a bad
+    /// configuration stops the start rather than every later request.
+    pub(super) fn new(security: &PeerSecurity, timeout: Duration) -> Result<Self> {
+        security.peer_headers()?;
+        if let Some(tls) = &security.tls {
+            tls.live(&security.cluster_id)?;
+        }
+        Ok(Self {
+            security: security.clone(),
+            timeout,
+            clients: Arc::default(),
+        })
+    }
+
+    /// Clients without peer credentials, for tests whose peers are stubs.
+    #[cfg(test)]
+    pub(super) fn insecure() -> Self {
+        Self {
+            security: PeerSecurity {
+                cluster_id: "test".to_string(),
+                token: None,
+                previous_token: None,
+                next_token: None,
+                tls: None,
+            },
+            timeout: Duration::from_secs(5),
+            clients: Arc::default(),
+        }
+    }
+
+    /// The client for raft member `member`.
+    pub(super) fn to(&self, member: super::NodeId) -> Result<reqwest::Client> {
+        let mut clients = self
+            .clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(client) = clients.get(&member) {
+            return Ok(client.clone());
+        }
+        let client = self.security.client_to(member, self.timeout)?;
+        clients.insert(member, client.clone());
+        Ok(client)
     }
 }
 

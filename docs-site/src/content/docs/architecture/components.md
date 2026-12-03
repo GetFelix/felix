@@ -567,7 +567,7 @@ sequenceDiagram
     participant B as felix-broker
     participant S as felix-storage
     
-    C->>W: Encode publish_batch
+    C->>W: Encode binary publish batch
     W->>T: Send frame on QUIC stream
     T->>B: Deliver to control stream handler
     B->>B: Validate & enqueue

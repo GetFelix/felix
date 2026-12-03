@@ -23,6 +23,7 @@ fn publisher(takes_record_headers: bool) -> (Publisher, mpsc::Receiver<PublishRe
                 publish_window: 0,
                 takes_width: false,
                 takes_record_headers,
+                takes_named_shard: false,
             }]),
             PublishSharding::RoundRobin,
         )),

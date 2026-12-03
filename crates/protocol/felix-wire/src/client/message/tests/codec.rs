@@ -1,20 +1,29 @@
-use crate::{AckMode, Message};
+use crate::Message;
 
+/// JSON publish is retired: the binary batch frames are the only publish. A
+/// peer that still sends one gets `Unknown`, which a broker answers with
+/// `unsupported` naming the request, never a misread publish.
 #[test]
-fn message_round_trip() {
-    let message = Message::Publish {
-        shard: None,
-        tenant_id: "t1".to_string(),
-        namespace: "default".to_string(),
-        stream: "topic".to_string(),
-        payload: b"payload".to_vec(),
-        request_id: None,
-        ack: None,
-        key: None,
-    };
-    let frame = message.encode().expect("encode");
-    let decoded = Message::decode(frame).expect("decode");
-    assert_eq!(message, decoded);
+fn retired_json_publish_decodes_as_unknown() {
+    for (json, request_type) in [
+        (
+            r#"{"type":"publish","tenant_id":"t","namespace":"n","stream":"s","payload":"AQ==","request_id":4,"ack":"per_message"}"#,
+            "publish",
+        ),
+        (
+            r#"{"type":"publish_batch","tenant_id":"t","namespace":"n","stream":"s","payloads":["AQ=="],"shard":1,"request_id":4}"#,
+            "publish_batch",
+        ),
+    ] {
+        let frame = crate::Frame::new(0, bytes::Bytes::from(json)).expect("frame");
+        assert_eq!(
+            Message::decode(frame.clone()).expect("decode"),
+            Message::Unknown
+        );
+        let request = Message::unknown_request(&frame).expect("request");
+        assert_eq!(request.request_type, request_type);
+        assert_eq!(request.request_id, Some(4));
+    }
 }
 
 #[test]
@@ -81,51 +90,6 @@ fn message_all_variants_encode_decode() {
     let frame = message.encode().expect("encode");
     let decoded = Message::decode(frame).expect("decode");
     assert_eq!(message, decoded);
-}
-
-#[test]
-fn ack_mode_serialization() {
-    // Test all AckMode variants serialize correctly
-    let none = AckMode::None;
-    let per_msg = AckMode::PerMessage;
-    let per_batch = AckMode::PerBatch;
-
-    // Just ensure they can be used in messages
-    let msg = Message::Publish {
-        shard: None,
-        tenant_id: "t".to_string(),
-        namespace: "n".to_string(),
-        stream: "s".to_string(),
-        payload: vec![1, 2, 3],
-        request_id: Some(1),
-        ack: Some(none),
-        key: None,
-    };
-    assert!(msg.encode().is_ok());
-
-    let msg2 = Message::Publish {
-        shard: None,
-        tenant_id: "t".to_string(),
-        namespace: "n".to_string(),
-        stream: "s".to_string(),
-        payload: vec![1, 2, 3],
-        request_id: Some(2),
-        ack: Some(per_msg),
-        key: None,
-    };
-    assert!(msg2.encode().is_ok());
-
-    let msg3 = Message::PublishBatch {
-        shard: None,
-        tenant_id: "t".to_string(),
-        namespace: "n".to_string(),
-        stream: "s".to_string(),
-        payloads: vec![vec![1, 2], vec![3, 4]],
-        request_id: Some(3),
-        ack: Some(per_batch),
-        key: None,
-    };
-    assert!(msg3.encode().is_ok());
 }
 
 /// Without an offset a `PublishOk` is the frame an older broker sends, so an

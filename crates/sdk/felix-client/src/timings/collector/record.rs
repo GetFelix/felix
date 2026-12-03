@@ -21,25 +21,6 @@ pub fn record_binary_encode_ns(value: u64) {
     }
 }
 
-/// Record one `text_encode` sample, in nanoseconds.
-pub fn record_text_encode_ns(value: u64) {
-    if let Some(collector) = COLLECTOR.get() {
-        let mut guard = collector.text_encode_ns.lock().expect("text encode lock");
-        guard.push(value);
-    }
-}
-
-/// Record one `text_batch_build` sample, in nanoseconds.
-pub fn record_text_batch_build_ns(value: u64) {
-    if let Some(collector) = COLLECTOR.get() {
-        let mut guard = collector
-            .text_batch_build_ns
-            .lock()
-            .expect("text batch build lock");
-        guard.push(value);
-    }
-}
-
 /// Record one `publish_enqueue_wait` sample, in nanoseconds.
 pub fn record_publish_enqueue_wait_ns(value: u64) {
     if let Some(collector) = COLLECTOR.get() {

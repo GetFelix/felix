@@ -182,6 +182,21 @@ struct HeartbeatRequest {
     /// As `stopped_streams`, for `cache_fences`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     stopped_caches: Vec<CacheFence>,
+    /// In-memory shards the control plane released from this broker and
+    /// that are closed here. Left out while none, as before.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    released_shards: Vec<ReleasedShard>,
+}
+
+/// An in-memory stream shard released from this broker and closed here, at
+/// the release's generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleasedShard {
+    pub tenant_id: String,
+    pub namespace: String,
+    pub stream: String,
+    pub shard: u32,
+    pub generation: u64,
 }
 
 /// A deleted stream incarnation, as the heartbeat names one.
@@ -286,7 +301,13 @@ pub struct RootSequenceSlot {
     /// stopped. Unset on a broker that runs no Raft members, which answers
     /// none.
     stops: Arc<std::sync::OnceLock<StopCheck>>,
+    /// The in-memory shards released from this broker and closed here.
+    /// Unset on a broker that serves none.
+    released: Arc<std::sync::OnceLock<ReleasedRead>>,
 }
+
+/// Lists the in-memory shards released from this broker and closed here.
+pub type ReleasedRead = Arc<dyn Fn() -> Vec<ReleasedShard> + Send + Sync>;
 
 /// Answers which of the fences given hold here: no member of the
 /// incarnation open, and none opened again.
@@ -352,6 +373,16 @@ impl RootSequenceSlot {
     /// heartbeat on. False if already set.
     pub fn set_stop_check(&self, check: StopCheck) -> bool {
         self.stops.set(check).is_ok()
+    }
+
+    /// Report the in-memory shards `read` lists from the next heartbeat on.
+    /// False if already set.
+    pub fn set_released(&self, read: ReleasedRead) -> bool {
+        self.released.set(read).is_ok()
+    }
+
+    pub(crate) fn released(&self) -> Vec<ReleasedShard> {
+        self.released.get().map(|read| read()).unwrap_or_default()
     }
 
     /// Which of `asked` have stopped here, by the check set; none without it.
@@ -805,6 +836,9 @@ async fn run_heartbeat_checked(
                 Fence::Cache(fence) => stopped_caches.push(fence),
             }
         }
+        // Read before the beat is sent: a shard listed here is closed, and
+        // the control plane names its successor once this beat is accepted.
+        let released_shards = registration.root.released();
         // Before the request, not after the answer: see `LeaseState::renew_at`.
         let sent = lease.now();
         let sent_at = tokio::time::Instant::now();
@@ -828,6 +862,7 @@ async fn run_heartbeat_checked(
                 registered_at_millis: registration.registered_at_millis,
                 stopped_streams,
                 stopped_caches,
+                released_shards,
             },
             lease.usable() / LEASE_REQUEST_FRACTION,
         )

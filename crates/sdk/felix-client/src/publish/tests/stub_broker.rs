@@ -35,9 +35,9 @@ async fn publish_reports_server_error() -> Result<()> {
                 let mut frame_scratch = BytesMut::with_capacity(64 * 1024);
                 let _ = read_message(&mut recv, &mut frame_scratch).await?;
                 write_message(&mut send, felix_wire::baseline_auth_ok()).await?;
-                let next = read_message(&mut recv, &mut frame_scratch).await?;
-                if let Some(Message::Publish { request_id, .. }) = next {
-                    let id = request_id.unwrap_or(1);
+                let next = read_frame_into(&mut recv, &mut frame_scratch, false).await?;
+                if let Some(frame) = next {
+                    let id = super::acked_request_id(&frame)?;
                     write_message(&mut send, Message::publish_error(id, "denied")).await?;
                 }
                 Ok::<(), anyhow::Error>(())
@@ -139,8 +139,7 @@ async fn publish_batch_ack_succeeds() -> Result<()> {
     )
     .await?;
 
-    // A broker that never advertised the acked binary frame gets JSON, and
-    // the offset in its `publish_ok` comes back all the same.
+    // The offset in a JSON `publish_ok` comes back all the same.
     let publisher = client.publisher().await?;
     let offset = publisher
         .publish_batch(

@@ -14,6 +14,8 @@ use crate::shards::routing::{
     CatalogSource, Dispatch, FeedState, IngressRouter, Reason, routing_table_from, spawn_feed,
 };
 
+mod release;
+
 const LOCAL: &str = "broker-a";
 
 fn key(shard: u32) -> ShardKey {

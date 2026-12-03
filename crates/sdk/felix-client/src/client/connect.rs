@@ -773,6 +773,7 @@ pub(super) fn spawn_publish_worker(
             felix_wire::FEATURE_PUBLISH_WIDTH,
         ),
         takes_record_headers: negotiated.server_flags_ext & felix_wire::EXT_RECORD_HEADERS != 0,
+        takes_named_shard: negotiated.server_flags_ext & felix_wire::EXT_PUBLISH_SHARD != 0,
     }
 }
 
