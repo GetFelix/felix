@@ -42,7 +42,7 @@ mod flush_queue;
 )]
 pub(crate) mod frame_copy;
 pub mod frame_log;
-mod frame_store;
+pub(crate) mod frame_store;
 pub(crate) mod held;
 mod hide;
 pub(crate) mod purged;

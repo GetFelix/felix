@@ -36,6 +36,7 @@ use crate::disk_log::{crash_point, durable_mark};
 use crate::log::{AppendOnlyLog, LogConfig};
 use crate::raft_log::snapshot::{SnapshotId, StoredSnapshot};
 use crate::raft_log::{LogPoint, held, reserved, state_file};
+use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, parse_frame_segment_file_name};
 use crate::segment::parse_segment_file_name;
 
 /// Present while a start is under way.
@@ -683,8 +684,9 @@ pub(super) fn empty_log(dir: &Path) -> io::Result<()> {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        let log_file = parse_segment_file_name(name).is_some()
+        let log_file = is_segment(name)
             || name.ends_with(".index")
+            || name.ends_with(".fidx")
             || name.ends_with(COPYING)
             // A mark naming a segment that is gone would misread the next
             // log's segments as synced or as never synced.
@@ -693,7 +695,9 @@ pub(super) fn empty_log(dir: &Path) -> io::Result<()> {
             || name == crate::disk_log::producers_file_name()
             || name.starts_with(crate::raft_log::purged::FILE_NAME)
             || name.starts_with(crate::raft_log::adopted::FILE_NAME)
-            || name.starts_with(crate::raft_log::snapshot::FILE_NAME);
+            || name.starts_with(crate::raft_log::snapshot::FILE_NAME)
+            // A frame log's commit id, which names one of its entries.
+            || name.starts_with(crate::raft_log::frame_store::COMMITTED_FILE);
         if log_file {
             crate::fs::remove_file(&path)?;
         }
@@ -709,7 +713,11 @@ pub(super) fn empty_log(dir: &Path) -> io::Result<()> {
 /// empties the directory and copies again. The saved commit goes to zero
 /// first: it belongs to the log being replaced, and the kept log's claim is
 /// checked by the caller.
-fn copy_kept(kept: &Path, dir: &Path, step: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+pub(super) fn copy_kept(
+    kept: &Path,
+    dir: &Path,
+    step: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
     if kept == dir {
         return Err(invalid(format!(
             "{}: a copy cannot start from itself as a kept directory",
@@ -730,10 +738,7 @@ fn copy_kept(kept: &Path, dir: &Path, step: &dyn Fn() -> io::Result<()>) -> io::
         let Some(name) = name.to_str() else {
             continue;
         };
-        if parse_segment_file_name(name).is_some()
-            || name == durable_mark::mark_file_name()
-            || carried.contains(&name)
-        {
+        if is_segment(name) || name == durable_mark::mark_file_name() || carried.contains(&name) {
             names.push(name.to_owned());
         }
     }
@@ -803,7 +808,7 @@ pub fn adopt_staged(
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if parse_segment_file_name(name).is_some() || name == durable_mark::mark_file_name() {
+            if is_segment(name) || name == durable_mark::mark_file_name() {
                 crate::fs::rename(staging.join(name), dir.join(name))?;
                 step()?;
             }
@@ -830,13 +835,23 @@ fn holds_nothing(dir: &Path) -> io::Result<bool> {
         {
             return Ok(false);
         }
-        if parse_segment_file_name(name).is_some()
-            && crate::fs::metadata(entry.path())?.len() > crate::segment::format::SEGMENT_HEADER_LEN
-        {
+        let header = if parse_segment_file_name(name).is_some() {
+            crate::segment::format::SEGMENT_HEADER_LEN
+        } else if parse_frame_segment_file_name(name).is_some() {
+            FRAME_SEGMENT_HEADER_LEN
+        } else {
+            continue;
+        };
+        if crate::fs::metadata(entry.path())?.len() > header {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Whether `name` is a segment of either store: records or frames.
+fn is_segment(name: &str) -> bool {
+    parse_segment_file_name(name).is_some() || parse_frame_segment_file_name(name).is_some()
 }
 
 /// Run before `dir`'s log opens, so no open sees a half-adopted copy: an

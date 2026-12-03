@@ -1032,7 +1032,9 @@ async fn an_open_adopts_a_staged_base_or_rolls_its_adoption_forward() {
         )
         .expect("epoch");
 
-        let mut staging = Staging::begin(&dir, 0, &config()).await.expect("begin");
+        let mut staging = Staging::<crate::DiskLog>::begin(&dir, 0, &config())
+            .await
+            .expect("begin");
         staging
             .append::<Types, Codec>(&Codec, &entries, 5)
             .await
@@ -1115,7 +1117,9 @@ async fn an_open_discards_a_staged_base_over_a_copy_that_holds_records() {
     )
     .expect("epoch");
     let entries: Vec<_> = (0..=4).map(|index| normal(1, index, "base")).collect();
-    let mut staging = Staging::begin(&dir, 0, &config()).await.expect("begin");
+    let mut staging = Staging::<crate::DiskLog>::begin(&dir, 0, &config())
+        .await
+        .expect("begin");
     staging
         .append::<Types, Codec>(&Codec, &entries, 5)
         .await
@@ -1148,4 +1152,90 @@ async fn an_open_discards_a_staged_base_over_a_copy_that_holds_records() {
         .collect();
     assert_eq!(terms, [2, 2, 2], "the copy's own records were replaced");
     raft.disk_log().close().await.expect("close");
+}
+
+/// A closed frame log of `entries`, with a commit id on the last.
+async fn frame_log_of(dir: &Path, entries: &[crate::raft_log::tests::TestEntry]) {
+    use crate::raft_log::frame_log::FrameLogConfig;
+    use crate::raft_log::{FrameStore, FrameStoreConfig};
+    let config = FrameStoreConfig {
+        frames: FrameLogConfig {
+            segment_bytes: 200,
+            index_spacing_bytes: 48,
+            preallocate: false,
+            repair_checksum_tail: false,
+        },
+        fsync_mode: crate::log::FsyncMode::OnCommit,
+    };
+    let store = FrameStore::open(dir, "t/ns/raft/0", config).expect("open");
+    let mut raft = RaftLog::on_frames(store, Codec, crate::raft_log::TailBudget::process())
+        .expect("a Raft log");
+    append_flushed(&mut raft, entries).await;
+    let last = entries.last().expect("an entry").log_id;
+    raft.save_committed(Some(last)).await.expect("commit id");
+    raft.frame_store().close().await.expect("close");
+}
+
+/// Each file of `dir` whose name `keep` takes, with its bytes.
+fn files_of(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .expect("dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .into_string()
+                .expect("name")
+        })
+        .filter(|name| keep(name))
+        .map(|name| {
+            let bytes = std::fs::read(dir.join(&name)).expect("read");
+            (name, bytes)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// A kept frame log replaces the copy's own byte for byte: the copy's
+/// segments, indexes and commit id go, and a cut at any step is redone by
+/// copying again.
+#[tokio::test]
+async fn a_kept_frame_log_replaces_the_copys_own_byte_for_byte() {
+    use crate::segment::frame::parse_frame_segment_file_name;
+    let is_segment = |name: &str| parse_frame_segment_file_name(name).is_some();
+    let kept = tempfile::tempdir().expect("kept");
+    let base: Vec<_> = (0..10).map(|index| normal(1, index, "kept")).collect();
+    frame_log_of(kept.path(), &base).await;
+    let want = files_of(kept.path(), is_segment);
+    assert!(want.len() > 1, "one segment proves little");
+    let steps = want.len() + 3;
+    for crash_at in 1..=steps {
+        let dir = tempfile::tempdir().expect("copy");
+        let own: Vec<_> = (0..30).map(|index| normal(2, index, "own")).collect();
+        frame_log_of(dir.path(), &own).await;
+        let taken = std::cell::Cell::new(0);
+        let crash = || {
+            taken.set(taken.get() + 1);
+            if taken.get() == crash_at {
+                return Err(io::Error::other("crash"));
+            }
+            Ok(())
+        };
+        if crate::raft_copy::start::copy_kept(kept.path(), dir.path(), &crash).is_err() {
+            crate::raft_copy::start::copy_kept(kept.path(), dir.path(), &|| Ok(()))
+                .expect("copy again");
+        }
+        let at = format!("crash at step {crash_at}");
+        let got = files_of(dir.path(), is_segment);
+        let names = |files: &[(String, Vec<u8>)]| -> Vec<String> {
+            files.iter().map(|(name, _)| name.clone()).collect()
+        };
+        assert_eq!(names(&got), names(&want), "{at}");
+        assert!(got == want, "{at}: a segment's bytes differ");
+        let stale = files_of(dir.path(), |name| {
+            name.ends_with(".fidx") || name.starts_with("raft-committed")
+        });
+        assert!(stale.is_empty(), "{at}: {stale:?}");
+    }
 }
