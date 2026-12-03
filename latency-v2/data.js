@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796305743953,
+  "lastUpdate": 1796306383209,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -99726,6 +99726,72 @@ window.BENCHMARK_DATA = {
             "range": "693.25",
             "unit": "us",
             "extra": "trials: 5\nmedian: 714.00\nmean: 1007.40\nstdev: 693.25\ncv: 68.82%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "284ffd815982979ecc0ea0fa447e9e29abea2139",
+          "message": "test(cluster): aim the one-shot fsync fault at segment or mark flushes (#3571) (#3574)\n\n* test(cluster): aim the fsync retry test's fault at segment flushes (#3571)\n\na_retry_after_a_failed_fsync_is_not_trusted armed a process-wide fail_once.\nWhen the Raft mark batcher's one-second flush took it instead of the\nstream's segment flush, the member stopped, its mark log was rewritten\nfrom the marks it last synced, and it opened again from a segment log\nwhose own flushes had all succeeded. Its later acks are sound, but the\ntest read them as a trusted retry.\n\nThe storage fault file now takes fsync_to=segments|marks, and the harness\ngains FsyncFault::SegmentFailOnce, which the test uses.\n\nSpec-Unaffected: test fault injection and a test only; no broker behaviour changes.\n\n* test(storage,cluster): tag seal and mark-file flushes; cover the mark-flush reopen (#3571)\n\nSegment seal syncs and the pending-seal sync are tagged as segment flushes,\nand the mark log's compaction and header writes as mark flushes, so\nfsync_to reaches every flush of its kind. Unit tests check the tags.\n\nFsyncFault::MarkFailOnce drives a new cluster test: a failed mark flush\nstops the member, it reopens and acks again, and every acked publish from\nbefore the failure and after the reopen is read back after a restart.\n\nSpec-Unaffected: test fault injection and tests only; no broker behaviour changes.\n\n* docs: point the F_FULLFSYNC citation at its moved line (#3571)\n\nSpec-Unaffected: docs citation only.",
+          "timestamp": "2026-12-03T13:43:29Z",
+          "tree_id": "2a3ab746d9a9fbefeac00714b85248924d265e71",
+          "url": "https://github.com/GetFelix/felix/commit/284ffd815982979ecc0ea0fa447e9e29abea2139"
+        },
+        "date": 1796306346951,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 140,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 140.00\nmean: 140.40\nstdev: 1.14\ncv: 0.81%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 196,
+            "range": "9.62",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 196.00\nmean: 200.00\nstdev: 9.62\ncv: 4.81%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 264,
+            "range": "770.23",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 264.00\nmean: 703.80\nstdev: 770.23\ncv: 109.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 184,
+            "range": "5.05",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 184.00\nmean: 186.00\nstdev: 5.05\ncv: 2.71%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 377,
+            "range": "202.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 377.00\nmean: 473.60\nstdev: 202.22\ncv: 42.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 897,
+            "range": "1261.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 897.00\nmean: 1531.60\nstdev: 1261.14\ncv: 82.34%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
