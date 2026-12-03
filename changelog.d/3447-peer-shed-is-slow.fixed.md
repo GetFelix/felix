@@ -1,0 +1,1 @@
+- A Raft message shed at a peer's in-flight limit is now answered `Slow` instead of `Unreachable` (#3447). The peer was never dialled, so it is no longer counted down or backed off, and openraft sends the message again. Connection, TLS and timeout failures are still `Unreachable`.

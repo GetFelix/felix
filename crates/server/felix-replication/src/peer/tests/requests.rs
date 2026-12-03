@@ -129,7 +129,7 @@ async fn a_peer_at_its_inflight_limit_sheds_rather_than_queues() {
     .expect_err("it must be refused");
 
     assert!(
-        matches!(shed, PeerError::Unavailable { .. }),
+        matches!(shed, PeerError::Shed { limit: 4, .. }),
         "shedding is not the same as failing: {shed:?}",
     );
     assert!(

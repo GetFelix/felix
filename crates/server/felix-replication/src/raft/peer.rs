@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 use felix_common::random::HashMap;
 use parking_lot::Mutex;
 
-use super::network::{RaftReply, RaftRequest, RaftTransport, Refused, send_each};
+use super::network::{Addressee, RaftReply, RaftRequest, RaftTransport, Refused, send_each};
 use super::runtime::GroupRuntime;
 use super::wire;
-use crate::peer::{PeerRequester, RaftHandler};
+use crate::peer::{PeerError, PeerRequester, RaftHandler};
 
 /// Where each broker's internal listener is.
 pub trait PeerAddresses: Send + Sync + 'static {
@@ -107,6 +107,13 @@ impl<R> PeerTransport<R> {
     }
 }
 
+fn shed_addressee(request: &RaftRequest) -> Addressee {
+    Addressee {
+        group: request.group.clone(),
+        to: request.to.clone(),
+    }
+}
+
 #[async_trait]
 impl<R> RaftTransport for PeerTransport<R>
 where
@@ -114,6 +121,7 @@ where
 {
     async fn send(&self, mut request: RaftRequest) -> Result<RaftReply, Refused> {
         let broker = Arc::clone(&request.to().broker);
+        let addressee = shed_addressee(&request);
         let unreachable =
             |detail: String| Refused::Unreachable(format!("broker {broker}: {detail}"));
         let (addr, offered) = self.reach(&broker).await.map_err(unreachable)?;
@@ -136,6 +144,9 @@ where
             // Overloaded, or a refusal from a build that does not know the
             // kind. Raft sends again later either way.
             Ok(other) => Err(unreachable(format!("it answered {:?}", other.kind()))),
+            // Local overload, not a failure of the peer: Raft sends again
+            // without counting the broker down.
+            Err(PeerError::Shed { .. }) => Err(Refused::Slow(Box::new(addressee))),
             Err(err) => Err(unreachable(err.to_string())),
         }
     }
@@ -156,6 +167,7 @@ where
             return vec![self.send(beat).await];
         }
         let broker = Arc::clone(&beats[0].to().broker);
+        let addressees: Vec<Addressee> = beats.iter().map(shed_addressee).collect();
         let all = |detail: String| -> Vec<Result<RaftReply, Refused>> {
             (0..count)
                 .map(|_| Err(Refused::Unreachable(format!("broker {broker}: {detail}"))))
@@ -184,6 +196,10 @@ where
                 }
             }
             Ok(other) => all(format!("it answered {:?}", other.kind())),
+            Err(PeerError::Shed { .. }) => addressees
+                .into_iter()
+                .map(|to| Err(Refused::Slow(Box::new(to))))
+                .collect(),
             Err(err) => all(err.to_string()),
         }
     }

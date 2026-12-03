@@ -1537,6 +1537,8 @@ Raft calls have in-flight budgets per peer of their own
 take the permits its pings and fences need. Appends that carry entries have
 one budget and every other Raft message another, so appends stalled on a slow
 follower cannot shed other groups' heartbeats and votes.
+A Raft message shed at a budget is answered `Slow`, not `Unreachable`: the peer
+was never dialled, so it is not counted down and the message is sent again later.
 
 An append with entries goes on the replication streams. Every other Raft
 message goes on the control stream, so a heartbeat or a vote never waits
@@ -1716,7 +1718,7 @@ way to tell the two apart.
 
 | Outcome | Applied? | Retried |
 | --- | --- | --- |
-| Shed, backoff, unreachable | No, nothing was sent | Yes |
+| Shed at the in-flight limit, backoff, unreachable | No, nothing was sent | Yes |
 | `NotLeader` | No, the refusal is the evidence | Yes, against the owner it names |
 | `StaleRoute`, `Unavailable`, `Overload` | No, refused before writing | Yes |
 | `Unauthorized`, `Malformed`, `StorageFailed` | Refused, or tried and failed | No |

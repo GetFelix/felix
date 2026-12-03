@@ -1621,6 +1621,99 @@ async fn a_slow_answer_does_not_make_openraft_back_off() {
     );
 }
 
+/// A requester whose peer is reachable but already has its limit of requests
+/// in flight, so every request is shed.
+struct AtItsLimit;
+
+impl crate::peer::PeerRequester for AtItsLimit {
+    async fn request(
+        &self,
+        node_id: &str,
+        _addr: std::net::SocketAddr,
+        _message: felix_wire::internal::InternalMessage,
+    ) -> Result<felix_wire::internal::InternalMessage, crate::peer::PeerError> {
+        Err(crate::peer::PeerError::Shed {
+            node_id: node_id.into(),
+            limit: 1024,
+        })
+    }
+
+    async fn capabilities(
+        &self,
+        _node_id: &str,
+        _addr: std::net::SocketAddr,
+    ) -> Result<felix_wire::internal::PeerCapabilities, crate::peer::PeerError> {
+        Ok(felix_wire::internal::PeerCapabilities::RAFT)
+    }
+
+    async fn raft_offer(
+        &self,
+        _node_id: &str,
+        _addr: std::net::SocketAddr,
+    ) -> Result<crate::peer::RaftOffer, crate::peer::PeerError> {
+        Ok(crate::peer::RaftOffer {
+            capabilities: felix_wire::internal::PeerCapabilities::RAFT,
+            layouts: Some(super::wire::LAYOUTS),
+        })
+    }
+}
+
+/// A request shed at the peer's in-flight limit says nothing about the peer.
+/// It reaches openraft as a retryable `Network` error, never `Unreachable`,
+/// and never marks the broker down however long it goes on (#3447).
+#[tokio::test(start_paused = true)]
+async fn a_shed_append_is_retried_and_never_counts_the_peer_down() {
+    use openraft::errors::RPCError;
+    use openraft::network::RPCOption;
+    use openraft::raft::AppendEntriesRequest;
+    use openraft_multi::GroupRouter;
+    let (pace, _) = pace();
+    let reach = Arc::new(super::reach::Reach::new(
+        tokio::time::Instant::now(),
+        Duration::from_secs(1),
+    ));
+    let addresses: Arc<dyn super::peer::PeerAddresses> =
+        Arc::new(|_: &str| Some("127.0.0.1:1".parse().expect("addr")));
+    let router = super::network::Router::new(
+        Arc::new(super::peer::PeerTransport::new(AtItsLimit, addresses)),
+        Arc::new(pace),
+        Arc::new(super::lease::Lease::new(Duration::from_secs(1))),
+        Arc::new(super::written::Reports::new()),
+        Arc::clone(&reach),
+        Arc::new(super::reach::Refusals::new(group(0))),
+        0,
+        Arc::new(self::timers().raft(ShardKind::Stream).expect("timers")),
+        Arc::default(),
+    );
+    for _ in 0..5 {
+        let vote = <VoteOf<ShardTypes> as RaftVote>::from_leader_id(
+            LeaderIdOf::<ShardTypes>::new(2, MemberId::new("a", 1)),
+            true,
+        );
+        let append = AppendEntriesRequest {
+            vote,
+            prev_log_id: None,
+            entries: Vec::new(),
+            leader_commit: None,
+        };
+        let error = router
+            .append_entries(
+                MemberId::new("b", 1),
+                group(0),
+                append,
+                RPCOption::new(Duration::from_secs(1)),
+            )
+            .await
+            .expect_err("a shed append is not accepted");
+        assert!(
+            matches!(error, RPCError::Network(_)),
+            "a shed append must rank low, got {error:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+    assert!(!reach.down("b"), "shedding marked a reachable peer down");
+}
+
 /// Sending an entry again, to a member that did not take it or one catching
 /// up, does not make an idle group busy. Only an entry no append has
 /// carried before does (#2567).

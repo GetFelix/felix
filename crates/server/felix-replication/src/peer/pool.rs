@@ -339,12 +339,9 @@ impl PeerPool {
         };
         let Ok(_permit) = Arc::clone(budget).try_acquire_owned() else {
             metrics::record_request_shed();
-            return Err(PeerError::Unavailable {
+            return Err(PeerError::Shed {
                 node_id: node_id.to_string(),
-                detail: format!(
-                    "{} requests already in flight",
-                    self.config.max_inflight_per_peer
-                ),
+                limit: self.config.max_inflight_per_peer,
             });
         };
 
@@ -517,10 +514,15 @@ impl PeerPool {
 /// the second is not necessarily safe to retry at all.
 #[derive(Debug, thiserror::Error)]
 pub enum PeerError {
-    /// The peer is in a reconnect backoff window, or at its in-flight limit.
-    /// Nothing was sent.
+    /// The peer is in a reconnect backoff window or cut off by fault
+    /// injection. Nothing was sent.
     #[error("peer {node_id} is unavailable: {detail}")]
     Unavailable { node_id: String, detail: String },
+    /// This broker already has `limit` requests in flight to the peer, so this
+    /// one was not sent. Says nothing about the peer's health: it was not
+    /// dialled, and it may be reachable.
+    #[error("peer {node_id} already has {limit} requests in flight")]
+    Shed { node_id: String, limit: usize },
     /// The connection could not be established or the handshake was refused.
     #[error("peer {node_id} handshake failed: {detail}")]
     Handshake { node_id: String, detail: String },
@@ -552,7 +554,7 @@ impl PeerError {
     /// rather than a repair. Deciding that is the caller's, with the ack mode in
     /// hand.
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Unavailable { .. })
+        matches!(self, Self::Unavailable { .. } | Self::Shed { .. })
     }
 
     /// Whether the peer may have received the request. Every other variant
@@ -568,6 +570,7 @@ impl PeerError {
     fn outcome(&self) -> &'static str {
         match self {
             Self::Unavailable { .. } | Self::ShuttingDown => metrics::OUTCOME_UNREACHABLE,
+            Self::Shed { .. } => metrics::OUTCOME_SHED,
             Self::Handshake { .. } => metrics::OUTCOME_HANDSHAKE,
             Self::Disconnected { .. } | Self::Abandoned { .. } => metrics::OUTCOME_DISCONNECTED,
             Self::Timeout { .. } => metrics::OUTCOME_TIMEOUT,

@@ -19,6 +19,14 @@ mod errors {
             .is_retryable()
         );
 
+        assert!(
+            PeerError::Shed {
+                node_id: "broker-b".to_string(),
+                limit: 1024,
+            }
+            .is_retryable()
+        );
+
         for error in [
             PeerError::Disconnected {
                 node_id: "broker-b".to_string(),
