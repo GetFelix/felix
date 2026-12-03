@@ -119,8 +119,6 @@ pub async fn upsert_idp_issuer(
     let revocation = current
         .is_some_and(|current| narrows_trust(current, &body))
         .then(|| revoking(vec![ALL_PRINCIPALS.to_string()]));
-    let forget_jtis = !body.single_use_jti;
-    let issuer_name = body.issuer.clone();
     change_auth(
         &state,
         &tenant_id,
@@ -129,9 +127,6 @@ pub async fn upsert_idp_issuer(
     )
     .await
     .map_err(|err| api_internal("failed to upsert issuer", &err))?;
-    if forget_jtis {
-        state.oidc_validator.forget_issuer_jtis(&issuer_name);
-    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -248,7 +243,6 @@ pub async fn delete_idp_issuer(
     )
     .await
     .map_err(|err| api_internal("failed to delete issuer", &err))?;
-    state.oidc_validator.forget_issuer_jtis(&issuer);
     Ok(StatusCode::NO_CONTENT)
 }
 

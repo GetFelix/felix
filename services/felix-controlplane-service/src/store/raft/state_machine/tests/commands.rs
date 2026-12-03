@@ -907,3 +907,39 @@ async fn an_import_keeps_the_audit_records() {
     assert_eq!(page.records.len(), 1);
     assert_eq!(page.records[0].entry.route, "/v1/kept");
 }
+
+/// **The record of used `jti` values survives a snapshot and restore**
+/// (#2844). A member that installs a snapshot refuses the same replays as
+/// the member that took it, and keeps the same horizon, so a claim the
+/// leader would refuse as behind it is refused there too.
+#[tokio::test]
+async fn used_jtis_survive_a_snapshot_and_restore() {
+    use crate::auth::jti::JtiClaim;
+    let claim = |jti: &str, until: i64, now_secs: i64| MetaCommand::ClaimJti {
+        issuer: "https://idp.invalid".to_string(),
+        jti: jti.to_string(),
+        until,
+        now_secs,
+    };
+    let answer = |response: MetaResponse| match response {
+        MetaResponse::JtiClaim { claim } => claim,
+        other => panic!("a claim answers with its outcome: {other:?}"),
+    };
+    let original = machine();
+    let first = original.dispatch(claim("a", 2_000, 1_000)).await;
+    assert_eq!(answer(first.expect("claim")), JtiClaim::Claimed);
+    let later = original.dispatch(claim("b", 2_000, 1_200)).await;
+    assert_eq!(answer(later.expect("claim")), JtiClaim::Claimed);
+
+    let snapshot = crate::raft::AppStateMachine::snapshot(&original).await;
+    let installed = machine();
+    crate::raft::AppStateMachine::restore(&installed, &snapshot).await;
+    let replay = installed.dispatch(claim("a", 2_000, 1_300)).await;
+    assert_eq!(answer(replay.expect("claim")), JtiClaim::Replayed);
+    // The horizon came along too: a token whose last second is behind it is
+    // refused even though the record holds no entry for it.
+    let behind = installed.dispatch(claim("c", 1_100, 1_000)).await;
+    assert_eq!(answer(behind.expect("claim")), JtiClaim::Expired);
+    let fresh = installed.dispatch(claim("d", 2_000, 1_300)).await;
+    assert_eq!(answer(fresh.expect("claim")), JtiClaim::Claimed);
+}

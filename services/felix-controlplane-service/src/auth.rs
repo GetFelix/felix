@@ -8,6 +8,7 @@ pub mod delegate;
 pub mod exchange;
 pub mod felix_token;
 pub mod idp_registry;
+pub mod jti;
 pub mod jwks;
 pub mod keys;
 pub mod oidc;

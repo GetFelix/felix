@@ -61,6 +61,7 @@ use super::{
 };
 use crate::auth::felix_token::{SigningKey, TenantSigningKeys};
 use crate::auth::idp_registry::IdpIssuerConfig;
+use crate::auth::jti::JtiClaim;
 use crate::auth::rbac::policy_store::{GroupingRule, PolicyRule};
 use crate::auth::refresh_token::{RefreshToken, RefreshTokenTake};
 use crate::model::{
@@ -157,6 +158,11 @@ pub struct InMemoryStore {
     /// step. Held across the whole operation; nothing else
     /// acquires it, so it cannot deadlock against the field locks above.
     bootstrap_serial: Arc<tokio::sync::Mutex<()>>,
+    /// Upstream `jti` values already accepted; see `AuthStore::claim_jti`.
+    used_jtis: Arc<RwLock<crate::auth::jti::UsedJtis>>,
+    /// When this store was created, in seconds. Only the store serving
+    /// alone reads it; a Raft apply never does.
+    started_at: i64,
     /// Refresh tokens keyed by `(tenant_id, token_id)`.
     ///
     /// One lock over the whole map, because `take_refresh_token` has to read a
@@ -435,6 +441,24 @@ impl InMemoryStore {
     }
 
     /// `RecordAudit`: append, on every member alike.
+    /// The deterministic half of `AuthStore::claim_jti`, which a Raft apply
+    /// calls: it reads only its arguments and the record.
+    pub(crate) async fn apply_claim_jti(
+        &self,
+        issuer: &str,
+        jti: &str,
+        until: i64,
+        now_secs: i64,
+    ) -> JtiClaim {
+        self.used_jtis.write().await.claim(
+            issuer,
+            jti,
+            until,
+            now_secs,
+            crate::auth::jti::MAX_TRACKED_JTIS_PER_ISSUER,
+        )
+    }
+
     pub(crate) async fn apply_record_audit(&self, entries: Vec<crate::audit::AuditEntry>) {
         self.audit.write().await.append(entries);
     }
@@ -537,6 +561,8 @@ impl InMemoryStore {
             auth_bootstrapped: Arc::new(RwLock::new(HashMap::default())),
             bootstrap_serial: Arc::new(tokio::sync::Mutex::new(())),
             refresh_tokens: Arc::new(RwLock::new(HashMap::default())),
+            used_jtis: Default::default(),
+            started_at: chrono::Utc::now().timestamp(),
             moves_paused: Arc::new(RwLock::new(false)),
             revocations: Arc::new(RwLock::new(Default::default())),
             identity: Default::default(),
@@ -1428,6 +1454,22 @@ impl AuthStore for InMemoryStore {
 
     async fn purge_expired_refresh_tokens(&self, before_secs: i64) -> StoreResult<u64> {
         refresh_tokens::purge_expired_refresh_tokens(self, before_secs).await
+    }
+
+    async fn claim_jti(
+        &self,
+        issuer: &str,
+        jti: &str,
+        issued_at: i64,
+        until: i64,
+        now_secs: i64,
+    ) -> StoreResult<JtiClaim> {
+        // Serving alone, the record is lost on restart, so a token issued
+        // before this store existed may already have been used.
+        if issued_at < self.started_at {
+            return Ok(JtiClaim::Replayed);
+        }
+        Ok(self.apply_claim_jti(issuer, jti, until, now_secs).await)
     }
 
     async fn revoke_principals(

@@ -1400,21 +1400,45 @@ Notes:
   key, switch the IdP over, then remove the old one. Adding a key revokes
   nobody; removing one revokes the whole tenant, like any narrowing.
 - `single_use_jti` (default `false`) makes each upstream token exchangeable
-  once. It needs `max_token_lifetime_seconds` of at most 600 (`400`
-  otherwise), and the control plane holds a token to that bound whatever the
-  stored config says. The `jti` is recorded until the token's `exp` plus the
-  clock skew, and a second exchange, or a token with no `jti`, is refused with
-  `401`. The record is **in memory in each control plane replica**, kept per
-  issuer, freed when the issuer is deleted or stops asking for single use and
-  swept once a minute for issuers gone quiet: an issuer holds at most 10,000
-  unexpired entries, a `jti` is at most 128 bytes, and, when full,
-  refuses only its own new tokens (rather than forgetting a `jti` that could
-  be replayed), so one tenant's issuer cannot starve another's. Two limits
-  follow. Replicas do not share it, so with several replicas behind one
-  address a replay that lands on a replica that has not seen the token
-  succeeds, and single use holds per replica. And it does not outlive the
-  process, so a replica refuses any token issued before it started instead of
-  trusting a record it no longer has; the IdP's next token works.
+  once across the whole control plane. It needs `max_token_lifetime_seconds`
+  of at most 600 (`400` otherwise), and the control plane holds a token to
+  that bound whatever the stored config says. A second exchange, or a token
+  with no `jti`, is refused with `401`. How it works:
+  - On the Raft metadata store, an exchange writes the token's `jti` to the
+    metadata log and answers only once that write has committed. Concurrent
+    exchanges of one token, on any replicas, are ordered by the log, and the
+    first to apply wins; the others are refused. If the write fails or times
+    out the exchange is refused, even though the write may still commit
+    later, which only uses the token up. A replica answers from what the log
+    decided, never from its own copy of the record, so a lagging follower or
+    a deposed leader cannot accept a replay: a deposed leader cannot commit,
+    and its exchanges fail.
+  - The record is part of the replicated state, so it survives restarts,
+    leader changes and a snapshot install. Routing exchanges to the leader
+    would not be enough: a new leader would know nothing of the tokens the old
+    one accepted.
+  - A `jti` is kept until the token's `exp` plus the clock skew. Old entries
+    are dropped when a later claim applies, by the clock that claim carries,
+    so every replica drops the same ones. The record keeps a horizon that
+    only moves forward, and a claim for a token whose `exp` plus skew is
+    behind it is refused. A replica whose clock is ahead can refuse a token
+    that is still valid elsewhere, but it cannot open a replay window for one
+    whose clock is behind.
+  - An issuer holds at most 10,000 unexpired entries and a `jti` is at most
+    128 bytes. When full, an issuer refuses only its own new tokens rather
+    than forgetting a `jti` that could be replayed, so one tenant's issuer
+    cannot starve another's. Entries stay until they expire, even if the
+    issuer is deleted or stops asking for single use.
+  - Every member must be at metadata level 58 before such a token exchanges.
+    Until then the exchange is refused with `409`, during a rolling upgrade
+    for example. Issuers without `single_use_jti` write nothing and are not
+    affected.
+  - A control plane on the in-memory store, serving alone, loses the record
+    when it restarts, so it refuses any token issued before it started; the
+    IdP's next token works.
+  - Turning `single_use_jti` on is a config change that reaches each replica
+    through the log. A replica that has not applied it yet still treats the
+    issuer's tokens as reusable, for as long as it lags.
 - A tenant trusts at most 16 issuers: adding a seventeenth, or bootstrapping with more, is refused with `400`. A tenant already over the bound keeps working and can edit its issuers.
 - `max_token_lifetime_seconds` (1 to 86400, default unset) refuses a token
   whose `exp - iat` is larger.
