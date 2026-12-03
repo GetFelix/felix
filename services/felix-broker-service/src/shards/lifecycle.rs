@@ -1852,7 +1852,7 @@ pub async fn record_term_start(
     generation: u64,
     required: bool,
 ) -> anyhow::Result<()> {
-    // A v9 log stamps this leader's appends with it.
+    // A Raft log stamps this leader's appends with it; any other log stamps 0.
     log.lead_at(generation);
     let tail = log
         .tail_offset()

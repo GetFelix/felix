@@ -47,7 +47,7 @@ pub(crate) enum Step {
     RebuildIndex {
         id: SegmentId,
         index: SparseIndex,
-        /// A v9 segment's known generations and its length, for the file
+        /// The segment's known generations and its length, for the file
         /// beside it.
         known: Option<(KnownGenerations, u64)>,
         why: IndexRebuild,
@@ -87,7 +87,7 @@ pub(crate) enum IndexRebuild {
     Mismatch,
     /// `verify_all_on_open` asked for every sealed segment to be walked.
     VerifyAll,
-    /// The file naming a v9 segment's known generations is missing or does
+    /// The file naming a segment's known generations is missing or does
     /// not match the segment.
     Generations,
 }
@@ -111,7 +111,7 @@ pub(crate) struct Resume {
     pub(crate) active: ScanOutcome,
     /// Sealed indexes rebuilt by the pass that succeeded.
     pub(crate) sealed_index_rebuilds: usize,
-    /// The generation of the newest v9 record in the log, which the active
+    /// The generation of the newest record in the log, which the active
     /// writer must not append below.
     pub(crate) generation_floor: Option<u64>,
 }
@@ -119,10 +119,8 @@ pub(crate) struct Resume {
 #[derive(Debug)]
 pub(crate) struct PlannedSealed {
     pub(crate) descriptor: SegmentDescriptor,
-    pub(crate) holds_marks: bool,
-    pub(crate) holds_trims: bool,
-    /// The generations of the segment's first and last records, `None`
-    /// before v9.
+    /// The segment's first and last known generations, `None` when every
+    /// record is of an unknown writer.
     pub(crate) first_generation: Option<u64>,
     pub(crate) last_generation: Option<u64>,
 }
@@ -682,24 +680,14 @@ impl<'a> View<'a> {
         // segment. Without it the segment is walked once and the file
         // rewritten, rather than on every open.
         let resumed = resumed.and_then(|outcome| {
-            if !header.holds_generations() {
-                return Ok((outcome, KnownGenerations::default()));
-            }
-            KnownGenerations::load_verified(
-                self.dir,
-                id,
-                self.label,
-                header.version,
-                base_offset,
-                file_len,
-            )
-            .filter(|known| {
-                outcome
-                    .last_generation
-                    .is_none_or(|found| known.last_generation() == Some(found))
-            })
-            .map(|known| (outcome, known))
-            .ok_or(IndexRebuild::Generations)
+            KnownGenerations::load_verified(self.dir, id, self.label, base_offset, file_len)
+                .filter(|known| {
+                    outcome
+                        .last_generation
+                        .is_none_or(|found| known.last_generation() == Some(found))
+                })
+                .map(|known| (outcome, known))
+                .ok_or(IndexRebuild::Generations)
         });
         let rebuilt_index = resumed.is_err();
         let (outcome, known) = match resumed {
@@ -712,9 +700,7 @@ impl<'a> View<'a> {
                 self.steps.push(Step::RebuildIndex {
                     id,
                     index: outcome.index.clone(),
-                    known: header
-                        .holds_generations()
-                        .then_some((outcome.known, outcome.valid_bytes)),
+                    known: Some((outcome.known, outcome.valid_bytes)),
                     why,
                 });
                 let known = outcome.known;
@@ -751,10 +737,7 @@ impl<'a> View<'a> {
                     base_offset,
                     last_offset: outcome.next_offset.saturating_sub(1).max(base_offset),
                     size_bytes: file_len,
-                    version: header.version,
                 },
-                holds_marks: header.holds_marks(),
-                holds_trims: header.holds_trims(),
                 first_generation,
                 last_generation,
             },

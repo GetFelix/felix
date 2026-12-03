@@ -315,10 +315,9 @@ That is a sketch; kcat is what is tested. Four things apply on the way in:
   partition, which is a shard, so records with the same key land on the same
   shard in order either way. With the variable set to `true`, the key and the
   headers are also stored with the record, and a consumer reads them back, in
-  order. It is off by default because the first stored one moves the logs to a
-  storage format an older build refuses to open (see
-  [Upgrades](/deployment/upgrades/#record_headers)), and nearly every producer
-  sends keys.
+  order. It is off by default because nearly every producer sends keys, so
+  storing them is never a side effect of enabling the listener (see
+  [Upgrades](/deployment/upgrades/#record_headers)).
 - **Stored headers follow Felix's record rules.** A null header value is
   stored as an empty value, since Felix values are not nullable. A header name
   that starts with `felix.` is reserved for Felix's own listeners, so the
@@ -523,7 +522,7 @@ leader has no Kafka listener is reported as having no leader.
 | `FELIX_KAFKA_DEFAULT_NAMESPACE` | unset | Namespace used for a topic name without a dot, so `created` can mean `orders.created`. |
 | `FELIX_KAFKA_MAX_CONNECTIONS` | `1024` | Connections served at once. Extra ones are closed as they arrive. |
 | `FELIX_KAFKA_MAX_CONNECTIONS_PER_IP` | `128` | Connections one source IP may hold, checked before the total. `0` is unlimited. |
-| `FELIX_KAFKA_RECORD_HEADERS` | `false` | Store a produced record's key and headers instead of dropping them. The first stored one moves the logs to storage format v8, which an older build refuses to open. Also needs the broker to accept record headers. |
+| `FELIX_KAFKA_RECORD_HEADERS` | `false` | Store a produced record's key and headers instead of dropping them. Also needs the broker to accept record headers. |
 | `FELIX_KAFKA_AUTH_TIMEOUT_MS` | `10000` | How long a connection has to finish SASL before it is closed. Until then each request is capped at 64 KiB. |
 
 The listener's metrics are on the [Observability](/features/observability/)

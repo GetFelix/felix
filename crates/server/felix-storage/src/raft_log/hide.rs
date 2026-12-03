@@ -127,7 +127,7 @@ impl<K, S: RaftStore> Shared<K, S> {
             return Ok(());
         }
         let held = term_at(log.writer_at(id.index).await.map_err(io_error)?, id.index)?;
-        let asked = term_of(Some(id.generation), id.index)?;
+        let asked = term_of(id.generation, id.index)?;
         if held != asked {
             return Err(invalid(format!(
                 "{}: asked to purge through index {} of term {asked}, but the entry there is of term {held}",

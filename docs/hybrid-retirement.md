@@ -90,7 +90,7 @@ confirmed when stream shards on Raft (#2233) lands.
 | `run_state/copy_trust.rs` (file `copy-trust`) | 566 | Deleted | Vouching. A copy id per shard directory replaces it |
 | `storage_identity.rs`, `run_state.rs`, `run_state/witness.rs`, `run_state/boot.rs` | | Kept | The storage id, the unclean-stop mark and the run witness feed the restore check in front of Raft |
 | `disk_log/durable_mark.rs` | | Kept | Torn-tail repair after power loss |
-| Segment format 9 and its `record-generations` file | | Kept | The generation field is the Raft term |
+| Segment format 9 | | Kept | The generation field is the Raft term |
 
 `felix-log-tool` stops printing the deleted files.
 
@@ -162,7 +162,6 @@ off, and its name is never used again:
 `generation_start`, `majority_ack`, `lease_free_reads`, `fenced_caches`,
 `joint_fence`, `replica_election`, and the report markers `peer_election`,
 `start_holders`, `fences_every_change` and `non_voting`.
-`record_generations` stays a real feature of the format.
 
 `FELIX_SHARD_ENGINE` goes too, with the cluster identity's
 `shard_engine` field kept and always `raft`, so a control plane and a
@@ -454,10 +453,12 @@ Each has an issue and blocks what is named.
    them until #2524. Its twin with the table in memory fails it. Issue #2267.
 3. **Placement liveness under Raft membership is unmodelled**, and two
    specs that stay still speak of fences and promotions. `EventuallyAtFactor`
-   and the move give-up configs need a twin over joint consensus.
+   and the move give-up configs need a twin over Raft membership changes.
    `FelixHeadTrim.tla` and `FelixPlacementPacing.tla` are restated. These
-   are liveness checks, and membership safety is in the joint consensus
-   configs (#2244). Blocks PR 8. Issue #2268.
+   are liveness checks, and membership safety is in the membership and
+   placement configs (#2244). A seat swap goes through a joint entry;
+   growing or shrinking the voter set is a single entry, after the leader
+   has committed in its own term and with no other change uncommitted. Blocks PR 8. Issue #2268.
 4. **No check that the host opens only what Raft elected.** Closed by
    `felix-sim/src/raft/opens.rs`, which replaces `adopted-matches-opened`.
 5. **No test starts from a released version's data.** Not needed: there is
