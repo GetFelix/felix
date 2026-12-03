@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796305748699,
+  "lastUpdate": 1796306388355,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -78520,6 +78520,58 @@ window.BENCHMARK_DATA = {
             "range": "40433.83",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 837964.16\nmean: 820993.73\nstdev: 40433.83\ncv: 4.92%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "284ffd815982979ecc0ea0fa447e9e29abea2139",
+          "message": "test(cluster): aim the one-shot fsync fault at segment or mark flushes (#3571) (#3574)\n\n* test(cluster): aim the fsync retry test's fault at segment flushes (#3571)\n\na_retry_after_a_failed_fsync_is_not_trusted armed a process-wide fail_once.\nWhen the Raft mark batcher's one-second flush took it instead of the\nstream's segment flush, the member stopped, its mark log was rewritten\nfrom the marks it last synced, and it opened again from a segment log\nwhose own flushes had all succeeded. Its later acks are sound, but the\ntest read them as a trusted retry.\n\nThe storage fault file now takes fsync_to=segments|marks, and the harness\ngains FsyncFault::SegmentFailOnce, which the test uses.\n\nSpec-Unaffected: test fault injection and a test only; no broker behaviour changes.\n\n* test(storage,cluster): tag seal and mark-file flushes; cover the mark-flush reopen (#3571)\n\nSegment seal syncs and the pending-seal sync are tagged as segment flushes,\nand the mark log's compaction and header writes as mark flushes, so\nfsync_to reaches every flush of its kind. Unit tests check the tags.\n\nFsyncFault::MarkFailOnce drives a new cluster test: a failed mark flush\nstops the member, it reopens and acks again, and every acked publish from\nbefore the failure and after the reopen is read back after a restart.\n\nSpec-Unaffected: test fault injection and tests only; no broker behaviour changes.\n\n* docs: point the F_FULLFSYNC citation at its moved line (#3571)\n\nSpec-Unaffected: docs citation only.",
+          "timestamp": "2026-12-03T13:43:29Z",
+          "tree_id": "2a3ab746d9a9fbefeac00714b85248924d265e71",
+          "url": "https://github.com/GetFelix/felix/commit/284ffd815982979ecc0ea0fa447e9e29abea2139"
+        },
+        "date": 1796306387505,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 343463.35,
+            "range": "12774.65",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 343463.35\nmean: 343373.86\nstdev: 12774.65\ncv: 3.72%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 343463.35,
+            "range": "12774.65",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 343463.35\nmean: 343373.86\nstdev: 12774.65\ncv: 3.72%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 82678.21,
+            "range": "656.80",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 82678.21\nmean: 82571.17\nstdev: 656.80\ncv: 0.80%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 826782.06,
+            "range": "6567.97",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 826782.06\nmean: 825711.73\nstdev: 6567.97\ncv: 0.80%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
