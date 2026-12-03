@@ -4183,17 +4183,36 @@ been had it waited for the write.
   a term asks to open, or after a deposal asks for the lock, the pass stops waiting for it: the subscriber is
   ended, with the batch counted as its drop, so it knows where to resume. A slow reader never holds up a new term's
   writes.
-- The pass hands over everything the member applied since the last one. After
-  the follower lagged (a slow disk, a cut, a busy runtime: under `Quorum` the
-  leader commits with the other follower), that is a backlog at memory speed,
-  and a `DropNew` queue would overflow even for a reader that drains faster
-  than the stream grows. So the pass waits for room in a full `DropNew` or
-  `DropOld` queue too, while passes have been finding one full for under
-  `LOG_FULL_GRACE` (1 s). The clock resets at the first batch every queue
-  had room for. Past it the pass drops for full queues as a leader does,
-  and the subscriber ends with `subscription_lagged`. While it waits, the
-  stream's other subscribers on this broker wait with it; a term that wants
-  to open still waits at most 50 ms (#2946).
+- The pass never waits on a `DropNew` or `DropOld` subscriber, and does not
+  drop for one either. After the member lagged (a slow disk, a cut, a busy
+  runtime: under `Quorum` the leader commits with the other follower), a
+  pass hands over the whole backlog at once, and a queue overflows even for
+  a reader that drains faster than the stream grows. So a subscriber whose
+  queue is full leaves the pass at that batch and catches up on a task of
+  its own: it reads the member's log from the offset it missed and queues
+  what it reads, waiting only on its own queue. It never reads past the
+  stream's sequence, which only the pass moves, so it delivers only what is
+  committed and holds up neither the pass nor a history reader.
+- Each subscriber has a `live_from` offset: the pass offers it a batch only
+  from there on. Leaving the pass sets it to the top; the catch-up sets it
+  back to the sequence once it has queued everything below, under the ring
+  lock every batch takes its offsets under. A batch appended before the
+  rejoin is below it and was the catch-up's, even when the pass offers it
+  after; one appended later is the pass's. Each offset reaches the
+  subscriber once, in order.
+- A catch-up that finds no room for one batch for 5 s (`CATCH_UP_STALL`)
+  gives up: the subscriber's queue dropped everything from where it stood,
+  so it ends with `subscription_lagged` there, and the pass serves it again
+  from the sequence. The bound is time without progress, measured on that
+  subscriber alone. Distance would end a fast reader after a long lag, and a
+  reader that keeps taking records costs one page of the log however far
+  behind it is. A catch-up below the log's base (a trim or a snapshot), or
+  across a rebuild of the log, gives up the same way. A subscriber that
+  moves or is ended while catching up resumes where its catch-up stood, not
+  at the sequence (#2946).
+- A leader's subscribers do not catch up this way. Its batches reach them
+  as publishes commit rather than as a backlog, and a full queue there
+  drops the batch, as on any stream.
 - A pass that keeps failing (a read error on the member's log) backs off,
   and on the fifth failure in a row ends the stream's subscribers so they
   resubscribe instead of waiting.
@@ -4210,8 +4229,11 @@ been had it waited for the write.
 > `a_subscriber_joining_mid_stream_gets_every_offset_once`,
 > `a_jump_past_a_generation_start_still_reports_it_skipped`,
 > `leading_after_a_jump_reports_the_generation_start_run`,
-> `a_follower_catching_up_waits_for_a_reader_that_keeps_up` and
-> `a_follower_drops_for_a_reader_full_past_the_grace`;
+> `a_follower_catching_up_gives_a_reader_that_keeps_up_every_record`,
+> `a_stuck_subscriber_does_not_delay_another`,
+> `a_subscriber_switching_back_to_the_pass_sees_each_offset_once`,
+> `a_subscriber_stuck_past_its_bound_ends_where_it_stopped` and
+> `a_move_during_a_catch_up_resumes_where_it_stood`;
 > `crates/server/felix-replication/src/raft/tests/deliver.rs`,
 > `a_record_a_later_leader_replaced_reaches_no_subscriber`,
 > `a_record_is_delivered_only_once_a_majority_holds_it`,
