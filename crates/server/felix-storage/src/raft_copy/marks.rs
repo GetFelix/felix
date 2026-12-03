@@ -196,7 +196,7 @@ impl MarkLog {
             None => {
                 let header = encode_header(0);
                 under_id(root, storage_id, || {
-                    state_file::store(root, FILE_NAME, &[&header])
+                    state_file::store_at(crate::io::IoSite::Mark, root, FILE_NAME, &[&header])
                 })?;
                 header.to_vec()
             }
@@ -211,7 +211,7 @@ impl MarkLog {
                 "cut a torn write from the end of the mark log"
             );
             file.set_len(read.valid as u64)?;
-            crate::io::sync_all(&file)?;
+            crate::io::sync_all_at(crate::io::IoSite::Mark, &file)?;
             size = read.valid as u64;
         }
         let len = read.valid as u64;
@@ -914,11 +914,9 @@ impl MarkLog {
                 still_under(&root, id)
                     .and_then(|()| step())
                     .and_then(|()| io::Seek::seek(&mut &file, io::SeekFrom::Start(at)))
-                    .and_then(|_| {
-                        crate::io::write_all_at(crate::io::WriteSite::Mark, &file, &frame)
-                    })
+                    .and_then(|_| crate::io::write_all_at(crate::io::IoSite::Mark, &file, &frame))
                     .and_then(|()| step())
-                    .and_then(|()| crate::io::sync_data(&file))
+                    .and_then(|()| crate::io::sync_data_at(crate::io::IoSite::Mark, &file))
             };
             if result.is_ok() {
                 // After the sync and before any writer returns.
@@ -966,7 +964,9 @@ impl MarkLog {
         writer.file = None;
         let id = self.storage_id();
         let reopened = felix_common::blocking::spawn(move || {
-            under_id(&root, id, || state_file::store(&root, FILE_NAME, &[&bytes]))?;
+            under_id(&root, id, || {
+                state_file::store_at(crate::io::IoSite::Mark, &root, FILE_NAME, &[&bytes])
+            })?;
             crate::fs::OpenOptions::new()
                 .write(true)
                 .open(root.join(FILE_NAME))
@@ -1088,7 +1088,7 @@ impl CopyMarks {
     /// came after the cut could leave the mark above the log.
     pub(crate) async fn log_while_open(
         &self,
-        copy: &crate::DiskLog,
+        copy: &impl crate::raft_log::RaftStore,
         point: Option<LogPoint>,
     ) -> crate::Result<()> {
         let queued = copy.write_while_open(|| {

@@ -16,6 +16,17 @@ use crate::segment::format::{
 };
 use crate::{Corruption, CorruptionKind};
 
+/// One past the offsets of a frame at `base_offset` holding `count`
+/// records: the base offset the frame after it must carry in the same
+/// segment. `None` past `u64::MAX`.
+///
+/// Every frame takes at least one offset, records or not, so a Raft log's
+/// offsets still equal its indexes. Frames that hold no record stop taking
+/// one in a later change, and this is the one place it changes.
+pub fn offset_after(base_offset: Offset, count: u32) -> Option<Offset> {
+    base_offset.checked_add(u64::from(count.max(1)))
+}
+
 pub mod index;
 pub mod reader;
 pub mod scan;
@@ -713,6 +724,16 @@ fn read_u64(buf: &[u8], at: usize) -> u64 {
     let mut word = [0u8; 8];
     word.copy_from_slice(&buf[at..at + 8]);
     u64::from_be_bytes(word)
+}
+
+/// A frame segment's file name ends in this; the stem is its first index.
+#[cfg(any(feature = "raft", feature = "sim"))]
+pub(crate) const FRAME_SEGMENT_SUFFIX: &str = ".frames";
+
+/// The first index a frame segment's file name names, if it is one.
+#[cfg(any(feature = "raft", feature = "sim"))]
+pub(crate) fn parse_frame_segment_file_name(name: &str) -> Option<u64> {
+    name.strip_suffix(FRAME_SEGMENT_SUFFIX)?.parse().ok()
 }
 
 #[cfg(test)]

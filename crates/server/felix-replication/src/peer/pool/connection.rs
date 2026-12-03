@@ -372,9 +372,12 @@ impl PeerConnection {
             LaneClass::Forward => {
                 1 + self.forward_cursor.fetch_add(1, Ordering::Relaxed) % self.per_class
             }
+            // One stream for each Raft lane's appends, so the listener reads
+            // them in the order they were sent (`peer/order.rs`).
             LaneClass::Replication => {
-                1 + self.per_class
-                    + self.replication_cursor.fetch_add(1, Ordering::Relaxed) % self.per_class
+                let spread = raft_lane(&message)
+                    .unwrap_or_else(|| self.replication_cursor.fetch_add(1, Ordering::Relaxed));
+                1 + self.per_class + spread % self.per_class
             }
         };
         let stream = self.lanes[lane].current();
@@ -549,6 +552,17 @@ impl LaneClass {
             _ => Self::Replication,
         }
     }
+}
+
+/// The lane a Raft append that carries entries keeps to, from the group and
+/// member it is for.
+fn raft_lane(message: &InternalMessage) -> Option<usize> {
+    #[cfg(feature = "raft")]
+    if let InternalMessage::Raft(call) = message {
+        return crate::raft::order_key(&call.body).map(|key| key as usize);
+    }
+    let _ = message;
+    None
 }
 
 /// Stamp the pool's correlation id onto a caller-supplied message.

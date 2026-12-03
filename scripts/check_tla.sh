@@ -103,6 +103,7 @@ module_of() {
     FelixRaftFormedSet*) echo FelixRaftFormedSet ;;
     FelixRaftPlacement*) echo FelixRaftPlacement ;;
     FelixRaftReform*) echo FelixRaftReform ;;
+    FelixRaftReplace*) echo FelixRaftReplace ;;
     FelixRaftRestoreRepeated*) echo FelixRaftRestoreRepeated ;;
     FelixRaftRestore*) echo FelixRaftRestore ;;
     FelixRaftLease*) echo FelixRaftLease ;;
@@ -118,6 +119,7 @@ module_of() {
     FelixRaftSessions*) echo FelixRaftSessions ;;
     FelixRaftStreamPurge*) echo FelixRaftStreamPurge ;;
     FelixRaftElect*) echo FelixRaftElect ;;
+    FelixRaftPipeline*) echo FelixRaftPipeline ;;
     FelixRaft*) echo FelixRaft ;;
     *) echo "no module for configuration $1" >&2; exit 1 ;;
   esac
@@ -273,6 +275,16 @@ expectations=(
   "FelixRaftWrittenReformVouchDeadFive violates NeverLosesCommitted"
   "FelixRaftWrittenReformReplacedByBroker violates BaseAgrees"
   "FelixRaftWrittenReformReplacedHappens violates NoDeposedAppend"
+  "FelixRaftPipelineSmall pass"
+  "FelixRaftPipelineSmallAcceptGap violates LogMatching"
+  "FelixRaftPipelineSmallEveryConflict violates ConflictAboveMatch"
+  "FelixRaftPipelineAcceptGap violates LogMatching"
+  "FelixRaftPipelineEveryConflict violates ConflictAboveMatch"
+  "FelixRaftPipelineReachTwo violates NeverTwoInFlight"
+  "FelixRaftPipelineReachQuiet violates NeverQuietEnd"
+  "FelixRaftPipelineCrashSmall pass"
+  "FelixRaftPipelineCrashSmallAckUnsynced violates AckedSurvive"
+  "FelixRaftPipelineCrashAckUnsynced violates AckedSurvive"
   "FelixRaftBatch pass"
   "FelixRaftBatchKeepsCut pass"
   "FelixRaftBatchEachRecord violates BatchExactlyOnce"
@@ -357,6 +369,18 @@ expectations=(
   "FelixRaftCondBatchReachCut violates NeverCutCommitted"
   "FelixRaftCondBatchReachRead violates NeverReadsBatch"
   "FelixRaftCondBatchReachEarlyCut violates NeverEarlyCut"
+  "FelixRaftCondPrecondition pass"
+  "FelixRaftCondBatchPrecondition pass"
+  "FelixRaftCondPreconditionMerged violates CondKeptAtExpected"
+  "FelixRaftCondPreconditionEarlyAnswer violates MismatchCommitted"
+  "FelixRaftCondPreconditionReachRefused violates NeverRefusalAnswered"
+  "FelixRaftCondPreconditionReachOk violates NeverOk"
+  "FelixRaftCondPreconditionNever violates RefusedOnlyOnMismatch"
+  "FelixRaftCondPreconditionStale violates RefusedOnlyOnMismatch"
+  "FelixRaftCondPreconditionThreeTerms pass"
+  "FelixRaftCondBatchPreconditionThreeTerms pass"
+  "FelixRaftCondPreconditionThreeTermsStale violates RefusedOnlyOnMismatch"
+  "FelixRaftCondBatchPreconditionThreeTermsStale violates RefusedOnlyOnMismatch"
   "FelixRaftReads pass"
   "FelixRaftReadsWritten pass"
   "FelixRaftReadsNoRound violates NoStaleRead"
@@ -820,6 +844,13 @@ expectations=(
   "FelixRaftCacheFullNotRecorded violates FullFinal"
   "FelixRaftCacheFullSnapshotRawSize violates MembersAgree"
   "FelixRaftCacheFullReachFull violates NeverFull"
+  "FelixRaftReplace pass"
+  "FelixRaftReplaceNoReport violates AtMostOneAdmitting"
+  "FelixRaftReplaceIgnoresLease violates AtMostOneAdmitting"
+  "FelixRaftReplaceNoAnswerCheck violates AtMostOneAdmitting"
+  "FelixRaftReplaceAnswerNoLease violates AtMostOneAdmitting"
+  "FelixRaftReplaceClockStops violates AtMostOneAdmitting"
+  "FelixRaftReplaceReachMove violates NeverMoves"
 )
 
 # The long random walks, for `--simulate`: configurations too big to check
@@ -895,6 +926,12 @@ fi
 # (191M distinct states) in 90 minutes on 16 cores, about ten hours on a CI
 # runner by its siblings' times, past the nightly job's six. Run it on a
 # build box.
+# FelixRaftPipeline (157M distinct, 3 h 25 min on a CI runner) and
+# FelixRaftPipelineWide (165M, 3 h 37 min) run nightly (tla-walk.yml).
+# FelixRaftPipelineCrash did not finish in five hours at three sends. CI
+# checks FelixRaftPipelineCrashSmall (one term, 7.8M distinct, 10 minutes)
+# and, nightly, FelixRaftPipelineCrashBlank (no write, two terms, 103M, 1 h
+# 12 min; run 47049853484).
 # FelixRaftPlacementFull (160 minutes on a CI runner), its one-change-of-term
 # sibling FelixRaftPlacementFullC1 (52 minutes), FelixRaftPlacementRewindSpare
 # (176 minutes) and FelixRaftPlacementDirectTerms (4 h 49 min) run nightly
@@ -935,6 +972,7 @@ fi
 # A configuration missing here weighs one, so it is never left to
 # `--plan-heavy`: give a new heavy one its weight.
 weights=(
+  "FelixRaftPipelineCrashSmall 10"
   "FelixRaftCacheFullCr0 8"
   "FelixRaftCacheFullSn0 2"
   "FelixRaftReformKeptOldKept 29"
@@ -1057,6 +1095,10 @@ weights=(
   "FelixRaftCondTwoTerms 40"
   "FelixRaftCondLeaderDecidesNoMembers 200"
   "FelixRaftCondBatch 20"
+  "FelixRaftCondPrecondition 165"
+  "FelixRaftCondBatchPrecondition 31"
+  "FelixRaftCondPreconditionThreeTerms 15"
+  "FelixRaftCondBatchPreconditionThreeTerms 20"
   "FelixRaftIdempotent 20"
   "FelixRaftReads 8"
   "FelixRaftReadsWritten 1"
@@ -1110,6 +1152,7 @@ weights=(
   "FelixRaftSleepWake 9"
   "FelixRaftGroups 7"
   "FelixRaftGroupsTwoChanges 20"
+  "FelixRaftReplace 70"
 )
 
 # Minutes a configuration took on a pull request's runner, from the `Finished

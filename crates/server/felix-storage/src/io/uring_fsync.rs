@@ -304,7 +304,7 @@ pub(crate) async fn fsync(file: Arc<File>, on_failure: OnFailure) -> Option<io::
         if let Some(delay) = crate::fault::fsync_delay() {
             tokio::time::sleep(delay).await;
         }
-        if let Some(err) = crate::fault::injected_failure() {
+        if let Some(err) = crate::fault::injected_failure(super::IoSite::Segment) {
             let outcome = Err(err);
             on_failure.answer(&outcome);
             return Some(outcome);

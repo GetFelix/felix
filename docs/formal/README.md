@@ -116,6 +116,20 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftElectLive.cfg` | `FelixRaftElect.tla`: three voters, one crash or cut, one timeout while a round is open, five terms, under weak fairness (`LiveSpec`, no symmetry) | pass `ElectionSettles` and `EventuallyServes` (33k distinct states, seconds) |
 | `FelixRaftElectLiveFaults.cfg` | the same with two faults and eight terms. At six it fails on the bound: a pre-vote that passed before a new leader's heartbeat arrived stands anyway, deposes that leader, and the last term goes to a candidate with the shorter log | pass the same and `TermsLeft` (587k distinct states, about a minute) |
 | `FelixRaftElectLiveSlack.cfg` | `FelixRaftElectLive.cfg` with six terms | pass the same and `TermsLeft`, no member reaches the sixth term (the same 33k states) |
+| `FelixRaftPipeline.cfg` | `FelixRaftPipeline.tla`: three brokers, two terms, one write, two appends in flight per lane, three sends, a network that loses, duplicates and reorders | pass `OneLeaderPerTerm`, `LogMatching`, `LeaderCompleteness`, `StateMachineSafety`, `AckedSurvive`, `MatchTrue`, `ConflictAboveMatch` (157M distinct, 3 h 25 min on a CI runner; checked nightly, not on pull requests) |
+| `FelixRaftPipelineSmall.cfg` | the same with two sends | pass the same |
+| `FelixRaftPipelineSmallAcceptGap.cfg` | `FelixRaftPipelineSmall.cfg` with a follower that takes an append it cannot place | violate `LogMatching` |
+| `FelixRaftPipelineSmallEveryConflict.cfg` | `FelixRaftPipelineSmall.cfg` with a client that passes every refusal on | violate `ConflictAboveMatch` |
+| `FelixRaftPipelineWide.cfg` | the same with three in flight | pass the same (165M distinct, 3 h 37 min on a CI runner); checked nightly, not on pull requests |
+| `FelixRaftPipelineAcceptGap.cfg` | a follower takes an append whose previous entry it does not hold | violate `LogMatching` |
+| `FelixRaftPipelineEveryConflict.cfg` | the client passes on a refusal behind an acknowledgement | violate `ConflictAboveMatch` |
+| `FelixRaftPipelineReachTwo.cfg` | reachability: two appends in flight on one lane | violate `NeverTwoInFlight` |
+| `FelixRaftPipelineReachQuiet.cfg` | reachability: a session ends on a refusal that openraft is not given | violate `NeverQuietEnd` |
+| `FelixRaftPipelineCrash.cfg` | three sends and one crash that drops a broker's unsynced entries and the answers waiting on them | no violation in five hours, 460M distinct, unfinished; CI checks the two below instead |
+| `FelixRaftPipelineCrashSmall.cfg` | the crash configuration with one term | pass the same (7.8M distinct, 10 minutes) |
+| `FelixRaftPipelineCrashBlank.cfg` | the crash configuration with no client write | pass the same (103M distinct, 1 h 12 min on a CI runner); checked nightly, not on pull requests |
+| `FelixRaftPipelineCrashSmallAckUnsynced.cfg` | `FelixRaftPipelineCrashSmall.cfg` with a follower that answers before its sync | violate `AckedSurvive` |
+| `FelixRaftPipelineCrashAckUnsynced.cfg` | a follower answers an append before its sync, and a crash drops the entry | violate `AckedSurvive` |
 | `FelixRaftElectLiveFaultsSlack.cfg` | `FelixRaftElectLiveFaults.cfg` with nine terms | pass the same and `TermsLeft` (the same 587k states) |
 | `FelixRaftElectLiveSplits.cfg` | no faults, three terms, timeouts not staggered (`Staggered = FALSE`) | violate `ElectionSettles` (7k distinct states): all three pass their pre-vote before any stands, stand in one term, and do it again until no term is left |
 | `FelixRaftElectLiveNoOpen.cfg` | no faults, two terms, the commit of the blank entry not owed (`NoOpenSpec`) | violate `EventuallyServes` (535 distinct states): a leader is elected and never opens |
@@ -263,6 +277,16 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftCondBatchReachCut.cfg` | witness: a change of leader commits a strict prefix of a batch | violate `NeverCutCommitted` |
 | `FelixRaftCondBatchReachRead.cfg` | witness: a reader sees a record of a batch of more than one | violate `NeverReadsBatch` |
 | `FelixRaftCondBatchReachEarlyCut.cfg` | witness: a batch is cut, and the read bound passes it, while its last index is still uncommitted | violate `NeverEarlyCut` |
+| `FelixRaftCondPrecondition.cfg` | `Pre = "on"`, backstop off (#3498, `docs/raft-conditional-precondition-design.md`): a conditional publish waits in the leader's queue and, at its head, is appended only if the log ends right before its expected offset in the leader's term, else dropped with nothing appended and answered "mismatch" once the refusing leader has committed the log it checked; two terms, otherwise as `FelixRaftCond.cfg` | pass `CondKeptAtExpected`, `OneKeptPerOffset`, `MembersAgree`, `AnswersHold`, `RefusedNeverAppended`, `RefusedOnlyOnMismatch`, `MismatchCommitted` (145,145,540 distinct states, 2 h 42 min on a CI runner, run 46948651525) |
+| `FelixRaftCondBatchPrecondition.cfg` | `FelixRaftCondBatch.cfg` under the same rule: a batch is one write, appended whole or refused whole | pass the same as `FelixRaftCondBatch.cfg` and `RefusedNeverAppended`, `RefusedOnlyOnMismatch`, `MismatchCommitted` (13,179,335 distinct states, 30 min on a CI runner, run 46948651525) |
+| `FelixRaftCondPreconditionMerged.cfg` | a plain publish queued just ahead of a conditional one shares its write, checked before the plain entry | violate `CondKeptAtExpected`: the plain entry takes the expected offset and the record is kept one past it |
+| `FelixRaftCondPreconditionEarlyAnswer.cfg` | a refusal is answered at once | violate `MismatchCommitted`: a publish expecting 3 is refused behind a new leader's uncommitted blank and answered with the commit index at 0 |
+| `FelixRaftCondPreconditionReachRefused.cfg` | witness, one term: a refusal by the precondition is answered | violate `NeverRefusalAnswered` |
+| `FelixRaftCondPreconditionReachOk.cfg` | witness, one term: a conditional publish is answered "ok" under the precondition | violate `NeverOk` |
+| `FelixRaftCondPreconditionNever.cfg` | the check never matches | violate `RefusedOnlyOnMismatch`: a publish whose log ends right before its offset is refused |
+| `FelixRaftCondPreconditionStale.cfg` | three terms, no `expect_leader`: a leads term 1 with log [b1] and queues a publish expecting 3, b campaigns in term 2, a wins term 3 with log [b1, b3], and the publish is checked against a log id in term 1 | violate `RefusedOnlyOnMismatch`: refused although the log ends right before its offset. It breaks only that invariant: the harm is a wrong refusal, and no record lands off its offset. The queue keeps each write's admission term across a change of term |
+| `FelixRaftCondPreconditionThreeTerms.cfg`, `FelixRaftCondBatchPreconditionThreeTerms.cfg` | `FelixRaftCondPrecondition.cfg` and `FelixRaftCondBatchPrecondition.cfg` with three terms, so a write admitted in term 1 can reach RaftCore after its member wins term 3; no plain publish, no membership entry, logs up to four entries | pass the same: 15,532,381 distinct states in 14 min and 13,831,929 in 20 min on a CI runner (run 47011085189). At five entries with a membership entry the batch config took 4 h 53 min (166,038,934 distinct states) and the single-record one did not finish in 7 h |
+| `FelixRaftCondPreconditionThreeTermsStale.cfg`, `FelixRaftCondBatchPreconditionThreeTermsStale.cfg` | each of the two above at the same size with `Pre = "stale"` | violate `RefusedOnlyOnMismatch`, so the small models still reach a write admitted in term 1 meeting RaftCore in term 3 |
 | `FelixRaftIdempotent.cfg` | `FelixRaftIdempotent.tla`: three members, three terms, logs up to five entries, one producer with two batches of one or two records, the second started once the first is written, either re-sent to any leader at any time; the leader places a send by the producer table read from its whole log. New two-record batches are modelled ahead of the engine, which refuses them today | pass `NoDuplicate`, `AckedWhole`, `InOrder`, `MembersAgree` |
 | `FelixRaftIdempotentTwoTerms.cfg` | the same with two terms: one change of leader | pass the same |
 | `FelixRaftIdempotentMemory.cfg` | the table kept in the leader's memory, started empty when it wins a term | violate `NoDuplicate`: a batch committed under one leader and not yet answered is re-sent to the next, which writes it again |
@@ -366,7 +390,7 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftPlacementTransferMoveWipe.cfg` | `FelixRaftPlacementTransferMove.cfg` with one lost directory, no write | expected to pass the election, log and commit checks and `NeverLeadsRemoved`; not registered yet: past 34M distinct states and 45 minutes on a build box, and unfinished after six hours on a CI runner. The same with a write is issue #2497 |
 | `FelixRaftPlacementDirectTerms.cfg` | four voters, three terms, two target changes, at least three voters, and openraft 0.10's direct change: one membership entry when every old majority meets every new one. A leader waits for its blank entry to commit before a membership call. No membership report or doom, and one candidate per term (`DirectScope`) | pass the election, log and commit checks (47.2M distinct states, 4 h 49 min on a CI runner); not registered, checked nightly. Without the one-candidate bound it did not finish in six hours |
 | `FelixRaftPlacementDirectTermsNoBarrier.cfg` | the same where a leader proposes a membership before its blank entry commits | violate `StateMachineSafety`: an older leader's direct entry overwrites a committed one (5.0M distinct states, 19 minutes on a CI runner) |
-| `FelixRaftPlacementStaleWipeRewind.cfg` | `FelixRaftPlacementStaleWipe.cfg` with one restore of the control plane's metadata from a backup and two target changes. The restore raises the incarnation, every broker acknowledges it before any target or doom, and a delete is void below the highest incarnation the broker has seen | pass the safety checks; not registered. It needs about eight hours, so `scripts/tla-long-gcp.sh` runs it on a GCP VM before each release tag and the release-gate row records the last result. A hosted runner stopped at six hours with 39.9M of about 47M distinct states (run 46961334861). The implementation does not have these rules yet (issue #2529) |
+| `FelixRaftPlacementStaleWipeRewind.cfg` | `FelixRaftPlacementStaleWipe.cfg` with one restore of the control plane's metadata from a backup and two target changes. The restore raises the incarnation, every broker acknowledges it before any target or doom, and a delete is void below the highest incarnation the broker has seen | pass the safety checks (46,897,862 distinct states, depth 54, 1 h 49 min on a 16-core VM at 390a9bb54); not registered. It is too long for a hosted runner, so `scripts/tla-long-gcp.sh` runs it on a GCP VM before each release tag and the release-gate row records the last result. A hosted runner stopped at six hours with 39.9M of about 47M distinct states (run 46961334861). The implementation does not have these rules yet (issue #2529) |
 | `FelixRaftPlacementStaleWipeRewindC2.cfg` | the same with two membership calls instead of three | pass the safety checks (15.1M distinct states, depth 46, 1 h 53 min on the self-hosted runner). It checks every interleaving of at most two calls, so a rule broken within two calls shows up in a pull request. It does not reach the three-call sequence of the same-incarnation hole below: its same-incarnation twin finds no violation (10.8M distinct states, depth 44), so only the full configuration covers that |
 | `FelixRaftPlacementStaleWipeRewindSameInc.cfg` | the same where the restore keeps the incarnation | violate `AckedOnDisk` at depth 36: a delete told before the restore takes a copy a later target placed again (25.2M distinct states, 3 h 11 min on a CI runner). With one target change it passes, so the bound is two. Issue #2529 tracks the rules the code still lacks |
 | `FelixRaftPlacementStaleWipeRewindNoAck.cfg` | the same where targets and dooms go out before every broker has acknowledged the new incarnation | expected to violate `AckedOnDisk`; not registered yet: unfinished after six hours on a CI runner |
@@ -734,6 +758,14 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftCacheFullNotRecorded.cfg` | a "full" answer is not kept | violate `FullFinal`: a retry after the delete applies the add its first commit refused |
 | `FelixRaftCacheFullSnapshotRawSize.cfg` | the bound counts an expired record no expiry delete removed yet | violate `MembersAgree`: the member that replayed the log answers "full", the one that restored the snapshot applies the add |
 | `FelixRaftCacheFullReachFull.cfg` | witness: a write is answered "full" | violate `NeverFull` |
+| `FelixRaftReplace.cfg` | `FelixRaftReplace.tla`: one in-memory shard on two brokers, drains, operator moves and undrains (two moves), no drift, lease 2 against an expiry of 2, one registration after a down, one write, two messages in flight, four assignment writes; the release, the report by generation, the lease, and the answer check for both the close and the lease | pass `AtMostOneAdmitting`, `GenerationsRise` (186.7M distinct states, depth 45, 1 h 10 min on a CI runner); runs nightly and when the spec changes |
+| `FelixRaftReplaceDrift.cfg` | `FelixRaftReplace.cfg` with clocks gaining 1 or 2 a tick, lease 2 against an expiry of 4, one suspend | not registered: no violation by the six-hour limit (710M distinct, 264M queued) |
+| `FelixRaftReplaceNoReport.cfg` | the successor is placed in the same write that moves a live owner, as before #3526 | violate `AtMostOneAdmitting`: the drain overlap, at depth 5 |
+| `FelixRaftReplaceIgnoresLease.cfg` | a group ignores the lease | violate `AtMostOneAdmitting`: the partition overlap, at depth 6 |
+| `FelixRaftReplaceNoAnswerCheck.cfg` | no answer check for a close (`ShardFence::abandon`) | violate `AtMostOneAdmitting`: a write admitted before the close is answered after the successor opens |
+| `FelixRaftReplaceAnswerNoLease.cfg` | the answer check reads the close but not the lease, as #3526's `fence::answer` does | violate `AtMostOneAdmitting`: a write admitted under the lease is answered after the silent owner was declared down and the shard placed again |
+| `FelixRaftReplaceClockStops.cfg` | the lease clock stops while the broker is suspended | violate `AtMostOneAdmitting` |
+| `FelixRaftReplaceReachMove.cfg` | witness: the first owner answers a write, the successor is placed on its report and answers one | violate `NeverMoves` |
 | `FelixRaftCacheTrimReachForgotten.cfg` | witness: a late copy below the floor answers "forgotten" | violate `NeverForgotten` |
 | `FelixRaftCacheTrimReachRetryAboveFloor.cfg` | witness: a retry commits after the floor passed the other request and keeps its answer | violate `NeverRetryAboveFloor` |
 | `FelixRaftCacheTrimReachRetryAfterRetire.cfg` | witness: a late copy commits after the retire entry | violate `NeverRetryAfterRetire` |
@@ -1173,6 +1205,40 @@ What the model shows about the restore time line:
   `Apart` below what that skew needs and `...SkewStep.cfg` raises `Step`, the
   offsets a relaxed re-form skips, and both reuse an offset. That is the
   bound `E > 2D + 2B/R` in the design.
+
+### Appends in flight to a follower
+
+`FelixRaftPipeline.tla` models the client of `raft/network/client.rs`: up to
+`Window` appends in flight to each follower, answered to openraft in the order
+they went out, over a network that loses, duplicates and reorders every
+message. The follower is openraft's: it takes an append only when it holds the
+entry before it, and cuts its log only where an entry's term differs. The
+first answer of a session reaches openraft whatever it is; a refusal behind an
+acknowledgement ends the session without reaching it, and openraft resends
+from what was acknowledged. Elections are one step. A follower answers an
+append once its entries are synced, and a crash keeps only the synced prefix
+and the term, so a window's later appends can reach a follower that has lost
+the earlier ones (`FelixRaftPipelineCrash.cfg`). A follower that answers
+before its sync loses an acknowledged entry
+(`FelixRaftPipelineCrashAckUnsynced.cfg`). Both checked crash configurations
+reach the case the window adds: a follower crashes with two appends in
+flight to it, and the leader then resends an entry the crash dropped. A
+temporary invariant saying this never happens failed at three sends and held
+over the whole state space at two (run 47072518129), so both use three.
+The model's follower may take an
+append while earlier answers wait on a sync, in any delivery order. Felix's
+follower takes a leader's next append only after openraft has answered the
+one before, which is one of the behaviours the model checks.
+`docs/per-shard-raft.md`, "Appends in flight to a follower", has the design.
+
+`MatchTrue` says a leader never counts a follower of its term as holding more
+than it does, which is what keeps a reordered append from forming a false
+majority. `ConflictAboveMatch` is openraft's own assertion: it never hears of a
+refusal at an entry it already counts as held.
+
+Not modelled: a follower here answers only after its fsync, so the early
+acknowledgement of a `Quorum` write on a written majority (`FelixRaftWritten.tla`)
+is not checked with appends in flight (#3566).
 
 ### Raft election liveness
 
@@ -3325,6 +3391,50 @@ model as it was. Not modelled: a member that predates the rule and would
 deliver a cut prefix. The design keeps such a member out with a fleet gate.
 `LeaderDecides` is checked with one-record publishes only.
 
+### Moving an in-memory shard
+
+`FelixRaftReplace.tla` checks the two fences that keep an in-memory shard
+from being served by two groups at once, as
+[the memory groups design](../memory-groups-design.md) ("The fence" and
+"Moving a live owner's shard") describes them. It follows #3526's fix, which
+builds the release on today's in-memory path. One shard, a group per
+placement, the broker lease from `FelixRaftLease.tla`'s clock model, lossy
+and reordered heartbeats, and a close that can take any number of steps.
+
+A live owner that may not keep the shard is released first: the same leader,
+`Draining`, with a successor. The owner shuts its gate, waits for writes in
+flight or a deadline, abandons any still unanswered, and then reports the
+release's generation in a heartbeat. The control plane places the successor
+only while the assignment is still that release. A silent owner is placed
+again once it is declared down, which happens after its lease has lapsed.
+
+Two invariants hold. `AtMostOneAdmitting`: no two groups can admit or answer
+a write in the same state. `GenerationsRise`: every group admits at a
+generation above every earlier group's. It is taken at admission, because a
+broker whose lease lapsed can still open an older assignment from its feed,
+though it admits nothing there.
+
+Each twin removes one rule and finds the overlap: no report
+(`NoReport`, the drain overlap of #3526), no lease (`IgnoresLease`), no
+answer check for the close (`NoAnswerCheck`), and a lease clock that stops
+in a suspend (`ClockStops`). `AnswerNoLease` is the code as it is: the
+answer check reads only the abandon mark, so a write admitted before the
+lease lapsed can be answered after the shard was placed again. The design
+puts the lease at the answer for memory groups; until then this twin pins
+the gap.
+
+Where the model and the design differ, it follows the code. A closed release
+is reported by its generation, not by a feed checkpoint and a list of shards
+still admitting. A broker reads only the answer to its current heartbeat, so
+an answer older than a refusal is dropped with it; without that, a stale
+answer could confirm a surrendered broker's routes before its shard was
+placed again.
+
+Not modelled: readers and their handoff, process restarts (two processes
+with one node id is #2911), a reply that passed its answer check before the
+close landed, more than one control-plane instance, and which live broker
+placement chooses.
+
 ## How CI checks the models
 
 TLC reads only the spec, so the model-check jobs in `.github/workflows/ci.yml`
@@ -3379,7 +3489,7 @@ its own job with a six-hour limit (the `exhaustive` job in
 `FelixRaftWrittenCommitsReformJointCutDead.cfg`. Each must pass. A failure
 shows as a failed run of that nightly workflow.
 
-`FelixRaftPlacementStaleWipeRewind.cfg` needs about eight hours, past the six a hosted runner allows, so no workflow runs it. Before each release tag, `scripts/tla-long-gcp.sh start` runs it on a c2d-standard-16 VM in GCP that deletes itself after 12 hours, and `scripts/tla-long-gcp.sh teardown` removes it. The last result goes in the release-gate row. The hosted attempt stopped at 39.9M of about 47M distinct states after six hours (run 46961334861). The C2 form stays registered at weight 150.
+`FelixRaftPlacementStaleWipeRewind.cfg` needs about eight hours on a hosted runner, past the six it allows, so no workflow runs it. Before each release tag, `scripts/tla-long-gcp.sh start` runs it on a c2d-standard-16 VM in GCP that deletes itself after 12 hours, and `scripts/tla-long-gcp.sh teardown` removes it. The last result (a pass, 46,897,862 distinct states, 1 h 49 min on 16 cores) is in the release-gate row. The hosted attempt stopped at 39.9M of about 47M distinct states after six hours (run 46961334861). The C2 form stays registered at weight 150.
 
 ## Long random walks
 
