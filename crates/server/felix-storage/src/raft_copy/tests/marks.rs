@@ -816,3 +816,17 @@ async fn a_returned_mark_write_survives_a_power_cut() {
         }
     }
 }
+
+/// The mark file's flushes are the ones `fsync_to=marks` fails: here the
+/// header a new root's open writes.
+#[test]
+fn a_new_mark_file_is_flushed_as_a_mark() {
+    let root = Root::new();
+    crate::io::SYNC_SITES.with(|sites| sites.borrow_mut().clear());
+    drop(open(&root));
+    let sites = crate::io::SYNC_SITES.with(|sites| std::mem::take(&mut *sites.borrow_mut()));
+    assert!(
+        sites.contains(&crate::io::IoSite::Mark),
+        "no mark flush in {sites:?}"
+    );
+}

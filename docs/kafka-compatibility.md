@@ -45,8 +45,7 @@ partition of a topic whose shards are led by different brokers, and follows a
 shard move. `crates/testing/felix-cluster/tests/failures/kafka_produce.rs`
 re-sends an idempotent producer's batches to a promoted leader and to a move's
 destination, and checks that Fetch and ListOffsets return the same records at
-the same offsets after the leader changes. It runs against hybrid shards and,
-with `FELIX_TEST_RAFT_SHARDS=1`, against Raft shards.
+the same offsets after the leader changes. It runs against Raft shards, with `FELIX_TEST_RAFT_SHARDS=1`.
 
 > `kcat_consumes_every_partition_from_the_beginning_and_from_an_offset`,
 > `kcat_receives_a_record_published_while_its_fetch_waits`,
@@ -346,7 +345,7 @@ goes away, never holds up other writers on the partition or a shard move.
 On a Raft shard an idempotent producer's records for a partition go to the
 group as one proposal, under one turn of the producer, so a request costs one
 round through the group, not one per record. Each record is still stored as a
-batch of its own at its own sequence, as on the hybrid, so a leader change that
+batch of its own at its own sequence, so a leader change that
 cuts the request partway leaves whole records, and the re-send writes only the
 rest.
 
@@ -354,8 +353,7 @@ An idempotent producer's batches keep their order through this. A batch is
 checked against the records the log holds or has claimed, so the next one is
 not refused as a gap while the one before it commits. When a batch fails after
 it was claimed, the ones claimed behind it cannot commit ahead of it: on a Raft
-shard a later entry never commits without the ones before it, and on the
-hybrid a failed flush poisons the log. The producer re-sends them, and the log
+shard a later entry never commits without the ones before it. The producer re-sends them, and the log
 answers whatever it already holds as a duplicate.
 
 ### Keys, headers and timestamps
