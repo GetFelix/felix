@@ -271,6 +271,36 @@ fn a_watched_directory_forgets_its_boot_on_poison() {
     );
 }
 
+/// A test binary runs many brokers in one process. A poison reaches the root
+/// it is under, and every root only when it is under none of them.
+#[cfg(not(feature = "sim"))]
+#[test]
+fn a_poison_reaches_only_the_roots_it_is_under() {
+    use std::path::PathBuf;
+    let (one, two) = (PathBuf::from("/b/one"), PathBuf::from("/b/two"));
+    let watched = [one.clone(), two.clone()];
+    let shard = one.join("shards/s0");
+    assert!(poison_reaches(&one, &shard, &watched));
+    assert!(!poison_reaches(&two, &shard, &watched));
+    let elsewhere = PathBuf::from("/b/elsewhere/s0");
+    assert!(poison_reaches(&one, &elsewhere, &watched));
+    assert!(poison_reaches(&two, &elsewhere, &watched));
+}
+
+/// A poison under a watched root forgets that root's boot.
+#[cfg(not(feature = "sim"))]
+#[test]
+fn a_poison_under_a_root_forgets_its_boot() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let mut fresh = counter(0);
+    let id = begin_in(root.path(), ON_COMMIT, BOOT, &mut fresh).id;
+    watch_poison(root.path());
+    let shard = root.path().join("shards/s0");
+    crate::disk_log::note_lost_durability(&shard);
+    forget_watched(&shard);
+    assert_eq!(read(root.path(), id).expect("read"), relaxed_crash(None));
+}
+
 /// The brokers of a simulation share one process, so a poisoned log forgets
 /// the boot of its own broker's root only. Another broker's strict run, then
 /// or later, still keeps its id after a crash, until its own log is poisoned.

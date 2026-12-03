@@ -1069,6 +1069,7 @@ impl LogInner {
             tracing::error!(shard = %self.label, %reason, "log stopped; it will reject further appends");
             super::note_poisoned(&self.label, &reason, self.config.raft_log);
             *failure = Some(reason);
+            super::note_poisoned_path(self.mark.dir());
             super::ANY_POISONED.store(true, Ordering::Release);
         }
         // A flush will never move the bound now. Outside the failure lock,

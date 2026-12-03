@@ -755,7 +755,7 @@ impl Inner {
         };
         if first && !self.fail_poison_marker.load(Ordering::Acquire) {
             tracing::error!(shard = %self.label, %reason_for_log, "log stopped; it will reject further appends");
-            crate::disk_log::note_poisoned_frames(&self.label, &reason_for_log);
+            crate::disk_log::note_poisoned_frames(&self.label, &reason_for_log, &self.dir);
             // Not synced, as on a record log: a process restart finds it.
             let marker = crate::disk_log::durable_mark::poison_file_name();
             let _ = crate::fs::File::create(self.dir.join(marker));

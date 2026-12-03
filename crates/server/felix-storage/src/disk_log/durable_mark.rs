@@ -158,7 +158,7 @@ pub(crate) fn note_poisoned_dir(dir: &Path) {
 
 /// `dir` with its links resolved, so one directory reached by two paths is
 /// one entry. A directory that was moved aside resolves through its parent.
-fn canonical_dir(dir: &Path) -> std::path::PathBuf {
+pub(crate) fn canonical_dir(dir: &Path) -> std::path::PathBuf {
     if let Ok(resolved) = std::fs::canonicalize(dir) {
         return resolved;
     }

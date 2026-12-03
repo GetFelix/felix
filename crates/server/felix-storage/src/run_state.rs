@@ -1289,11 +1289,19 @@ pub(crate) fn forget_watched(poisoned: &Path) {
         tree.note_poisoned();
     }
     #[cfg(not(feature = "sim"))]
-    let _ = poisoned;
+    let (poisoned, watched) = (
+        crate::disk_log::durable_mark::canonical_dir(poisoned),
+        watched_canonical(),
+    );
     for root in WATCHED.lock().iter() {
         // A simulation runs many brokers in one process, one per root.
         #[cfg(feature = "sim")]
         if crate::fs::root_of(root) != broker {
+            continue;
+        }
+        // Outside a simulation, only the root the poisoned path is under.
+        #[cfg(not(feature = "sim"))]
+        if !poison_reaches(root, &poisoned, &watched) {
             continue;
         }
         if let Err(err) = forget_boot(root) {
@@ -1307,6 +1315,27 @@ pub(crate) fn forget_watched(poisoned: &Path) {
     }
 }
 
+/// The watched roots, canonicalized.
+#[cfg(not(feature = "sim"))]
+fn watched_canonical() -> Vec<std::path::PathBuf> {
+    let watched = WATCHED.lock().clone();
+    watched
+        .iter()
+        .map(|root| crate::disk_log::durable_mark::canonical_dir(root))
+        .collect()
+}
+
+/// Whether a poison at `poisoned` (canonical) reaches `root`: it lies under
+/// the root, or under no watched root at all, so it cannot be told apart.
+/// A production broker is alone in its process and keeps its logs under its
+/// root, so there this is always true. A test binary runs many brokers, and
+/// one's poison must not read as another's crash.
+#[cfg(not(feature = "sim"))]
+fn poison_reaches(root: &Path, poisoned: &Path, watched: &[std::path::PathBuf]) -> bool {
+    let root = crate::disk_log::durable_mark::canonical_dir(root);
+    poisoned.starts_with(&root) || !watched.iter().any(|w| poisoned.starts_with(w))
+}
+
 /// Whether a log of the process `root`'s broker runs in was poisoned. Under a
 /// simulation that is the broker of `root`'s simulated root, since it last
 /// booted.
@@ -1316,7 +1345,14 @@ fn poisoned_in_process(root: &Path) -> bool {
         return crate::fs::tree_at(&broker).is_some_and(|tree| tree.poisoned());
     }
     #[cfg(not(feature = "sim"))]
-    let _ = root;
+    {
+        let watched = watched_canonical();
+        crate::disk_log::any_log_poisoned()
+            && crate::disk_log::poisoned_paths()
+                .iter()
+                .any(|path| poison_reaches(root, path, &watched))
+    }
+    #[cfg(feature = "sim")]
     crate::disk_log::any_log_poisoned()
 }
 
@@ -1474,7 +1510,7 @@ pub(crate) fn durable_change<T>(
     if stopped {
         // What this broker vouched for may now be lost like a poisoned log's
         // acknowledged records, so it is treated as one.
-        crate::disk_log::note_lost_durability();
+        crate::disk_log::note_lost_durability(dir);
         forget_watched(dir);
     }
     result

@@ -92,7 +92,7 @@ pub use provider::DiskLogProvider;
 pub use segments::RetentionOutcome;
 pub use set::{Member, Membership, ReplicaSet};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -141,8 +141,31 @@ pub fn any_log_poisoned() -> bool {
 
 /// Count a failed sync of a node record as a poisoned log: the broker may
 /// have lost what it vouched for.
-pub(crate) fn note_lost_durability() {
+pub(crate) fn note_lost_durability(dir: &Path) {
+    note_poisoned_path(dir);
     ANY_POISONED.store(true, Ordering::Release);
+}
+
+/// The directories whose poison or failed sync set [`ANY_POISONED`], never
+/// cleared. A run record is only forgotten for the watched roots they lie
+/// under: a broker's logs live under its root, and one process holds one
+/// broker, so this is the same set in production. A test binary holds many.
+static POISONED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Remember that a log at `path` was poisoned. Before [`ANY_POISONED`] is
+/// set, so a reader that sees the flag also sees the path.
+pub(crate) fn note_poisoned_path(path: &Path) {
+    let path = durable_mark::canonical_dir(path);
+    let mut paths = POISONED_PATHS.lock();
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+/// The paths [`note_poisoned_path`] was given.
+#[cfg(not(feature = "sim"))]
+pub(crate) fn poisoned_paths() -> Vec<PathBuf> {
+    POISONED_PATHS.lock().clone()
 }
 
 /// A log a failure stopped, for a readiness probe to report.
@@ -180,8 +203,9 @@ fn note_poisoned(shard: &str, reason: &str, raft: bool) {
 
 /// Record that a Raft frame log was poisoned, as a record log's poison does.
 #[cfg(feature = "raft")]
-pub(crate) fn note_poisoned_frames(shard: &str, reason: &str) {
+pub(crate) fn note_poisoned_frames(shard: &str, reason: &str, dir: &Path) {
     note_poisoned(shard, reason, true);
+    note_poisoned_path(dir);
     ANY_POISONED.store(true, std::sync::atomic::Ordering::Release);
 }
 
