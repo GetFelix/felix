@@ -348,12 +348,12 @@ supports and the ones an operator has enabled:
   "enabled": [], "serving_nodes": 3 }
 ```
 
-A broker reports twenty-three features: `generation_start`, `majority_ack`,
+A broker reports twenty-two features: `generation_start`, `majority_ack`,
 `lease_free_reads`, `jump_hash_routing`, `atomic_commit`,
 `publisher_principal`, `fenced_caches`, `stream_incarnations`,
 `group_cursor_dependencies`, `cache_incarnations`, `head_trim`,
 `raft_head_trim`, `record_headers`, `raft_record_headers`,
-`record_generations`, `raft_atomic_commit`, `raft_stream_purge`, `raft_consumer_groups`,
+`raft_atomic_commit`, `raft_stream_purge`, `raft_consumer_groups`,
 `raft_follower_read`, `raft_written_commit`, `raft_conditional_batches`, `raft_alone_reform` and `raft_abandon`.
 `generation_start`, `majority_ack`, `lease_free_reads` and `fenced_caches` change nothing on a Raft shard. They stay reported and finalizable, and a new cluster finalizes them, so a broker that predates them is still refused once they are enabled. `lease_free_reads` is reported unless the broker runs with `FELIX_QUORUM_READS=lease`.
 Two more, `joint_fence` and `replica_election`, belong to the retired 0.7.0 replica election. No broker reports the capability they need, so the finalize is refused (see
@@ -362,7 +362,7 @@ Two more, `joint_fence` and `replica_election`, belong to the retired 0.7.0 repl
 Support turns nothing on. `POST /v1/fleet/features/{feature}/finalize`
 (`node.manage:cluster:*`) enables a feature, and answers 409 unless every
 live or draining broker supports it. It also answers 409 until the features
-it only works alongside are finalized: `majority_ack` and `record_generations`
+it only works alongside are finalized: `majority_ack`
 before `generation_start`, `raft_head_trim` before `head_trim`,
 `raft_record_headers` before `record_headers`, `raft_atomic_commit` before
 `atomic_commit`, `raft_stream_purge` before `head_trim` and `raft_head_trim`,

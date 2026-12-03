@@ -249,7 +249,11 @@ impl fmt::Display for CorruptionKind {
                 )
             }
             CorruptionKind::SegmentVersion { found } => {
-                write!(f, "unsupported segment version {found}")
+                write!(
+                    f,
+                    "segment version {found} is older than this build reads (it reads only {}); it refuses to open the log rather than misread or cut it",
+                    crate::segment::format::FORMAT_VERSION
+                )
             }
             CorruptionKind::SegmentFlags { found } => {
                 write!(f, "unknown segment flags {found:#06x}")

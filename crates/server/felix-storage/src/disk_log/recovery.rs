@@ -124,7 +124,6 @@ fn apply(dir: &Path, label: &str, config: &LogConfig, plan: RecoveryPlan) -> Res
                 0,
                 now_micros(),
                 (config.reserve_limit_bytes(), config.index_spacing_bytes),
-                config.first_segment_version(),
             )?,
             truncated_bytes: 0,
             index_rebuilds: 0,
@@ -270,7 +269,6 @@ fn resume_active(dir: &Path, label: &str, config: &LogConfig, resume: Resume) ->
             next_offset: outcome.next_offset,
             record_count: outcome.record_count,
             index: outcome.index,
-            version: outcome.header.version,
             generation_floor,
             known: Some(outcome.known),
         },
@@ -282,8 +280,7 @@ fn resume_active(dir: &Path, label: &str, config: &LogConfig, resume: Resume) ->
         sealed: sealed
             .into_iter()
             .map(|planned| {
-                SealedEntry::new(planned.descriptor, planned.holds_marks, planned.holds_trims)
-                    .with_last_generation(planned.last_generation)
+                SealedEntry::new(planned.descriptor).with_last_generation(planned.last_generation)
             })
             .collect(),
         active,
@@ -324,7 +321,6 @@ pub(super) fn place_empty_shard(
         base_offset,
         now_micros(),
         (config.reserve_limit_bytes(), config.index_spacing_bytes),
-        config.first_segment_version(),
     )?;
     // The header is flushed before anything can append to it, and its name by
     // `DiskLog::open_shared`'s directory sync: a base offset that did not

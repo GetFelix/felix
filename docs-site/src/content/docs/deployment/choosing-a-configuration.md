@@ -84,8 +84,7 @@ felixctl stream create orders --shards 4 --replication 3 --consistency quorum
 ```
 
 **Fleet features.** A new cluster finalizes the ones this set relies on by
-itself at its first broker registration, all but `publisher_principal` and
-`record_generations`. Check with `felixctl features ls`. On a cluster upgraded
+itself at its first broker registration, all but `publisher_principal`. Check with `felixctl features ls`. On a cluster upgraded
 from an older release, finalize them once every broker and control-plane member
 runs the new release, as in the
 [upgrade runbook](/deployment/upgrades/#runbook-rolling-out-a-fleet-feature).

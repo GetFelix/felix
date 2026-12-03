@@ -114,7 +114,7 @@ async fn membership_and_counter_records_stay_out_of_the_ring() {
             headers: None,
         })
         .collect();
-        log.append_v9_for_tests(&records, 1)
+        log.append_at_generation_for_tests(&records, 1)
             .await
             .expect("v9 append");
         storage.shutdown().await.expect("shutdown");

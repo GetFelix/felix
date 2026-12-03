@@ -1,65 +1,49 @@
-//! Moving a log onto segment format v9 once its gate allows it: only new
-//! segments move, and every record in one carries the generation that wrote
-//! it. A leader writes the generation it recorded as its own, a copied batch
-//! the generations it came with, and a record below the one before it is
-//! refused, across a roll, a reopen and a truncation.
-
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+//! The generation that wrote each record. A Raft log's leader stamps the
+//! generation it leads at, a copied batch keeps the generations it came
+//! with, any other append is an unknown writer, and a record below the one
+//! before it is refused, across a roll, a reopen and a truncation.
 
 use super::*;
 use crate::log::{Epoch, UNKNOWN_WRITER, WrittenBy};
-use crate::segment::format::{decode_record_in, encode_record_at};
-use crate::segment::{
-    GENERATION_VERSION, HEADERS_VERSION, OLDEST_READABLE_VERSION, SEGMENT_HEADER_LEN,
-    SegmentHeader, segment_file_name,
-};
+use crate::segment::format::{decode_record, encode_record_at};
+use crate::segment::{SEGMENT_HEADER_LEN, segment_file_name};
 
 const LEADER: &str = "a";
 
-fn gated(open: &Arc<AtomicBool>) -> LogConfig {
-    let config = config(FsyncMode::OnCommit);
-    let open = Arc::clone(open);
-    config
-        .generations
-        .open_when(move || open.load(Ordering::Acquire));
-    config
+fn open_log(dir: &TempDir) -> DiskLog {
+    DiskLog::open(dir.path(), "t/ns/s/0", config(FsyncMode::OnCommit)).expect("open")
 }
 
-fn open_gated(dir: &TempDir) -> DiskLog {
-    DiskLog::open(
-        dir.path(),
-        "t/ns/s/0",
-        gated(&Arc::new(AtomicBool::new(true))),
-    )
-    .expect("open")
+/// A log whose leader stamps its own appends.
+fn open_raft_log(dir: &TempDir) -> DiskLog {
+    let config = LogConfig {
+        raft_log: true,
+        ..config(FsyncMode::OnCommit)
+    };
+    DiskLog::open(dir.path(), "t/ns/s/0", config).expect("open")
 }
 
-/// Each segment's version and the generation of every record in it.
-fn generations(dir: &TempDir, log: &DiskLog) -> Vec<(u16, Vec<Option<u64>>)> {
+/// The generation of every record in each segment.
+fn generations(dir: &TempDir, log: &DiskLog) -> Vec<Vec<u64>> {
     log.segments()
         .iter()
         .map(|segment| {
             let bytes =
                 std::fs::read(dir.path().join(segment_file_name(segment.id))).expect("read");
-            let version = SegmentHeader::decode(&bytes).expect("header").version;
             let mut at = SEGMENT_HEADER_LEN as usize;
             let mut found = Vec::new();
-            while let Ok((record, len)) = decode_record_in(&bytes[at..], version) {
+            while let Ok((record, len)) = decode_record(&bytes[at..]) {
                 found.push(record.header.generation);
                 at += len as usize;
             }
-            (version, found)
+            found
         })
         .collect()
 }
 
-/// The generation of every record, oldest first, `None` for a pre-v9 one.
-fn flat(dir: &TempDir, log: &DiskLog) -> Vec<Option<u64>> {
-    generations(dir, log)
-        .into_iter()
-        .flat_map(|(_, found)| found)
-        .collect()
+/// The generation of every record, oldest first.
+fn flat(dir: &TempDir, log: &DiskLog) -> Vec<u64> {
+    generations(dir, log).into_iter().flatten().collect()
 }
 
 /// Make `generation` this log's leader: accepted, and recorded as starting at
@@ -73,20 +57,16 @@ async fn lead(log: &DiskLog, generation: u64) {
     log.lead_at(generation);
 }
 
-/// A log holding one older record, at offset 0, whose active segment is v9.
-async fn v9_log(dir: &TempDir) -> DiskLog {
-    let log = open_gated(dir);
-    log.append(&records(&["old"])).await.expect("append");
-    log.roll_now().await.expect("roll");
-    assert_eq!(
-        log.segments().last().expect("active").version,
-        GENERATION_VERSION
-    );
+/// A log holding one record of an unknown writer, at offset 0.
+async fn stamping_log(log: DiskLog) -> DiskLog {
+    log.append_at_generation_for_tests(&records(&["old"]), UNKNOWN_WRITER)
+        .await
+        .expect("append");
     log
 }
 
 /// The generation of every record from `start`, as a reader sees it.
-async fn read_generations(log: &DiskLog, start: Offset) -> Vec<Option<u64>> {
+async fn read_generations(log: &DiskLog, start: Offset) -> Vec<u64> {
     log.read_range(ReadRange {
         start,
         max_bytes: usize::MAX,
@@ -139,7 +119,14 @@ fn assert_below(error: Option<StorageError>, generation: u64, floor: u64) {
 async fn reopen(dir: &TempDir, log: DiskLog) -> DiskLog {
     log.shutdown().await.expect("shutdown");
     drop(log);
-    open_gated(dir)
+    open_log(dir)
+}
+
+/// [`reopen`] as a Raft log, so appends keep their leader's generation.
+async fn reopen_raft(dir: &TempDir, log: DiskLog) -> DiskLog {
+    log.shutdown().await.expect("shutdown");
+    drop(log);
+    open_raft_log(dir)
 }
 
 /// Rewrite the first record of `segment` at `generation`, with its checksums
@@ -154,15 +141,13 @@ fn restamp(dir: &TempDir, segment: u64, nth: usize, generation: u64) {
     let mut bytes = std::fs::read(&path).expect("read");
     let mut at = SEGMENT_HEADER_LEN as usize;
     for _ in 0..nth {
-        at += decode_record_in(&bytes[at..], GENERATION_VERSION)
-            .expect("record")
-            .1 as usize;
+        at += decode_record(&bytes[at..]).expect("record").1 as usize;
     }
-    let (record, len) = decode_record_in(&bytes[at..], GENERATION_VERSION).expect("record");
+    let (record, len) = decode_record(&bytes[at..]).expect("record");
     let mut encoded = Vec::new();
     encode_record_at(
         &mut encoded,
-        Some(generation),
+        generation,
         record.header.offset,
         record.header.timestamp_micros,
         &record.payload,
@@ -175,65 +160,24 @@ fn restamp(dir: &TempDir, segment: u64, nth: usize, generation: u64) {
     std::fs::write(&path, bytes).expect("write");
 }
 
-/// Until the gate opens nothing is written at v9. Once it does, the segment
-/// already active is left as it is and the next one is v9, with every record
-/// at the leader's generation.
-#[tokio::test]
-async fn only_a_new_segment_moves_onto_v9_once_the_gate_opens() {
-    let dir = tempdir().expect("dir");
-    let open = Arc::new(AtomicBool::new(false));
-    let log = DiskLog::open(dir.path(), "t/ns/s/0", gated(&open)).expect("open");
-    lead(&log, 3).await;
-    for payload in ["a", "b", "c", "d", "e", "f"] {
-        log.append(&records(&[payload])).await.expect("append");
-    }
-    let closed = generations(&dir, &log);
-    assert!(closed.len() > 1, "never rolled");
-    assert!(
-        closed
-            .iter()
-            .all(|(version, _)| *version < GENERATION_VERSION)
-    );
-
-    open.store(true, Ordering::Release);
-    log.append(&records(&["g"])).await.expect("append");
-    let active = closed.last().expect("active").0;
-    assert_eq!(
-        generations(&dir, &log).last().expect("active").0,
-        active,
-        "the active segment was rewritten"
-    );
-    log.roll_now().await.expect("roll");
-    for payload in ["h", "i", "j", "k"] {
-        log.append(&records(&[payload])).await.expect("append");
-    }
-    let opened = generations(&dir, &log);
-    let moved = &opened[closed.len()..];
-    assert!(moved.len() > 1, "never rolled after the gate");
-    for (version, found) in moved {
-        assert_eq!(*version, GENERATION_VERSION);
-        assert!(found.iter().all(|generation| *generation == Some(3)));
-    }
-    let log = reopen(&dir, log).await;
-    assert_eq!(
-        read_all(&log, 0).await,
-        ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"]
-    );
-}
-
-/// A leader's record takes the generation it recorded as its own, and a newer
-/// one takes effect from the next append.
+/// A Raft log's leader stamps the generation it recorded as its own, and a
+/// newer one takes effect from the next append. Any other log stamps its own
+/// appends as an unknown writer, whoever leads it.
 #[tokio::test]
 async fn a_leader_stamps_the_generation_it_recorded() {
     let dir = tempdir().expect("dir");
-    let log = open_gated(&dir);
-    log.append(&records(&["v3"])).await.expect("append");
-    log.roll_now().await.expect("roll");
+    let log = stamping_log(open_raft_log(&dir)).await;
     lead(&log, 4).await;
     log.append(&records(&["a", "b"])).await.expect("append");
     lead(&log, 6).await;
     log.append(&records(&["c"])).await.expect("append");
-    assert_eq!(flat(&dir, &log), [None, Some(4), Some(4), Some(6)]);
+    assert_eq!(flat(&dir, &log), [UNKNOWN_WRITER, 4, 4, 6]);
+
+    let dir = tempdir().expect("dir");
+    let log = open_log(&dir);
+    lead(&log, 4).await;
+    log.append(&records(&["a", "b"])).await.expect("append");
+    assert_eq!(flat(&dir, &log), [UNKNOWN_WRITER; 2]);
 }
 
 /// A record written above the leader's generation (here by the test hook)
@@ -243,18 +187,24 @@ async fn a_leader_stamps_the_generation_it_recorded() {
 #[tokio::test]
 async fn the_floor_survives_a_reopen() {
     let dir = tempdir().expect("dir");
-    let log = open_gated(&dir);
-    log.append_v9_for_tests(&records(&["a"]), 7)
+    let log = open_log(&dir);
+    log.append_at_generation_for_tests(&records(&["a"]), 7)
         .await
         .expect("append");
     let log = reopen(&dir, log).await;
-    lead(&log, 3).await;
-    assert_below(log.append(&records(&["b"])).await.err(), 3, 7);
+    assert_below(
+        log.append_at_generation_for_tests(&records(&["b"]), 3)
+            .await
+            .err(),
+        3,
+        7,
+    );
     assert_eq!(log.tail_offset().await.expect("tail"), 1);
-    lead(&log, 7).await;
-    log.append(&records(&["b"])).await.expect("append");
+    log.append_at_generation_for_tests(&records(&["b"]), 7)
+        .await
+        .expect("append");
     let log = reopen(&dir, log).await;
-    assert_eq!(flat(&dir, &log), [Some(7), Some(7)]);
+    assert_eq!(flat(&dir, &log), [7, 7]);
 }
 
 /// The floor follows the log onto a new segment, whether the roll is inline
@@ -263,8 +213,8 @@ async fn the_floor_survives_a_reopen() {
 #[tokio::test]
 async fn the_floor_survives_a_roll() {
     let dir = tempdir().expect("dir");
-    let log = open_gated(&dir);
-    log.append_v9_for_tests(&records(&["a"]), 7)
+    let log = open_raft_log(&dir);
+    log.append_at_generation_for_tests(&records(&["a"]), 7)
         .await
         .expect("append");
     log.roll_now().await.expect("background roll");
@@ -272,11 +222,11 @@ async fn the_floor_survives_a_roll() {
     assert_below(log.append(&records(&["b"])).await.err(), 4, 7);
     lead(&log, 7).await;
     log.append(&records(&["b"])).await.expect("append");
-    for payload in ["c", "d", "e", "f"] {
+    for payload in ["c", "d", "e", "f", "h", "i"] {
         log.append(&records(&[payload])).await.expect("append");
     }
     log.roll_now().await.expect("background roll");
-    let log = reopen(&dir, log).await;
+    let log = reopen_raft(&dir, log).await;
     // Copied from a generation below the floor, on the empty active segment.
     let tail = log.tail_offset().await.expect("tail");
     let below = copy_in(
@@ -293,13 +243,11 @@ async fn the_floor_survives_a_roll() {
     // Leading is not kept across a reopen; a broker opens the shard to lead it.
     lead(&log, 7).await;
     log.append(&records(&["g"])).await.expect("append");
-    let log = reopen(&dir, log).await;
+    let log = reopen_raft(&dir, log).await;
     let found = generations(&dir, &log);
     assert!(found.len() > 3, "never rolled inline: {found:?}");
     assert!(
-        flat(&dir, &log)
-            .iter()
-            .all(|generation| *generation == Some(7)),
+        flat(&dir, &log).iter().all(|generation| *generation == 7),
         "{found:?}"
     );
 }
@@ -310,30 +258,35 @@ async fn the_floor_survives_a_roll() {
 #[tokio::test]
 async fn the_floor_survives_a_truncation() {
     let dir = tempdir().expect("dir");
-    let log = open_gated(&dir);
-    log.append(&records(&["v3"])).await.expect("append");
-    log.roll_now().await.expect("roll");
+    let log = open_log(&dir);
+    log.append(&records(&["old"])).await.expect("append");
     // Offsets 1 and 2 at 5, then 3 and 4 at 9, all in one segment.
-    log.append_v9_for_tests(&records(&["a", "b"]), 5)
+    log.append_at_generation_for_tests(&records(&["a", "b"]), 5)
         .await
         .expect("append");
-    log.append_v9_for_tests(&records(&["c", "d"]), 9)
+    log.append_at_generation_for_tests(&records(&["c", "d"]), 9)
         .await
         .expect("append");
 
     // Inside the active segment, below the records at 9: the floor is 5.
     log.truncate(3).await.expect("truncate");
-    lead(&log, 2).await;
-    assert_below(log.append(&records(&["e"])).await.err(), 2, 5);
-    lead(&log, 5).await;
-    log.append(&records(&["e"])).await.expect("append");
+    assert_below(
+        log.append_at_generation_for_tests(&records(&["e"]), 2)
+            .await
+            .err(),
+        2,
+        5,
+    );
+    log.append_at_generation_for_tests(&records(&["e"]), 5)
+        .await
+        .expect("append");
     let log = reopen(&dir, log).await;
-    assert_eq!(flat(&dir, &log), [None, Some(5), Some(5), Some(5)]);
+    assert_eq!(flat(&dir, &log), [UNKNOWN_WRITER, 5, 5, 5]);
 
     // At the active segment's base, which drops that segment: the floor
     // comes from the full scan of the one before it.
     log.roll_now().await.expect("roll");
-    log.append_v9_for_tests(&records(&["f"]), 9)
+    log.append_at_generation_for_tests(&records(&["f"]), 9)
         .await
         .expect("append");
     let base = log.segments().last().expect("active").base_offset;
@@ -350,14 +303,15 @@ async fn the_floor_survives_a_truncation() {
         below,
         Err(StorageError::GenerationBelowFloor { floor: 5, .. })
     ));
-    lead(&log, 5).await;
-    log.append(&records(&["g"])).await.expect("append");
+    log.append_at_generation_for_tests(&records(&["g"]), 5)
+        .await
+        .expect("append");
     let log = reopen(&dir, log).await;
-    assert_eq!(flat(&dir, &log).last(), Some(&Some(5)));
+    assert_eq!(flat(&dir, &log).last(), Some(&5));
 
     // Inside a sealed segment, which becomes the active one again.
     log.roll_now().await.expect("roll");
-    log.append_v9_for_tests(&records(&["h"]), 9)
+    log.append_at_generation_for_tests(&records(&["h"]), 9)
         .await
         .expect("append");
     log.truncate(2).await.expect("truncate");
@@ -374,11 +328,12 @@ async fn the_floor_survives_a_truncation() {
         Err(StorageError::GenerationBelowFloor { floor: 5, .. })
     ));
     // The cut dropped the record of where 5 began.
-    lead(&log, 5).await;
-    log.append(&records(&["i"])).await.expect("append");
+    log.append_at_generation_for_tests(&records(&["i"]), 5)
+        .await
+        .expect("append");
     let log = reopen(&dir, log).await;
-    assert_eq!(flat(&dir, &log), [None, Some(5), Some(5)]);
-    assert_eq!(read_all(&log, 0).await, ["v3", "a", "i"]);
+    assert_eq!(flat(&dir, &log), [UNKNOWN_WRITER, 5, 5]);
+    assert_eq!(read_all(&log, 0).await, ["old", "a", "i"]);
 }
 
 /// Each segment's scan checks generations inside it; the open also checks
@@ -388,14 +343,14 @@ async fn the_floor_survives_a_truncation() {
 async fn a_generation_falling_across_segments_refuses_the_open() {
     for damaged in [1, 2] {
         let dir = tempdir().expect("dir");
-        let log = open_gated(&dir);
+        let log = open_log(&dir);
         for _ in 0..3 {
-            log.append_v9_for_tests(&records(&["a", "b"]), 9)
+            log.append_at_generation_for_tests(&records(&["a", "b"]), 9)
                 .await
                 .expect("append");
             log.roll_now().await.expect("roll");
         }
-        log.append_v9_for_tests(&records(&["c"]), 9)
+        log.append_at_generation_for_tests(&records(&["c"]), 9)
             .await
             .expect("append");
         let segments = log.segments();
@@ -408,12 +363,8 @@ async fn a_generation_falling_across_segments_refuses_the_open() {
             segments.last().expect("active").id
         };
         restamp_first(&dir, segment, 3);
-        let refused = DiskLog::open(
-            dir.path(),
-            "t/ns/s/0",
-            gated(&Arc::new(AtomicBool::new(true))),
-        )
-        .expect_err("a falling generation opened");
+        let refused = DiskLog::open(dir.path(), "t/ns/s/0", config(FsyncMode::OnCommit))
+            .expect_err("a falling generation opened");
         assert!(
             matches!(
                 &refused,
@@ -433,17 +384,17 @@ async fn a_generation_falling_across_segments_refuses_the_open() {
 #[tokio::test]
 async fn a_sealed_segment_of_unknown_writers_is_not_walked_on_open() {
     let dir = tempdir().expect("dir");
-    let log = open_gated(&dir);
-    log.append_v9_for_tests(&records(&["a"]), 9)
+    let log = open_log(&dir);
+    log.append_at_generation_for_tests(&records(&["a"]), 9)
         .await
         .expect("append");
     log.roll_now().await.expect("roll");
-    log.append_v9_for_tests(&records(&["b", "c", "d"]), UNKNOWN_WRITER)
+    log.append_at_generation_for_tests(&records(&["b", "c", "d"]), UNKNOWN_WRITER)
         .await
         .expect("append");
     let unknown = log.segments().last().expect("active").id;
     log.roll_now().await.expect("roll");
-    log.append_v9_for_tests(&records(&["e"]), 9)
+    log.append_at_generation_for_tests(&records(&["e"]), 9)
         .await
         .expect("append");
     let active = log.segments().last().expect("active").id;
@@ -455,20 +406,16 @@ async fn a_sealed_segment_of_unknown_writers_is_not_walked_on_open() {
     let path = dir.path().join(segment_file_name(unknown));
     let mut bytes = std::fs::read(&path).expect("read");
     let at = SEGMENT_HEADER_LEN as usize;
-    let (_, len) = decode_record_in(&bytes[at..], GENERATION_VERSION).expect("record");
+    let (_, len) = decode_record(&bytes[at..]).expect("record");
     bytes[at + len as usize - 1] ^= 0xff;
     std::fs::write(&path, bytes).expect("write");
-    let log = open_gated(&dir);
+    let log = open_log(&dir);
     log.shutdown().await.expect("shutdown");
     drop(log);
 
     restamp_first(&dir, active, 3);
-    let refused = DiskLog::open(
-        dir.path(),
-        "t/ns/s/0",
-        gated(&Arc::new(AtomicBool::new(true))),
-    )
-    .expect_err("a falling generation opened");
+    let refused = DiskLog::open(dir.path(), "t/ns/s/0", config(FsyncMode::OnCommit))
+        .expect_err("a falling generation opened");
     assert!(
         matches!(
             &refused,
@@ -488,13 +435,13 @@ async fn a_sealed_segment_of_unknown_writers_is_not_walked_on_open() {
 #[tokio::test]
 async fn the_floor_is_the_last_known_generation_of_a_sealed_segment() {
     let dir = tempdir().expect("dir");
-    let log = open_gated(&dir);
+    let log = open_log(&dir);
     for generation in [9, 10] {
-        log.append_v9_for_tests(&records(&["k"]), generation)
+        log.append_at_generation_for_tests(&records(&["k"]), generation)
             .await
             .expect("append");
     }
-    log.append_v9_for_tests(&names(0, 4), UNKNOWN_WRITER)
+    log.append_at_generation_for_tests(&names(0, 4), UNKNOWN_WRITER)
         .await
         .expect("append");
     let sealed = log.segments().last().expect("active").id;
@@ -516,8 +463,11 @@ async fn the_floor_is_the_last_known_generation_of_a_sealed_segment() {
             "index missing" => std::fs::remove_file(&index).expect("remove"),
             _ => {}
         }
-        let log = open_gated(&dir);
-        let refused = log.append_v9_for_tests(&records(&["x"]), 9).await.err();
+        let log = open_log(&dir);
+        let refused = log
+            .append_at_generation_for_tests(&records(&["x"]), 9)
+            .await
+            .err();
         assert_below(refused, 9, 10);
         log.shutdown().await.expect("shutdown");
         drop(log);
@@ -532,22 +482,22 @@ async fn the_floor_is_the_last_known_generation_of_a_sealed_segment() {
 async fn a_generation_falling_behind_an_unknown_first_record_refuses_the_open() {
     for remove_known in [false, true] {
         let dir = tempdir().expect("dir");
-        let log = open_gated(&dir);
-        log.append_v9_for_tests(&records(&["a"]), 9)
+        let log = open_log(&dir);
+        log.append_at_generation_for_tests(&records(&["a"]), 9)
             .await
             .expect("append");
         log.roll_now().await.expect("roll");
-        log.append_v9_for_tests(&records(&["u"]), UNKNOWN_WRITER)
+        log.append_at_generation_for_tests(&records(&["u"]), UNKNOWN_WRITER)
             .await
             .expect("append");
         for generation in [9, 9, 10] {
-            log.append_v9_for_tests(&records(&["k"]), generation)
+            log.append_at_generation_for_tests(&records(&["k"]), generation)
                 .await
                 .expect("append");
         }
         let segment = log.segments().last().expect("active").id;
         log.roll_now().await.expect("roll");
-        log.append_v9_for_tests(&records(&["z"]), 10)
+        log.append_at_generation_for_tests(&records(&["z"]), 10)
             .await
             .expect("append");
         log.shutdown().await.expect("shutdown");
@@ -561,12 +511,8 @@ async fn a_generation_falling_behind_an_unknown_first_record_refuses_the_open() 
             )
             .expect("remove");
         }
-        let refused = DiskLog::open(
-            dir.path(),
-            "t/ns/s/0",
-            gated(&Arc::new(AtomicBool::new(true))),
-        )
-        .expect_err("a falling generation opened");
+        let refused = DiskLog::open(dir.path(), "t/ns/s/0", config(FsyncMode::OnCommit))
+            .expect_err("a falling generation opened");
         assert!(
             matches!(
                 &refused,
@@ -580,30 +526,14 @@ async fn a_generation_falling_behind_an_unknown_first_record_refuses_the_open() 
     }
 }
 
-/// A committed vote is written as ballot format v2, which the previous
-/// release refuses, so it waits for the same gate as the segment format.
+/// A committed vote is saved in ballot format v2.
 #[tokio::test]
-async fn a_committed_vote_waits_for_the_gate() {
+async fn a_committed_vote_is_saved_in_ballot_format_v2() {
     let dir = tempdir().expect("dir");
-    let open = Arc::new(AtomicBool::new(false));
-    let log = DiskLog::open(dir.path(), "t/ns/s/0", gated(&open)).expect("open");
+    let log = open_log(&dir);
     log.accept_generation(2, Some(LEADER))
         .await
         .expect("accept");
-    let before = std::fs::read(dir.path().join("ballot")).expect("ballot");
-    assert!(matches!(
-        log.commit_vote(2, LEADER)
-            .await
-            .expect_err("before the gate"),
-        StorageError::Unsupported(_)
-    ));
-    assert!(!log.accepted_vote_committed());
-    assert_eq!(
-        std::fs::read(dir.path().join("ballot")).expect("ballot"),
-        before
-    );
-
-    open.store(true, Ordering::Release);
     assert_eq!(
         log.commit_vote(2, LEADER).await.expect("commit"),
         GenerationCheck::Current
@@ -611,77 +541,6 @@ async fn a_committed_vote_waits_for_the_gate() {
     assert!(log.accepted_vote_committed());
     let ballot = std::fs::read(dir.path().join("ballot")).expect("ballot");
     assert_eq!(u16::from_be_bytes([ballot[4], ballot[5]]), 2);
-}
-
-/// The previous release refuses what this build writes past the gate. Its
-/// segment check, as of v0.7.1 (`segment/format.rs`, `SegmentHeader::decode`),
-/// takes `OLDEST_READABLE_VERSION..=8`, and its ballot check takes version 1
-/// only. Neither binary is run here: the check is restated from that tag.
-#[tokio::test]
-async fn the_previous_release_refuses_a_log_past_the_gate() {
-    const PREVIOUS_FORMAT_VERSION: u16 = HEADERS_VERSION;
-    const PREVIOUS_BALLOT_VERSION: u16 = 1;
-    let dir = tempdir().expect("dir");
-    let log = open_gated(&dir);
-    log.append(&records(&["a"])).await.expect("append");
-    log.roll_now().await.expect("roll");
-    lead(&log, 2).await;
-    log.append(&records(&["b"])).await.expect("append");
-    log.commit_vote(2, LEADER).await.expect("commit");
-    let previous_reads = OLDEST_READABLE_VERSION..=PREVIOUS_FORMAT_VERSION;
-    let versions: Vec<u16> = generations(&dir, &log)
-        .into_iter()
-        .map(|(version, _)| version)
-        .collect();
-    assert!(previous_reads.contains(&versions[0]), "{versions:?}");
-    assert!(!previous_reads.contains(&versions[1]), "{versions:?}");
-    let ballot = std::fs::read(dir.path().join("ballot")).expect("ballot");
-    assert_ne!(
-        u16::from_be_bytes([ballot[4], ballot[5]]),
-        PREVIOUS_BALLOT_VERSION
-    );
-}
-
-/// A provider's gate marks the data directory before its first v9 segment,
-/// so a broker can refuse a fleet that has not finalized the feature without
-/// opening every log.
-#[tokio::test]
-async fn the_first_v9_segment_marks_the_data_directory() {
-    let root = tempdir().expect("root");
-    let provider =
-        DiskLogProvider::new(root.path(), config(FsyncMode::OnCommit)).expect("provider");
-    let shard = ShardKey {
-        tenant: "t".into(),
-        namespace: "ns".into(),
-        stream: "s".into(),
-        shard: 0,
-    };
-    let log = provider.open_shard(&shard).expect("open");
-    log.append(&records(&["a"])).await.expect("append");
-    log.roll_now().await.expect("roll");
-    assert!(!crate::run_state::has_record_generations(root.path()).expect("marker"));
-
-    let open = Arc::new(AtomicBool::new(false));
-    let check = Arc::clone(&open);
-    provider.record_generations_when(move || check.load(Ordering::Acquire));
-    log.append(&records(&["b"])).await.expect("append");
-    log.roll_now().await.expect("roll");
-    assert!(!crate::run_state::has_record_generations(root.path()).expect("marker"));
-    assert!(
-        log.segments()
-            .iter()
-            .all(|s| s.version < GENERATION_VERSION)
-    );
-
-    open.store(true, Ordering::Release);
-    log.append(&records(&["c"])).await.expect("append");
-    log.roll_now().await.expect("roll");
-    assert!(crate::run_state::has_record_generations(root.path()).expect("marker"));
-    assert_eq!(
-        log.segments().last().expect("active").version,
-        GENERATION_VERSION
-    );
-    provider.shutdown().await.expect("shutdown");
 }
 
 /// Random appends, new leaders, writes above the leader's generation, rolls, cuts
@@ -693,24 +552,21 @@ async fn random_rolls_cuts_and_reopens_keep_generations_from_falling() {
     for seed in 0..64 {
         let mut rng = SplitMix64::new(seed);
         let dir = tempdir().expect("dir");
-        let mut log = open_gated(&dir);
+        let mut log = open_log(&dir);
         let mut accepted = 0;
         let mut highest = 0;
-        let mut led = None;
         let mut expected: Vec<String> = Vec::new();
         for step in 0..40 {
             let payload = format!("{seed}-{step}");
             match rng.below(8) {
                 0 => {
                     accepted = accepted.max(highest) + 1 + rng.below(3);
-                    lead(&log, accepted).await;
-                    led = Some(accepted);
                 }
                 1 => {
                     // Above anything written so far, so never below the floor.
                     highest = highest.max(accepted) + 1 + rng.below(3);
                     let above = highest;
-                    log.append_v9_for_tests(&records(&[&payload]), above)
+                    log.append_at_generation_for_tests(&records(&[&payload]), above)
                         .await
                         .expect("append above");
                     expected.push(payload);
@@ -722,21 +578,16 @@ async fn random_rolls_cuts_and_reopens_keep_generations_from_falling() {
                     let keep = rng.below(expected.len() as u64 + 1) as usize;
                     log.truncate(keep as u64).await.expect("truncate");
                     expected.truncate(keep);
-                    led = None;
                 }
                 4 => {
                     log = reopen(&dir, log).await;
-                    led = None;
                 }
                 _ => {
-                    // A cut can drop the leader's record of its start, and
-                    // a write above leaves a floor over the accepted one.
+                    // A write above leaves a floor over the accepted one.
                     accepted = accepted.max(highest);
-                    if led != Some(accepted) {
-                        lead(&log, accepted).await;
-                        led = Some(accepted);
-                    }
-                    log.append(&records(&[&payload])).await.expect("append");
+                    log.append_at_generation_for_tests(&records(&[&payload]), accepted)
+                        .await
+                        .expect("append");
                     expected.push(payload);
                 }
             }
@@ -744,7 +595,11 @@ async fn random_rolls_cuts_and_reopens_keep_generations_from_falling() {
         let log = reopen(&dir, log).await;
         assert_eq!(read_all(&log, 0).await, expected, "seed {seed}");
         let found = flat(&dir, &log);
-        let stamped: Vec<u64> = found.iter().flatten().copied().collect();
+        let stamped: Vec<u64> = found
+            .iter()
+            .copied()
+            .filter(|generation| *generation != UNKNOWN_WRITER)
+            .collect();
         assert!(
             stamped.windows(2).all(|pair| pair[0] <= pair[1]),
             "seed {seed}: {found:?}"
@@ -758,26 +613,23 @@ async fn random_rolls_cuts_and_reopens_keep_generations_from_falling() {
 #[tokio::test]
 async fn a_copied_batch_keeps_the_generations_that_wrote_it() {
     let dir = tempdir().expect("dir");
-    let log = v9_log(&dir).await;
+    let log = stamping_log(open_log(&dir)).await;
     log.accept_generation(4, None).await.expect("accept");
     log.record_generation(4, 1).expect("record");
     copy_in(&log, 1, &names(0, 5), WrittenBy::Writers(vec![run(3, 1)]))
         .await
         .expect("copy");
-    assert_eq!(read_generations(&log, 1).await, [Some(3); 5]);
+    assert_eq!(read_generations(&log, 1).await, [3; 5]);
 
     // Two runs in one batch at 6..10: 6..8 at 3, then 9 and 10 at 4.
     let runs = WrittenBy::Writers(vec![run(3, 6), run(4, 9)]);
     copy_in(&log, 6, &names(5, 5), runs).await.expect("copy");
-    assert_eq!(
-        read_generations(&log, 6).await,
-        [Some(3), Some(3), Some(3), Some(4), Some(4)]
-    );
+    assert_eq!(read_generations(&log, 6).await, [3, 3, 3, 4, 4]);
 
     // Records held at 3, then more arrive after this log accepted 4, with
     // runs that start before the batch: the stamps a leader at 3 would write.
     let follower = tempdir().expect("dir");
-    let f = v9_log(&follower).await;
+    let f = stamping_log(open_log(&follower)).await;
     f.accept_generation(3, None).await.expect("accept");
     copy_in(&f, 1, &names(0, 5), WrittenBy::Writers(vec![run(3, 0)]))
         .await
@@ -788,11 +640,12 @@ async fn a_copied_batch_keeps_the_generations_that_wrote_it() {
         .expect("copy");
 
     let leader = tempdir().expect("dir");
-    let l = v9_log(&leader).await;
-    lead(&l, 3).await;
-    l.append(&names(0, 11)).await.expect("append");
+    let l = stamping_log(open_log(&leader)).await;
+    l.append_at_generation_for_tests(&names(0, 11), 3)
+        .await
+        .expect("append");
     let from_follower = read_generations(&f, 1).await;
-    assert_eq!(from_follower, [Some(3); 11]);
+    assert_eq!(from_follower, [3; 11]);
     assert_eq!(from_follower, read_generations(&l, 1).await);
 }
 
@@ -801,9 +654,10 @@ async fn a_copied_batch_keeps_the_generations_that_wrote_it() {
 #[tokio::test]
 async fn a_copied_record_below_the_floor_is_refused() {
     let dir = tempdir().expect("dir");
-    let log = v9_log(&dir).await;
-    lead(&log, 5).await;
-    log.append(&names(0, 2)).await.expect("append");
+    let log = stamping_log(open_log(&dir)).await;
+    log.append_at_generation_for_tests(&names(0, 2), 5)
+        .await
+        .expect("append");
     let refused = copy_in(&log, 3, &names(2, 2), WrittenBy::Writers(vec![run(3, 3)])).await;
     assert!(matches!(
         refused,
@@ -814,31 +668,27 @@ async fn a_copied_record_below_the_floor_is_refused() {
         })
     ));
     assert_eq!(log.tail_offset().await.expect("tail"), 3);
-    assert_eq!(read_generations(&log, 1).await, [Some(5), Some(5)]);
+    assert_eq!(read_generations(&log, 1).await, [5, 5]);
 }
 
-/// A v9 segment will not take a batch whose writers nobody named; an older
-/// one has nowhere to keep them and takes it.
+/// A Raft log will not take a batch whose writers nobody named. Any other
+/// log keeps it as written by an unknown writer.
 #[tokio::test]
-async fn a_v9_log_refuses_a_batch_that_names_no_writer() {
+async fn only_a_raft_log_refuses_a_batch_that_names_no_writer() {
     let dir = tempdir().expect("dir");
-    let log = v9_log(&dir).await;
+    let log = stamping_log(open_raft_log(&dir)).await;
     lead(&log, 3).await;
     let refused = copy_in(&log, 1, &names(0, 2), WrittenBy::Unknown).await;
     assert!(matches!(refused, Err(StorageError::WriterUnknown(_))));
     assert_eq!(log.tail_offset().await.expect("tail"), 1);
 
-    let closed = tempdir().expect("dir");
-    let log = DiskLog::open(
-        closed.path(),
-        "t/ns/s/0",
-        gated(&Arc::new(AtomicBool::new(false))),
-    )
-    .expect("open");
+    let dir = tempdir().expect("dir");
+    let log = open_log(&dir);
+    lead(&log, 3).await;
     copy_in(&log, 0, &names(0, 2), WrittenBy::Unknown)
         .await
-        .expect("an older segment ignores who wrote it");
-    assert_eq!(read_generations(&log, 0).await, [None, None]);
+        .expect("an unknown writer");
+    assert_eq!(read_generations(&log, 0).await, [UNKNOWN_WRITER; 2]);
 }
 
 /// A leader stamps only the generation it leads at. Once its log accepts a
@@ -849,7 +699,7 @@ async fn a_v9_log_refuses_a_batch_that_names_no_writer() {
 #[tokio::test]
 async fn a_deposed_leader_is_refused_even_with_the_new_leaders_labels() {
     let dir = tempdir().expect("dir");
-    let log = v9_log(&dir).await;
+    let log = stamping_log(open_raft_log(&dir)).await;
     lead(&log, 3).await;
     log.append(&names(0, 1)).await.expect("append");
 
@@ -864,35 +714,35 @@ async fn a_deposed_leader_is_refused_even_with_the_new_leaders_labels() {
     let refused = log.append(&names(2, 1)).await.err();
     assert!(matches!(refused, Some(StorageError::WriterUnknown(_))));
     assert_eq!(log.tail_offset().await.expect("tail"), 3);
-    assert_eq!(read_generations(&log, 1).await, [Some(3), Some(4)]);
+    assert_eq!(flat(&dir, &log), [UNKNOWN_WRITER, 3, 4]);
 
     // Leading again, at a newer generation, stamps that one.
     lead(&log, 5).await;
     log.append(&names(2, 1)).await.expect("append");
-    assert_eq!(read_generations(&log, 1).await, [Some(3), Some(4), Some(5)]);
+    assert_eq!(flat(&dir, &log), [UNKNOWN_WRITER, 3, 4, 5]);
 }
 
-/// A record read back carries its generation when its segment keeps one.
+/// A record read back carries its generation, before and after a reopen.
 #[tokio::test]
 async fn read_back_carries_each_records_generation() {
     let dir = tempdir().expect("dir");
-    let log = open_gated(&dir);
-    log.append(&records(&["old"])).await.expect("append");
-    log.roll_now().await.expect("roll");
-    lead(&log, 2).await;
-    log.append(&records(&["new"])).await.expect("append");
-    assert_eq!(read_generations(&log, 0).await, [None, Some(2)]);
+    let log = stamping_log(open_log(&dir)).await;
+    log.append_at_generation_for_tests(&records(&["new"]), 2)
+        .await
+        .expect("append");
+    assert_eq!(read_generations(&log, 0).await, [UNKNOWN_WRITER, 2]);
     let log = reopen(&dir, log).await;
-    assert_eq!(read_generations(&log, 0).await, [None, Some(2)]);
+    assert_eq!(read_generations(&log, 0).await, [UNKNOWN_WRITER, 2]);
 }
 
 /// Runs that do not cover the batch in order are refused, nothing written.
 #[tokio::test]
 async fn malformed_runs_are_refused() {
     let dir = tempdir().expect("dir");
-    let log = v9_log(&dir).await;
-    lead(&log, 3).await;
-    log.append(&names(0, 2)).await.expect("append");
+    let log = stamping_log(open_log(&dir)).await;
+    log.append_at_generation_for_tests(&names(0, 2), 3)
+        .await
+        .expect("append");
     let cases: [Vec<Epoch>; 3] = [vec![], vec![run(3, 6)], vec![run(4, 3), run(3, 4)]];
     for runs in cases {
         let refused = copy_in(&log, 3, &names(2, 2), WrittenBy::Writers(runs.clone())).await;
@@ -911,7 +761,7 @@ async fn malformed_runs_are_refused() {
 #[tokio::test]
 async fn a_leader_is_refused_until_its_start_is_recorded() {
     let dir = tempdir().expect("dir");
-    let log = v9_log(&dir).await;
+    let log = stamping_log(open_raft_log(&dir)).await;
     lead(&log, 3).await;
     log.append(&names(0, 1)).await.expect("append");
 
@@ -927,7 +777,7 @@ async fn a_leader_is_refused_until_its_start_is_recorded() {
     let refused = log.append(&names(1, 1)).await.err();
     assert!(matches!(refused, Some(StorageError::WriterUnknown(_))));
     assert_eq!(log.tail_offset().await.expect("tail"), 2);
-    assert_eq!(read_generations(&log, 1).await, [Some(3)]);
+    assert_eq!(flat(&dir, &log), [UNKNOWN_WRITER, 3]);
 }
 
 /// A record whose writer the sender did not know is stamped
@@ -937,7 +787,7 @@ async fn a_leader_is_refused_until_its_start_is_recorded() {
 #[tokio::test]
 async fn unknown_writers_leave_the_floor_where_it_was() {
     let dir = tempdir().expect("dir");
-    let log = v9_log(&dir).await;
+    let log = stamping_log(open_log(&dir)).await;
     let unknown = || WrittenBy::Writers(vec![run(UNKNOWN_WRITER, 0)]);
     copy_in(&log, 1, &names(0, 1), unknown())
         .await
@@ -956,10 +806,7 @@ async fn unknown_writers_leave_the_floor_where_it_was() {
     let log = reopen(&dir, log).await;
     let refused = copy_in(&log, 5, &names(4, 1), below()).await.err();
     assert_below(refused, 4, 5);
-    assert_eq!(
-        read_generations(&log, 1).await,
-        [Some(0), Some(5), Some(0), Some(0)]
-    );
+    assert_eq!(read_generations(&log, 1).await, [0, 5, 0, 0]);
 
     // A cut that leaves an unknown writer newest finds the known one before.
     log.roll_now().await.expect("roll");
@@ -976,8 +823,5 @@ async fn unknown_writers_leave_the_floor_where_it_was() {
         .await
         .expect("at or above the floor");
     let log = reopen(&dir, log).await;
-    assert_eq!(
-        read_generations(&log, 1).await,
-        [Some(0), Some(5), Some(0), Some(0), Some(0), Some(6)]
-    );
+    assert_eq!(read_generations(&log, 1).await, [0, 5, 0, 0, 0, 6]);
 }

@@ -181,7 +181,7 @@ tests for the move:
 Nothing openraft can use. `RaftLog` is a `DiskLog` read as an openraft log
 (`raft_log.rs:132` `RaftLog`, `raft_log.rs:190` `DiskLog`). The
 `AppendOnlyLog` trait has one implementation, the disk log
-(`felix-storage/src/log.rs:28` `AppendOnlyLog`), and `RaftLog` holds the
+(`felix-storage/src/log.rs:26` `AppendOnlyLog`), and `RaftLog` holds the
 concrete type, not the trait.
 
 The memory filesystem the issue names, `fs/mem.rs`, is the simulator's. It
@@ -490,12 +490,13 @@ costs.
 
 ### Memory and tasks
 
-An idle Raft member measures 115 KB on the pinned openraft, against a budget
-of 160 KiB, and that budget is what a 5,000-member-per-broker gate rests on
-(`raft_memory.rs:144-149` `MEMBER_BUDGET`):
+An idle Raft member measures about 87 KB in Linux CI on the pinned openraft.
+The test sets a 96 KB budget (`raft_memory.rs:144-150` `MEMBER_BUDGET`), which
+is a drift alarm: it is asserted only on Linux, and the release gate's row 10
+(250 MB over v0.7.3 at 1,500 members a broker) is the real bound:
 
 > `an_idle_member_stays_within_the_designs_memory`: 40 groups on three
-> brokers, each member under the budget.
+> brokers, each member under the drift alarm.
 
 At that cost a 48-shard in-memory stream is about 5.4 MB of members across
 the cluster, and a broker owning 1,000 memory shards (a few hundred

@@ -36,13 +36,7 @@ static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub(crate) struct SealedEntry {
     pub(crate) descriptor: SegmentDescriptor,
-    /// A v3 segment, which may hold producer marks. A v2 one cannot, so a
-    /// rebuild of producer state never has to read it.
-    pub(crate) holds_marks: bool,
-    /// A v7 segment, which may hold trim records. An older one cannot, so a
-    /// rebuild of the head floor never has to read it.
-    pub(crate) holds_trims: bool,
-    /// The generation of its last record, `None` before v9: the floor for
+    /// The generation of its last record of a known writer: the floor for
     /// the segment after it when a truncation empties that one.
     pub(crate) last_generation: Option<u64>,
     key: u64,
@@ -52,11 +46,9 @@ pub(crate) struct SealedEntry {
 }
 
 impl SealedEntry {
-    pub(crate) fn new(descriptor: SegmentDescriptor, holds_marks: bool, holds_trims: bool) -> Self {
+    pub(crate) fn new(descriptor: SegmentDescriptor) -> Self {
         Self {
             descriptor,
-            holds_marks,
-            holds_trims,
             last_generation: None,
             key: NEXT_KEY.fetch_add(1, Ordering::Relaxed),
             forgotten: Arc::new(AtomicBool::new(false)),
@@ -166,13 +158,11 @@ impl SealedLocator {
                 if let Err(err) = outcome.index.persist(&index_path) {
                     tracing::warn!(shard = label, segment = id, error = %err, "could not rewrite a sealed segment's index");
                 }
-                if outcome.header.holds_generations()
-                    && let Err(err) = outcome.known.persist(
-                        &self.dir.join(crate::segment::known::known_file_name(id)),
-                        base_offset,
-                        outcome.valid_bytes,
-                    )
-                {
+                if let Err(err) = outcome.known.persist(
+                    &self.dir.join(crate::segment::known::known_file_name(id)),
+                    base_offset,
+                    outcome.valid_bytes,
+                ) {
                     tracing::warn!(shard = label, segment = id, error = %err, "could not rewrite a sealed segment's known generations");
                 }
                 outcome.index

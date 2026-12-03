@@ -599,7 +599,7 @@ impl Fixture {
             })
             .collect();
         let appended = log
-            .append_v9_for_tests(&records, 1)
+            .append_at_generation_for_tests(&records, 1)
             .await
             .expect("v9 append");
         self.broker

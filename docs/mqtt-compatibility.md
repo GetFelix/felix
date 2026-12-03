@@ -255,9 +255,9 @@ retain flag is not stored yet, because retained messages are not supported.
 
 Storing headers needs the broker to accept record headers. A broker with
 `FELIX_RECORD_HEADERS=false`, or a cluster whose brokers have not all finalized
-`record_headers`, refuses every MQTT publish (see the table below). The first
-MQTT publish to a mounted stream is also what moves that stream's logs to
-storage format v8; mounting the stream is the explicit step that opts in. See
+`record_headers`, refuses every MQTT publish (see the table below). Every MQTT
+message carries headers, so mounting a stream is the explicit step that opts
+it in to storing them. See
 [upgrades](https://docs.getfelix.dev/deployment/upgrades/).
 
 ### Answers

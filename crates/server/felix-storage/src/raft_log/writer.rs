@@ -27,7 +27,7 @@ use crate::log::{
     AppendOnlyLog, AppendRecord, Epoch, LogRecord, Offset, RecordMark, UNKNOWN_WRITER, WrittenBy,
 };
 use crate::raft_copy::VoteMark;
-use crate::segment::{GENERATION_VERSION, SEGMENT_HEADER_LEN, record_header_len};
+use crate::segment::{RECORD_HEADER_LEN, SEGMENT_HEADER_LEN};
 use crate::{DiskLog, StorageError};
 
 impl<C, K> RaftLogStorage<C> for RaftLog<C, K>
@@ -166,7 +166,7 @@ where
             .config()
             .segment_size_bytes
             .saturating_sub(SEGMENT_HEADER_LEN);
-        let record_header = record_header_len(GENERATION_VERSION);
+        let record_header = RECORD_HEADER_LEN;
         // Only an append larger than a segment fills `earlier`.
         let mut earlier: Vec<Batch> = Vec::new();
         let entries = entries.into_iter();
@@ -662,7 +662,7 @@ impl Batch {
                     mark: record.mark,
                     publisher: record.publisher,
                     headers: record.headers,
-                    generation: Some(generation),
+                    generation,
                 }
             })
     }
