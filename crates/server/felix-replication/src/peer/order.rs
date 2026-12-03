@@ -70,6 +70,8 @@ impl Order {
     }
 
     /// Whether `number` may go, or else what to wait on before asking again.
+    // Only the Raft runtime waits on a turn.
+    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     fn ready(&self, key: u64, number: u64) -> Result<(), Arc<Notify>> {
         match self.lines.lock().get(&key) {
             Some(line) if line.serving < number => Err(Arc::clone(&line.moved)),
@@ -87,6 +89,7 @@ pub struct Turn {
 
 impl Turn {
     /// Waits until every turn of this key taken before this one has ended.
+    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     pub(crate) async fn wait(&self) {
         loop {
             let moved = match self.order.ready(self.key, self.number) {
