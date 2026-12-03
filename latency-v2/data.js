@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796320624520,
+  "lastUpdate": 1796321172200,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -100188,6 +100188,72 @@ window.BENCHMARK_DATA = {
             "range": "769.89",
             "unit": "us",
             "extra": "trials: 5\nmedian: 491.00\nmean: 912.40\nstdev: 769.89\ncv: 84.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fe2cf48fb7209be33bef77b1198dd82b0eaa65ec",
+          "message": "fix(broker): a follower subscriber catches up from the log instead of dropping a backlog (#2946) (#3588)\n\n* fix(broker): a follower's log pass waits for a reader that keeps up (#2946)\n\nA broker that follows a Raft shard delivers from its member's log, one\npass per commit move, and a pass hands over everything applied since the\nlast. After the follower lags (under Quorum the leader commits with the\nother follower), that backlog went into DropNew queues at memory speed,\nso a subscriber that drained faster than the stream grew still\noverflowed and ended with subscription_lagged.\n\nThe pass now waits for room in a full DropNew or DropOld queue while\npasses have been finding one full for under LOG_FULL_GRACE (1 s); the\nclock resets at the first batch every queue had room for. Past it the\npass drops as a leader does. A term that wants to open still waits at\nmost FULL_GRACE. Block is unchanged.\n\nSpec-Unaffected: delivery pacing on a follower's broker; Raft log, commit and delivery order are unchanged.\n\n* fix(broker): a follower's full subscriber catches up from the log (#2946)\n\nA follower's pass hands its subscribers everything the member applied\nsince the last pass, so after the member lagged a whole backlog hit the\nDropNew queues at once and a reader that kept up still overflowed and\nended with subscription_lagged.\n\nThe previous attempt made the pass wait up to a second on a full queue,\nwhich held every other subscriber of the stream and the history readers\nbehind one slow reader. This replaces it. The pass never waits: a full\nDropNew or DropOld subscriber leaves the pass at that batch, and a task of\nits own reads the member's log from the offset it missed, waiting only on\nthat subscriber's queue. It reads only below the ring's sequence, which the\npass moves up to the read bound, so it delivers only committed records.\nOnce it has queued everything below the sequence it rejoins under the ring\nlock by setting a per-subscriber live_from offset; the pass offers it only\nbatches from there on, so each offset reaches it once and in order.\n\nA catch-up that finds no room for one batch for 5 s gives up: the\nsubscriber lags at its cursor and the pass serves it again from the tail.\nA move or deletion during a catch-up records the lag at the cursor, so the\nreader resumes there and not at the tail. Leader subscribers are unchanged.\n\nSpec-Unaffected: per-subscriber delivery pacing on a follower's broker; Raft log, commit, read bound and delivery order are unchanged.",
+          "timestamp": "2026-12-03T17:47:05Z",
+          "tree_id": "17358e852acf8035505c312aaf7c501109acd1cd",
+          "url": "https://github.com/GetFelix/felix/commit/fe2cf48fb7209be33bef77b1198dd82b0eaa65ec"
+        },
+        "date": 1796321150111,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 115,
+            "range": "1.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 115.00\nmean: 115.40\nstdev: 1.52\ncv: 1.31%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 161,
+            "range": "7.99",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 161.00\nmean: 162.40\nstdev: 7.99\ncv: 4.92%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 217,
+            "range": "20.79",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 217.00\nmean: 228.60\nstdev: 20.79\ncv: 9.10%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 156,
+            "range": "1.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 156.00\nmean: 156.60\nstdev: 1.52\ncv: 0.97%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 323,
+            "range": "23.53",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 323.00\nmean: 330.40\nstdev: 23.53\ncv: 7.12%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 521,
+            "range": "420.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 521.00\nmean: 668.80\nstdev: 420.10\ncv: 62.81%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
