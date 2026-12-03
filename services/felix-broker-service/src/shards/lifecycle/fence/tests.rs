@@ -150,3 +150,63 @@ async fn a_held_place_is_rechecked_against_the_lease_at_the_claim() {
         Some(Fenced::LeaseLapsed)
     );
 }
+
+/// A write claimed under the lease and answered after it lapsed may be in the
+/// log of a broker a successor has replaced, so it is not acknowledged: the
+/// answer says its outcome is unknown.
+#[tokio::test]
+async fn a_lease_that_lapses_between_the_claim_and_the_answer_leaves_the_outcome_unknown() {
+    let fence = Arc::new(ShardFence::default());
+    let stream = key(ShardKind::Stream);
+    fence.open(&stream, 1);
+    let lease = Arc::new(LeaseState::new(std::time::Duration::from_secs(60)));
+    lease.renew();
+    fence.bind_lease(Arc::clone(&lease));
+    let ingress = IngressRouter::new(
+        Arc::new(felix_router::ShardRouter::new(
+            "broker-a",
+            "us-west-2",
+            felix_router::RegionRouter::new("us-west-2".to_string()),
+        )),
+        Arc::clone(&fence),
+    );
+
+    let mut held = None;
+    let claimed = enter_or_keep(&mut held, Some(&ingress), Some(&stream), 1).expect("leased");
+    let answered = answer(
+        Some(&ingress),
+        Some(&stream),
+        1,
+        Ok::<u64, anyhow::Error>(7),
+    );
+    assert_eq!(answered.expect("lease held"), 7);
+
+    lease.surrender();
+    let answered = answer(
+        Some(&ingress),
+        Some(&stream),
+        1,
+        Ok::<u64, anyhow::Error>(8),
+    );
+    drop(claimed);
+    let err = answered.expect_err("acknowledged after the lease lapsed");
+    assert!(
+        matches!(
+            err.downcast_ref::<CommitError>(),
+            Some(CommitError::LeadershipLost { .. })
+        ),
+        "{err:#}"
+    );
+    assert_eq!(
+        crate::serving::quic::client_error::ClientError::from_anyhow(&err).code(),
+        &felix_wire::ErrorCode::LeadershipLost,
+        "a client hears that the outcome is unknown"
+    );
+    assert_eq!(
+        fence.answer_lease().err(),
+        Some(CommitError::LeadershipLost {
+            what: "write",
+            detail: "this broker's control-plane lease lapsed",
+        })
+    );
+}

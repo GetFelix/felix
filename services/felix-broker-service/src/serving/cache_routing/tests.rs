@@ -436,6 +436,27 @@ mod fence {
         );
     }
 
+    /// A put that reached the store under the lease, whose lease lapsed
+    /// before the answer, may be missing from a successor's copy: its outcome
+    /// is unknown, and it is not acknowledged.
+    #[tokio::test]
+    async fn a_cache_put_whose_lease_lapses_before_the_answer_is_not_acknowledged() {
+        let leader = Leader::start().await;
+        let lease = leader.hold_lease();
+        leader.ingress.fence().lapse_lease_at_answer();
+
+        let unknown = cache_op(&leader, put_request(Bytes::from_static(b"v1"), None))
+            .await
+            .expect_err("acknowledged after the lease lapsed");
+        assert_eq!(unknown.code(), &felix_wire::ErrorCode::LeadershipLost);
+
+        lease.renew();
+        let unknown = counter_op(&leader, CacheRequest::CounterAdd { delta: 5 })
+            .await
+            .expect_err("a counter add acknowledged after the lease lapsed");
+        assert_eq!(unknown.code(), &felix_wire::ErrorCode::LeadershipLost);
+    }
+
     /// A cache write to the old owner between the fence and the cut-over is
     /// held, then sent to the new owner rather than refused.
     #[tokio::test]
