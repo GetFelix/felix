@@ -560,3 +560,98 @@ fn path_in(dir: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests;
+
+/// A Raft vote kept in a ballot file alone, for a log that keeps no
+/// `replica` state. The same file, format and rules as [`DiskLog::save_vote`].
+#[cfg(feature = "raft")]
+#[derive(Debug, Default)]
+pub(crate) struct VoteFile {
+    accepted: Accepted,
+}
+
+#[cfg(feature = "raft")]
+impl VoteFile {
+    /// The vote in `dir`'s ballot, if one was saved.
+    pub(crate) fn open(dir: &Path) -> Result<Self> {
+        let accepted = match load(dir)? {
+            Some(ballot) => Accepted {
+                generation: ballot.generation,
+                committed: ballot.committed && !ballot.leader.is_empty(),
+                leader: Some(Arc::<str>::from(ballot.leader)),
+            },
+            None => Accepted::default(),
+        };
+        Ok(Self { accepted })
+    }
+
+    pub(crate) fn accepted(&self) -> (u64, Option<Arc<str>>, bool) {
+        let accepted = &self.accepted;
+        (
+            accepted.generation,
+            accepted.leader.clone(),
+            accepted.committed,
+        )
+    }
+
+    /// Save the vote for `leader` at `generation`, synced, unless the
+    /// ballot already holds it. Refused, with nothing written, as
+    /// [`DiskLog::save_vote`] refuses it.
+    pub(crate) fn save(
+        &mut self,
+        dir: &Path,
+        label: &str,
+        generation: u64,
+        leader: &str,
+        committed: bool,
+    ) -> Result<()> {
+        let refused = |why: String| {
+            Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{label}: {why}"),
+            )))
+        };
+        if leader.is_empty() {
+            return refused(format!("a vote at generation {generation} names no leader"));
+        }
+        let held = &self.accepted;
+        if held.generation == generation
+            && held.leader.as_deref() == Some(leader)
+            && held.committed
+            && !committed
+        {
+            return refused(format!(
+                "the vote for {leader} at generation {generation} is already committed"
+            ));
+        }
+        let found = if committed && adopts(held, generation, leader) {
+            None
+        } else {
+            check(held, generation, Some(leader), committed)
+        };
+        match found {
+            Some(GenerationCheck::Raised | GenerationCheck::Current) => Ok(()),
+            Some(GenerationCheck::Superseded { accepted }) => refused(format!(
+                "a vote at generation {generation} is behind the one held at {accepted}"
+            )),
+            Some(GenerationCheck::Promised { leader: held }) => refused(format!(
+                "a vote for {leader} at generation {generation} follows one for {held:?}"
+            )),
+            None => {
+                store(
+                    dir,
+                    &Ballot {
+                        generation,
+                        leader: leader.to_owned(),
+                        committed,
+                    },
+                )?;
+                self.accepted = Accepted {
+                    generation,
+                    leader: Some(Arc::from(leader)),
+                    committed,
+                };
+                Ok(())
+            }
+        }
+    }
+}
