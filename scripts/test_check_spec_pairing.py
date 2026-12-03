@@ -70,7 +70,7 @@ class Modelled(unittest.TestCase):
         self.assertFalse(sp.modelled("crates/server/felix-common/src/fleet_other.rs"))
 
     def test_hybrid_only_paths_not_modelled(self):
-        # Their model, FelixShard, is deleted; hybrid is frozen.
+        # The hybrid's model is deleted and its code is gone or frozen.
         for path in (
             "crates/server/felix-replication/src/promotion.rs",
             "crates/server/felix-storage/src/disk_log/ballot.rs",

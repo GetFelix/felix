@@ -18,6 +18,12 @@ use crate::segment::frame::{
 };
 use crate::{Corruption, Result, StorageError};
 
+/// The last frame of a sealed segment whose tail checked out.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameTail {
+    pub last: FrameHeader,
+}
+
 /// Reads frames from one segment.
 #[derive(Debug)]
 pub struct FrameReader {
@@ -69,6 +75,96 @@ impl FrameReader {
             position += header.total_len;
         }
         Ok(None)
+    }
+
+    /// The frames with Raft indexes in `from..until`, in order, looking no
+    /// further than byte `end`.
+    pub fn read_index_range(
+        &self,
+        index: &FrameIndex,
+        from: u64,
+        until: u64,
+        end: u64,
+    ) -> Result<Vec<Frame>> {
+        let mut cursor = SegmentCursor::ending_at(&self.file, end);
+        let mut position = self.start(&mut cursor, index.seek_index(from), end);
+        let mut frames = Vec::new();
+        while position < end {
+            let header = self.header_at(&mut cursor, position)?;
+            if header.index >= until {
+                break;
+            }
+            if header.index >= from {
+                frames.push(self.body_at(&mut cursor, header, position)?);
+            }
+            position += header.total_len;
+        }
+        Ok(frames)
+    }
+
+    /// Where the frame with Raft index `raft_index` starts, or `None` when
+    /// no frame below byte `end` has it.
+    pub fn position_of(
+        &self,
+        index: &FrameIndex,
+        raft_index: u64,
+        end: u64,
+    ) -> Result<Option<u64>> {
+        let mut cursor = SegmentCursor::ending_at(&self.file, end);
+        let mut position = self.start(&mut cursor, index.seek_index(raft_index), end);
+        while position < end {
+            let header = self.header_at(&mut cursor, position)?;
+            if header.index == raft_index {
+                return Ok(Some(position));
+            }
+            if header.index > raft_index {
+                break;
+            }
+            position += header.total_len;
+        }
+        Ok(None)
+    }
+
+    /// Check a sealed segment's frames after its last index entry, each
+    /// whole and in order, up to byte `end`, and return its last frame.
+    /// `None` when the walk does not end exactly at `end` or the index entry
+    /// does not match its frame: the caller then scans the whole segment,
+    /// which gives the verdict.
+    pub fn check_tail(&self, index: &FrameIndex, end: u64) -> Result<Option<FrameTail>> {
+        let mut cursor = SegmentCursor::ending_at(&self.file, end);
+        let Some(entry) = index.entries().last().copied() else {
+            return Ok(None);
+        };
+        if self.start(&mut cursor, Some(entry), end) != entry.position {
+            return Ok(None);
+        }
+        let mut position = entry.position;
+        let mut last: Option<FrameHeader> = None;
+        while position < end {
+            let Ok(header) = self.header_at(&mut cursor, position) else {
+                return Ok(None);
+            };
+            if let Some(before) = last {
+                let follows = header.index == before.index + 1
+                    && before
+                        .end_offset()
+                        .is_some_and(|end| header.base_offset >= end)
+                    && header.generation >= before.generation;
+                if !follows {
+                    return Ok(None);
+                }
+            }
+            if position + header.total_len > end
+                || self.body_at(&mut cursor, header, position).is_err()
+            {
+                return Ok(None);
+            }
+            position += header.total_len;
+            last = Some(header);
+        }
+        Ok(last
+            .filter(|_| position == end)
+            .map(|last| FrameTail { last }))
     }
 
     /// Frames holding records at `offset` and after, up to about `max_bytes`

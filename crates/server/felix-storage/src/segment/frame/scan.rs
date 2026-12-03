@@ -14,7 +14,7 @@ use crate::log::{Offset, SegmentId};
 use crate::segment::cursor::SegmentCursor;
 use crate::segment::frame::index::{FrameIndex, FrameIndexEntry, Spacing};
 use crate::segment::frame::{
-    FRAME_HEADER_LEN, FRAME_LEN_MASK, FRAME_SEGMENT_HEADER_LEN, FrameSegmentHeader,
+    FRAME_HEADER_LEN, FRAME_LEN_MASK, FRAME_SEGMENT_HEADER_LEN, FrameHeader, FrameSegmentHeader,
     decode_frame_after, decode_frame_header, header_len_of,
 };
 use crate::segment::scan::{TailRepair, TornTail, is_zero_filled_tail};
@@ -39,6 +39,9 @@ pub struct FrameScan {
     pub torn_tail: Option<TornTail>,
     /// The generation of the last whole frame.
     pub last_generation: Option<u64>,
+    /// The header of the last whole frame, from which the Raft log derives
+    /// the next entry's base offset.
+    pub last_header: Option<FrameHeader>,
     pub(crate) spacing: Spacing,
 }
 
@@ -76,6 +79,7 @@ pub fn scan_frames(
         index: FrameIndex::new(&header),
         torn_tail: None,
         last_generation: None,
+        last_header: None,
         spacing: Spacing::new(index_spacing_bytes),
     };
 
@@ -178,6 +182,7 @@ pub fn scan_frames(
         scan.next_offset = end_offset;
         scan.frame_count += 1;
         scan.last_generation = Some(frame.generation);
+        scan.last_header = Some(frame);
     }
     Ok(scan)
 }

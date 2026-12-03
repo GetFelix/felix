@@ -179,7 +179,7 @@ tests for the move:
 ### What exists
 
 Nothing openraft can use. `RaftLog` is a `DiskLog` read as an openraft log
-(`raft_log.rs:130` `RaftLog`, `raft_log.rs:188` `DiskLog`). The
+(`raft_log.rs:132` `RaftLog`, `raft_log.rs:190` `DiskLog`). The
 `AppendOnlyLog` trait has one implementation, the disk log
 (`felix-storage/src/log.rs:28` `AppendOnlyLog`), and `RaftLog` holds the
 concrete type, not the trait.

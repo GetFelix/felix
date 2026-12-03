@@ -331,8 +331,8 @@ async fn a_failure_shows_up_in_one_sweep_past_the_timeout() {
 }
 
 /// The margin is what separates a broker giving up its lease from its shards
-/// being handed on. Down at the timeout alone, TLA+ finds two leaders under
-/// drift (`FelixShardThinMargin`, and `FelixShardRealMargins` without it).
+/// being handed on. Down at the timeout alone, a node could be handed on while
+/// its clock still has it serving.
 #[tokio::test]
 async fn a_silent_broker_outlives_the_timeout_by_the_regrant_margin() {
     let store = store_with_node().await;
