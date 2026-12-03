@@ -209,6 +209,39 @@ mod engine_log {
         (broker, bounds)
     }
 
+    /// Await `work`, which waits on the log's append thread, with a paused
+    /// clock held still. Tokio cannot see that thread, so a runtime waiting
+    /// on it looks idle and auto-advance fires whatever timer is next, such
+    /// as a reader's 5 s deadline (#3604). A blocking task in flight stops
+    /// auto-advance.
+    async fn clock_held<T>(work: impl std::future::Future<Output = T>) -> T {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let held = tokio::task::spawn_blocking(move || {
+            let _ = wait.recv();
+        });
+        let out = work.await;
+        drop(done);
+        held.await.expect("held");
+        out
+    }
+
+    /// **A wait on a thread tokio cannot see does not run a paused clock
+    /// past a deadline (#3604).** The reply comes after 20 ms of real time,
+    /// before a 5 s timer that auto-advance alone would fire first.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_clock_waits_for_an_untracked_thread() {
+        let (reply, replied) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = reply.send(());
+        });
+        tokio::select! {
+            biased;
+            replied = clock_held(replied) => replied.expect("replied"),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("the clock ran on"),
+        }
+    }
+
     /// The engine's log with `records` entries written, committed or not.
     async fn engine_log(dir: &std::path::Path, records: usize) -> StreamLog {
         let log = StreamLog::from_log(DiskLog::open(dir, "orders", config()).expect("log"));
@@ -217,8 +250,7 @@ mod engine_log {
         }
         let payloads: Vec<Bytes> = (0..records).map(|n| Bytes::from(n.to_string())).collect();
         let order = Arc::new(CommitSequencer::new(0));
-        let (pending, _turn) = log
-            .begin_append(&payloads, &[], None, 1, &order)
+        let (pending, _turn) = clock_held(log.begin_append(&payloads, &[], None, 1, &order))
             .await
             .expect("append");
         log.commit(&pending).await.expect("commit");
@@ -497,8 +529,7 @@ mod engine_log {
             .collect();
         let tail = log.tail_offset().await.expect("tail");
         let order = Arc::new(CommitSequencer::new(tail));
-        let (pending, _turn) = log
-            .begin_append(&payloads, &[], None, at, &order)
+        let (pending, _turn) = clock_held(log.begin_append(&payloads, &[], None, at, &order))
             .await
             .expect("append");
         log.commit(&pending).await.expect("commit");
@@ -626,16 +657,15 @@ mod engine_log {
             ),
             (&["c"][..], &two, None),
         ] {
-            let (pending, _turn) = log
-                .begin_append(
-                    &payloads(records),
-                    &vec![Some(publisher.clone()); records.len()],
-                    headers.as_deref(),
-                    1,
-                    &order,
-                )
-                .await
-                .expect("append");
+            let (pending, _turn) = clock_held(log.begin_append(
+                &payloads(records),
+                &vec![Some(publisher.clone()); records.len()],
+                headers.as_deref(),
+                1,
+                &order,
+            ))
+            .await
+            .expect("append");
             log.commit(&pending).await.expect("commit");
         }
 
@@ -1590,10 +1620,10 @@ mod engine_log {
     /// Append record `n` (payload `n`) as a publish of its own, as the engine would.
     async fn append_numbered(log: &StreamLog, n: u64) {
         let order = Arc::new(CommitSequencer::new(n));
-        let (pending, _turn) = log
-            .begin_append(&[Bytes::from(n.to_string())], &[], None, n + 1, &order)
-            .await
-            .expect("append");
+        let (pending, _turn) =
+            clock_held(log.begin_append(&[Bytes::from(n.to_string())], &[], None, n + 1, &order))
+                .await
+                .expect("append");
         log.commit(&pending).await.expect("commit");
     }
 
