@@ -908,8 +908,10 @@ fi
 # build box.
 # FelixRaftPipeline (157M distinct, 3 h 25 min on a CI runner) and
 # FelixRaftPipelineWide (165M, 3 h 37 min) run nightly (tla-walk.yml).
-# FelixRaftPipelineCrash did not finish in five hours at three sends, so CI
-# checks only FelixRaftPipelineCrashSmall.
+# FelixRaftPipelineCrash did not finish in five hours at three sends. CI
+# checks FelixRaftPipelineCrashSmall (one term, 7.8M distinct, 10 minutes)
+# and, nightly, FelixRaftPipelineCrashBlank (no write, two terms, 103M, 1 h
+# 12 min; run 47049853484).
 # FelixRaftPlacementFull (160 minutes on a CI runner), its one-change-of-term
 # sibling FelixRaftPlacementFullC1 (52 minutes), FelixRaftPlacementRewindSpare
 # (176 minutes) and FelixRaftPlacementDirectTerms (4 h 49 min) run nightly
@@ -950,6 +952,7 @@ fi
 # A configuration missing here weighs one, so it is never left to
 # `--plan-heavy`: give a new heavy one its weight.
 weights=(
+  "FelixRaftPipelineCrashSmall 10"
   "FelixRaftCacheFullCr0 8"
   "FelixRaftCacheFullSn0 2"
   "FelixRaftReformKeptOldKept 29"

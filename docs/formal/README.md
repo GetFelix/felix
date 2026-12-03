@@ -125,8 +125,9 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftPipelineEveryConflict.cfg` | the client passes on a refusal behind an acknowledgement | violate `ConflictAboveMatch` |
 | `FelixRaftPipelineReachTwo.cfg` | reachability: two appends in flight on one lane | violate `NeverTwoInFlight` |
 | `FelixRaftPipelineReachQuiet.cfg` | reachability: a session ends on a refusal that openraft is not given | violate `NeverQuietEnd` |
-| `FelixRaftPipelineCrash.cfg` | three sends and one crash that drops a broker's unsynced entries and the answers waiting on them | no violation in five hours, 460M distinct, unfinished; CI checks `FelixRaftPipelineCrashSmall.cfg` instead |
-| `FelixRaftPipelineCrashSmall.cfg` | the crash configuration with two sends | pass the same |
+| `FelixRaftPipelineCrash.cfg` | three sends and one crash that drops a broker's unsynced entries and the answers waiting on them | no violation in five hours, 460M distinct, unfinished; CI checks the two below instead |
+| `FelixRaftPipelineCrashSmall.cfg` | the crash configuration with one term | pass the same (7.8M distinct, 10 minutes) |
+| `FelixRaftPipelineCrashBlank.cfg` | the crash configuration with no client write | pass the same (103M distinct, 1 h 12 min on a CI runner); checked nightly, not on pull requests |
 | `FelixRaftPipelineCrashSmallAckUnsynced.cfg` | `FelixRaftPipelineCrashSmall.cfg` with a follower that answers before its sync | violate `AckedSurvive` |
 | `FelixRaftPipelineCrashAckUnsynced.cfg` | a follower answers an append before its sync, and a crash drops the entry | violate `AckedSurvive` |
 | `FelixRaftElectLiveFaultsSlack.cfg` | `FelixRaftElectLiveFaults.cfg` with nine terms | pass the same and `TermsLeft` (the same 587k states) |
@@ -1201,7 +1202,12 @@ append once its entries are synced, and a crash keeps only the synced prefix
 and the term, so a window's later appends can reach a follower that has lost
 the earlier ones (`FelixRaftPipelineCrash.cfg`). A follower that answers
 before its sync loses an acknowledged entry
-(`FelixRaftPipelineCrashAckUnsynced.cfg`). The model's follower may take an
+(`FelixRaftPipelineCrashAckUnsynced.cfg`). Both checked crash configurations
+reach the case the window adds: a follower crashes with two appends in
+flight to it, and the leader then resends an entry the crash dropped. A
+temporary invariant saying this never happens failed at three sends and held
+over the whole state space at two (run 47072518129), so both use three.
+The model's follower may take an
 append while earlier answers wait on a sync, in any delivery order. Felix's
 follower takes a leader's next append only after openraft has answered the
 one before, which is one of the behaviours the model checks.
