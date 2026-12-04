@@ -128,9 +128,9 @@ Progress:
   copying. The feed publishes routes and the servable set in one swap. The
   destination records `felix_broker_shard_move_seconds` and
   `felix_broker_shard_switchover_seconds`.
-  `a_move_switches_over_in_well_under_a_second` measures fence to first
-  accepted publish with every broker on the 2 s default interval: about
-  90 ms on a local debug build, against 8 s before.
+  A test measured fence to first accepted publish with every broker on the
+  2 s default interval: about 90 ms on a local debug build, against 8 s
+  before. It went with the hybrid, and no Raft test measures the switch-over.
 
 ### Phase 2: no refused publishes
 
@@ -245,7 +245,8 @@ conformance runner checks the frame on the wire, offered and not.
   back (phase 5).
 - **A bandwidth limit**, `FELIX_SHARD_MOVE_BYTES_PER_SEC`, a token bucket per
   leader over its copies to move destinations, applied only to a destination
-  the quorum does not need and never to the remainder after the fence.
+  the quorum does not need and never to the remainder after the fence. Retired with the hybrid, as was the move timeout above: a Raft
+  move's destination is sent a snapshot, and no limit applies to it.
 - `max_shards` is compared against roles, not leaders, when choosing a
   destination.
 - **The limits hold across instances.** Each write was conditional on its
@@ -395,7 +396,7 @@ Two more tests cover the ends of that bound. With sixteen `Quorum` shards
 stopping broker hands some shards off and still leads others when it gives
 up; those fail over once it exits, and every acknowledged record is read back
 from the new leaders exactly once, with no gap in any shard's offsets
-(`a_handoff_that_times_out_loses_no_acknowledged_record`). A lone broker
+(`a_raft_handoff_that_times_out_loses_no_quorum_record` on Raft). A lone broker
 stopped under per-message acks with `FELIX_ACK_ON_COMMIT=0` (acked once
 queued) has every acknowledged record on restart
 (`a_lone_broker_that_stops_keeps_what_it_acknowledged`). The claim is for
@@ -444,11 +445,12 @@ new owner leads only after the drained report, and that waits for the group
 cursors and dead letters to be on it, so a held ack applies on top of the
 copied state and is never applied on the old leader as well: the fence
 refused it there. A poll that is waiting for work when its shard leaves
-answers empty rather than with an error. `handoff::writes_of_every_kind_through_a_move_are_never_refused`
-runs cache puts and deletes, counter adds, publishes and a group's polls and
-acks through a move: nothing is refused, every acknowledged cache write reads
-back, the counter equals the acknowledged adds, and the group finishes every
-record once. Without the change it sees hundreds of refused cache writes and
+answers empty rather than with an error. A hybrid test, since deleted, ran
+cache puts and deletes, counter adds, publishes and a group's polls and acks
+through a move: nothing is refused, every acknowledged cache write reads back,
+the counter equals the acknowledged adds, and the group finishes every record
+once. On Raft, `a_raft_hand_over_keeps_every_kind_of_acknowledged_write` checks
+the same writes through a hand-over, without the no-refusal claim. Without the change it sees hundreds of refused cache writes and
 counter adds and a few refused group operations.
 
 The test also found writes refused before any fence. A drain made the

@@ -826,8 +826,7 @@ fn assert_each_once(owed: &[Vec<u8>], read: &[ShardRecords]) {
     );
 }
 
-/// **A Raft broker whose handoff times out loses no `Quorum` record.** The
-/// Raft half of [`a_handoff_that_times_out_loses_no_acknowledged_record`].
+/// **A Raft broker whose handoff times out loses no `Quorum` record.**
 /// Sixteen `Quorum` shards, three copies each, on four brokers fsyncing on
 /// commit. The broker leading the most shards gets 1.5 s to hand off, and
 /// no placement pass runs in that time: on Raft a pass renames leaders in

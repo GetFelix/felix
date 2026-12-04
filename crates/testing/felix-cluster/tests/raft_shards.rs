@@ -3595,9 +3595,8 @@ fn a_counter_add_applied_twice_is_seen_in_its_sum() {
 /// add was applied exactly once when acknowledged and at most once when in
 /// doubt (each add has its own amount, so its sum says which landed and
 /// how often: the counter API has no idempotency key), and no record the
-/// group finished with an acknowledged ack is handed out again. The Raft
-/// half of `queues/handoff.rs`'s `writes_of_every_kind_through_a_move_are_never_refused`,
-/// without its no-refusal claim.
+/// group finished with an acknowledged ack is handed out again. It does not
+/// claim that nothing is refused during the hand-over.
 #[tokio::test]
 #[serial]
 async fn a_raft_hand_over_keeps_every_kind_of_acknowledged_write() {

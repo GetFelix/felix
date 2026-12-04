@@ -64,7 +64,6 @@ jobs:
 
   groups:
     uses: ./.github/workflows/gate-groups.yml
-    with:
 
   report:
     needs: [history, perf, failover, groups]

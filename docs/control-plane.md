@@ -1909,9 +1909,6 @@ topped up.
 Everything a replacement needs is in the assignment and its stored target, so
 it survives a control-plane restart or a change of placement lease holder.
 
-The copy's bandwidth is limited on the broker that sends it: see
-`FELIX_SHARD_MOVE_BYTES_PER_SEC` in the broker configuration.
-
 | Metric | Meaning |
 | --- | --- |
 | `felix_shard_move_steps_total{step}` | move steps written: `raft_leader` (a Raft shard's leader named another member), `raft_leader_landed` and `raft_leader_timed_out` (an operator's move of a Raft shard's leader within its set landed, or was given up after two minutes), `raft_top_up` (a member added to a Raft shard's set short of its factor), `raft_fill` (a Raft shard placed short, whose group never formed, written in full), `raft_move_dropped` (a stale move record on a Raft shard dropped), an operator's `discard` (a Raft shard's log abandoned), `owner_released` (an in-memory shard released from an owner that is up) and `owner_replaced` (an in-memory shard's successor named once its old owner reported it closed) |
