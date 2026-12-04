@@ -191,10 +191,6 @@ async fn pass_keeping_out_of_ap(cluster: &Cluster, policy: &MovePolicy) -> Vec<S
 #[serial]
 #[tokio::test]
 async fn on_raft_a_lost_voter_is_replaced_only_across_a_bridge() {
-    if !felix_cluster::suite_runs_on_raft() {
-        eprintln!("skipped: the replacement checked here is a Raft membership change");
-        return;
-    }
     let mut cluster = Cluster::start(bridged()).await.expect("start cluster");
     let lost = "broker-0";
     let in_us = "broker-3";

@@ -102,12 +102,7 @@ async fn headers_published_through_a_forward_survive_the_leader() {
     .expect("start cluster");
     cluster
         .finalize_fleet_features(
-            // A Raft group gates headers on its own feature as well.
-            if felix_cluster::suite_runs_on_raft() {
-                &["record_headers", "raft_record_headers"][..]
-            } else {
-                &["record_headers"][..]
-            },
+            &["record_headers", "raft_record_headers"],
             Duration::from_secs(30),
         )
         .await

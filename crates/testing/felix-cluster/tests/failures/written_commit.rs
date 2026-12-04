@@ -33,10 +33,6 @@ async fn summed(cluster: &Cluster, name: &str) -> f64 {
 #[serial]
 #[tokio::test]
 async fn a_periodic_raft_member_leaves_the_fsync_to_the_tick() {
-    if !felix_cluster::suite_runs_on_raft() {
-        eprintln!("skipped: a Raft-only check");
-        return;
-    }
     leaves_the_fsync_to_the_tick(Vec::new()).await;
 }
 
@@ -45,10 +41,6 @@ async fn a_periodic_raft_member_leaves_the_fsync_to_the_tick() {
 #[serial]
 #[tokio::test]
 async fn a_periodic_raft_member_named_by_engine_leaves_the_fsync_to_the_tick() {
-    if !felix_cluster::suite_runs_on_raft() {
-        eprintln!("skipped: a Raft-only check");
-        return;
-    }
     leaves_the_fsync_to_the_tick(vec![("FELIX_SHARD_ENGINE".to_string(), "raft".to_string())])
         .await;
 }

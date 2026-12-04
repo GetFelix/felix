@@ -20,11 +20,6 @@ name: Gate - groups per broker
 on:
   workflow_dispatch:
     inputs:
-      engine:
-        description: "Replication engine under test"
-        type: choice
-        options: [raft]
-        default: raft
       baseline_ref:
         description: "Baseline tag or commit (the last v0.7.x release)"
         type: string
@@ -80,7 +75,6 @@ on:
         default: false
   workflow_call:
     inputs:
-      engine: { type: string, default: raft }
       baseline_ref: { type: string, default: "v0.7.3" }
       baseline_engine: { type: string, default: "" }
       rounds: { type: string, default: "1" }
@@ -169,7 +163,6 @@ jobs:
     steps:
       - name: Check the inputs
         env:
-          ENGINE: ${{ inputs.engine }}
           BASELINE: ${{ inputs.baseline_ref }}
           BASELINE_ENGINE: ${{ inputs.baseline_engine }}
           ROUNDS: ${{ inputs.rounds }}
@@ -185,29 +178,18 @@ jobs:
           [[ "$ROUNDS" =~ ^[1-9]$ ]] || { echo "rounds must be 1 to 9"; exit 1; }
           [[ "$BASELINE" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$ ]] || { echo "bad baseline ref"; exit 1; }
           [ "${NUMBERS%% *}" != "$(cut -d' ' -f2 <<<"$NUMBERS")" ] || { echo "small_members and members must differ"; exit 1; }
-          case "$ENGINE" in raft|hybrid) ;; *) echo "engine must be raft"; exit 1 ;; esac
-
-      - name: Not applicable to the hybrid
-        if: inputs.engine == 'hybrid'
-        run: |
-          mkdir -p gate-groups
-          jq -cn '{part: "groups", engine: "hybrid", status: "n/a", summary: "applies to the Raft engine only"}' > gate-groups/result.json
-          echo "### 6. Groups per broker: applies to the Raft engine only." | tee gate-groups/section.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/checkout@v7
-        if: inputs.engine == 'raft'
         with:
           persist-credentials: false
           fetch-depth: 0
 
       - name: Setup Rust
-        if: inputs.engine == 'raft'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.100.0"
 
       - name: Rust cache
-        if: inputs.engine == 'raft'
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
@@ -215,7 +197,6 @@ jobs:
             . -> /tmp/felix-gate-target-head
 
       - name: Build both sides
-        if: inputs.engine == 'raft'
         env:
           BASELINE: ${{ inputs.baseline_ref }}
         run: |
@@ -253,7 +234,6 @@ jobs:
           done
 
       - name: Measure the groups
-        if: inputs.engine == 'raft'
         env:
           SMALL: ${{ inputs.small_members }}
           LARGE: ${{ inputs.members }}
@@ -306,9 +286,9 @@ jobs:
           fi
 
       - name: Judge
-        if: inputs.engine == 'raft' && always()
+        if: always()
         env:
-          ENGINE: ${{ inputs.engine }}
+          ENGINE: raft
           SMALL: ${{ inputs.small_members }}
           LARGE: ${{ inputs.members }}
           SMALL_CPU: ${{ inputs.max_small_idle_cpu_percent }}
@@ -327,12 +307,12 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: gate-result-groups-${{ inputs.engine }}
+          name: gate-result-groups-raft
           path: gate-groups
           retention-days: 30
 
       - uses: actions/upload-artifact@v7
-        if: always() && inputs.engine == 'raft'
+        if: always()
         with:
           name: gate-groups-up-logs
           path: /tmp/felix-gate/up-logs
