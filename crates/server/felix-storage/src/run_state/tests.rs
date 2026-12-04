@@ -1462,26 +1462,28 @@ fn a_start_removes_the_retired_copy_trust_files_unread() {
     }
 }
 
-/// **A start on a root that still holds hybrid shard data leaves its
-/// `copy-trust` files as they are**: the broker refuses that root, and a
-/// rollback to 0.7 needs the marks in them.
+/// **A start on a root that still holds hybrid shard data, in any store,
+/// leaves its `copy-trust` files as they are**: the broker refuses that root,
+/// and a rollback to 0.7 needs the marks in them.
 #[cfg(feature = "raft")]
 #[test]
 fn a_start_on_a_hybrid_root_keeps_the_copy_trust_files() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let shard = dir.path().join("t_ns_s_0");
-    std::fs::create_dir_all(&shard).expect("shard");
-    std::fs::write(shard.join("00000000000000000000.log"), b"x").expect("segment");
-    let mut fresh = counter(0);
-    let begun = begin_on(dir.path(), PERIODIC, &mut fresh);
-    mark_clean(dir.path(), begun.id).expect("stop");
-    let record = b"copy_trust\nunkept all\n";
-    for name in RETIRED_FILE_NAMES {
-        std::fs::write(dir.path().join(name), record).expect("write");
-    }
-    begin_on(dir.path(), PERIODIC, &mut fresh);
-    for name in RETIRED_FILE_NAMES {
-        let kept = std::fs::read(dir.path().join(name)).expect("kept");
-        assert_eq!(kept, record, "{name}");
+    for store in ["", "caches", "groups", "dead-letters", "counters"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shard = dir.path().join(store).join("t_ns_s_0");
+        std::fs::create_dir_all(&shard).expect("shard");
+        std::fs::write(shard.join("00000000000000000000.log"), b"x").expect("segment");
+        let mut fresh = counter(0);
+        let begun = begin_on(dir.path(), PERIODIC, &mut fresh);
+        mark_clean(dir.path(), begun.id).expect("stop");
+        let record = b"copy_trust\nunkept all\n";
+        for name in RETIRED_FILE_NAMES {
+            std::fs::write(dir.path().join(name), record).expect("write");
+        }
+        begin_on(dir.path(), PERIODIC, &mut fresh);
+        for name in RETIRED_FILE_NAMES {
+            let kept = std::fs::read(dir.path().join(name)).expect("kept");
+            assert_eq!(kept, record, "{store:?}: {name}");
+        }
     }
 }

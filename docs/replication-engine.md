@@ -1597,8 +1597,7 @@ The head and the baseline run the same tests, on the same runners:
 ### How to run the gate
 
 Everything runs in GitHub Actions, never on a laptop. Start **Gate - no-regression
-report** (`gate.yml`) with "Run workflow", leave the `engine` at `raft` (the only
-choice) and leave the sizes at their defaults for the real gate. It calls four parts
+report** (`gate.yml`) with "Run workflow" and leave the sizes at their defaults for the real gate. It calls four parts
 and writes one report:
 
 | Workflow | Criterion | What it runs |
@@ -1656,11 +1655,10 @@ cannot clear a release; the gate needs the dedicated runner
 (`vars.FELIX_LARGE_RUNNER`).
 
 The last job, `report`, assembles `gate-report.md` (also in the run summary and
-in the `gate-report-<engine>` artifact): one row per criterion with pass, fail
+in the `gate-report-raft` artifact): one row per criterion with pass, fail
 or "unavailable", the tables, the failing seeds with replay commands, and the
-code size of criterion 7. The workflow is red only when a criterion fails. With
-`engine: raft` before the engine exists, each part writes "unavailable" and the
-report says NOT AVAILABLE.
+code size of criterion 7. The workflow is red only when a criterion fails. A
+part not built yet writes "unavailable", and the report says NOT AVAILABLE.
 
 The history part lists simulator stalls but does not fail on them, and the
 report does not yet compare stalls between engines; the stall rule of

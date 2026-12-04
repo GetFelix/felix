@@ -745,6 +745,21 @@ pub fn hybrid_log_under(root: &Path) -> io::Result<Option<PathBuf>> {
     Ok(found)
 }
 
+/// The first shard directory, in any store of the broker data directory
+/// `data_dir`, that holds a log and no copy file: data the hybrid engine
+/// wrote. The stores are the root (streams) and its `caches`, `groups`,
+/// `dead-letters` and `counters` directories. The broker refuses such a root,
+/// and a run begun on one keeps the hybrid's `copy-trust` files, which a
+/// rollback to 0.7 needs.
+pub fn hybrid_data_under(data_dir: &Path) -> io::Result<Option<PathBuf>> {
+    for store in crate::disk_log::inspect::Store::ALL {
+        if let Some(found) = hybrid_log_under(&store.root(data_dir))? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn parent_of(dir: &Path) -> io::Result<PathBuf> {
     dir.parent()
         .filter(|parent| !parent.as_os_str().is_empty())

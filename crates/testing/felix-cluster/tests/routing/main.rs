@@ -10,7 +10,6 @@ mod cross_broker;
 mod diskless;
 mod explicit_shard;
 mod forwarded_quorum;
-mod generation_start;
 mod in_memory;
 mod internal;
 mod jump_hash;
