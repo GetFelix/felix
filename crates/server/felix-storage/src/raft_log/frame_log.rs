@@ -599,9 +599,9 @@ impl FrameLog {
             }
             frame.check().map_err(StorageError::Unsupported)?;
             index += 1;
-            offset = offset_after(frame.base_offset(), frame.count()).ok_or(
-                StorageError::Unsupported("frame offsets run past the largest offset"),
-            )?;
+            offset = offset_after(frame.base_offset(), frame.count()).ok_or_else(|| {
+                StorageError::Unsupported("frame offsets run past the largest offset")
+            })?;
             generation = Some(frame.generation());
         }
         // Only once every frame checked out, so a refused append leaves the
@@ -672,9 +672,9 @@ impl FrameLog {
             index: last.index(),
             generation: last.generation(),
         });
-        self.next_offset = offset_after(last.base_offset(), last.count()).ok_or(
-            StorageError::Unsupported("frame offsets run past the largest offset"),
-        )?;
+        self.next_offset = offset_after(last.base_offset(), last.count()).ok_or_else(|| {
+            StorageError::Unsupported("frame offsets run past the largest offset")
+        })?;
         Ok(())
     }
 

@@ -689,13 +689,18 @@ fn encode_parts(
     out.extend_from_slice(&count.to_be_bytes());
     out.extend_from_slice(&0u32.to_be_bytes());
     kind.write_tag(out);
-    let header_crc = crc32(&[&out[start..]]);
-    out.extend_from_slice(&header_crc.to_be_bytes());
+    // The checksum covers the header and its crc first, so it goes on from
+    // the header's hash instead of reading the header twice.
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&out[start..]);
+    let header_crc = hasher.clone().finalize().to_be_bytes();
+    hasher.update(&header_crc);
+    out.extend_from_slice(&header_crc);
     let checksum_at = out.len();
     out.extend_from_slice(&[0; 4]);
     body(out);
-    let checksum = crc32(&[&out[start..checksum_at], &out[checksum_at + 4..]]);
-    out[checksum_at..checksum_at + 4].copy_from_slice(&checksum.to_be_bytes());
+    hasher.update(&out[checksum_at + 4..]);
+    out[checksum_at..checksum_at + 4].copy_from_slice(&hasher.finalize().to_be_bytes());
     debug_assert_eq!((out.len() - start) as u64, total);
     total
 }

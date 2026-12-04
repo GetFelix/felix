@@ -315,9 +315,9 @@ impl FrameWriter {
                 return Err(StorageError::Unsupported("frame generation fell"));
             }
             index += 1;
-            offset = frame.end_offset().ok_or(StorageError::Unsupported(
-                "frame offsets run past the largest offset",
-            ))?;
+            offset = frame.end_offset().ok_or_else(|| {
+                StorageError::Unsupported("frame offsets run past the largest offset")
+            })?;
             generation = Some(frame.generation());
         }
         self.staging.clear();
