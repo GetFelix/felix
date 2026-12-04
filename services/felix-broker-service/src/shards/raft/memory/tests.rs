@@ -14,13 +14,13 @@ fn record() -> Vec<Record> {
     }]
 }
 
-/// **Once the fleet has finalized `raft_memory_shards`, an in-memory shard
-/// runs as a Raft member of this engine**: the engine answers its dispatch
-/// at the assigned generation, and a write to it enters no fence.
+/// **An in-memory shard runs as a Raft member of this engine**: the engine
+/// answers its dispatch at the assigned generation, and a write to it enters
+/// no fence.
 #[tokio::test]
 async fn an_in_memory_shard_runs_as_a_raft_member() {
-    let served = engine_served(true).await;
-    assert!(served.feed(&[ticks_on(LOCAL, 5)]).await);
+    let served = engine_served().await;
+    served.feed(&[ticks_on(LOCAL, 5)]).await;
     assert_eq!(served.runtime.memory_generation(&ticks()), Some(5));
     assert_eq!(
         served.ingress.engine_dispatch(&ticks()),
@@ -35,24 +35,12 @@ async fn an_in_memory_shard_runs_as_a_raft_member() {
     );
 }
 
-/// **Until the fleet finalizes it, the engine serves no in-memory shard**,
-/// so a broker that predates the switch never serves beside one that made
-/// it.
-#[tokio::test]
-async fn a_fleet_that_has_not_finalized_keeps_in_memory_shards_off_the_engine() {
-    let served = engine_served(false).await;
-    assert!(!served.feed(&[ticks_on(LOCAL, 5)]).await);
-    assert_eq!(served.runtime.memory_generation(&ticks()), None);
-    assert_eq!(served.ingress.engine_dispatch(&ticks()), None);
-    assert_eq!(served.ingress.engine_memory_reads(&ticks()), None);
-}
-
 /// **A release stops the group admitting at once, waits for a write still
 /// fanning out, and is reported only after**, so the control plane never
 /// names the successor while this group can answer a write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_released_memory_group_stops_admitting_before_it_reports() {
-    let served = engine_served(true).await;
+    let served = engine_served().await;
     served.feed(&[ticks_on(LOCAL, 5)]).await;
     let in_flight = served
         .engine
@@ -104,7 +92,7 @@ async fn a_released_memory_group_stops_admitting_before_it_reports() {
 /// reason**, the answers the fence gave, so a client sees no difference.
 #[tokio::test]
 async fn a_lapsed_lease_refuses_writes_and_new_readers_with_its_reason() {
-    let served = engine_served(true).await;
+    let served = engine_served().await;
     served.feed(&[ticks_on(LOCAL, 5)]).await;
     served.lease.surrender();
     assert_eq!(
@@ -126,7 +114,7 @@ async fn a_lapsed_lease_refuses_writes_and_new_readers_with_its_reason() {
 /// it**, and a reader learns where the shard went.
 #[tokio::test]
 async fn the_same_owner_carries_on_and_a_move_closes_the_group() {
-    let served = engine_served(true).await;
+    let served = engine_served().await;
     served.feed(&[ticks_on(LOCAL, 5)]).await;
     let first = served
         .runtime
@@ -155,7 +143,7 @@ async fn the_same_owner_carries_on_and_a_move_closes_the_group() {
 /// reported.
 #[tokio::test]
 async fn a_write_between_unserving_and_the_close_is_refused() {
-    let served = engine_served(true).await;
+    let served = engine_served().await;
     served.feed(&[ticks_on(LOCAL, 5)]).await;
     served.shards.memory().unserve_for_test(&ticks());
     assert_eq!(served.runtime.memory_generation(&ticks()), Some(5));
@@ -180,31 +168,15 @@ async fn a_write_between_unserving_and_the_close_is_refused() {
 
 type Ownership = std::sync::Arc<tokio::sync::RwLock<crate::shards::watch::ShardOwnership>>;
 
-/// The routing feed over `served`'s engine and a `shards::memory` on the
-/// same runtime, as a Raft broker runs them, with `ticks` assigned here at
-/// generation 5. The ownership is the feed's, to assign it again.
+/// The routing feed over `served`'s engine, as a Raft broker runs it, with
+/// `ticks` assigned here at generation 5. The ownership is the feed's, to
+/// assign it again.
 fn spawn_feed_over(
     served: &crate::test_support::memory_groups::EngineServed,
     shutdown: &tokio_util::sync::CancellationToken,
-) -> (
-    std::sync::Arc<crate::shards::memory::MemoryShards>,
-    Ownership,
-) {
+) -> Ownership {
     use std::sync::Arc;
     let lifecycle = crate::shards::lifecycle::ShardLifecycle::new(LOCAL);
-    let memory = Arc::new(
-        crate::shards::memory::MemoryShards::new(
-            LOCAL,
-            Arc::clone(&served.broker),
-            Arc::clone(served.ingress.fence()),
-            crate::shards::lifecycle::ShardReaders::new(Arc::clone(&served.broker)),
-        )
-        .with_groups(crate::shards::memory::MemoryGroups {
-            runtime: served.runtime.clone(),
-            lease: Arc::clone(&served.lease) as Arc<dyn felix_replication::raft::BrokerLease>,
-        }),
-    );
-    served.ingress.set_memory(Arc::clone(&memory));
     let ownership: Ownership = Arc::new(tokio::sync::RwLock::new({
         let mut ownership = crate::shards::watch::ShardOwnership::default();
         ownership.reset(vec![ticks_on(LOCAL, 5)]);
@@ -222,7 +194,6 @@ fn spawn_feed_over(
             joint_fence: None,
             nodes: felix_common::random::HashMap::default(),
             engine_shards: Some(Arc::clone(&served.shards) as Arc<dyn EngineShards>),
-            memory: Some(Arc::clone(&memory)),
         },
         None::<
             crate::shards::routing::CatalogSource<
@@ -232,7 +203,7 @@ fn spawn_feed_over(
         Duration::from_millis(20),
         shutdown.clone(),
     );
-    (memory, ownership)
+    ownership
 }
 
 /// Wait up to two seconds for `done`.
@@ -246,129 +217,104 @@ async fn until(mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-/// **The routing feed hands the in-memory shards to the engine when the
-/// fleet finalizes `raft_memory_shards`, and back to `shards::memory` if it
-/// is ever turned off again.** Each side closes what it held before the
-/// other opens, so the shard is never served by both. The engine's group
-/// starts empty, so it waits for a generation the old path never served,
-/// and reports the shard until the control plane names one.
+/// **The routing feed serves an in-memory shard on the engine whatever the
+/// fleet has finalized**, before the registration's answer and on a fleet
+/// that never finalized `raft_memory_shards` alike: there is no other path
+/// to serve it on. Opened at the assigned generation, and nothing is
+/// reported for the control plane to place again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_feed_hands_in_memory_shards_over_both_ways() {
-    let served = engine_served(false).await;
+async fn the_feed_serves_in_memory_shards_on_the_engine_whatever_the_fleet_finalized() {
+    let served = engine_served().await;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let ownership = spawn_feed_over(&served, &shutdown);
+    assert!(
+        until(|| served.ingress.engine_memory_reads(&ticks()) == Some(Ok(5))).await,
+        "the engine never served it before the registration answered: {:?}",
+        served.ingress.engine_memory_reads(&ticks()),
+    );
+
     // Registered on a fleet that has not finalized it.
     served.fleet.restart(std::iter::empty::<&str>());
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let (memory, ownership) = spawn_feed_over(&served, &shutdown);
-    let by_memory = || memory.servable().contains_key(&ticks());
-    let by_engine = || served.ingress.engine_memory_reads(&ticks()).is_some();
-
-    assert!(until(by_memory).await, "shards::memory never served it");
-    assert!(!by_engine());
-
-    let feature = felix_common::fleet::RAFT_MEMORY_SHARDS.name();
-    served.fleet.restart([feature]);
-    assert!(
-        until(|| served.ingress.released_memory_shards() == vec![(ticks(), 5)]).await,
-        "the handed-over shard was not reported for a new generation: {:?}",
-        served.ingress.released_memory_shards(),
-    );
-    assert!(!by_memory(), "the old path kept the shard");
-    assert_eq!(
-        served.ingress.engine_memory_reads(&ticks()),
-        None,
-        "the engine opened an empty group at the generation the old path served",
-    );
-
     ownership.write().await.reset(vec![ticks_on(LOCAL, 6)]);
     assert!(
         until(|| served.ingress.engine_memory_reads(&ticks()) == Some(Ok(6))).await,
-        "the engine never took it over at the new generation: {:?}",
+        "the engine stopped serving it on a fleet without the feature: {:?}",
         served.ingress.engine_memory_reads(&ticks()),
-    );
-    assert!(!by_memory(), "both paths serve the shard");
-    assert!(served.ingress.released_memory_shards().is_empty());
-
-    served.fleet.restart(std::iter::empty::<&str>());
-    assert!(
-        until(|| by_memory() && !by_engine()).await,
-        "turned off again, the engine kept its group: engine {:?}, memory {}",
-        served.ingress.engine_memory_reads(&ticks()),
-        by_memory(),
-    );
-    shutdown.cancel();
-}
-
-/// **A broker that has not heard its registration's answer serves an
-/// in-memory shard on neither path.** A new cluster finalizes
-/// `raft_memory_shards` at its first registration, and the assignment can
-/// arrive before the answer does; served on the old path meanwhile, the
-/// shard would switch a moment later and lose what it acknowledged. Once
-/// the answer arrives the engine opens it, at the assigned generation.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_new_clusters_first_serve_of_an_in_memory_shard_is_on_the_engine() {
-    let served = engine_served(false).await;
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let (memory, _ownership) = spawn_feed_over(&served, &shutdown);
-
-    // Several passes at 20 ms each.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        memory.servable().is_empty(),
-        "the old path served it before the registration answered",
-    );
-    assert_eq!(served.ingress.engine_memory_reads(&ticks()), None);
-
-    let feature = felix_common::fleet::RAFT_MEMORY_SHARDS.name();
-    served.fleet.restart([feature]);
-    assert!(
-        until(|| served.ingress.engine_memory_reads(&ticks()) == Some(Ok(5))).await,
-        "the engine never served it: {:?}, reported {:?}",
-        served.ingress.engine_memory_reads(&ticks()),
-        served.ingress.released_memory_shards(),
     );
     assert!(served.ingress.released_memory_shards().is_empty());
     shutdown.cancel();
 }
 
-/// **While the feature turns off, a write to a shard the engine has just
-/// unserved is still refused**: the old path's plain write is allowed only
-/// once the pass has closed every group the engine served.
+/// **A lapse ends the readers of a shard the engine serves in memory,
+/// naming no owner and the generation it served.**
 #[tokio::test]
-async fn a_write_during_the_off_transition_close_is_refused() {
-    let served = engine_served(true).await;
+async fn a_lapse_ends_the_readers_of_an_engine_served_shard() {
+    use std::sync::Arc;
+    let served = engine_served().await;
     served.feed(&[ticks_on(LOCAL, 5)]).await;
-    served.fleet.restart(std::iter::empty::<&str>());
-    assert_eq!(
-        served.shards.runs_memory(),
-        Some(false),
-        "the feature is off now"
-    );
-    // The off pass has unserved the shard and not yet stopped its group.
-    served.shards.memory().unserve_for_test(&ticks());
-    let written = served
-        .engine
-        .write_in_memory(
-            Some(&ticks()),
-            5,
-            &[bytes::Bytes::from_static(b"tick")],
-            None,
-        )
-        .await;
-    assert!(
-        matches!(
-            written,
-            Err(felix_replication::engine::CommitError::NotAppended { .. })
+    let (mut receiver, _guard) = served
+        .broker
+        .subscribe("t1", "ns", "ticks", 0)
+        .await
+        .expect("subscribe")
+        .into_parts();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    tokio::spawn(
+        crate::shards::lifecycle::ShardReaders::new(Arc::clone(&served.broker)).watch_leadership(
+            Arc::clone(served.ingress.fence()),
+            Arc::new(tokio::sync::Mutex::new(
+                crate::shards::lifecycle::ShardLifecycle::new(LOCAL),
+            )),
+            Some(Arc::clone(&served.shards) as Arc<dyn EngineShards>),
+            shutdown.clone(),
         ),
-        "a write went into a closing group outside its order: {:?}",
-        written.map(|turn| turn.on_engine()),
     );
-    served.runtime.close(&ticks()).await;
+    tokio::task::yield_now().await;
+
+    served.lease.surrender();
+    let next = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+        .await
+        .expect("the subscriber ended in time");
+    assert!(next.is_none(), "the reader outlived the lease");
+    let moved = receiver.moved().expect("told the shard left");
+    assert_eq!(moved.to.node_id, None);
+    assert_eq!(moved.to.generation, 5);
+    shutdown.cancel();
+}
+
+/// **Only a shard of a stream registered in memory at the assignment's
+/// incarnation is served.** A stream recreated durable, or not registered at
+/// that incarnation yet, opens no memory group.
+#[tokio::test]
+async fn serves_only_a_registered_in_memory_incarnation() {
+    let served = engine_served().await;
+    let at = |incarnation| crate::shards::watch::ShardAssignment {
+        incarnation,
+        ..ticks_on(LOCAL, 5)
+    };
+    // The catalog still has incarnation 0.
+    served.feed(&[at(3)]).await;
+    assert_eq!(served.runtime.memory_generation(&ticks()), None);
+
     served
-        .shards
-        .serve_memory(&felix_common::random::HashMap::default())
-        .await;
-    assert!(
-        !served.shards.memory().runs(),
-        "the old path stayed refused after every group closed",
+        .broker
+        .register_stream(
+            "t1",
+            "ns",
+            "ticks",
+            felix_broker::StreamMetadata {
+                durable: true,
+                shards: 1,
+                incarnation: 3,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("recreated durable");
+    served.feed(&[at(3)]).await;
+    assert_eq!(
+        served.runtime.memory_generation(&ticks()),
+        None,
+        "served a durable stream's shard in memory",
     );
 }

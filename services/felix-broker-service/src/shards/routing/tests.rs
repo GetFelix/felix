@@ -431,7 +431,6 @@ mod feed {
                 joint_fence: None,
                 nodes: HashMap::default(),
                 engine_shards: None,
-                memory: None,
             },
             router,
         )
@@ -1686,4 +1685,24 @@ async fn a_write_dispatch_names_the_engine_exactly_when_it_answers() {
         assert_eq!(other_engine, expected_engine, "router {n}");
     }
     assert!(routers[3].engine_dispatch(&key(0)).is_some());
+}
+
+/// **Only stream shards are taken for the memory groups.** A cache shard is
+/// left in the feed for the engine that runs it.
+#[test]
+fn taking_in_memory_shards_leaves_cache_shards_in_the_feed() {
+    let assignment = |kind| {
+        let mut assignment = crate::test_support::memory_groups::ticks_on("broker-a", 5);
+        assignment.key.kind = kind;
+        assignment
+    };
+    let stream = assignment(ShardKind::Stream);
+    let cache = assignment(ShardKind::Cache);
+    let mut fed: HashMap<ShardKey, _> = [stream.clone(), cache.clone()]
+        .into_iter()
+        .map(|a| (a.key.clone(), a))
+        .collect();
+    let taken = super::take_stream_shards(&mut fed);
+    assert_eq!(taken.keys().collect::<Vec<_>>(), vec![&stream.key]);
+    assert_eq!(fed.keys().collect::<Vec<_>>(), vec![&cache.key]);
 }

@@ -11,8 +11,8 @@ use crate::test_support::memory_groups::{EngineServed, LOCAL, engine_served, tic
 use super::*;
 
 async fn served() -> (EngineServed, PublishContext) {
-    let served = engine_served(true).await;
-    assert!(served.feed(&[ticks_on(LOCAL, 5)]).await);
+    let served = engine_served().await;
+    served.feed(&[ticks_on(LOCAL, 5)]).await;
     let ctx = build_publish_context(
         Arc::clone(&served.broker),
         &BrokerConfig::default(),

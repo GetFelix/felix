@@ -256,24 +256,6 @@ where
     Ok(())
 }
 
-/// Refuse to enable `raft_memory_shards` while a control-plane member is
-/// below this build. Once it is enabled, a broker that switches a shard
-/// reports it in `released_shards` and keeps it closed until the control
-/// plane names it again at a new generation. An older member ignores that
-/// report, so the shard would stay closed for as long as the broker's beats
-/// land on that member. Any other feature passes.
-///
-/// Checked when the operator asks, like [`check_prerequisites`].
-pub(crate) fn check_members(feature: &str, every_member_current: bool) -> Result<(), StoreError> {
-    if feature != felix_common::fleet::RAFT_MEMORY_SHARDS.name() || every_member_current {
-        return Ok(());
-    }
-    Err(StoreError::Conflict(format!(
-        "cannot finalize {feature}: a control-plane member runs an older build; \
-         upgrade every control-plane member first"
-    )))
-}
-
 /// Whether `replica_election` may be finalized: the control plane keeps the
 /// pending replica set and adopts elected leaders, and brokers that report
 /// the feature stand for election. `joint_fence` must be finalized first.

@@ -1,13 +1,11 @@
-//! In-memory stream shards served by the Raft engine, once the fleet has
-//! finalized `raft_memory_shards`.
+//! In-memory stream shards served by the Raft engine.
 //!
 //! Each shard this broker owns runs as a memory group: a single-voter Raft
 //! group over a log kept in memory. The group is the only gate a write
 //! passes: it reads the broker's control-plane lease at admission and again
 //! right before the answer, refuses a write routed at another generation,
 //! and stops admitting the moment a close begins. Writes hold the group's
-//! order through their fanout, so subscribers see them in log order. The
-//! fence `shards::memory` serves through is not entered.
+//! order through their fanout, so subscribers see them in log order.
 //!
 //! Ownership is the control plane's, as before: the assigned leader serves
 //! at the assigned generation, the next generation on the same owner keeps
@@ -16,15 +14,12 @@
 //! `docs/memory-groups-design.md`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use felix_broker::Broker;
-use felix_common::fleet::{self, FleetGate};
 use felix_common::random::HashMap;
 use felix_replication::raft::{BrokerLease, GroupId, GroupRuntime, MemoryRefusal};
 
 use crate::shards::lifecycle::{QUIESCE_BOUND, ShardReaders, no_owner};
-use crate::shards::memory::{GROUP_KEEPS, Served, handoff, is_release};
 use crate::shards::routing::{Dispatch, Reason};
 use crate::shards::watch::ShardAssignment;
 use crate::shards::{ShardKey, ShardKind};
@@ -34,51 +29,31 @@ pub(crate) struct EngineMemory {
     local: String,
     broker: Arc<Broker>,
     runtime: GroupRuntime,
-    fleet: Arc<FleetGate>,
     /// The control-plane lease every group reads. Without one the engine
     /// serves no in-memory shard: nothing would fence a group on a broker
     /// that was cut off.
     lease: std::sync::OnceLock<Arc<dyn BrokerLease>>,
     readers: std::sync::OnceLock<ShardReaders>,
-    /// The feed's last decision, from [`Self::decide`].
-    wanted: AtomicBool,
-    /// Whether this engine serves in-memory shards or still has groups to
-    /// close from when it did. While it holds, a write to a shard this
-    /// engine does not serve is refused, even if a group for it is still
-    /// open here: that group is closing.
-    runs: AtomicBool,
     served: parking_lot::Mutex<HashMap<ShardKey, Served>>,
     /// Shards released from this broker and closed here, by the release's
-    /// generation, and shards held back by [`Self::superseded`], by the
-    /// generation `shards::memory` served. The heartbeat reports them.
+    /// generation. The heartbeat reports them.
     released: parking_lot::Mutex<HashMap<ShardKey, u64>>,
-    /// The generation `shards::memory` served each shard at when it handed
-    /// it over. A group starts empty, so opening one at that generation
-    /// would show a resuming reader offset 0 under the generation it read.
-    /// The shard waits, reported, until the control plane names this
-    /// broker again at the next one.
-    superseded: parking_lot::Mutex<HashMap<ShardKey, u64>>,
 }
 
+/// The applied entries a memory group's log keeps. Nothing reads them back:
+/// subscribers read the stream's ring, and its records share their buffers.
+const GROUP_KEEPS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64).expect("nonzero");
+
 impl EngineMemory {
-    pub(super) fn new(
-        local: String,
-        broker: Arc<Broker>,
-        runtime: GroupRuntime,
-        fleet: Arc<FleetGate>,
-    ) -> Self {
+    pub(super) fn new(local: String, broker: Arc<Broker>, runtime: GroupRuntime) -> Self {
         Self {
             local,
             broker,
             runtime,
-            fleet,
             lease: std::sync::OnceLock::new(),
             readers: std::sync::OnceLock::new(),
-            wanted: AtomicBool::new(false),
-            runs: AtomicBool::new(false),
             served: parking_lot::Mutex::default(),
             released: parking_lot::Mutex::default(),
-            superseded: parking_lot::Mutex::default(),
         }
     }
 
@@ -90,47 +65,6 @@ impl EngineMemory {
     /// address looked up.
     pub(crate) fn set_readers(&self, readers: ShardReaders) {
         let _ = self.readers.set(readers);
-    }
-
-    /// Decide for this feed pass whether the engine serves in-memory shards:
-    /// once the fleet has finalized `raft_memory_shards`, and only with a
-    /// lease to fence the groups. Until then `shards::memory` serves them,
-    /// so a broker that predates the switch never serves beside one that
-    /// made it.
-    ///
-    /// `None` while this broker cannot tell: it has a lease and has not yet
-    /// taken a registration's answer. Neither path serves the shards then,
-    /// since a new cluster finalizes the feature at its first registration
-    /// and the answer may still be on its way.
-    pub(super) fn decide(&self) -> Option<bool> {
-        let runs = match self.lease.get() {
-            Some(_) => self.fleet.view().decides(fleet::RAFT_MEMORY_SHARDS),
-            None => Some(false),
-        };
-        let wanted = runs == Some(true);
-        // Set at once, cleared only by the pass that has closed every group
-        // ([`Self::apply`]): until then a write to a shard just unserved
-        // would still find its group open.
-        self.wanted.store(wanted, Ordering::Release);
-        if wanted {
-            self.runs.store(true, Ordering::Release);
-        }
-        runs
-    }
-
-    /// Note the generations `shards::memory` served, in the pass that hands
-    /// its shards over.
-    pub(super) fn supersede(&self, served: &HashMap<ShardKey, u64>) {
-        let mut superseded = self.superseded.lock();
-        for (key, generation) in served {
-            let floor = superseded.entry(key.clone()).or_default();
-            *floor = (*floor).max(*generation);
-        }
-    }
-
-    /// Whether the engine serves in-memory shards as of the last pass.
-    pub(crate) fn runs(&self) -> bool {
-        self.runs.load(Ordering::Acquire)
     }
 
     /// The shards serving here and the generation each serves at.
@@ -200,8 +134,6 @@ impl EngineMemory {
                 && !assignment.is_draining()
                 && self.in_memory_at(key, assignment.incarnation).await;
             if !serves {
-                // Another owner or a release comes at a later generation.
-                self.superseded.lock().remove(key);
                 if let Some(served) = current {
                     closes.push((key.clone(), served, handoff(assignment, &self.local)));
                 }
@@ -211,16 +143,6 @@ impl EngineMemory {
                 generation: assignment.generation,
                 incarnation: assignment.incarnation,
             };
-            {
-                let mut superseded = self.superseded.lock();
-                match superseded.get(key) {
-                    Some(old) if wanted.generation <= *old => continue,
-                    Some(_) => {
-                        superseded.remove(key);
-                    }
-                    None => {}
-                }
-            }
             match current {
                 Some(served) if served == wanted => {}
                 // The next generation on the same owner: nobody served in
@@ -240,9 +162,6 @@ impl EngineMemory {
                 None => opens.push((key.clone(), wanted)),
             }
         }
-        self.superseded
-            .lock()
-            .retain(|key, _| assignments.contains_key(key));
         let gone: Vec<(ShardKey, Served)> = {
             let served = self.served.lock();
             let mut gone: Vec<_> = served
@@ -269,32 +188,19 @@ impl EngineMemory {
                 .map(|(key, served, to)| self.close(key, *served, to.clone(), deadline)),
         )
         .await;
-        // Turned off: every group this engine served is closed now, so a
-        // write may take the old path again.
-        if !self.wanted.load(Ordering::Acquire) && self.served.lock().is_empty() {
-            self.runs.store(false, Ordering::Release);
-        }
         // After the closes, so a reopened key's old group is gone first.
         for (key, wanted) in opens {
             self.open(&key, wanted).await;
         }
         // After every close above has finished, so a release is never
         // reported for a shard whose group can still answer a write.
-        let mut released: HashMap<ShardKey, u64> = assignments
+        let released: HashMap<ShardKey, u64> = assignments
             .iter()
             .filter(|(key, assignment)| {
                 is_release(assignment, &self.local) && !self.served.lock().contains_key(*key)
             })
             .map(|(key, assignment)| (key.clone(), assignment.generation))
             .collect();
-        // Reported like a release: the control plane names this broker
-        // again, at the next generation.
-        released.extend(
-            self.superseded
-                .lock()
-                .iter()
-                .map(|(key, generation)| (key.clone(), *generation)),
-        );
         *self.released.lock() = released;
     }
 
@@ -389,6 +295,45 @@ impl EngineMemory {
     fn readers(&self) -> &ShardReaders {
         self.readers
             .get_or_init(|| ShardReaders::new(Arc::clone(&self.broker)))
+    }
+}
+
+/// What one shard serves at here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Served {
+    generation: u64,
+    incarnation: u64,
+}
+
+impl Served {
+    /// Whether `next` is the generation right after this one, for the same
+    /// stream. Every placement write bumps the generation by one, so no other
+    /// broker can have owned the shard in between.
+    fn continues_to(self, next: Served) -> bool {
+        self.incarnation == next.incarnation && next.generation == self.generation + 1
+    }
+}
+
+/// Whether `assignment` releases the shard from `local`: the control plane
+/// names a successor and waits for this broker to report the shard closed
+/// before it places it there. `docs/memory-groups-design.md`, "Moving a live
+/// owner's shard".
+fn is_release(assignment: &ShardAssignment, local: &str) -> bool {
+    assignment.leader == local && assignment.is_draining() && assignment.successor.is_some()
+}
+
+/// Where a reader of a shard this broker stops serving resumes, by the
+/// assignment that stopped it.
+fn handoff(assignment: &ShardAssignment, local: &str) -> felix_broker::ShardHandoff {
+    let node_id = if assignment.leader == local {
+        assignment.successor.clone()
+    } else {
+        Some(assignment.leader.clone())
+    };
+    felix_broker::ShardHandoff {
+        node_id,
+        addr: None,
+        generation: assignment.generation,
     }
 }
 
