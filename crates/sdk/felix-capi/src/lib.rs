@@ -32,6 +32,7 @@ mod commit;
 mod completion;
 mod error;
 mod event;
+mod feed;
 mod groups;
 mod headers;
 mod identity;
@@ -143,12 +144,13 @@ pub use status::{
     FELIX_STATUS_SHARD_UNAVAILABLE, FELIX_STATUS_TIMEOUT, FELIX_STATUS_UNSUPPORTED, FelixStatus,
 };
 pub use subscription::{
-    FELIX_CLOSE_ENDED, FELIX_CLOSE_OPEN, FELIX_CLOSE_STREAM_DELETED, FELIX_START_EARLIEST,
-    FELIX_START_LATEST, FELIX_START_OFFSET, FelixCloseReason, FelixEventCallback,
-    FelixOffsetCallback, FelixStartKind, FelixSubscribeCallback, FelixSubscription,
-    felix_client_offset_for_time, felix_client_subscribe, felix_subscription_close_reason,
-    felix_subscription_free, felix_subscription_live_offset, felix_subscription_moves,
-    felix_subscription_next, felix_subscription_queue_capacity, felix_subscription_reconnects,
+    FELIX_CLOSE_ENDED, FELIX_CLOSE_OPEN, FELIX_CLOSE_REACHED_END, FELIX_CLOSE_STREAM_DELETED,
+    FELIX_START_EARLIEST, FELIX_START_LATEST, FELIX_START_OFFSET, FelixCloseReason,
+    FelixEventCallback, FelixOffsetCallback, FelixStartKind, FelixSubscribeCallback,
+    FelixSubscription, felix_client_offset_for_time, felix_client_subscribe,
+    felix_client_subscribe_range, felix_subscription_close_reason, felix_subscription_free,
+    felix_subscription_live_offset, felix_subscription_moves, felix_subscription_next,
+    felix_subscription_queue_capacity, felix_subscription_reconnects,
     felix_subscription_start_offset, felix_subscription_stream_deleted,
 };
 pub use token::{

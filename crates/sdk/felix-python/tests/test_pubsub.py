@@ -206,6 +206,102 @@ def test_a_subscription_can_start_at_the_oldest_retained_record(client, fixture,
     assert len(payloads) > 1
 
 
+def read_to_end(subscription, limit=1000):
+    """Every event until the subscription ends by itself."""
+    events = []
+    for _ in range(limit):
+        event = subscription.next_event(timeout=TIMEOUT)
+        if event is None:
+            break
+        events.append(event)
+    return events
+
+
+@pytest.mark.scenario("pubsub.range_ends_at_its_end")
+def test_a_range_already_in_the_log_ends_at_its_end(client, fixture, key):
+    scope = (fixture["tenant_id"], fixture["namespace"], fixture["durable_stream"])
+    payloads = [f"{key}-{index}".encode() for index in range(5)]
+
+    with client.subscribe(*scope) as live:
+        for payload in payloads:
+            client.publish(*scope, payload)
+        mine = [event for event in drain(live, 50, timeout=2.0) if event.payload in payloads]
+        assert not live.reached_end, "a subscription without an end has none to reach"
+    assert [event.payload for event in mine] == payloads
+    first, last = mine[0].offset, mine[-1].offset
+
+    # Published after the range's end, so delivering it would overrun.
+    client.publish(*scope, f"{key}-past".encode(), ack="per_message")
+
+    with client.subscribe(*scope, start=first, end=last + 1) as bounded:
+        received = read_to_end(bounded)
+        assert bounded.reached_end, "the range ended without reaching its end"
+        assert bounded.closed
+
+    assert [event.offset for event in received] == list(range(first, last + 1))
+    assert [event.payload for event in received if event.payload in payloads] == payloads
+
+
+@pytest.mark.scenario("pubsub.range_ends_at_its_end")
+def test_a_range_past_the_tail_is_filled_by_later_publishes(client, fixture, key):
+    scope = (fixture["tenant_id"], fixture["namespace"], fixture["durable_stream"])
+    client.publish(*scope, f"{key}-before".encode(), ack="per_message")
+    with client.subscribe(*scope) as live:
+        tail = live.live_offset
+    assert tail is not None
+
+    with client.subscribe(*scope, start=tail, end=tail + 3) as bounded:
+        for index in range(5):
+            client.publish(*scope, f"{key}-{index}".encode(), ack="per_message")
+        received = read_to_end(bounded)
+        assert bounded.reached_end
+
+    assert [event.offset for event in received] == [tail, tail + 1, tail + 2]
+
+
+@pytest.mark.scenario("pubsub.range_ends_at_its_end")
+def test_an_empty_range_ends_at_once(client, fixture, key):
+    scope = (fixture["tenant_id"], fixture["namespace"], fixture["durable_stream"])
+    client.publish(*scope, f"{key}".encode(), ack="per_message")
+    with client.subscribe(*scope) as live:
+        tail = live.live_offset
+
+    with client.subscribe(*scope, start=tail, end=tail) as bounded:
+        assert read_to_end(bounded) == []
+        assert bounded.reached_end
+
+
+def test_an_async_range_ends_at_its_end(fixture, key):
+    import asyncio
+
+    import felix
+
+    scope = (fixture["tenant_id"], fixture["namespace"], fixture["durable_stream"])
+
+    async def run():
+        async with await felix.AsyncClient.connect(
+            fixture["addrs"],
+            tenant_id=fixture["tenant_id"],
+            token=fixture["token"],
+            ca_file=fixture["ca_file"],
+        ) as client:
+            payload = f"{key}".encode()
+            async with await client.subscribe(*scope) as live:
+                await client.publish(*scope, payload)
+                async for event in live:
+                    if event.payload == payload:
+                        break
+            bounded = await client.subscribe(
+                *scope, start=event.offset, end=event.offset + 1
+            )
+            received = [item async for item in bounded]
+            return payload, received, bounded.reached_end
+
+    payload, received, reached = asyncio.run(run())
+    assert [event.payload for event in received] == [payload]
+    assert reached
+
+
 def test_an_identity_publishes_and_subscribes_over_shared_connections(
     client, fixture, key
 ):

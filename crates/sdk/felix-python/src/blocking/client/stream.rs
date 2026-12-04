@@ -9,6 +9,7 @@ use crate::args::parse_start;
 use crate::blocking::{ShardedSubscriptionHandle, SubscriptionHandle};
 use crate::conditional::ConditionalTrim;
 use crate::errors::to_py_err;
+use crate::feed::Feed;
 use crate::runtime::block_on;
 use crate::stream_page::{OwnedStreamPage, StreamPage};
 
@@ -22,7 +23,13 @@ impl Client {
     ///
     /// A subscription reads **one shard**: `shard` (default 0). Use
     /// `subscribe_sharded` to read every shard of a multi-shard stream.
-    #[pyo3(signature = (tenant_id, namespace, stream, *, start=None, shard=0))]
+    ///
+    /// `end` bounds it: the subscription delivers every record below `end`
+    /// (the offset after the last one wanted) and then ends with
+    /// `reached_end` true. It needs a durable stream. A bounded subscription
+    /// is not followed to a new owner: if it ends with `reached_end` false,
+    /// subscribe again from the offset after the last event.
+    #[pyo3(signature = (tenant_id, namespace, stream, *, start=None, shard=0, end=None))]
     fn subscribe(
         &self,
         py: Python<'_>,
@@ -31,6 +38,7 @@ impl Client {
         stream: &str,
         start: Option<Py<PyAny>>,
         shard: u32,
+        end: Option<u64>,
     ) -> PyResult<SubscriptionHandle> {
         let start = parse_start(py, start)?;
         let inner = Arc::clone(&self.inner);
@@ -40,8 +48,7 @@ impl Client {
             stream.to_string(),
         );
         let subscription = block_on(py, async move {
-            inner
-                .subscribe_shard(&tenant_id, &namespace, &stream, shard, start)
+            Feed::open(&inner, &tenant_id, &namespace, &stream, shard, start, end)
                 .await
                 .map_err(to_py_err)
         })?;

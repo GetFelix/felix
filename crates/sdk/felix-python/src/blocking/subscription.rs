@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use felix_client::ClusterSubscription;
 use pyo3::prelude::*;
 
 use crate::closable::Closable;
 use crate::errors::to_py_err;
+use crate::feed::Feed;
 use crate::producer::timeout_of;
 use crate::runtime::block_on;
 use crate::types::OwnedEvent;
@@ -15,7 +15,7 @@ use crate::watch_progress::SubscriptionProgress;
 /// A live subscription. Iterate it, or call `next_event()`.
 #[pyclass(module = "felix")]
 pub struct SubscriptionHandle {
-    inner: Arc<Closable<ClusterSubscription>>,
+    inner: Arc<Closable<Feed>>,
     progress: Arc<SubscriptionProgress>,
     /// Where the subscription began, as of when it opened.
     #[pyo3(get)]
@@ -26,7 +26,7 @@ pub struct SubscriptionHandle {
 }
 
 impl SubscriptionHandle {
-    pub(crate) fn new(subscription: ClusterSubscription) -> Self {
+    pub(crate) fn new(subscription: Feed) -> Self {
         Self {
             start_offset: subscription.start_offset(),
             live_offset: subscription.live_offset(),
@@ -109,6 +109,14 @@ impl SubscriptionHandle {
     #[getter]
     fn stream_deleted(&self) -> bool {
         self.progress.stream_deleted()
+    }
+
+    /// True once a subscription opened with `end` has delivered every record
+    /// below it. False after the subscription ends means it stopped short, and
+    /// a new range from the offset after the last event picks it up.
+    #[getter]
+    fn reached_end(&self) -> bool {
+        self.progress.reached_end()
     }
 
     /// How many published batches the broker queues for this subscription,
