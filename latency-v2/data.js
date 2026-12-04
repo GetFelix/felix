@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796389666213,
+  "lastUpdate": 1796390202217,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -101772,6 +101772,72 @@ window.BENCHMARK_DATA = {
             "range": "884.01",
             "unit": "us",
             "extra": "trials: 5\nmedian: 492.00\nmean: 940.60\nstdev: 884.01\ncv: 93.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "57c88e6dcf3ea4aa35f3541f9d88bb8b1eabf1ed",
+          "message": "raft: in-memory stream shards serve through their memory group (#3361, PR 4b) (#3632)\n\n* raft: in-memory stream shards serve through their memory group (#3361, PR 4b)\n\nOnce the fleet finalizes the new feature raft_memory_shards, as a new\ncluster does, the Raft engine serves in-memory stream shards itself\n(shards/raft/memory.rs): it opens, carries on and closes each memory group\nby the control plane's assignment, answers their dispatch, and reports a\nrelease only once the group has closed. A write enters no fence: it takes\nthe group's write order before its append and holds it through its fanout,\nso subscribers see log order, and the group checks the lease and the close\nright before the answer. A new reader asks the group, and a lapsed lease\nrefuses it as before. Offset-bearing requests keep their old refusals and\nappend nothing. Until the feature is finalized shards::memory serves them\nas before.\n\nSpec-Unaffected: the engine's memory groups carry out FelixRaftReplace's existing steps (admit and answer under the lease, close before the release is reported); no modelled step changes.\n\n* raft: refuse writes to a closing engine group; hand memory shards back on an off flip (#3361)\n\nA write that reached a shard the engine had just stopped serving fell back\nto a plain write on the still-open group, outside its order and the close's\nwait, so it could be answered after the release was reported. While the\nengine serves in-memory shards that fallback now refuses the write.\n\nIf the fleet ever turns raft_memory_shards off again, the feed now has the\nengine close its groups before shards::memory serves the shards.\n\nTests: the race (served set emptied before the group stops), the feed\nhanding shards over in both directions, and a forwarded publish on the\nengine path.\n\nSpec-Unaffected: closes gaps in the broker's implementation of FelixRaftReplace's close-before-report step; the model is unchanged.\n\n* raft: keep refusing the old path until an off flip has closed every engine group (#3361)\n\nWhen the fleet turned raft_memory_shards off, the engine stopped refusing\nplain writes at the start of the pass, before its groups were closed, so a\nwrite to a just-unserved shard could still land in its open group outside\nthe order. The refusal now ends only once the pass has closed them all.\nThe design doc notes the short retryable refusal in the pass that turns\nthe feature on.\n\nSpec-Unaffected: closes a gap in the broker's implementation of FelixRaftReplace's close-before-report step; the model is unchanged.\n\n* raft: a new cluster serves in-memory shards on the engine from the start; a switch takes a new generation (#3361)\n\nAt cluster birth a registration wakes placement before its finalize\nfinishes, so a broker registering in between was answered without\nraft_memory_shards, served the shard on the old path, and switched to a\nmemory group at the same generation a moment later.\n\n- Placement finalizes a new cluster's features before its first pass\n  places anything (settle_before_first_placement), so every registration\n  answered after the first placement carries them.\n- A broker serves in-memory shards on neither path until its fleet gate\n  has taken a registration's answer (FleetView::decides).\n- On an upgrade switch the engine does not open a group at the generation\n  shards::memory served. It reports the shard in released_shards at that\n  generation, and place_released names the same broker again; the store\n  writes that at the next generation, so no later placement reuses it.\n\nSpec-Unaffected: no model covers in-memory shards on the old path or the fleet-feature switch; the change brings the code in line with GenerationsRise as designed for FelixRaftReplace\n\n* raft: finalizing raft_memory_shards waits for every control-plane member; a store error holds the first placement (#3361)\n\n- An operator's finalize of raft_memory_shards is refused while a\n  control-plane member is below this build (check_members). An older\n  member ignores the released_shards report a switched shard waits on,\n  so that shard would stay closed. The upgrade docs say so.\n- settle_before_first_placement answers Settled, Place or Hold. A store\n  error now skips the pass instead of placing, which would reopen the\n  birth race; an older member still lets placement go ahead.\n\nSpec-Unaffected: operator gating and placement ordering at cluster birth; no TLA model covers fleet-feature finalizes",
+          "timestamp": "2026-12-04T13:11:01Z",
+          "tree_id": "64ff26e6d99a8fb092434623a27d7b5baf09cedb",
+          "url": "https://github.com/GetFelix/felix/commit/57c88e6dcf3ea4aa35f3541f9d88bb8b1eabf1ed"
+        },
+        "date": 1796390177229,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 88,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 88.00\nmean: 87.80\nstdev: 0.45\ncv: 0.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 120,
+            "range": "1.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 120.00\nmean: 120.80\nstdev: 1.10\ncv: 0.91%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 168,
+            "range": "242.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 168.00\nmean: 274.40\nstdev: 242.45\ncv: 88.36%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 121,
+            "range": "1.73",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 121.00\nmean: 120.00\nstdev: 1.73\ncv: 1.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 265,
+            "range": "31.88",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 265.00\nmean: 274.40\nstdev: 31.88\ncv: 11.62%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 699,
+            "range": "573.13",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 699.00\nmean: 876.20\nstdev: 573.13\ncv: 65.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
