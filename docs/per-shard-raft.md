@@ -6172,6 +6172,24 @@ a `Leader` stream at RF 3 is not tested.
 > `a_closed_terms_write_the_new_leader_truncates_is_not_acked` and
 > `a_closed_terms_waiter_is_told_promptly_once_a_later_term_is_seen`.
 
+With eight publishers on a `Quorum` stream at RF 3, the longest stretch with
+no publish acknowledged was 38 to 255 ms across an operator move of the
+leader's seat (20 CI runs) and 35 to 666 ms across a SIGTERM hand-over (30
+runs). The tests hold it under 2 s.
+
+A consumer-group call on the new leader confirms its term with a read-index
+round, like any read ("Reads"). Placement names the destination before its
+group hands leadership over, and the transfer waits out rule 5's `led_min`
+when the old leader's term is younger, so until then a call pinned to the
+destination is redirected. Once the destination leads, the call lands
+without a `ProposalsStalled` refusal (in 7 to 28 ms on CI). That refusal
+comes only when no majority answers heartbeats for a read's whole bound,
+which means the leader is cut off.
+
+> `crates/testing/felix-cluster/tests/routing/handover_window.rs`,
+> `a_planned_move_keeps_the_hand_over_window_bounded` and
+> `a_graceful_shutdown_keeps_the_hand_over_window_bounded`.
+
 A new group goes through this once: the broker that formed it leads its
 first term, then hands over. `Cluster::start` waits for every placed leader
 (`Cluster::await_raft_leaders_placed`) unless the test sets
