@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796353614389,
+  "lastUpdate": 1796356698254,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -101046,6 +101046,72 @@ window.BENCHMARK_DATA = {
             "range": "580.55",
             "unit": "us",
             "extra": "trials: 5\nmedian: 434.00\nmean: 793.60\nstdev: 580.55\ncv: 73.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "03fb98d855f9bfe42b4ad40def543682ec6dc57e",
+          "message": "test,docs: retire the hybrid's tests and pages, add the invariants page and the 0.8 upgrade page (hybrid retirement PR 9) (#3618)\n\n* storage: drop the per-start hybrid scan in remove_retired, test the refusal through a full start\n\nThe broker refuses a data root holding hybrid shard data, in every store,\nbefore it opens storage, and every other run_state::begin caller (felix-sim,\ntests) begins on a root a Raft build made. The scan in remove_retired only\ncovered the root itself and ran at every start.\n\nThe clustered refusal is now tested through run_with_shutdown, checking the\nstart fails before storage opens and leaves copy-trust byte for byte.\n\nSpec-Unaffected: startup refusal and retired-file cleanup are not modelled\n\n* test: remove hybrid cluster tests, harness election setup and the gate engine input\n\nDeletes the cluster tests that only skipped on Raft or checked a hybrid\nmechanism, strips the dead hybrid branches from the rest, and removes the\nharness's joint-fence/election setup, engine choice and skip-on-Raft helpers.\nThe gate workflows lose their raft-only `engine` input. The lease canary in\nscale/lease_starvation.rs stays: it runs on Raft.\n\nSpec-Unaffected: tests, harness and workflows only\n\n* docs: invariants page, Upgrading to 0.8, hybrid pages restated, size report\n\n- docs/invariants.md: one row per invariant with the TLA+ property,\n  simulator check, history rule and test that hold it, and the gaps.\n- \"Upgrading to 0.8\": no upgrade from 0.7, how to start fresh, and what a\n  0.7 data directory gets at start.\n- Pages that described the hybrid as live are restated for Raft;\n  failover-without-control-plane is folded into control-plane-ha.\n- docs/hybrid-retirement.md: measured size table and the command used.\n\nSpec-Unaffected: docs only\n\n* storage: keep copy-trust when any store holds hybrid data, one check shared with the broker\n\nRestores the guard in run_state::remove_retired and widens it from the root\nto every store (caches, groups, dead-letters, counters) through\nraft_copy::hybrid_data_under, which the broker's refuse_hybrid_data now calls\ntoo, so the two cannot drift. The broker's refusal is the first line; the\nguard keeps rollback data for any caller that begins a run without it.\n\nThe scan of every shard directory runs only when a copy-trust file is there\nto remove: on 6,000 Raft shard directories it took about 370 ms per scan\n(macOS, warm cache), and a start with nothing to remove now skips it.\n\nSpec-Unaffected: startup refusal and retired-file cleanup are not modelled\n\n* ci, docs: fix the gate's empty `with:`, drop stale citations of deleted tests\n\ngate.yml's groups job kept an empty `with:` after the engine input went,\nwhich is null in YAML and invalidated the workflow. Citations of deleted\nhybrid tests in docs, test comments and a gate test fixture now name the\nRaft test or say the test went. control-plane.md no longer says a retired\nvariable limits copy bandwidth.\n\nSpec-Unaffected: workflow, docs and comments only\n\n* docs(hybrid-retirement): cluster test sizes from the final branch, with the command\n\nSpec-Unaffected: docs only",
+          "timestamp": "2026-12-04T03:49:32Z",
+          "tree_id": "84fb89131e7c72aa65f87abee18ab16c818a99b7",
+          "url": "https://github.com/GetFelix/felix/commit/03fb98d855f9bfe42b4ad40def543682ec6dc57e"
+        },
+        "date": 1796356659688,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 141,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 141.00\nmean: 140.60\nstdev: 1.14\ncv: 0.81%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 192,
+            "range": "2.35",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 192.00\nmean: 191.00\nstdev: 2.35\ncv: 1.23%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 247,
+            "range": "10.23",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 247.00\nmean: 250.20\nstdev: 10.23\ncv: 4.09%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 184,
+            "range": "12.66",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 184.00\nmean: 189.40\nstdev: 12.66\ncv: 6.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 364,
+            "range": "262.80",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 364.00\nmean: 486.60\nstdev: 262.80\ncv: 54.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 518,
+            "range": "791.15",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 518.00\nmean: 942.40\nstdev: 791.15\ncv: 83.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
