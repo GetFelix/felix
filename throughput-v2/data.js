@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796364530122,
+  "lastUpdate": 1796368221502,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -79716,6 +79716,58 @@ window.BENCHMARK_DATA = {
             "range": "19801.74",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 832896.28\nmean: 827375.31\nstdev: 19801.74\ncv: 2.39%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5c92039c1576c107353de2f8156f29d09dc68aa2",
+          "message": "raft: single-voter memory groups over the memory log (#3361, PR 3) (#3565)\n\n* raft: memory groups in the runtime, built light (#3361 PR 3)\n\nThe runtime opens a replaceable single-voter group over MemLog with\nopenraft's initialize: open_memory, write_memory, memory_reads,\nmemory_generation, continue_memory and close. Nothing in the broker opens\none yet.\n\nThe broker's control-plane lease is read when a write is admitted, again\nbefore it is answered, and for every new reader. The group carries the\nassignment's generation beside its Raft term and reports the generation.\ninitialize and retarget refuse a memory shard, peer messages for one are\nrefused at admission, and its log refuses a membership entry naming any\nother member. It runs no driver, ticker, heartbeat, election timer or\nsnapshot.\n\nAn idle group measures about 72 KB, over the 32 KiB the design\nrecommended; openraft's six tasks and four channels are nearly all of it.\nThe test pins 80 KiB and the design's open decision says so.\n\nSpec-Unaffected: runtime support for memory groups with no users yet; no modelled path changes\n\n* raft: a memory group writes a batch as one append\n\nA batch now goes to openraft through client_write_many, which appends all\nof it at consecutive indexes or none of it, so concurrent batches never\ninterleave and the lease is read once per batch at admission and once at\nthe answer. A refusal after an entry of the batch was applied is outcome\nunknown, not NotAppended.\n\nThe initialize and retarget guards were dead (neither path finds a Raft\nmember in a memory slot) and are gone; the test now pins NoSuchGroup.\n\nThe design records the measured cost as accepted (about 72 KB per idle\ngroup, test bound 80 KiB) and defers the no-openraft fallback. It also says\nthat re-checking the assignment when the lease returns is the broker's job\nand not built yet.\n\nSpec-Unaffected: runtime support for memory groups with no users yet; no modelled path changes\n\n* docs(raft): plainer prose for memory groups\n\nSpec-Unaffected: prose and comments only\n\n* docs(raft): the deferred memory-group fallback is #3561\n\nSpec-Unaffected: docs link only.\n\n* Fix moved doc citations and the IoSite rename left by the merge with main\n\n* raft: serve in-memory shards as memory groups and write them without openraft (#3361, #3482) (#3592)\n\n* fix(broker): re-read the lease at the answer, so a lapsed owner never acks (#3568)\n\nfence::answer read only the abandon mark. A write claimed under the lease\nand answered after it lapsed was acknowledged even though the control plane\nmay already have placed the shard on a new owner. The answer now reads the\nlease again and refuses with CommitError::LeadershipLost (outcome unknown),\nthe shape memory groups use. The claim-group publish path, conditional\nwrites and trims, Kafka produce, MQTT writes and forwarded publishes get the\nsame check.\n\nSpec-Paired: FelixRaftReplace (AnswerNoLease twin), #3569\n\n* fix(broker): re-read the lease before acking cache, counter and group writes (#3568)\n\nCache puts and deletes, counter adds (direct and forwarded) and consumer\ngroup polls, settles, seeks, deletes and extensions checked the lease only\nat the fence. A lease that lapsed during the write still got an ack. They\nnow refuse with CommitError::LeadershipLost at the answer, as publishes do.\n\nAdds call-site tests for the batched publish path, a cache put and counter\nadd, and a group ack, each lapsing the lease through a test hook that\nsurrenders it when the answer reads it.\n\nSpec-Paired: FelixRaftReplace (AnswerNoLease twin), #3569\n\n* docs: refresh line citations moved by the answer-time lease check (#3568)\n\nSpec-Unaffected: brings the code in line with FelixRaftReplace's pass config (lease checked at the answer), which #3569 adds; the model is unchanged\n\n* feat(broker): run in-memory stream shards as memory groups (#3361)\n\nEach in-memory shard a Raft broker serves now opens a memory group at the\nassigned generation, carries it on at the next generation on the same\nowner, and closes it when the control plane moves or releases the shard,\nbefore the release is reported. Every in-memory write path (QUIC,\nidempotent, direct, forwarded, MQTT) writes through the group, which\nreads the control-plane lease at admission and at the answer and refuses\na write routed at another generation. A shard with no group here takes\nno write.\n\nThe selection is unchanged: shards::memory still takes the shards and the\nfence stays. Moving the take into RaftShards and deleting the lifecycle,\nthe fence and the old serving path follow.\n\n* fix(broker): close a memory group that cannot carry on, free a dropped pass's slot, bound the close\n\n* docs(memory-groups): say what the lease guarantees at the answer and that log order waits for step 5\n\n* test(broker-service): in-memory writes pass through the shard's memory group at every site and across a move\n\n* docs: move line citations past the merge and the review fixes\n\n* perf(raft): memory groups write without openraft (#3482)\n\nOnce a memory group has formed and applied its first term, its log is held\nfor direct writes: the writer appends the entries openraft's leader would\nbuild, at the next indexes under one lock, and marks them committed and\napplied. The held log refuses openraft's append and truncate, and the state\nmachine reads the applied mark from the log, so an openraft started over it\ncarries on at the next index. The lease is read at admission and at the\nanswer, with the close read last.\n\nfelix-cluster up takes --in-memory; the perf gate gets mem-1k, mem-64k and\nmem-1k-b1 cells (run when named), which check the stream was in memory and\nserved as memory groups.",
+          "timestamp": "2026-12-03T23:03:22-08:00",
+          "tree_id": "e719e182f4c08a97c4b20ff4e5389ebb56c68440",
+          "url": "https://github.com/GetFelix/felix/commit/5c92039c1576c107353de2f8156f29d09dc68aa2"
+        },
+        "date": 1796368220987,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 564665.37,
+            "range": "23853.58",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 564665.37\nmean: 565069.60\nstdev: 23853.58\ncv: 4.22%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 564665.37,
+            "range": "23853.58",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 564665.37\nmean: 565069.60\nstdev: 23853.58\ncv: 4.22%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 130996.14,
+            "range": "9270.22",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 130996.14\nmean: 126968.06\nstdev: 9270.22\ncv: 7.30%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1309961.38,
+            "range": "92702.21",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1309961.38\nmean: 1269680.57\nstdev: 92702.21\ncv: 7.30%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
