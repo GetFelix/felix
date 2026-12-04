@@ -576,7 +576,7 @@ costs.
 ### Memory and tasks
 
 An idle Raft member measures about 87 KB in Linux CI on the pinned openraft.
-The test sets a 96 KB budget (`raft_memory.rs:148-154` `MEMBER_BUDGET`), which
+The test sets a 96 KB budget (`raft_memory.rs:149-155` `MEMBER_BUDGET`), which
 is a drift alarm: it is asserted only on Linux, and the release gate's row 10
 (250 MB over v0.7.3 at 1,500 members a broker) is the real bound:
 

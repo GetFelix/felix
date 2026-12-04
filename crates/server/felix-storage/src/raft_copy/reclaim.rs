@@ -28,12 +28,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::judge::{KeptCopy, kept_copies, parent_of};
+use crate::StorageError;
 use crate::disk_log::WriterAt;
 use crate::disk_log::layout::KEPT_DIR;
 use crate::incarnation::kept_gauges;
 use crate::log::{LogConfig, UNKNOWN_WRITER};
+use crate::raft_log::{FrameStore, RaftStore};
 use crate::raft_log::{held, reserved};
-use crate::{DiskLog, StorageError};
 
 /// What one [`reclaim_kept`] pass did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -166,14 +167,14 @@ impl KeptReport {
 /// first index that counts a purge held only in memory.
 #[derive(Clone)]
 pub struct CurrentCopy {
-    log: DiskLog,
+    log: FrameStore,
     copy: Option<u64>,
     first_index: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl CurrentCopy {
     pub fn new(
-        log: DiskLog,
+        log: FrameStore,
         copy: Option<u64>,
         first_index: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Self {
@@ -189,12 +190,12 @@ impl CurrentCopy {
     /// to it, so a kept copy deleted on a commit still in memory could lose
     /// acknowledged entries with the power.
     pub fn committed(&self) -> Option<u64> {
-        self.log.saved_commit_offset().checked_sub(1)
+        self.log.saved_committed_offset().checked_sub(1)
     }
 
     /// The committed index in memory, which the saved one follows.
     pub fn committed_in_memory(&self) -> Option<u64> {
-        self.log.commit_offset().checked_sub(1)
+        self.log.committed_offset().checked_sub(1)
     }
 
     /// The last index on disk, whether or not the adapter has reported a

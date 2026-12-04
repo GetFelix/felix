@@ -1,0 +1,206 @@
+//! The head trims of a frame log: when a trim's floor applies, and what an
+//! open, a truncation and a carried floor leave of it.
+
+use super::*;
+
+/// A trim at `at` asking that reads below `floor` be refused.
+async fn trim(store: &FrameStore, at: u64, floor: u64) {
+    let record = AppendRecord {
+        payload: bytes::Bytes::from_static(b"why"),
+        timestamp_micros: 0,
+        mark: RecordMark::Trim { floor },
+        publisher: None,
+        headers: None,
+    };
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    let appended = store
+        .append_pending_at_timed(at, vec![record], writers, None)
+        .await
+        .map_err(|_| "refused")
+        .expect("append");
+    assert!(
+        appended.is_some(),
+        "the trim at {at} did not follow the log"
+    );
+}
+
+/// **A trim applies once its entry is durable and committed.** Before
+/// that a crash or a later leader can still take the entry, and its floor
+/// would hide records nobody asked to hide.
+#[tokio::test]
+async fn a_trim_applies_once_durable_and_committed() {
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 10).await;
+    trim(&store, 10, 5).await;
+    assert_eq!(store.readable_base(), 0);
+    assert_eq!(store.pending_trim_floor(), Some(5));
+
+    store.save_committed(10, 1).await.expect("commit");
+    assert_eq!(store.readable_base(), 0, "committed but not durable");
+
+    RaftStore::sync(&store).await.expect("sync");
+    assert_eq!(store.readable_base(), 5);
+    let applied = store.head_trim().expect("a trim applies");
+    assert_eq!((applied.offset, applied.floor), (10, 5));
+    assert_eq!(store.pending_trim_floor(), None);
+    assert_eq!(store.floor_as_of(9), 0);
+    assert_eq!(store.floor_as_of(10), 5);
+}
+
+/// **A durable trim above the commit waits for it.**
+#[tokio::test]
+async fn a_durable_trim_waits_for_the_commit() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 10).await;
+    trim(&store, 10, 5).await;
+    RaftStore::sync(&store).await.expect("sync");
+    store.save_committed(9, 1).await.expect("commit");
+    assert_eq!(store.readable_base(), 0, "the trim is above the commit");
+    assert!(store.head_trim().is_none());
+
+    store.save_committed(10, 1).await.expect("commit");
+    assert_eq!(store.readable_base(), 5);
+}
+
+/// **An open reads the trims back, and a truncation drops the ones it
+/// cuts.**
+#[tokio::test]
+async fn trims_survive_a_reopen_and_go_with_a_truncation() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 10).await;
+    trim(&store, 10, 5).await;
+    put(&store, 11, 2).await;
+    trim(&store, 13, 8).await;
+    store.close().await.expect("close");
+
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    assert_eq!(store.pending_trim_floor(), Some(8));
+    store.truncate(13).await.expect("truncate");
+    assert_eq!(store.pending_trim_floor(), Some(5));
+    store.save_committed(12, 1).await.expect("commit");
+    assert_eq!(store.readable_base(), 5);
+    assert_eq!(store.head_trim().map(|trim| trim.offset), Some(10));
+}
+
+/// **A carried floor applies at once, survives a reopen, and never goes
+/// down.**
+#[tokio::test]
+async fn a_carried_floor_applies_at_once_and_only_rises() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 10).await;
+    let carried = |offset, floor| CarriedFloor {
+        offset,
+        floor,
+        headers: bytes::Bytes::from_static(b"carried"),
+    };
+    let applied = store.carry_floor(carried(6, 4)).expect("carry");
+    assert_eq!(applied.floor, 4);
+    assert_eq!(store.readable_base(), 4);
+    store.carry_floor(carried(5, 2)).expect("carry");
+    assert_eq!(store.carried_floor(), Some(carried(6, 4)));
+    store.close().await.expect("close");
+
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    assert_eq!(store.readable_base(), 4);
+    assert_eq!(store.carried_floor(), Some(carried(6, 4)));
+}
+
+/// `count` entries from `first` stamped now.
+async fn put_now(store: &FrameStore, first: u64, count: u64) {
+    let records = (0..count)
+        .map(|_| AppendRecord {
+            payload: bytes::Bytes::from_static(b"x"),
+            timestamp_micros: now_micros(),
+            mark: RecordMark::None,
+            publisher: None,
+            headers: None,
+        })
+        .collect();
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    let appended = store
+        .append_pending_at_timed(first, records, writers, None)
+        .await
+        .map_err(|_| "refused")
+        .expect("append");
+    assert!(appended.is_some());
+}
+
+fn bounds(bytes: Option<u64>, age: Option<Duration>) -> Retention {
+    Retention { bytes, age }
+}
+
+/// **Retention names a sealed segment boundary and deletes nothing.** The
+/// age bound reads each segment's newest entry; the size bound keeps the
+/// newest segments that fit.
+#[tokio::test]
+async fn retention_cuts_at_a_sealed_boundary() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 30).await;
+    put_now(&store, 30, 30).await;
+    let (sealed, _) = store.inner.log.read().sealed_sizes();
+    let boundaries: Vec<u64> = sealed.iter().map(|(next, _)| *next).collect();
+    assert!(boundaries.len() > 2, "{boundaries:?}");
+
+    assert_eq!(
+        store.retention_cut(bounds(None, None)).await.expect("cut"),
+        None
+    );
+    let old = store
+        .retention_cut(bounds(None, Some(Duration::from_secs(3600))))
+        .await
+        .expect("cut")
+        .expect("the old segments go");
+    assert!(
+        boundaries.contains(&old) && old <= 30,
+        "{old} in {boundaries:?}"
+    );
+    let all = store
+        .retention_cut(bounds(Some(1), None))
+        .await
+        .expect("cut");
+    assert_eq!(all, boundaries.last().copied());
+    assert_eq!(
+        store
+            .retention_cut(bounds(Some(u64::MAX), None))
+            .await
+            .expect("cut"),
+        None
+    );
+    assert_eq!(store.base_offset(), 0, "nothing was deleted");
+}
+
+/// **Segments a head trim hides count as gone.** They are taken whatever
+/// their age, so the cut can pass them.
+#[tokio::test]
+async fn retention_passes_what_a_trim_hides() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put_now(&store, 0, 40).await;
+    trim(&store, 40, 40).await;
+    store.save_committed(40, 1).await.expect("commit");
+    RaftStore::sync(&store).await.expect("sync");
+    assert_eq!(store.readable_base(), 40);
+    let (sealed, _) = store.inner.log.read().sealed_sizes();
+    let below = sealed
+        .iter()
+        .map(|(next, _)| *next)
+        .filter(|next| *next <= 40)
+        .max()
+        .expect("a sealed segment below the floor");
+    let cut = store
+        .retention_cut(bounds(None, Some(Duration::from_secs(3600))))
+        .await
+        .expect("cut");
+    assert_eq!(cut, Some(below));
+}

@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use felix_storage::DiskLog;
 use felix_storage::log::{AppendOnlyLog, FsyncMode, LogConfig};
 use felix_storage::raft_log::{EntryCodec, WrittenToken};
+use felix_storage::raft_log::{FrameStore, FrameStoreConfig};
 use openraft::raft::VoteRequest;
 use openraft::type_config::alias::{LeaderIdOf, VoteOf};
 use openraft::vote::{RaftLeaderId, RaftVote};
@@ -134,10 +134,15 @@ fn log_config() -> LogConfig {
     }
 }
 
-fn open_log(root: &Path, broker: &str, n: u32, config: LogConfig) -> DiskLog {
+fn open_log(root: &Path, broker: &str, n: u32, config: LogConfig) -> FrameStore {
     let dir = root.join(broker).join(n.to_string());
     std::fs::create_dir_all(&dir).expect("dir");
-    DiskLog::open(dir, format!("t/ns/orders/{n}"), config).expect("open")
+    FrameStore::open(
+        &dir,
+        &format!("t/ns/orders/{n}"),
+        FrameStoreConfig::from(&config),
+    )
+    .expect("open")
 }
 
 /// Hands a message to the runtime of the broker it names, unless that
@@ -513,7 +518,7 @@ struct Cluster {
     timers: RuntimeConfig,
     /// Brokers that run timers of their own instead of `timers`.
     own_timers: HashMap<&'static str, RuntimeConfig>,
-    logs: HashMap<(String, u32), DiskLog>,
+    logs: HashMap<(String, u32), FrameStore>,
 }
 
 impl Cluster {

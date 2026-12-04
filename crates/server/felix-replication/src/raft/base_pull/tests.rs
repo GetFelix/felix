@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use felix_storage::DiskLog;
 use felix_storage::log::{FsyncMode, LogConfig};
 use felix_storage::raft_copy::{EpochBase, EpochLogId};
-use felix_storage::raft_log::RaftLog;
+use felix_storage::raft_log::{FrameStore, FrameStoreConfig};
+use felix_storage::raft_log::{RaftLog, TailBudget};
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, RaftLogReader, RaftLogStorage};
 use openraft::type_config::TypeConfigExt;
@@ -40,15 +40,16 @@ fn record(index: u64, payload: &'static [u8]) -> EntryOf<ShardTypes> {
 }
 
 /// A log holding a blank at 0 and records 1..=9, all in term 2.
-async fn log(dir: &std::path::Path) -> RaftLog<ShardTypes, ShardCodec> {
+async fn log(dir: &std::path::Path) -> RaftLog<ShardTypes, ShardCodec, FrameStore> {
     let config = LogConfig {
         fsync_mode: FsyncMode::OnCommit,
         preallocate_segments: false,
         raft_log: true,
         ..LogConfig::default()
     };
-    let disk = DiskLog::open(dir, "t/ns/orders/0".to_string(), config).expect("open");
-    let mut raft = RaftLog::new(disk, ShardCodec).expect("raft log");
+    let disk =
+        FrameStore::open(dir, "t/ns/orders/0", FrameStoreConfig::from(&config)).expect("open");
+    let mut raft = RaftLog::on_frames(disk, ShardCodec, TailBudget::process()).expect("raft log");
     let mut entries = vec![EntryOf::<ShardTypes>::new_blank(log_id(2, 0))];
     entries.extend((1..10).map(|index| record(index, b"a record of some bytes")));
     let (tx, rx) = ShardTypes::oneshot();
@@ -269,12 +270,12 @@ fn quick() -> PullPace {
     }
 }
 
-fn staging_config() -> LogConfig {
-    LogConfig {
+fn staging_config() -> FrameStoreConfig {
+    FrameStoreConfig::from(&LogConfig {
         fsync_mode: FsyncMode::OnCommit,
         preallocate_segments: false,
         ..LogConfig::default()
-    }
+    })
 }
 
 /// The indexes and terms the finished staging log holds.
@@ -284,16 +285,8 @@ async fn staged(copy: &std::path::Path) -> Vec<(u64, u64)> {
         dir.join("base-staged").exists(),
         "the staging log is marked"
     );
-    let disk = DiskLog::open(
-        &dir,
-        "staged".to_string(),
-        LogConfig {
-            raft_log: true,
-            ..staging_config()
-        },
-    )
-    .expect("open staged");
-    let raft = RaftLog::new(disk, ShardCodec).expect("raft log");
+    let disk = FrameStore::open(&dir, "staged", staging_config()).expect("open staged");
+    let raft = RaftLog::on_frames(disk, ShardCodec, TailBudget::process()).expect("raft log");
     let mut reader = raft.reader();
     reader
         .limited_get_log_entries(0, 20)

@@ -16,7 +16,9 @@ fn thirty() -> Vec<TestEntry> {
     entries
 }
 
-async fn state(raft: &RaftLog<Types, Codec>) -> (Option<LogIdOf<Types>>, Option<LogIdOf<Types>>) {
+async fn state<S: crate::raft_log::RaftStore>(
+    raft: &RaftLog<Types, Codec, S>,
+) -> (Option<LogIdOf<Types>>, Option<LogIdOf<Types>>) {
     let state = raft.log_state().await.expect("state");
     (state.last_purged_log_id, state.last_log_id)
 }
@@ -457,9 +459,9 @@ async fn a_re_formed_voters_base_stays_below_the_gap() {
         (12, 12 + (1 << 20), Some(false)),
     ] {
         let dir = tempdir().expect("dir");
-        let mut raft = open(&dir);
+        let mut raft = open_frames(&dir);
         append_flushed(&mut raft, &thirty()[..12]).await;
-        raft.disk_log().close().await.expect("close");
+        raft.frame_store().close().await.expect("close");
         drop(raft);
         let base = EpochBase {
             base_last: Some(EpochLogId {
@@ -486,32 +488,32 @@ async fn a_re_formed_voters_base_stays_below_the_gap() {
         )
         .expect("purged");
 
-        let mut raft = open(&dir);
+        let mut raft = open_frames(&dir);
         let next = normal(3, first, "next");
         let Some(keeps) = keeps else {
             let refused = super::writes::append(&mut raft, std::slice::from_ref(&next)).await;
             assert!(refused.is_err(), "base end {base_end}: appended");
-            raft.disk_log().close().await.expect("close");
+            raft.frame_store().close().await.expect("close");
             drop(raft);
-            let raft = open(&dir);
-            assert_eq!(raft.disk_log().base_offset(), 0);
-            assert_eq!(raft.disk_log().tail_offset().await.expect("tail"), 12);
+            let raft = open_frames(&dir);
+            assert_eq!(raft.frame_store().base_offset(), 0);
+            assert_eq!(raft.frame_store().tail_offset().await.expect("tail"), 12);
             continue;
         };
         append_flushed(&mut raft, std::slice::from_ref(&next)).await;
         assert_eq!(all(&raft).await.expect("read"), std::slice::from_ref(&next));
-        raft.disk_log().close().await.expect("close");
+        raft.frame_store().close().await.expect("close");
         drop(raft);
 
-        let raft = open(&dir);
+        let raft = open_frames(&dir);
         // Paged, as a reader steps over the gap.
         let mut offsets: Vec<Offset> = Vec::new();
         loop {
             let start = offsets
                 .last()
-                .map_or(raft.disk_log().base_offset(), |last| last + 1);
+                .map_or(raft.frame_store().base_offset(), |last| last + 1);
             let page = raft
-                .disk_log()
+                .frame_store()
                 .read_range(ReadRange {
                     start,
                     max_bytes: usize::MAX,
@@ -545,7 +547,7 @@ async fn a_purge_at_the_gap_end_keeps_the_base_below_it() {
     let first = 12 + (1 << 40);
     for (first_index, keeps) in [(first, true), (first + 1, false)] {
         let dir = tempdir().expect("dir");
-        let mut raft = open(&dir);
+        let mut raft = open_frames(&dir);
         append_flushed(&mut raft, &thirty()[..12]).await;
         let base = EpochBase {
             base_last: Some(EpochLogId {
@@ -570,21 +572,21 @@ async fn a_purge_at_the_gap_end_keeps_the_base_below_it() {
         );
         assert_eq!(all(&raft).await.expect("read"), []);
         let held =
-            raft.disk_log().base_offset()..raft.disk_log().tail_offset().await.expect("tail");
+            raft.frame_store().base_offset()..raft.frame_store().tail_offset().await.expect("tail");
         assert_eq!(held, if keeps { 0..12 } else { first..first });
         if !keeps {
             continue;
         }
         let next = normal(3, first, "next");
         append_flushed(&mut raft, std::slice::from_ref(&next)).await;
-        raft.disk_log().close().await.expect("close");
+        raft.frame_store().close().await.expect("close");
         drop(raft);
-        let raft = open(&dir);
+        let raft = open_frames(&dir);
         let mut offsets: Vec<Offset> = Vec::new();
         loop {
             let start = offsets.last().map_or(0, |last| last + 1);
             let page = raft
-                .disk_log()
+                .frame_store()
                 .read_range(ReadRange {
                     start,
                     max_bytes: usize::MAX,
@@ -615,7 +617,7 @@ async fn an_adopted_base_is_hidden_until_the_gap_purge() {
 
     let first = 12 + (1 << 40);
     let dir = tempdir().expect("dir");
-    let mut raft = open(&dir);
+    let mut raft = open_frames(&dir);
     append_flushed(&mut raft, &thirty()[..12]).await;
     epoch_file::store(
         dir.path(),
@@ -632,25 +634,25 @@ async fn an_adopted_base_is_hidden_until_the_gap_purge() {
         },
     )
     .expect("epoch");
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
     drop(raft);
     crate::raft_log::adopted::store(dir.path()).expect("mark");
 
     // Each open is a restart between the adoption and the install.
     for _ in 0..2 {
-        let mut raft = open(&dir);
+        let mut raft = open_frames(&dir);
         assert_eq!(state(&raft).await, (None, None));
         assert_eq!(all(&raft).await.expect("read"), []);
         assert_eq!(raft.read_committed().await.expect("committed"), None);
         assert_eq!(base_page(&raft).await, thirty()[11..12]);
         raft.truncate_after(None).await.expect("truncate");
-        assert_eq!(raft.disk_log().tail_offset().await.expect("tail"), 12);
+        assert_eq!(raft.frame_store().tail_offset().await.expect("tail"), 12);
         assert!(append(&mut raft, &[normal(1, 12, "over")]).await.is_err());
         assert!(raft.purge(log_id(1, 5)).await.is_err());
-        raft.disk_log().close().await.expect("close");
+        raft.frame_store().close().await.expect("close");
     }
 
-    let mut raft = open(&dir);
+    let mut raft = open_frames(&dir);
     raft.purge(log_id(2, first - 1)).await.expect("purge");
     assert!(!crate::raft_log::adopted::held(dir.path()).expect("mark"));
     assert_eq!(
@@ -659,15 +661,15 @@ async fn an_adopted_base_is_hidden_until_the_gap_purge() {
     );
     let next = normal(3, first, "next");
     append_flushed(&mut raft, std::slice::from_ref(&next)).await;
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
     drop(raft);
-    let raft = open(&dir);
+    let raft = open_frames(&dir);
     assert_eq!(all(&raft).await.expect("read"), [next]);
     assert_eq!(base_page(&raft).await, thirty()[11..12]);
 }
 
 /// The base's last entry, as the gap snapshot's install looks for it.
-async fn base_page(raft: &RaftLog<Types, Codec>) -> Vec<TestEntry> {
+async fn base_page(raft: &RaftLog<Types, Codec, FrameStore>) -> Vec<TestEntry> {
     raft.reader().base_page(11, 13).await.expect("base")
 }
 

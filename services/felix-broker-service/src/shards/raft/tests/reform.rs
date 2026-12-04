@@ -308,7 +308,7 @@ async fn re_formed_trimmed(orders: &ShardKey, trimmed: bool) -> ReFormed {
         for member in members.iter().filter(|member| member.name != "broker-c") {
             let log = member.shards.log_of(orders).await.expect("log");
             until("the trim applies", || {
-                log.readable_base() == last && log.commit_offset() == last + 2
+                log.readable_base() == last && log.committed_offset() == last + 2
             })
             .await;
         }
@@ -518,7 +518,8 @@ async fn a_learner_of_a_stream_trimmed_before_its_re_form_joins() {
         learner.engine.committed_bound(&orders) == leader.engine.committed_bound(&orders)
     })
     .await;
-    let floor_of = |log: &felix_storage::DiskLog| log.head_trim().map(|trim| trim.floor);
+    let floor_of =
+        |log: &felix_storage::raft_log::FrameStore| log.head_trim().map(|trim| trim.floor);
     let ours = learner.shards.log_of(&orders).await.expect("log");
     let theirs = leader.shards.log_of(&orders).await.expect("log");
     assert_eq!(floor_of(&theirs), Some(floor));
@@ -541,7 +542,7 @@ async fn a_learner_of_a_stream_trimmed_before_its_re_form_joins() {
         .expect("trimmed");
     for log in [&theirs, &ours] {
         until("the later trim applies", || {
-            log.readable_base() == next && log.commit_offset() == next + 2
+            log.readable_base() == next && log.committed_offset() == next + 2
         })
         .await;
     }

@@ -307,7 +307,7 @@ async fn a_follower_holding_the_trim_is_not_read_below_it_after_the_answer() {
     let tail = lead.publish(term, b"r2").await + 1;
     let log = holder.shards.log_of(&orders).await.expect("log");
     until("the holder has the publishes", || {
-        log.commit_offset() == tail
+        log.committed_offset() == tail
     })
     .await;
 
@@ -327,7 +327,7 @@ async fn a_follower_holding_the_trim_is_not_read_below_it_after_the_answer() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(
-        log.commit_offset() <= tail,
+        log.committed_offset() <= tail,
         "the holder never heard the commit"
     );
     // Every read waits for the leader's read index, a tail read too: the
@@ -390,7 +390,7 @@ async fn a_reachable_follower_holding_an_uncommitted_trim_holds_reads_below_it()
     let tail = members[leader].publish(term, b"r2").await + 1;
     let log = holder.shards.log_of(&orders).await.expect("log");
     until("the holder has the publishes", || {
-        log.commit_offset() == tail
+        log.committed_offset() == tail
     })
     .await;
 
@@ -465,7 +465,7 @@ async fn a_follower_without_the_trim_is_not_read_below_it_after_the_answer() {
     let tail = lead.publish(term, b"r2").await + 1;
     let log = lagger.shards.log_of(&orders).await.expect("log");
     until("the lagger has the publishes", || {
-        log.commit_offset() == tail
+        log.committed_offset() == tail
     })
     .await;
 
@@ -558,7 +558,7 @@ async fn a_follower_leaves_offset_reads_to_the_leader_until_raft_follower_read()
     let tail = lead.publish(term, b"r1").await + 1;
     let log = follower.shards.log_of(&orders).await.expect("log");
     until("the follower has the publishes", || {
-        log.commit_offset() == tail
+        log.committed_offset() == tail
     })
     .await;
 
@@ -643,7 +643,7 @@ async fn a_follower_cut_off_from_its_leader_refuses_offset_reads_as_retryable() 
     let tail = lead.publish(term, b"r1").await + 1;
     let log = follower.shards.log_of(&orders).await.expect("log");
     until("the follower has the publishes", || {
-        log.commit_offset() == tail
+        log.committed_offset() == tail
     })
     .await;
     follower
@@ -687,7 +687,7 @@ async fn a_tail_read_on_a_follower_behind_a_trim_starts_at_or_above_its_floor() 
     let first = lead.publish(term, b"r0").await;
     let log = lagger.shards.log_of(&orders).await.expect("log");
     until("the lagger has the first publish", || {
-        log.commit_offset() == first + 1
+        log.committed_offset() == first + 1
     })
     .await;
 
@@ -699,7 +699,7 @@ async fn a_tail_read_on_a_follower_behind_a_trim_starts_at_or_above_its_floor() 
         .await
         .expect("trimmed");
     assert_eq!(
-        log.commit_offset(),
+        log.committed_offset(),
         first + 1,
         "the lagger got the publishes"
     );
@@ -779,7 +779,7 @@ async fn plain_subscribe_behind_a_trim(with_earlier: bool) {
     let first = lead.publish(term, b"r0").await;
     let log = lagger.shards.log_of(&orders).await.expect("log");
     until("the lagger has the first publish", || {
-        log.commit_offset() == first + 1
+        log.committed_offset() == first + 1
     })
     .await;
     let _earlier = match with_earlier {
@@ -877,7 +877,7 @@ async fn deposed_after_a_trim(
     for member in &members {
         let log = member.shards.log_of(&orders).await.expect("log");
         until("every member has the publishes", || {
-            log.commit_offset() == tail
+            log.committed_offset() == tail
         })
         .await;
     }
@@ -896,7 +896,7 @@ async fn deposed_after_a_trim(
     let new = &members[next];
     new.broker.allow_raft_head_trims_when(|| true);
     let log = new.shards.log_of(&orders).await.expect("log");
-    let expected = log.commit_offset();
+    let expected = log.committed_offset();
     trim(&new.broker, &new.engine, next_term, floor, expected)
         .await
         .expect("trimmed");
@@ -1041,7 +1041,7 @@ async fn follower_read_latency() {
     }
     let log = follower.shards.log_of(&orders).await.expect("log");
     until("the follower has the publishes", || {
-        log.commit_offset() == tail
+        log.committed_offset() == tail
     })
     .await;
 

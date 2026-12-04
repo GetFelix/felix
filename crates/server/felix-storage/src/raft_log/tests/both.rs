@@ -1,5 +1,6 @@
 //! The adapter's rules, run over every store: each test here runs once on a
-//! record log and once on a frame log, and both must answer the same.
+//! record log and once on a frame log, and both must answer the same. A
+//! re-form's gap is the exception, since only a frame log takes one.
 
 use openraft::storage::RaftLogStorage;
 use openraft::type_config::alias::VoteOf;
@@ -35,9 +36,17 @@ over_both!(
     a_truncation_is_on_disk_when_it_returns,
     a_purge_inside_and_past_the_end,
     the_vote_and_commit_id_come_back,
-    a_re_formed_voters_base_stays_below_the_gap,
     an_epoch_append_over_a_log_not_at_its_base_is_refused,
 );
+
+/// Only a frame log takes a re-form's gap: a record log is the metadata
+/// log, which never re-forms.
+mod a_re_formed_voters_base_stays_below_the_gap {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn frame_log() {
+        super::a_re_formed_voters_base_stays_below_the_gap::<crate::raft_log::FrameStore>().await;
+    }
+}
 
 fn mixed() -> Vec<TestEntry> {
     let mut entries = vec![membership(0, 0), blank(1, 1)];
