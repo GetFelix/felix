@@ -21,6 +21,7 @@ use felix_replication::raft::{
 use felix_replication::{ShardKey, ShardKind};
 use felix_storage::DiskLog;
 use felix_storage::log::{AppendOnlyLog, AppendRecord, FsyncMode, LogConfig, RecordMark};
+use felix_storage::raft_log::{FrameStore, FrameStoreConfig};
 
 /// Bytes allocated and not yet freed, in allocations under [`RESERVATION`].
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -223,7 +224,12 @@ async fn an_idle_member_stays_within_the_designs_memory() {
         for n in 0..GROUPS {
             let dir = root.path().join(broker).join(n.to_string());
             std::fs::create_dir_all(&dir).expect("dir");
-            let log = DiskLog::open(dir, format!("t/ns/orders/{n}"), config.clone()).expect("log");
+            let log = FrameStore::open(
+                &dir,
+                &format!("t/ns/orders/{n}"),
+                FrameStoreConfig::from(&config),
+            )
+            .expect("log");
             logs.push((broker, n, log));
         }
     }

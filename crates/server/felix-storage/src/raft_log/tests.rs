@@ -135,7 +135,7 @@ pub(super) fn open(dir: &TempDir) -> RaftLog<Types, Codec> {
 }
 
 /// [`config`] as a frame log takes it.
-pub(super) fn frame_config(fsync_mode: FsyncMode) -> FrameStoreConfig {
+pub(crate) fn frame_config(fsync_mode: FsyncMode) -> FrameStoreConfig {
     FrameStoreConfig {
         frames: FrameLogConfig {
             segment_bytes: 200,
@@ -147,7 +147,7 @@ pub(super) fn frame_config(fsync_mode: FsyncMode) -> FrameStoreConfig {
     }
 }
 
-pub(super) fn open_frames(dir: &TempDir) -> RaftLog<Types, Codec, FrameStore> {
+pub(crate) fn open_frames(dir: &TempDir) -> RaftLog<Types, Codec, FrameStore> {
     let store = FrameStore::open(dir.path(), "t/ns/raft/0", frame_config(FsyncMode::OnCommit))
         .expect("open");
     RaftLog::on_frames(store, Codec, super::TailBudget::process()).expect("a Raft log")

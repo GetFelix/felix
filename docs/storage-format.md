@@ -203,51 +203,21 @@ file:
 ### Segment header (32 bytes)
 
 <p align="center">
-  <img src="assets/storage/segment-header.svg" alt="Segment header byte layout: magic, version, flags, base_offset, created_at_micros, header_crc, gap_from" width="882">
+  <img src="assets/storage/segment-header.svg" alt="Segment header byte layout: magic, version, flags, base_offset, created_at_micros, header_crc, reserved" width="882">
 </p>
 
 | Offset | Size | Field | Value |
 | --- | --- | --- | --- |
 | 0 | 4 | `magic` | `0x464C5347` (`"FLSG"`) |
 | 4 | 2 | `version` | `9`. Any other version is refused at open (`SegmentVersion`): an older layout would be misread or cut off as a torn tail |
-| 6 | 2 | `flags` | `0`, or `1` (`FOLLOWS_GAP`) for a segment past a gap (see [Gap segments](#gap-segments)); any other bit is rejected |
+| 6 | 2 | `flags` | `0`; any other value is rejected |
 | 8 | 8 | `base_offset` | logical offset of this segment's first record |
 | 16 | 8 | `created_at_micros` | wall clock at creation, informational |
 | 24 | 4 | `header_crc` | CRC-32 (IEEE) over bytes `0..24` |
-| 28 | 4 | `gap_from` | with `FOLLOWS_GAP`, the low 32 bits of the offset the gap starts at; else `0` |
+| 28 | 4 | reserved | `0`; not read |
 
 The header is written once and fsynced before any record claims to live in the
 segment, so damage here is never a torn write. It is always an error.
-
-### Gap segments
-
-A re-formed Raft voter keeps the records of its base and starts its new
-epoch at a first index above them (see [`raft-epoch`](#raft-epoch-a-raft-copys-group-epoch)).
-The offsets between are a gap that no record takes. When its first append
-lands there, the log seals its active segment and starts a new one at the
-first index, with `FOLLOWS_GAP` set and `gap_from` holding the offset the
-sealed segment ends at. No record is written for the gap, so its size does
-not matter.
-
-Reads step over the gap as over any offset without a record: a read from
-inside it, or from below it, returns the records past it next. Recovery
-accepts a segment that starts above where the one before it ends only when
-its header has `FOLLOWS_GAP` and `gap_from` matches that end. Any other gap
-is still a lost segment and fatal, including one just below a gap segment.
-
-The sealed segment is synced before the gap segment is created, and the gap
-segment's header is synced before anything is appended to it. A crash before
-its header is on disk leaves the log as it was, and the next append makes
-the gap again. A crash after it leaves an empty segment past the gap, which
-recovery keeps. A later re-form over the same base cuts that empty segment
-when it starts the copy, so the copy's tail is the base's end again.
-
-Only a log whose tail is the end of its latest re-form's base gets a gap.
-The epoch's first append over a log that holds records and ends anywhere
-else is refused, because no snapshot below the first index carries a
-stream's base. Any other Raft log asked to start past its tail, as after a
-purge past its end, drops its records and starts afresh, because the indexes
-between could be entries a snapshot covered.
 
 ### Record
 
@@ -609,7 +579,8 @@ but cannot yet ship membership, counter and group records (see above).
 ### Records as Raft entries
 
 The `raft_log` module of `felix-storage` (cargo feature `raft`) reads a log
-as an openraft log. It adds no bytes to the format. It reads what every
+as an openraft log. Over a record log, which only the control plane's
+metadata log is now, it adds no bytes to the format. It reads what every
 record already stores:
 
 | Raft | Record |
@@ -808,17 +779,17 @@ the file is read up to the last whole entry.
 
 ## Batch frames
 
-A Raft log will store one frame per Raft entry instead of one record per
-entry. A frame is a whole batch: its Raft index, its leader's generation,
+A stream or cache shard's Raft log stores one frame per Raft entry instead of
+one record per entry. A frame is a whole batch: its Raft index, its leader's generation,
 the offset of its first record and how many records it holds. A record's
 offset is the frame's base offset plus its position in the frame, so the
 offset and the Raft index are separate numbers. The design is in
 [`raft-batch-entries-design.md`](raft-batch-entries-design.md).
 
-The frame format, its scan, reader, writer and index are built
-([`segment/frame.rs`](../crates/server/felix-storage/src/segment/frame.rs)).
-No log writes frames yet: `raft_log` still stores records as described in
-[Records as Raft entries](#records-as-raft-entries).
+The format, its scan, reader, writer and index are in
+[`segment/frame.rs`](../crates/server/felix-storage/src/segment/frame.rs).
+Only the control plane's metadata log still stores records as Raft entries,
+as described in [Records as Raft entries](#records-as-raft-entries).
 
 ### Frame segment header (36 bytes)
 
@@ -954,7 +925,9 @@ rewritten.
 
 `raft_log::frame_log` keeps a Raft log as a directory of frame segments,
 named `<first index, 20 digits>.frames` with the index beside it as
-`.fidx`. The Raft log does not use it yet; it still writes records.
+`.fidx`. Every stream and cache Raft group keeps its log here. Only the
+control plane's metadata log still stores entries as records (see
+[Records as Raft entries](#records-as-raft-entries)).
 
 - **Every base offset is derived.** An entry's base offset is the previous
   entry's base plus its record count, or plus one when it holds no record,
@@ -975,6 +948,15 @@ named `<first index, 20 digits>.frames` with the index beside it as
   reopen agree on what is a jump. The segment header carries no flag for
   it, since the epoch file records the jump, and a Raft log of frames has
   no gap segments.
+- **A segment reserves its blocks as it fills.** A new segment and a spare
+  reserve 1 MiB past the header, or a sixteenth of the segment size if
+  that is smaller, as a record segment does. Each time the frames pass half
+  of the reservation it doubles, up to the segment size. The append only
+  notes the step; it runs on a blocking thread after the append, so an
+  append never waits on an `fallocate` while it holds the log. A step that
+  has not run yet, or failed, only means a write allocates its own blocks.
+  Reserving never moves the file size, so a scan still finds the valid
+  bytes ending at EOF.
 - **A segment gets its live name only after the one before it is synced.**
   A roll syncs nothing. The new segment starts as `pending-<n>.frames`, a
   blank file made and preallocated ahead of time (or created at the roll
@@ -1114,7 +1096,7 @@ delete the file and sync the directory first.
 | --- | --- |
 | Unknown `magic` | Reject: `CorruptionKind::SegmentMagic` / `IndexMagic` |
 | Unknown `version` | Reject: `SegmentVersion` / `IndexVersion`. Never "best effort" |
-| `flags` other than `FOLLOWS_GAP` | Reject: `SegmentFlags`. Unknown bits may change the layout behind them, so they are not masked off |
+| `flags` other than `0` | Reject: `SegmentFlags`. Unknown bits may change the layout behind them, so they are not masked off |
 | Bad header CRC | Reject: `SegmentHeaderChecksum` |
 | Short read | `Truncated { needed, available }`: the one shape recovery may repair |
 | Bad record header CRC | `RecordHeaderChecksum`: the length cannot be trusted |
@@ -1551,6 +1533,8 @@ Written through a temporary, an fsync, a rename and a directory sync, before
 the purge deletes any segment. A purge that ends inside the log returns once
 the file is on disk and unlinks the sealed segments wholly at or below
 `index` behind it, oldest first, each unlink made durable before the next.
+The segments leave the log's list under its lock and are unlinked after the
+lock is released, so appends and reads never wait on those syncs.
 A crash part way leaves those segments. Their records are not entries,
 the open ignores them, and the next purge removes them. An unlink that
 fails stops the log: the segment is off the log's list by then, and a later
@@ -1642,9 +1626,9 @@ holds an entry from a group it no longer matters.
 
 A build of `main` from after `raft-reserved` (#2609) and before this mark
 carried reservations without it, so a copy it rotated and that holds no
-entry yet reads as never reached. No released build has either file. Wipe
-the data root of such a build, or re-form its Raft shards, before
-upgrading.
+entry yet reads as never reached. Every release that has `raft-reserved`
+has this mark too, so only such an unreleased build is affected. Wipe its
+data root, or re-form its Raft shards, before upgrading.
 
 Written through a temporary, an fsync, a rename and a directory sync. A
 rotation reads the highest reservation of the old directory and every kept
@@ -1702,17 +1686,17 @@ copy raises its own reservation only as its log grows, so until it passes
 the kept one or another rotation carries it, the directory stays on
 disk, and the only sign is its line in the held report, which shows both
 reservations. A copy takes a reservation from its first open
-or append by a build that carries this file, with no fleet gate: no
-released build runs Raft shards (the engine is behind the `raft` build
-feature), so no older build meets the file. Going back to a build
+or append by a build that carries this file, with no fleet gate: every
+release that runs Raft shards carries it (0.8.0-preview.1 behind the `raft`
+build feature, 0.8.0-preview.2 by default), so no older build meets the file. Going back to a build
 without it after any copy reserved is unsafe (#2611).
 
 A build that carries this file but reserves only under `periodic` or
 `none` leaves an `on_commit` copy unreserved. The first open by a build
 that reserves in every mode raises it over the copy's whole log before
-Raft counts anything, so an upgraded copy is covered. No released build
-has the file at all (above), so only an unreleased build can leave such a
-copy.
+Raft counts anything, so an upgraded copy is covered. Every release with
+the file reserves in every mode, so only an unreleased build can leave such
+a copy.
 
 ## `raft-floor`: a Raft stream copy's carried floor
 
@@ -1794,10 +1778,11 @@ A record carries its term but not its epoch, so the epoch of the entry at
 an index is derived from these bases: in a copy at epoch E, it is the
 highest epoch e at or below E whose first index is at or below the index.
 An index from epoch e's base end up to its first index is a gap that no
-record takes; see [Gap segments](#gap-segments) for how a voter's log
-holds it. Below every base, it is epoch 0. Log ids are compared by
-(epoch, term), then index, so every term of an epoch is above every term
-of an earlier one.
+record takes. A voter's frame log starts a new segment at the first index
+and reads across the jump; see [A Raft log of frames](#a-raft-log-of-frames).
+Below every base, it is epoch 0. Log ids are compared by (epoch, term),
+then index, so every term of an epoch is above every term of an earlier
+one.
 
 Written through a temporary, an fsync, a rename and a directory sync. A
 rotation moves it into the kept directory with the rest of the copy. One

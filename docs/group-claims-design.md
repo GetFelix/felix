@@ -357,7 +357,7 @@ term lasts**. Every place on `main` that drops a tracker or forgets it:
 | `delete`, `queue/raft.rs:764` `written` | always, even when the write failed | Unsafe on failure. Forget only once the delete applied; on a refusal or an unsettled write, keep the tracker as for a seek. |
 | `locked`, `queue/raft.rs:1076` `locked` | new term, or the registry names another tracker | Safe only with the fold change below: `locked_with` keeps a tracker whose term is the one served and whose token the registry holds (`queue/raft.rs:464` `tracker`), and an applied seek or delete leaves the registry as it was. |
 | `ShardGroups::apply`, `queue/table.rs:590` `apply` | a dropped entry carried our token | Safe: the fold-dropped case, seen through `locked`. |
-| `ShardGroups::reset`, `raft/machine.rs:141` `reset`, `:1253` `reset` | open, snapshot install | A leader must not reset its live table mid-term. Open precedes leading, and openraft installs a snapshot (a purge snapshot, for a stream) only on a follower, so the trackers a reset forgets are of a term this member no longer leads, even before its deposition is handled. |
+| `ShardGroups::reset`, `raft/machine.rs:141` `reset`, `:1265` `reset` | open, snapshot install | A leader must not reset its live table mid-term. Open precedes leading, and openraft installs a snapshot (a purge snapshot, for a stream) only on a follower, so the trackers a reset forgets are of a term this member no longer leads, even before its deposition is handled. |
 | `ShardGroups::end_term`, `queue/table.rs:627` `end_term` | `deposed`, through `RaftGroups::step_down` | Safe: it forgets the trackers of the deposed term and earlier ones only, so a later term's, from leading again since, stay. |
 | `step_down` from `deposed`, `shards/raft.rs:2678` `step_down` | term over | Safe. |
 | `saw_term`, `queue/raft.rs:1273` `saw_term` | trackers of an older term | Safe. |
@@ -388,7 +388,7 @@ group's tracker while it counts a delivery of an unsettled record, since a
 first delivery's count exists only there.
 
 `release` (`queue/raft.rs:1307` `release`) drops only a slot whose tracker is already
-gone. The snapshot-build fold at `raft/machine.rs:823` `reset` resets a private
+gone. The snapshot-build fold at `raft/machine.rs:832` `reset` resets a private
 `ShardGroups`, not the live one. Any new drop site needs the same review, and
 the model's `KeepTrackerInTerm` knob covers all three unsafe rows.
 
@@ -446,7 +446,7 @@ serves it and there is no feature bit to negotiate. `group_describe` answers
 client. The Python, TypeScript, C# and C clients follow in their own PRs.
 
 New group ops are refused by a member that does not know them, which stops
-that member. No release has shipped Raft groups, so the new ops join the 0.8
+that member. Raft groups shipped only in 0.8 previews, so the new ops join the 0.8
 baseline feature set (#3362) and get no fleet bit of their own. A cluster
 mixing a 0.8 build with a `main` build from before these ops is not
 supported, as for the rest of the baseline.
@@ -540,7 +540,7 @@ so group entries stop using up stream offsets. Three consequences here:
 2. **Format.** `Configure` and `Attempts` ops, table version 4,
    round-trip and fold tests. Every group still writes
    claims, so no behaviour changes. Tests include the snapshot-build fold
-   (`raft/machine.rs:747` `build_snapshot`): a snapshot built over `Configure` and `Attempts`
+   (`raft/machine.rs:756` `build_snapshot`): a snapshot built over `Configure` and `Attempts`
    entries decodes with the same `settings` and `attempts`. Docs:
    `storage-format.md` "Group records", `per-shard-raft.md` "Consumer
    groups".

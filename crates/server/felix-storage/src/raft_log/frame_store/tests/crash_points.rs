@@ -88,6 +88,7 @@ async fn recover(sim: &Sim, kept: usize, written: &[TestEntry], at: &str) -> usi
     );
     let next = normal(1_000, found.len() as u64, "after the cut");
     append_flushed(&mut raft, std::slice::from_ref(&next)).await;
+    raft.frame_store().crash_for_tests();
     drop(raft);
     let reopened = all(&sim.open(FsyncMode::OnCommit)).await.expect("read");
     assert_eq!(reopened.last(), Some(&next), "{at}");
@@ -182,6 +183,7 @@ async fn a_cut_with_appends_waiting_on_the_sync_keeps_what_was_synced() {
             assert!(flushed.as_mut().now_or_never().is_none(), "{at}");
         }
         store.poison("cut".to_owned());
+        store.crash_for_tests();
         drop(held);
         drop((raft, store, waiting));
         reboot_short(&sim, &landed, &at);
@@ -211,6 +213,7 @@ async fn a_cut_after_the_callback_keeps_the_entries() {
         let torn = append(&mut raft, &written[26..]).await.expect("append");
         let store = raft.frame_store().clone();
         store.poison("cut".to_owned());
+        store.crash_for_tests();
         drop((raft, store, torn));
         reboot_short(&sim, &landed, &at);
 
@@ -247,6 +250,7 @@ async fn a_cut_under_written_commit_keeps_everything_flushed_named() {
         assert_eq!(flushed, Some(19), "{at}: flushed ran ahead of the sync");
         let store = raft.frame_store().clone();
         store.poison("cut".to_owned());
+        store.crash_for_tests();
         drop((raft, store));
         reboot_short(&sim, &landed, &at);
 
@@ -384,6 +388,7 @@ async fn a_process_crash_at_each_step_of_a_seal_keeps_every_written_entry() {
             RaftStore::save_committed(&store, last, generation)
                 .await
                 .expect("save");
+            store.commit_written().await;
             sim_fs::process_died(&sim.0);
             // The dead process's flush stays where it stopped while the
             // new one opens, and goes, poisoned, even if a check fails.
@@ -751,4 +756,23 @@ async fn a_roll_returns_without_waiting_on_a_slow_sync() {
     );
     sim_fs::slow_flushes(&sim.0, None, None).expect("fast");
     store.close().await.expect("close");
+}
+
+/// **A restore whose commit flush fails poisons the log**, as every other
+/// commit flush does: the file may hold the old point, the new one or
+/// neither, and a retry could pass for pages the kernel dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_whose_commit_flush_fails_poisons_the_log() {
+    let sim = Sim::new("restore-commit", 0);
+    let store = open_store_unrolled(&sim.0.join("shard"), FsyncMode::OnCommit);
+    super::put(&store, 0, 4).await;
+    store.sync().await.expect("sync");
+    spare_ready(&store).await;
+    sim_fs::fail_flush(&sim.0, 0).expect("fail");
+    store
+        .restore_to(2, None, None)
+        .await
+        .expect_err("the commit flush failed");
+    assert!(sim_fs::flush_failed(&sim.0).expect("failed"));
+    assert!(store.is_poisoned(), "a failed commit flush poisons the log");
 }

@@ -1,21 +1,18 @@
 //! Which indexes a Raft log directory holds, read without opening the log.
 //!
-//! Opening a `DiskLog` can repair a torn tail, lower a commit offset and
-//! write its marks, so a directory kept as evidence is read here instead:
-//! nothing is created, truncated or synced.
+//! Opening a log can repair a torn tail, lower a commit and write its
+//! marks, so a directory kept as evidence is read here instead: nothing is
+//! created, truncated or synced. It is read as frames, one entry per frame
+//! ([`frames`]).
 
 use std::io;
 use std::path::Path;
 
 use super::purged;
 use crate::disk_log::carried_floor::CarriedFloor;
-use crate::disk_log::durable_mark;
-use crate::log::{Offset, RecordMark};
-use crate::segment::parse_segment_file_name;
-use crate::segment::scan::{
-    ScanOutcome, ScanStart, TailRepair, record_generation_at, scan_segment_with,
-};
-use crate::segment::{ReadBudget, SegmentReader, TrimRecords};
+use crate::log::Offset;
+
+mod frames;
 
 /// The records a directory holds, whether or not Raft still reads them as
 /// entries: a purge drops whole segments, so the segment that holds the purged
@@ -42,31 +39,14 @@ pub(crate) struct Held {
 /// id that does not decode, is an error. Nothing is written.
 pub(crate) fn read(dir: &Path, label: &str, index_spacing_bytes: u64) -> io::Result<Held> {
     let purged = purged::load(dir)?;
-    let listed = Segments::list(dir, label, index_spacing_bytes)?;
-    let scan = |id: u64, path: &Path| listed.scan(id, path);
-    let segments = &listed.files;
-    let mut lowest = None;
-    for (id, path) in segments {
-        let scanned = scan(*id, path)?;
-        if scanned.last_offset().is_some() {
-            lowest = Some(scanned.header.base_offset);
-            break;
-        }
-    }
-    let mut last = None;
-    for (id, path) in segments.iter().rev() {
-        let scanned = scan(*id, path)?;
-        if let Some(offset) = scanned.last_offset() {
-            last = Some((offset, scanned.last_generation));
-            break;
-        }
-    }
+    let segments = frames::FrameSegments::list(dir, label, index_spacing_bytes)?;
+    let frames::Ends { lowest, last } = frames::ends(&segments)?;
     let purged = purged.map(|purged| purged.index);
     Ok(Held {
         lowest,
         purged,
-        last: last.map(|(offset, _)| offset).max(purged),
-        last_record: last,
+        last: last.map(|(index, _)| index).max(purged),
+        last_record: last.map(|(index, generation)| (index, Some(generation))),
     })
 }
 
@@ -79,25 +59,8 @@ pub(crate) fn generation_at(
     index_spacing_bytes: u64,
     index: Offset,
 ) -> io::Result<Option<Option<u64>>> {
-    let segments = Segments::list(dir, label, index_spacing_bytes)?;
-    for (id, path) in segments.files.iter().rev() {
-        let scanned = segments.scan(*id, path)?;
-        if scanned.header.base_offset > index {
-            continue;
-        }
-        if !scanned.last_offset().is_some_and(|last| last >= index) {
-            return Ok(None);
-        }
-        let reader =
-            SegmentReader::open(path, *id, scanned.header.base_offset).map_err(io::Error::other)?;
-        let position = reader
-            .position_of(&scanned.index, index, scanned.valid_bytes, label)
-            .map_err(io::Error::other)?;
-        return record_generation_at(path, *id, label, position)
-            .map(Some)
-            .map_err(io::Error::other);
-    }
-    Ok(None)
+    let segments = frames::FrameSegments::list(dir, label, index_spacing_bytes)?;
+    Ok(frames::generation_at(&segments, index)?.map(Some))
 }
 
 /// The highest floor set by a trim record in `dir` at or below `through`,
@@ -109,41 +72,8 @@ pub(crate) fn trim_floor(
     index_spacing_bytes: u64,
     through: Offset,
 ) -> io::Result<Option<CarriedFloor>> {
-    let segments = Segments::list(dir, label, index_spacing_bytes)?;
-    let mut highest: Option<CarriedFloor> = None;
-    for (id, path) in &segments.files {
-        let scanned = segments.scan(*id, path)?;
-        let base = scanned.header.base_offset;
-        if base > through {
-            break;
-        }
-        let reader = SegmentReader::open(path, *id, base).map_err(io::Error::other)?;
-        let mut budget = ReadBudget::unbounded().with_trims(TrimRecords::Only);
-        let mut trims = Vec::new();
-        reader
-            .read_from(
-                &scanned.index,
-                base,
-                scanned.valid_bytes,
-                &mut budget,
-                label,
-                &mut trims,
-            )
-            .map_err(io::Error::other)?;
-        for record in trims {
-            if let RecordMark::Trim { floor } = record.mark
-                && record.offset <= through
-                && highest.as_ref().is_none_or(|held| floor > held.floor)
-            {
-                highest = Some(CarriedFloor {
-                    offset: record.offset,
-                    floor,
-                    headers: record.payload,
-                });
-            }
-        }
-    }
-    Ok(highest)
+    let segments = frames::FrameSegments::list(dir, label, index_spacing_bytes)?;
+    frames::trim_floor(&segments, through)
 }
 
 /// The payload of every membership record in `dir` at or after `from`, by
@@ -155,78 +85,6 @@ pub(crate) fn memberships(
     index_spacing_bytes: u64,
     from: Offset,
 ) -> io::Result<Vec<(Offset, bytes::Bytes)>> {
-    let segments = Segments::list(dir, label, index_spacing_bytes)?;
-    let mut out = Vec::new();
-    for (id, path) in &segments.files {
-        let scanned = segments.scan(*id, path)?;
-        if scanned.last_offset().is_none_or(|last| last < from) {
-            continue;
-        }
-        let base = scanned.header.base_offset;
-        let reader = SegmentReader::open(path, *id, base).map_err(io::Error::other)?;
-        let mut budget = ReadBudget::unbounded().with_trims(TrimRecords::Include);
-        let mut records = Vec::new();
-        reader
-            .read_from(
-                &scanned.index,
-                from.max(base),
-                scanned.valid_bytes,
-                &mut budget,
-                label,
-                &mut records,
-            )
-            .map_err(io::Error::other)?;
-        out.extend(
-            records
-                .into_iter()
-                .filter(|record| record.mark == RecordMark::Membership && record.offset >= from)
-                .map(|record| (record.offset, record.payload)),
-        );
-    }
-    Ok(out)
-}
-
-/// A directory's segment files, sorted, with what scanning one needs.
-struct Segments<'a> {
-    files: Vec<(u64, std::path::PathBuf)>,
-    mark: Option<durable_mark::DurableMark>,
-    label: &'a str,
-    index_spacing_bytes: u64,
-}
-
-impl<'a> Segments<'a> {
-    fn list(dir: &Path, label: &'a str, index_spacing_bytes: u64) -> io::Result<Self> {
-        let mark = durable_mark::load(dir);
-        let mut files = Vec::new();
-        for entry in crate::fs::read_dir(dir)? {
-            let entry = entry?;
-            if let Some(id) = entry.file_name().to_str().and_then(parse_segment_file_name) {
-                files.push((id, entry.path()));
-            }
-        }
-        files.sort();
-        Ok(Self {
-            files,
-            mark,
-            label,
-            index_spacing_bytes,
-        })
-    }
-
-    /// Scanned up to the durable mark as an open would, so an unsynced tail
-    /// reads as the torn tail it is.
-    fn scan(&self, id: u64, path: &Path) -> io::Result<ScanOutcome> {
-        scan_segment_with(
-            path,
-            id,
-            self.label,
-            self.index_spacing_bytes,
-            ScanStart::Full,
-            TailRepair {
-                checksum_tail: false,
-                unsynced_from: durable_mark::DurableMark::unsynced_from(self.mark, id),
-            },
-        )
-        .map_err(io::Error::other)
-    }
+    let segments = frames::FrameSegments::list(dir, label, index_spacing_bytes)?;
+    frames::memberships(&segments, from)
 }

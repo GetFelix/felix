@@ -207,7 +207,7 @@ async fn history_survives_a_restart_with_a_torn_tail() {
             let path = entry.path();
             if path.is_dir() {
                 walk.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "log") {
+            } else if path.extension().is_some_and(|ext| ext == "frames") {
                 let modified = entry.metadata().and_then(|m| m.modified()).expect("mtime");
                 if newest.as_ref().is_none_or(|(at, _)| modified >= *at) {
                     newest = Some((modified, path));
@@ -222,7 +222,7 @@ async fn history_survives_a_restart_with_a_torn_tail() {
             .append(true)
             .open(&segment)
             .expect("open");
-        file.write_all(&[0xAB; 7]).expect("tear");
+        file.write_all(&[0u8; 3]).expect("tear");
     }
 
     let broker = broker(root.path()).await;
