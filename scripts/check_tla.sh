@@ -316,7 +316,8 @@ expectations=(
   "FelixRaftGroupsNoRefreshOnDrop violates TrackerHeard"
   "FelixRaftGroupsAckAheadInMemory violates AckedStaysSettled"
   "FelixRaftGroupsTwoChanges pass"
-  "FelixRaftGroupsLeaderClaims pass"
+  "FelixRaftGroupsLeaderClaimsThreeEntries pass"
+  "FelixRaftGroupsLeaderClaimsThreeEntriesNoRollback violates AckedStaysSettled"
   "FelixRaftGroupsDurableClaims pass"
   "FelixRaftGroupsDurableClaimsTwoChanges pass"
   "FelixRaftGroupsSwitchToLeader pass"
@@ -988,6 +989,10 @@ fi
 # FelixRaftGroupsTransferOps is not registered: it ran six hours on a CI
 # runner (run 47060477205, 263M distinct states, queue still growing) with
 # no violation. FelixRaftGroupsTransferOpsSmall reaches the same steps.
+# FelixRaftGroupsLeaderClaims is not registered: it did not finish in three
+# hours on a CI runner (run 47207121536, at least 186M distinct states at
+# depth 23, 64M queued) with no violation. The nightly exhaustive job in
+# tla-walk.yml runs it; LeaderClaimsThreeEntries is its bounded twin here.
 # FelixRaftReformBatchKeptEarlier* answer the same question at a scope that
 # ends (#3423). In run 46177863342 AllDeadNoEarlier violates in 14 s,
 # OneDeadNoEarlier passes in 9 min (5.1M distinct) and AllDead in 14 min
@@ -1181,7 +1186,7 @@ weights=(
   "FelixRaftSleepWake 9"
   "FelixRaftGroups 7"
   "FelixRaftGroupsTwoChanges 20"
-  "FelixRaftGroupsLeaderClaims 24"
+  "FelixRaftGroupsLeaderClaimsThreeEntries 30"
   "FelixRaftGroupsLeaderClaimsTwoChanges 38"
   "FelixRaftGroupsTransferOpsTwoChanges 3"
   "FelixRaftGroupsTransferOpsTwoChangesRefusals 85"
