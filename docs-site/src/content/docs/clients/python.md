@@ -815,6 +815,23 @@ while position < end:
 
 `next_offset` is where the next page starts. Offsets that hold no record are passed over, so it is not always the last offset plus one. `max_records=0` takes the broker's cap. A `from_offset` below what retention kept, or past the tail, raises `CursorError`. Each `StreamRecord` has `offset`, `payload`, `publisher` (when the broker recorded one) and `timestamp_micros`. Only the shard's leader answers, and it needs the `stream.subscribe` permission.
 
+### Subscribing to a range
+
+To export a large range, give `subscribe` an `end`: the offset after the last record you want. The records arrive on the binary event path, and the subscription finishes on its own once it has delivered them:
+
+```python
+events = client.subscribe("t1", "default", "orders", start=1200, end=1700)
+last = None
+for event in events:
+    handle(event.payload)
+    last = event.offset
+if not events.reached_end:
+    # It stopped short. Subscribe again from last + 1.
+    pass
+```
+
+`reached_end` is true once every record below `end` has been delivered. A range below the committed tail is read from disk and never joins fanout. A range past the tail follows live delivery and stops at `end`. Unlike an open subscription, a range is not followed to another broker and does not resubscribe: if the shard moves or the reader falls behind, the read raises or the subscription ends with `reached_end` false, and you subscribe again from the offset after the last event. It needs a durable stream. `AsyncClient.subscribe` takes the same `end`.
+
 ### Offsets are how you notice a drop
 
 Under the default policy a full subscriber queue sheds records, so the

@@ -945,6 +945,28 @@ not wait for the next live event.
 below it was already in the stream, and one at or past it was written after. A reader that reaches it has
 caught up. From `FELIX_START_LATEST` it equals the start offset.
 
+### Subscribing to a range
+
+`felix_client_subscribe_range` takes an `end` after the start: the offset after the last record wanted. It
+hands back an ordinary subscription that delivers every record below `end` and then closes by itself. The
+read that finds it finished completes with `FELIX_STATUS_CLOSED`, and `felix_subscription_close_reason`
+reports `FELIX_CLOSE_REACHED_END`. The records come on the binary event path, so it is the faster way to
+export a large range.
+
+```c
+static FelixStatus export_range(const FelixClient *client, uint64_t start, uint64_t end,
+                                FelixSubscribeCallback on_subscribed, void *user_data) {
+    return felix_client_subscribe_range(client, "t1", "default", "events", 0,
+                                        FELIX_START_OFFSET, start, end,
+                                        NULL, on_subscribed, user_data);
+}
+```
+
+A range below the committed tail is read from disk and never joins fanout. A range past the tail follows
+live delivery and stops at `end`. Unlike `felix_client_subscribe`, a range is not followed to another
+broker and does not resubscribe after falling behind: a read then fails, or the subscription closes with
+`FELIX_CLOSE_ENDED`. Subscribe again from the offset after the last event. It needs a durable stream.
+
 ### All shards
 
 `felix_client_subscribe_sharded` opens every shard and merges them, failing if
