@@ -2670,7 +2670,7 @@ impl WriteFence for Leading {
         // A `leader` group's claims are this leader's memory: a successor
         // hands those records out again at once. A `durable` group's are in
         // the table, and the successor holds them until they lapse.
-        self.groups.step_down(&groups::any_group_of(key));
+        self.groups.step_down(&groups::any_group_of(key), term);
         // The deposed term's subscribers are ended: a batch it was handed
         // may settle as a gap, which they would see as a drop. Ended after
         // the term is gone, on a task, so a reader that registers before

@@ -124,6 +124,10 @@ impl GroupConsensus for Fake {
         })
     }
 
+    fn folded(&self, _key: &GroupKey) -> Option<Arc<RwLock<ShardGroups>>> {
+        Some(Arc::clone(&self.groups))
+    }
+
     fn leading(&self, _key: &GroupKey) -> Option<FreshGroups> {
         let state = self.state.lock();
         Some(FreshGroups {
@@ -506,7 +510,7 @@ async fn an_unanswered_write_is_awaited_before_hydrate() {
     );
     // The tracker that owes the record is gone; the next one comes from the
     // table, and only the wait for the last proposal applies the redrive.
-    fx.groups.step_down(&key(G));
+    fx.groups.step_down(&key(G), fx.fake().state.lock().term());
     assert_eq!(fx.groups.tracked(), 0);
     fx.set(|s| s.stalled = false);
     assert_eq!(
@@ -823,7 +827,7 @@ async fn slots_are_evicted() {
     assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![1]);
     assert_eq!(fx.groups.tracked(), 1, "an old term's tracker was kept");
 
-    fx.groups.step_down(&key(G));
+    fx.groups.step_down(&key(G), fx.fake().state.lock().term());
     assert_eq!(fx.groups.tracked(), 0, "a former leader kept its trackers");
 
     // Its claim on 0 from the last term still stands.
@@ -1910,4 +1914,19 @@ async fn retried_ack_of_a_redriven_record(claims: ClaimsSetting) {
         [],
         "an acknowledged record was handed out again"
     );
+}
+
+/// A deposed leader's registry forgets its trackers, so nothing names one
+/// of a term it no longer leads, and a snapshot install after that finds
+/// none.
+#[tokio::test]
+async fn a_step_down_forgets_the_terms_trackers() {
+    let fx = fixture(5);
+    publish(&fx.log, 1).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    assert!(fx.fake().groups.read().tracker(G).is_some());
+    let term = fx.fake().state.lock().term();
+    fx.fake().new_term();
+    fx.groups.step_down(&key(G), term);
+    assert_eq!(fx.fake().groups.read().tracker(G), None);
 }

@@ -71,6 +71,10 @@ pub trait GroupConsensus: Send + Sync {
     /// leader has not been elected since. `None` when it serves none.
     fn leading(&self, key: &GroupKey) -> Option<FreshGroups>;
 
+    /// This member's folded groups of the shard, whether it leads or not.
+    /// `None` when it holds no member of the shard.
+    fn folded(&self, key: &GroupKey) -> Option<Arc<RwLock<ShardGroups>>>;
+
     /// Append `entries` to the shard's log, in order at consecutive
     /// indexes, all or none, without waiting for them to commit. Refused
     /// unless this member still leads the shard in `term`: the entries were
@@ -728,7 +732,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
             for &offset in &state.redriven {
                 tracker.restore_redrive(offset);
             }
-            groups.track(&key.group, cre);
+            groups.track(&key.group, cre, fresh.term);
             (cre, tracker)
         };
         *guard = Some(Tracked {
@@ -1203,7 +1207,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
                     tracker.seed_attempts(offset, attempts);
                 }
             }
-            groups.track(&key.group, cre);
+            groups.track(&key.group, cre, fresh.term);
             drop(groups);
             *guard = Some(Tracked {
                 tracker,
@@ -1217,11 +1221,15 @@ impl<C: GroupConsensus> RaftGroups<C> {
     }
 
     /// Drop the trackers of `shard`'s groups (its `group` is not read): this
-    /// member no longer leads it. A slot in use keeps its tracker until
-    /// [`Self::locked`] finds it stale.
-    pub fn step_down(&self, shard: &GroupKey) {
-        let shard = shard_id(shard);
-        self.evict(|key, _, _| shard_id(key) == shard);
+    /// member no longer leads it in `term`. A slot in use keeps its tracker
+    /// until [`Self::locked`] finds it stale. The registry forgets every
+    /// tracker of `term` or earlier, so none outlives the term there.
+    pub fn step_down(&self, shard: &GroupKey, term: u64) {
+        if let Some(groups) = self.consensus.folded(shard) {
+            groups.write().end_term(term);
+        }
+        let id = shard_id(shard);
+        self.evict(|key, _, _| shard_id(key) == id);
     }
 
     /// Drop every tracker nobody is using that has been idle for

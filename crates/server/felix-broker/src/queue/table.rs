@@ -86,12 +86,13 @@ pub struct GroupTable {
 }
 
 /// A [`GroupTable`] and the creation tokens of the trackers this member
-/// serves the shard's groups from while it leads. Trackers are bound to a
-/// term: [`Self::end_term`] forgets them all.
+/// serves the shard's groups from while it leads, each with the term it
+/// serves in. Trackers are bound to a term: [`Self::end_term`] forgets
+/// those of a term this member no longer leads.
 #[derive(Debug, Clone, Default)]
 pub struct ShardGroups {
     table: GroupTable,
-    trackers: BTreeMap<String, CreationToken>,
+    trackers: BTreeMap<String, (CreationToken, u64)>,
 }
 
 impl GroupTable {
@@ -572,16 +573,13 @@ impl ShardGroups {
         &self.table
     }
 
-    /// Replace the table, as a rebuild from the log does. Trackers are
-    /// forgotten with it: they were hydrated from the table being replaced.
+    /// Replace the table, as an open or a snapshot install does. Trackers
+    /// are forgotten with it: they were hydrated from the table being
+    /// replaced. A leader never resets mid-term: open comes before leading,
+    /// and openraft installs a snapshot only on a follower, so any tracker
+    /// here is of a term this member no longer leads, even when its
+    /// deposition has not been handled yet.
     pub fn reset(&mut self, table: GroupTable) {
-        // A leader-held claim lives only in a tracker, so a leader must not
-        // swap its table mid-term. Open comes before leading, and a stream
-        // member refuses snapshot installs.
-        debug_assert!(
-            self.trackers.is_empty(),
-            "a group table reset while trackers serve from it"
-        );
         self.table = table;
         self.trackers.clear();
     }
@@ -599,7 +597,7 @@ impl ShardGroups {
         }
         if let Folded::Dropped { .. } = folded
             && let Some(cre) = entry.op.creation()
-            && self.trackers.get(&entry.group) == Some(&cre)
+            && self.tracker(&entry.group) == Some(cre)
         {
             self.trackers.remove(&entry.group);
             return Folded::Dropped {
@@ -609,23 +607,25 @@ impl ShardGroups {
         folded
     }
 
-    /// Note that this member serves `group` from a tracker carrying `cre`.
-    pub fn track(&mut self, group: &str, cre: CreationToken) {
-        self.trackers.insert(group.to_owned(), cre);
+    /// Note that this member serves `group` in `term` from a tracker
+    /// carrying `cre`.
+    pub fn track(&mut self, group: &str, cre: CreationToken, term: u64) {
+        self.trackers.insert(group.to_owned(), (cre, term));
     }
 
     /// The token of this member's tracker for `group`, if it has one.
     pub fn tracker(&self, group: &str) -> Option<CreationToken> {
-        self.trackers.get(group).copied()
+        self.trackers.get(group).map(|(cre, _)| *cre)
     }
 
     pub fn untrack(&mut self, group: &str) {
         self.trackers.remove(group);
     }
 
-    /// Forget every tracker: the term they were made in is over.
-    pub fn end_term(&mut self) {
-        self.trackers.clear();
+    /// Forget the trackers of `term` and every earlier term: this member
+    /// was deposed from it. A later term's, from leading again since, stay.
+    pub fn end_term(&mut self, term: u64) {
+        self.trackers.retain(|_, (_, served)| *served > term);
     }
 }
 

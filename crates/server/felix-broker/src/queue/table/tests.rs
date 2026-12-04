@@ -185,11 +185,11 @@ fn refresh_on_drop_a_dropped_write_of_the_tracker_forgets_it() {
     let mut log = Log::new();
     // Hydrated before another group's delete, with nothing committed yet.
     let early = hydrated(0);
-    log.table.track("a", early);
+    log.table.track("a", early, 1);
     log.apply("b", GroupOp::Advance { cre: early, to: 1 });
     log.apply("b", GroupOp::Delete);
     let stranger = hydrated(0);
-    log.table.track("c", stranger);
+    log.table.track("c", stranger, 1);
     assert_eq!(
         log.apply(
             "a",
@@ -206,7 +206,7 @@ fn refresh_on_drop_a_dropped_write_of_the_tracker_forgets_it() {
     assert_eq!(log.table.tracker("c"), Some(stranger));
     // Applied writes leave the tracker in place.
     let fresh = hydrated(log.at() - 1);
-    log.table.track("a", fresh);
+    log.table.track("a", fresh, 1);
     assert_eq!(
         log.apply("a", GroupOp::Advance { cre: fresh, to: 1 }),
         Folded::Applied
@@ -214,25 +214,27 @@ fn refresh_on_drop_a_dropped_write_of_the_tracker_forgets_it() {
     assert_eq!(log.table.tracker("a"), Some(fresh));
 }
 
-/// TermBoundTrackers: a change of term forgets every tracker, and so does a
-/// rebuilt table.
+/// Trackers are bound to a term: ending a term forgets that term's and
+/// earlier ones, and keeps a later term's, from leading again since.
 #[test]
-fn term_bound_trackers_end_with_the_term() {
+fn term_bound_trackers_end_with_their_term() {
     let mut groups = ShardGroups::default();
-    groups.track("a", hydrated(0));
-    groups.end_term();
+    groups.track("a", hydrated(0), 3);
+    groups.track("b", hydrated(0), 4);
+    groups.end_term(3);
     assert_eq!(groups.tracker("a"), None);
+    assert_eq!(groups.tracker("b"), Some(hydrated(0)));
 }
 
-/// A leader-held claim exists only in its tracker, so a table that trackers
-/// serve from must not be swapped under them.
+/// A deposed member can still name trackers when it installs a snapshot,
+/// if its deposition has not been handled yet. The install replaces the
+/// table and forgets them.
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "a group table reset while trackers serve from it")]
-fn a_reset_under_a_live_tracker_is_refused() {
+fn a_reset_forgets_a_deposed_terms_trackers() {
     let mut groups = ShardGroups::default();
-    groups.track("a", hydrated(0));
+    groups.track("a", hydrated(0), 3);
     groups.reset(GroupTable::default());
+    assert_eq!(groups.tracker("a"), None);
 }
 
 /// KeepRedriven: a redrive keeps the record owed in the table until it is
@@ -347,7 +349,7 @@ fn the_same_entries_fold_to_the_same_table() {
         ),
     ];
     let mut leader = ShardGroups::default();
-    leader.track("a", cre);
+    leader.track("a", cre, 1);
     let mut follower = ShardGroups::default();
     for (index, entry) in (1..).zip(&entries) {
         leader.apply(TERM, index, entry);
