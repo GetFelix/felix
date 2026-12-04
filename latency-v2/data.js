@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796352850498,
+  "lastUpdate": 1796353614389,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -100980,6 +100980,72 @@ window.BENCHMARK_DATA = {
             "range": "512.57",
             "unit": "us",
             "extra": "trials: 5\nmedian: 804.00\nmean: 899.20\nstdev: 512.57\ncv: 57.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dbc107c6abebbe597c9b839301c57aea38a60086",
+          "message": "test(raft): copy the saved commit only once it holds the first batch (#3615)\n\nThe re-form tests' write() slept 1.2 s after the first batch committed\nand then copied the replica file as the \"saved commit\". A Raft log saves\nits commit behind the group, up to a second after the previous save, so\non a loaded runner the copy could still hold only the membership commit.\nThe operator's re-form in a_conflict_leaves_the_shard_down_for_an_operator\nkeeps the log to that saved commit, so it kept nothing and failed with\n`kept []`.\n\nWait until the log's saved commit reaches the commit in memory instead.\nWith a 400 ms delay added to the replica write the old helper failed 5/5\nwith `kept []`; the new one passed 10/10.\n\nSpec-Unaffected: test harness timing only; no broker or storage behaviour changes",
+          "timestamp": "2026-12-04T02:50:12Z",
+          "tree_id": "709e3dade379ffd62f1de18d0c3e2e9747459cee",
+          "url": "https://github.com/GetFelix/felix/commit/dbc107c6abebbe597c9b839301c57aea38a60086"
+        },
+        "date": 1796353594772,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 97,
+            "range": "3.27",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 97.00\nmean: 96.80\nstdev: 3.27\ncv: 3.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 146,
+            "range": "8.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 146.00\nmean: 143.00\nstdev: 8.00\ncv: 5.59%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 184,
+            "range": "279.92",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 184.00\nmean: 309.80\nstdev: 279.92\ncv: 90.36%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 115,
+            "range": "4.28",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 115.00\nmean: 116.40\nstdev: 4.28\ncv: 3.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 258,
+            "range": "147.92",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 258.00\nmean: 318.00\nstdev: 147.92\ncv: 46.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 434,
+            "range": "580.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 434.00\nmean: 793.60\nstdev: 580.55\ncv: 73.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
