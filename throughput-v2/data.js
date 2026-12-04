@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796340483135,
+  "lastUpdate": 1796344163877,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -79352,6 +79352,58 @@ window.BENCHMARK_DATA = {
             "range": "4754.44",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 988424.73\nmean: 987727.50\nstdev: 4754.44\ncv: 0.48%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9b375118536636bca51dffe5f0ba5cc3eb4ba74c",
+          "message": "storage(raft): give the frame log a durable mark so a reordered power cut is a torn tail (#3591) (#3593)\n\nThe frame log opened its newest segment with `unsynced_from: None`, so a\npower cut that dropped one unsynced page and kept a later one read as\ninterior corruption (FrameChecksum) and refused the open.\n\n`frames.mark` now records how far the newest segment was synced, in the\nlayout of `durable.mark`. It is written after each sync returns (no sync\nof its own), rewritten and synced at open, and moved back and synced by a\ntruncation before it returns. A sync point taken before a rewind does not\nrecord its mark after it. The open repairs damage at or past the mark in\nthe newest segment; damage before it, or in a sealed segment, stays fatal.\n\nSpec-Unaffected: recovery-side repair rule for the frame log's storage; no TLA-modelled Raft or commit behaviour changes.",
+          "timestamp": "2026-12-04T00:22:30Z",
+          "tree_id": "c5ae1d8610c11c30eea144912177b7cd5de82773",
+          "url": "https://github.com/GetFelix/felix/commit/9b375118536636bca51dffe5f0ba5cc3eb4ba74c"
+        },
+        "date": 1796344163137,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 556819.89,
+            "range": "42024.51",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 556819.89\nmean: 555503.76\nstdev: 42024.51\ncv: 7.57%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 556819.89,
+            "range": "42024.51",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 556819.89\nmean: 555503.76\nstdev: 42024.51\ncv: 7.57%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 133588.81,
+            "range": "956.32",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 133588.81\nmean: 133439.75\nstdev: 956.32\ncv: 0.72%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1335888.09,
+            "range": "9563.21",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1335888.09\nmean: 1334397.52\nstdev: 9563.21\ncv: 0.72%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
