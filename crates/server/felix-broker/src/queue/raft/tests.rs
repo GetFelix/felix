@@ -49,6 +49,11 @@ struct FakeState {
     new_term_before_propose: bool,
     /// The term moves on just after the next proposal.
     new_term_after_propose: bool,
+    /// From just after the next proposal, a wait for an entry not yet
+    /// applied blocks until `closed` opens; one already applied answers.
+    close_after_propose: bool,
+    /// `closed` blocks only waits for entries not yet applied.
+    pending_only: bool,
     /// Entries fold under this term instead of the one they were proposed in.
     fold_term: Option<u64>,
     /// Read-index rounds taken: calls to `fresh`.
@@ -179,6 +184,10 @@ impl GroupConsensus for Fake {
         if std::mem::take(&mut state.new_term_after_propose) {
             state.new_term();
         }
+        if std::mem::take(&mut state.close_after_propose) {
+            state.pending_only = true;
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(proposed)
     }
 
@@ -186,6 +195,11 @@ impl GroupConsensus for Fake {
         loop {
             let opened = self.opened.notified();
             if !self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            if self.state.lock().pending_only
+                && self.groups.read().table().applied() >= proposed.index
+            {
                 break;
             }
             opened.await;
@@ -1829,6 +1843,100 @@ async fn a_switch_to_durable_writes_the_leader_held_claims() {
         ),
         "{last:?}"
     );
+}
+
+/// A poll and an extension sent while a switch to `durable` is proposed and
+/// not yet applied wait for it, then write their claims. Neither hands out
+/// or keeps a claim in leader memory in between, which the next leader
+/// would not know about.
+#[tokio::test]
+async fn a_poll_and_an_extension_wait_for_a_switch_to_durable() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll_at(1, Instant::now()).await.expect("poll"), [(0, 1)]);
+    // Nothing applies from the configure's proposal until the gate opens,
+    // and a read index covers nothing pending.
+    fx.set(|s| {
+        s.lag_reads = true;
+        s.close_after_propose = true;
+    });
+    let configure_pending = || {
+        fx.fake()
+            .state
+            .lock()
+            .pending
+            .iter()
+            .any(|(_, entry)| matches!(entry.op, GroupOp::Configure { .. }))
+    };
+    let polled = AtomicBool::new(false);
+    let extended = AtomicBool::new(false);
+    let k = key(G);
+    let poll = async {
+        let records = fx.poll(G, 1).await;
+        polled.store(true, Ordering::SeqCst);
+        records
+    };
+    let extend = async {
+        let answer = fx
+            .groups
+            .extend(&k, 0, 1, VIS, Instant::now(), later())
+            .await;
+        extended.store(true, Ordering::SeqCst);
+        answer
+    };
+    let gate = async {
+        let proposed = tokio::time::timeout(Duration::from_secs(2), async {
+            while !configure_pending() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        // Give the poll and the extension every chance to answer early.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let early = (
+            polled.load(Ordering::SeqCst),
+            extended.load(Ordering::SeqCst),
+        );
+        let proposals = fx.proposals();
+        fx.fake().closed.store(false, Ordering::SeqCst);
+        fx.fake().opened.notify_waiters();
+        (proposed, early, proposals)
+    };
+    let (set, records, extension, (proposed, early, at_open)) = tokio::join!(
+        fx.groups.configure(&k, ClaimsSetting::Durable, later()),
+        poll,
+        extend,
+        gate,
+    );
+    assert!(proposed, "the configure was never proposed");
+    assert_eq!(
+        early,
+        (false, false),
+        "a poll or an extension answered before the switch applied"
+    );
+    assert!(
+        matches!(
+            fx.fake().state.lock().proposals[..at_open]
+                .last()
+                .map(Vec::as_slice),
+            Some([.., GroupOp::Configure { .. }])
+        ),
+        "something was proposed after the configure, before it applied"
+    );
+    assert_eq!(set.expect("configure"), ClaimsSetting::Durable);
+    assert_eq!(records.expect("poll"), vec![1]);
+    extension.expect("extend");
+    let after: Vec<Vec<GroupOp>> = fx.fake().state.lock().proposals[at_open..].to_vec();
+    let claimed = |offset: u64| {
+        after.iter().flatten().any(|op| {
+            matches!(op, GroupOp::Claim { claims, .. }
+                if claims.records.iter().any(|(o, _)| *o == offset))
+        })
+    };
+    assert!(claimed(1), "the poll held its claim in memory: {after:?}");
+    assert!(claimed(0), "the extension was not written: {after:?}");
 }
 
 /// An idle `leader` group's tracker that counts an unsettled delivery is

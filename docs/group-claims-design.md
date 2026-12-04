@@ -594,6 +594,11 @@ so group entries stop using up stream offsets. Three consequences here:
   clock assumption on the leader. Separate issue; the history checker rules
   above would catch a lease that is too long.
 - **Batching advances.** One entry per advancing ack is unchanged.
+- **Pruning settings.** The `settings` map grows by one entry per group name
+  ever configured, with no bound but operator action. A delete keeps the
+  setting on purpose, so a `durable` group deleted and polled again does not
+  fall back to leader-held claims. A follow-up could drop the entry when a
+  configure sets the default, which reads the same.
 
 ## Decisions
 
