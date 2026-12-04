@@ -473,8 +473,8 @@ impl<C: GroupConsensus> RaftGroups<C> {
             // settled the tracker and its entry has not applied yet (#3620).
             // Answered only once it has, and only if the fold kept it.
             self.own_applied(key, fresh.term, deadline).await?;
-            let cre = guard.as_ref().expect("current hydrates").cre;
-            if fresh.groups.read().tracker(&key.group) != Some(cre) {
+            let held = guard.as_ref().expect("current hydrates");
+            if !self.kept(key, &fresh.groups, held.cre, held.term) {
                 return Err(BrokerError::GroupClaimLapsed { offset });
             }
             return Ok(());
@@ -1035,7 +1035,33 @@ impl<C: GroupConsensus> RaftGroups<C> {
             .applied(key, pending.proposed, deadline)
             .await
             .map_err(unsettled)?;
-        Ok(pending.groups.read().tracker(&key.group) == Some(pending.cre))
+        Ok(self.kept(key, &pending.groups, pending.cre, pending.proposed.term))
+    }
+
+    /// Whether the fold took the writes of the tracker carrying `cre`,
+    /// decided in `term`, now that they applied. The registry names that
+    /// tracker until the fold drops one of its entries or a seek or delete
+    /// of the group applies, and a deposition clears it as well. After a
+    /// deposition the table decides: the fold drops an entry only when the
+    /// group's token differs, and a token never comes back.
+    fn kept(
+        &self,
+        key: &GroupKey,
+        groups: &RwLock<ShardGroups>,
+        cre: CreationToken,
+        term: u64,
+    ) -> bool {
+        let deposed = self
+            .consensus
+            .leading(key)
+            .is_none_or(|leading| leading.term != term);
+        let groups = groups.read();
+        groups.tracker(&key.group) == Some(cre)
+            || (deposed
+                && groups
+                    .table()
+                    .group(&key.group)
+                    .is_some_and(|state| state.cre == cre))
     }
 
     async fn write(

@@ -1280,6 +1280,55 @@ async fn an_applied_ack_whose_tracker_was_forgotten_is_lapsed() {
     }
 }
 
+/// An ack whose entry applies after this member was deposed took effect,
+/// so it is answered OK. A lapsed answer would promise a redelivery the
+/// settled record never gets.
+#[tokio::test]
+async fn an_ack_that_applies_after_a_deposition_is_answered() {
+    ack_that_applies_after_a_deposition(ClaimsSetting::Leader).await;
+    ack_that_applies_after_a_deposition(ClaimsSetting::Durable).await;
+}
+
+async fn ack_that_applies_after_a_deposition(claims: ClaimsSetting) {
+    let fx = fixture(5);
+    if claims == ClaimsSetting::Durable {
+        fx.durable(G).await;
+    }
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    fx.set(|state| state.lag_reads = true);
+    fx.fake()
+        .closed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // The entry is in the log when the term ends, so the successor commits
+    // it; this member applies it as a follower.
+    let depose = async {
+        let proposed = tokio::time::timeout(Duration::from_secs(2), async {
+            while fx.fake().state.lock().pending.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let term = fx.fake().state.lock().term();
+        fx.set(|state| state.terms_passed += 1);
+        fx.groups.step_down(&key(G), term);
+        open(fx.fake());
+        proposed
+    };
+    let k = key(G);
+    let (acked, proposed) = tokio::join!(fx.groups.ack(&k, 0, later()), depose);
+    assert!(proposed, "{claims:?}: the ack proposed nothing");
+    acked.unwrap_or_else(|err| panic!("{claims:?}: an applied ack answered {err:?}"));
+    assert_eq!(fx.cursor(G), Some(1), "{claims:?}");
+    fx.set(|state| state.lag_reads = false);
+    let next = fx.poll(G, 2).await.expect("the successor's poll");
+    assert!(
+        !next.contains(&0),
+        "{claims:?}: an acknowledged ack was handed out again: {next:?}"
+    );
+}
+
 fn read_rounds(fx: &Fixture) -> u64 {
     fx.fake().state.lock().read_rounds
 }
