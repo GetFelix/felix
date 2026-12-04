@@ -982,8 +982,8 @@ named `<first index, 20 digits>.frames` with the index beside it as
   spare. Truncation, purges and resets take a
   seal lock before the log's, and the flush holds it only for the rename,
   never across the directory sync. Building a spare syncs the directory
-  too. A failure there poisons the log, and the seal does not raise the
-  durable bound while a spare build is in progress (see
+  too, and a failure there poisons the log. After any failed sync of the
+  directory, the seal's own sync of it fails as well (see
   `docs/durable-storage.md`, fsyncgate).
 - **The open settles provisional files before it lists segments.** It
   first removes a newest live segment whose creation never finished (see

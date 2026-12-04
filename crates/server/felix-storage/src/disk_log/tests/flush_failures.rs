@@ -550,3 +550,27 @@ async fn a_failed_incarnation_record_sync_is_not_retried() {
         assert!(retried.is_sync_failure(), "flush {skip}: {retried}");
     }
 }
+
+/// **A vote is not saved on a directory sync that passed after another
+/// failed.** Linux reports a writeback error to one fsync, so the ballot's
+/// own sync of the directory passes while the rename that saved it may not
+/// be on disk. Granting the vote could let the node vote twice in one term
+/// after a power cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vote_after_a_failed_directory_sync_is_refused() {
+    let sim = Sim::new("vote", 0);
+    let log = DiskLog::open(sim.dir(), KEY, config()).expect("open");
+    log.save_vote(1, "b1", false).await.expect("a first vote");
+    sim_fs::fail_flush(&sim.0, 0).expect("arm");
+    // Another sync of the directory, whose caller has not stopped the log
+    // yet: a state file's, or a background roll's.
+    crate::io::sync_dir(&sim.dir()).expect_err("the armed failure");
+    assert!(sim_fs::flush_failed(&sim.0).expect("disarm"));
+
+    let saved = log.save_vote(2, "b2", false).await;
+    assert!(
+        saved.is_err(),
+        "a vote was saved after a failed sync: {saved:?}"
+    );
+    assert!(log.is_poisoned(), "the log is not poisoned");
+}

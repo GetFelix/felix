@@ -89,16 +89,14 @@ struct Inner {
     /// sync start beside one still running: see [`FrameStore::sync_holding`].
     sync_turn: Arc<tokio::sync::Mutex<()>>,
     /// Serializes a flush's rename of a sealed segment's successor with
-    /// truncation, purges and resets. Lock order: `sync_turn`, `syncing`,
-    /// this, `log`.
+    /// truncation, purges and resets. Lock order: `sync_turn`, `fence`,
+    /// `syncing`, this, `log`.
     seal: parking_lot::Mutex<()>,
-    /// Held shared by a flush across its sync of a retired segment, and by a
-    /// spare's build across its sync of the directory, each until a failure
-    /// has poisoned the log. Taken exclusively by a rename, before `seal`,
-    /// and by a flush that synced the directory, before it raises the
-    /// durable bound. Linux reports a writeback error to one fsync, so
-    /// another fsync of the same file can pass: nothing may rename or raise
-    /// on it before the poison lands.
+    /// Held shared by a flush across its sync of a retired segment, until a
+    /// failure has poisoned the log, and exclusively by a rename, before
+    /// `seal`. Linux reports a writeback error to one fsync, so another
+    /// flush's fsync of the same file can pass: it must not rename before
+    /// the poison lands.
     syncing: parking_lot::RwLock<()>,
     /// Held shared by each change to the directory, from its poison check
     /// until the change is done, and taken exclusively by
@@ -226,6 +224,7 @@ impl FrameStore {
     /// a Tokio runtime.
     pub fn open(dir: &Path, label: &str, config: FrameStoreConfig) -> Result<Self> {
         crate::fs::create_dir_all(dir)?;
+        crate::io::track_dir_syncs(dir);
         let purged = purged::load(dir)?.map(|purged| purged.index);
         let epochs = epochs(dir)?;
         let start = purged.map_or(0, |purged| purged.saturating_add(1));
@@ -403,6 +402,16 @@ impl Inner {
         result.inspect_err(|err| self.poison(format!("{what} failed ({err})")))
     }
 
+    /// Poison the log on a failed sync only, which may have taken an error
+    /// another sync of the directory needed to see.
+    fn poison_on_sync_failure<T>(&self, what: &str, result: Result<T>) -> Result<T> {
+        result.inspect_err(|err| {
+            if err.is_sync_failure() {
+                self.poison(format!("{what} failed ({err})"));
+            }
+        })
+    }
+
     fn moved(&self, log: &FrameLog) {
         self.tail.store(log.next_index(), Ordering::Release);
         self.base.store(log.oldest_index(), Ordering::Release);
@@ -567,9 +576,6 @@ impl Inner {
             // `synced_by` writes the frame log's durable mark, so a poison
             // waits for it like any other change to the directory.
             let _fence = self.fence.read();
-            // A spare's directory sync may have taken the error this one's
-            // did not see: wait for it to poison the log.
-            let _syncing = point.seal().map(|_| self.syncing.write());
             let mut log = self.log.write();
             if self.cuts.load(Ordering::Acquire) != cuts {
                 return Ok(false);
@@ -1174,7 +1180,8 @@ impl RaftStore for FrameStore {
         self.blocking(move |inner| {
             let _fence = inner.fenced()?;
             let mut vote = inner.vote.lock();
-            vote.save(&inner.dir, &inner.label, generation, &leader, committed)
+            let saved = vote.save(&inner.dir, &inner.label, generation, &leader, committed);
+            inner.poison_on_sync_failure("saving the vote", saved)
         })
     }
 
@@ -1209,7 +1216,8 @@ impl RaftStore for FrameStore {
                 let committed = inner.committed.lock();
                 (committed.offset, committed.generation)
             };
-            store_committed(&inner.dir, offset, generation)?;
+            let stored = store_committed(&inner.dir, offset, generation);
+            inner.poison_on_sync_failure("saving the commit id", stored)?;
             inner.committed.lock().on_disk = (offset, generation);
             Ok(())
         })
@@ -1299,25 +1307,19 @@ fn build_spare(inner: &Arc<Inner>) {
             return;
         };
         let built = match inner.fenced() {
-            Ok(_fence) => {
-                // Until a failed directory sync has poisoned the log: it may
-                // have taken the error a seal's sync of the directory would
-                // see, and that seal must not raise the durable bound on it.
-                let _syncing = inner.syncing.read();
-                match BlankSegment::create(&path, reserve, true) {
-                    Ok(built) => Some(built),
-                    Err(err) if err.is_sync_failure() => {
-                        #[cfg(test)]
-                        inner.park(SealStep::SpareSyncFailed);
-                        inner.poison(format!("making a spare segment failed ({err})"));
-                        None
-                    }
-                    Err(err) => {
-                        tracing::warn!(path = %path.display(), %err, "could not make a spare frame segment");
-                        None
-                    }
+            Ok(_fence) => match BlankSegment::create(&path, reserve, true) {
+                Ok(built) => Some(built),
+                Err(err) if err.is_sync_failure() => {
+                    #[cfg(test)]
+                    inner.park(SealStep::SpareSyncFailed);
+                    inner.poison(format!("making a spare segment failed ({err})"));
+                    None
                 }
-            }
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), %err, "could not make a spare frame segment");
+                    None
+                }
+            },
             Err(_) => None,
         };
         // Outside the fence, so a held build never holds off a poison.

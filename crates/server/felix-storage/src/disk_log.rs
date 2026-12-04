@@ -1450,6 +1450,9 @@ impl DiskLog {
                 dir_lock::DirLock::take(&dir)?
             }
         };
+        // This log owns the directory now, so a failure an earlier owner saw
+        // is no longer its concern.
+        crate::io::track_dir_syncs(&dir);
 
         if let Some(base_offset) = base_offset.filter(|base| *base > 0) {
             recovery::place_empty_shard(&dir, &label, &config, base_offset)?;

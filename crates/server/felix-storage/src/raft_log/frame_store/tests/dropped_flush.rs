@@ -98,12 +98,12 @@ async fn a_dropped_flush_keeps_its_turn_until_its_sync_returns() {
     assert!(sim_fs::flush_failed(&root.0).expect("root"));
 }
 
-/// **A seal does not raise the durable bound while a spare's failed
-/// directory sync is unrecorded.** The spare's sync takes the directory's
-/// one-time EIO after the seal's rename, so the seal's own directory sync
-/// passes without the rename on disk.
+/// **A seal does not raise the durable bound after a spare's directory sync
+/// failed.** The spare's sync takes the directory's one-time EIO after the
+/// seal's rename and has not poisoned the log yet. The seal's own directory
+/// sync would pass without the rename on disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_seal_waits_for_a_spare_whose_directory_sync_failed() {
+async fn a_seal_after_a_spare_whose_directory_sync_failed_raises_nothing() {
     let root = Root::new("spare");
     let store = open_store(&root.shard(), FsyncMode::OnCommit);
     let mut raft = RaftLog::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process())
@@ -120,13 +120,16 @@ async fn a_seal_waits_for_a_spare_whose_directory_sync_failed() {
     build_spare(&store.inner);
     let failed = until(|| store.seal_reached(SealStep::SpareSyncFailed) == 1).await;
     store.release_seal(SealStep::Renamed);
-    let synced = until(|| store.seal_reached(SealStep::DirSynced) == 1).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let through = store.durable_through();
     store.release_seals();
 
     assert!(failed, "the spare's directory sync did not fail");
-    assert!(synced, "the seal's directory sync did not pass");
+    assert_eq!(
+        store.seal_reached(SealStep::DirSynced),
+        0,
+        "the seal's directory sync passed"
+    );
     assert_eq!(
         through, durable,
         "a seal raised the durable bound while a spare's sync had failed"
@@ -138,4 +141,37 @@ async fn a_seal_waits_for_a_spare_whose_directory_sync_failed() {
     assert!(sim_fs::flush_failed(&root.0).expect("root"));
     assert!(store.sync().await.is_err(), "a poisoned store synced");
     assert_eq!(store.durable_through(), durable);
+}
+
+/// **A vote is not saved on a directory sync that passed after another
+/// failed.** A spare's directory sync takes the one-time EIO and has not
+/// poisoned the log yet. The vote's own sync of the directory then passes,
+/// but its rename may not be on disk: granting it could let the node vote
+/// twice in one term after a power cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vote_after_a_failed_directory_sync_is_refused() {
+    let root = Root::new("vote");
+    let store = open_store(&root.shard(), FsyncMode::OnCommit);
+    let _release = Releasing(store.clone());
+    spare_ready(&store).await;
+    let spare = store.inner.log.write().take_spare().expect("a spare");
+    crate::fs::remove_file(spare.path()).expect("remove the spare");
+
+    store.hold_seal(SealStep::SpareSyncFailed);
+    sim_fs::fail_flush(&root.0, 0).expect("arm the failure");
+    build_spare(&store.inner);
+    let failed = until(|| store.seal_reached(SealStep::SpareSyncFailed) == 1).await;
+    let saved = store.save_vote(2, "b2", false).await;
+    store.release_seals();
+
+    assert!(failed, "the spare's directory sync did not fail");
+    assert!(
+        saved.is_err(),
+        "a vote was saved after a failed sync: {saved:?}"
+    );
+    assert!(
+        until(|| store.inner.failed.lock().is_some()).await,
+        "the log is not poisoned"
+    );
+    assert!(sim_fs::flush_failed(&root.0).expect("root"));
 }

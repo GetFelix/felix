@@ -795,20 +795,30 @@ Four properties:
    first. Otherwise the second sync could pass on a file whose error the
    first took, and raise the durable bound before the first poisoned the
    log. Under fsync on commit that bound is what lets Raft count the member
-   toward a commit. Building a spare segment syncs the directory, as a
-   seal's rename does. A failed sync there poisons the log, and a seal
-   that synced the directory waits for any spare build in progress before
-   it raises the bound.
+   toward a commit.
+
+   A log's directory is synced by more than one path with no lock in
+   common: a seal's rename, a new or spare segment, the vote, the commit id
+   and the other state files. So once a sync of a log's directory fails,
+   every later sync of it fails too, until a log opens the directory again,
+   and a sync that passes first waits for every sync of the directory that
+   started before it ended. Without that, a vote whose sync passed after a
+   seal's took the error could be granted with its rename lost, and the
+   node could vote twice in one term. A frame log also poisons itself when
+   a sync fails while it makes a spare, saves the vote or saves the commit
+   id.
 
    > `a_flush_waits_for_a_failed_seal_to_poison_the_log` (in
    > `disk_log/tests/rollover.rs`) holds a failed background seal before it
    > records the failure, and checks that no `OnCommit` append is
    > acknowledged meanwhile.
-   > `a_dropped_flush_keeps_its_turn_until_its_sync_returns` and
-   > `a_seal_waits_for_a_spare_whose_directory_sync_failed` (in
-   > `raft_log/frame_store/tests/dropped_flush.rs`, built with the `sim`
-   > feature) fail one fsync on the simulator's filesystem while another
-   > sync of the same file is in flight.
+   > `a_dropped_flush_keeps_its_turn_until_its_sync_returns`,
+   > `a_seal_after_a_spare_whose_directory_sync_failed_raises_nothing` and
+   > `a_vote_after_a_failed_directory_sync_is_refused` (in
+   > `raft_log/frame_store/tests/dropped_flush.rs`, and the last also in
+   > `disk_log/tests/flush_failures.rs`, built with the `sim` feature) fail
+   > one fsync on the simulator's filesystem before another sync of the
+   > same file or directory has finished.
 
    Failing to open a directory to sync it is not a failed sync. No sync was
    issued, so nothing can have been dropped, and the operation just fails.
@@ -849,9 +859,13 @@ Four properties:
      stop does not turn `/ready` false, because no acknowledged record
      depends on it: it shows as an error in the broker log and as
      `felix_storage_offload_failures_total` rising on each pass with a segment to copy.
-   - *The cache's key index snapshot.* It is tried again by the next
-     compaction. Each try writes a new file, and a snapshot that a crash lost
-     or left stale costs a full replay on the next open, never a wrong read.
+   - *The cache's key index snapshot.* A failed sync of the file is tried
+     again by the next compaction. Each try writes a new file, and a
+     snapshot that a crash lost or left stale costs a full replay on the
+     next open, never a wrong read. A failed sync of the directory is not
+     tried again: it may have taken an error the log's own syncs of the
+     directory needed, so every later sync of it fails until the log opens
+     again.
 
    > `a_failed_flush_poisons_the_log_after_its_caller_gives_up` (in
    > `disk_log/tests/durability.rs`) drops a flush during a failing sync.
