@@ -256,6 +256,24 @@ where
     Ok(())
 }
 
+/// Refuse to enable `raft_memory_shards` while a control-plane member is
+/// below this build. Once it is enabled, a broker that switches a shard
+/// reports it in `released_shards` and keeps it closed until the control
+/// plane names it again at a new generation. An older member ignores that
+/// report, so the shard would stay closed for as long as the broker's beats
+/// land on that member. Any other feature passes.
+///
+/// Checked when the operator asks, like [`check_prerequisites`].
+pub(crate) fn check_members(feature: &str, every_member_current: bool) -> Result<(), StoreError> {
+    if feature != felix_common::fleet::RAFT_MEMORY_SHARDS.name() || every_member_current {
+        return Ok(());
+    }
+    Err(StoreError::Conflict(format!(
+        "cannot finalize {feature}: a control-plane member runs an older build; \
+         upgrade every control-plane member first"
+    )))
+}
+
 /// Whether `replica_election` may be finalized: the control plane keeps the
 /// pending replica set and adopts elected leaders, and brokers that report
 /// the feature stand for election. `joint_fence` must be finalized first.
@@ -439,43 +457,62 @@ pub(crate) async fn finalize_new_cluster(
     enabled
 }
 
+/// What placement does about a new cluster's features before a pass
+/// ([`settle_before_first_placement`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FirstPlacement {
+    /// Finalized, or the cluster is not new: placement need not ask again.
+    Settled,
+    /// Not finalized yet, and the pass may place anyway: no broker serves,
+    /// so nothing can be placed, or a control-plane member is older, which
+    /// could hold every shard for as long as the upgrade takes.
+    Place,
+    /// A store error held the finalize back: skip the pass and ask again.
+    Hold,
+}
+
 /// Finalize [`NEW_CLUSTER`] before a new cluster's first placement, as its
-/// registrations would, and say whether placement need not ask again.
+/// registrations would.
 ///
 /// A registration wakes placement before its own finalize finishes, so
 /// without this a shard could be placed while the features are still
 /// being finalized, and a broker registering in between would be answered
 /// without them. It would serve under the old rules and switch a moment
 /// later: an in-memory shard would lose what it had acknowledged.
-///
-/// Not settled while no broker serves, since nothing can be finalized or
-/// placed yet, or while a store error or an older control-plane member
-/// held the finalize back. Placement goes ahead in that last case:
-/// waiting on an upgrade could hold every shard for good.
 pub(crate) async fn settle_before_first_placement(
     store: &dyn crate::store::ControlPlaneStore,
-) -> bool {
+) -> FirstPlacement {
     let Ok(enabled) = store.enabled_fleet_features().await else {
-        return false;
+        return FirstPlacement::Hold;
     };
     if all_enabled(&enabled) {
-        return true;
+        return FirstPlacement::Settled;
     }
     match never_placed(store).await {
         Ok(true) => {}
-        Ok(false) => return true,
-        Err(_) => return false,
+        Ok(false) => return FirstPlacement::Settled,
+        Err(_) => return FirstPlacement::Hold,
     }
     let Ok(nodes) = store.list_nodes().await else {
-        return false;
+        return FirstPlacement::Hold;
     };
     if !nodes.iter().any(|node| node.status.lifecycle.is_serving()) {
-        return false;
+        return FirstPlacement::Place;
     }
-    if !is_new_cluster(store, true).await.unwrap_or(false) {
-        return true;
+    match is_new_cluster(store, true).await {
+        Ok(true) => {}
+        Ok(false) => return FirstPlacement::Settled,
+        Err(_) => return FirstPlacement::Hold,
     }
-    !finalize_in_order(store, enabled).await.1
+    if !store.every_member_current().await {
+        return FirstPlacement::Place;
+    }
+    // With every member current, only a store error asks to try again.
+    if finalize_in_order(store, enabled).await.1 {
+        FirstPlacement::Hold
+    } else {
+        FirstPlacement::Settled
+    }
 }
 
 fn all_enabled(enabled: &BTreeSet<String>) -> bool {

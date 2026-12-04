@@ -563,6 +563,53 @@ async fn the_first_placement_finalizes_a_new_cluster_before_it_places() {
     assert_eq!(enabled, new_cluster_names());
 }
 
+/// **A store error during that finalize holds the pass.** Placing anyway
+/// would put the shard on a broker answered without the features.
+#[tokio::test]
+async fn a_store_error_in_the_first_placements_finalize_holds_the_pass() {
+    let store = memory();
+    seed_job(store.as_ref()).await;
+    let shared = Arc::clone(&store) as Shared;
+    shared
+        .register_node_in_fleet(current("broker-a", 7001))
+        .await
+        .expect("register");
+    store
+        .faults
+        .fleet_finalizes
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let mut memory = crate::cluster::placement::PlacementMemory::default();
+    let placed = || async {
+        !shared
+            .shard_assignment_snapshot()
+            .await
+            .expect("snapshot")
+            .items
+            .is_empty()
+    };
+    crate::cluster::placement::reconcile_remembering(
+        shared.as_ref(),
+        &Default::default(),
+        Default::default(),
+        &mut memory,
+    )
+    .await;
+    assert!(!placed().await, "placed past a failed finalize");
+
+    crate::cluster::placement::reconcile_remembering(
+        shared.as_ref(),
+        &Default::default(),
+        Default::default(),
+        &mut memory,
+    )
+    .await;
+    assert!(placed().await, "the next pass placed nothing");
+    assert_eq!(
+        shared.enabled_fleet_features().await.expect("enabled"),
+        new_cluster_names(),
+    );
+}
+
 /// **A restored store is not new**, though its backup named no broker and
 /// no placement: brokers that ran after the backup hold data it does not
 /// know of.

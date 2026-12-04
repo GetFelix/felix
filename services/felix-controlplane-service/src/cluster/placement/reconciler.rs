@@ -211,8 +211,13 @@ pub async fn reconcile_remembering(
     memory: &mut PlacementMemory,
 ) -> ReconcileOutcome {
     if !memory.new_cluster_settled {
-        memory.new_cluster_settled =
-            crate::cluster::fleet::settle_before_first_placement(store).await;
+        use crate::cluster::fleet::FirstPlacement;
+        match crate::cluster::fleet::settle_before_first_placement(store).await {
+            FirstPlacement::Settled => memory.new_cluster_settled = true,
+            FirstPlacement::Place => {}
+            // Placing now would reopen the race the finalize closes.
+            FirstPlacement::Hold => return ReconcileOutcome::default(),
+        }
     }
     let Some(pass) = plan_pass(store, liveness, policy).await else {
         return ReconcileOutcome::default();
