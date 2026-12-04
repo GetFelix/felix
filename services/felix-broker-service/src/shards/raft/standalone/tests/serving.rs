@@ -153,6 +153,7 @@ async fn a_consumer_group_claims_and_acknowledges() {
             Duration::from_millis(200),
             Some(&consumer),
             None,
+            felix_broker::ClaimsSetting::Leader,
         )
     };
     let claimed = poll().await.expect("poll");
@@ -337,6 +338,7 @@ async fn a_group_write_before_the_member_opens_is_refused() {
         "workers",
         felix_wire::StartPosition::Earliest,
         false,
+        felix_broker::ClaimsSetting::Leader,
     )
     .await
     .expect_err("a seek went to the hybrid's group store");

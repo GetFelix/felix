@@ -59,6 +59,7 @@ async fn claimed_one() -> (Leader, PublishContext) {
         Duration::ZERO,
         None,
         None,
+        felix_broker::ClaimsSetting::Leader,
     )
     .await
     .expect("served before the move");
@@ -340,6 +341,7 @@ async fn a_settle_for_a_generation_start_is_refused() {
         Duration::ZERO,
         None,
         None,
+        felix_broker::ClaimsSetting::Leader,
     )
     .await
     .expect("polled");
@@ -401,6 +403,7 @@ async fn a_settle_for_any_record_of_a_batch_is_taken() {
         Duration::ZERO,
         None,
         None,
+        felix_broker::ClaimsSetting::Leader,
     )
     .await
     .expect("polled");
@@ -576,6 +579,7 @@ async fn a_poll_after_the_fence_is_refused() {
             Duration::ZERO,
             None,
             None,
+            felix_broker::ClaimsSetting::Leader,
         )
         .await
         .is_err(),
@@ -642,6 +646,7 @@ async fn a_waiting_poll_that_loses_its_shard_answers_empty() {
         Duration::ZERO,
         None,
         None,
+        felix_broker::ClaimsSetting::Leader,
     )
     .await
     .expect("poll");
@@ -664,6 +669,7 @@ async fn a_waiting_poll_that_loses_its_shard_answers_empty() {
                 Duration::from_secs(5),
                 None,
                 None,
+                felix_broker::ClaimsSetting::Leader,
             )
             .await
         }
@@ -703,6 +709,7 @@ fn waiting_poll(
             NEVER,
             None,
             None,
+            felix_broker::ClaimsSetting::Leader,
         )
         .await
     })
@@ -761,6 +768,7 @@ async fn a_waiting_poll_is_woken_by_a_hand_back() {
         Duration::ZERO,
         None,
         None,
+        felix_broker::ClaimsSetting::Leader,
     )
     .await
     .expect("poll");
@@ -859,6 +867,7 @@ async fn a_restarted_member_reclaims_what_it_held() {
                 Duration::ZERO,
                 Some(&member),
                 None,
+                felix_broker::ClaimsSetting::Leader,
             )
             .await
             .expect("poll")
@@ -890,6 +899,7 @@ async fn seek_to(
         GROUP,
         start,
         if_new,
+        felix_broker::ClaimsSetting::Leader,
     )
     .await
 }
@@ -1027,6 +1037,7 @@ async fn group_operations_on_an_in_memory_stream_open_no_log() {
         Duration::ZERO,
         None,
         None,
+        felix_broker::ClaimsSetting::Leader,
     )
     .await
     .expect("poll");
@@ -1047,6 +1058,7 @@ async fn group_operations_on_an_in_memory_stream_open_no_log() {
         GROUP,
         StartPosition::Latest,
         false,
+        felix_broker::ClaimsSetting::Leader,
     )
     .await
     .expect("seek");
@@ -1167,6 +1179,7 @@ async fn a_waiting_raft_poll_is_woken_by_a_commit() {
                 NEVER,
                 None,
                 None,
+                felix_broker::ClaimsSetting::Leader,
             )
             .await
         })
@@ -1217,6 +1230,7 @@ async fn a_raft_settle_for_a_group_entry_is_refused() {
             Duration::ZERO,
             None,
             None,
+            felix_broker::ClaimsSetting::Leader,
         )
         .await
         .expect("polled")
@@ -1322,6 +1336,7 @@ async fn a_raft_settle_takes_every_record_of_a_whole_batch() {
             Duration::ZERO,
             None,
             None,
+            felix_broker::ClaimsSetting::Leader,
         )
         .await
         .expect("polled");
@@ -1398,6 +1413,7 @@ async fn a_raft_group_past_its_own_entries_is_not_above_the_tail() {
             Duration::ZERO,
             None,
             None,
+            felix_broker::ClaimsSetting::Leader,
         )
         .await
         .expect("polled");
@@ -1440,6 +1456,7 @@ async fn a_raft_group_past_its_own_entries_is_not_above_the_tail() {
         late,
         StartPosition::Latest,
         false,
+        felix_broker::ClaimsSetting::Leader,
     )
     .await
     .expect("sought");

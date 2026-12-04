@@ -459,6 +459,17 @@ pub const FEATURE_SUBSCRIBE_END: u32 = 0x0000_0080;
 /// means "this broker does not say" rather than "no guarantee".
 pub const FEATURE_ACK_DURABILITY: u32 = 0x0000_0100;
 
+/// Groups this client creates hold their claims on the shard's leader.
+///
+/// An extended bit, in both words. Offered by a *client*: a group its first
+/// poll or `group_seek` creates on a Raft shard is set to `leader`. A group
+/// created by a client that did not offer it is set to `durable`, which is how
+/// every group held its claims before the setting existed. A group that
+/// already exists keeps its setting whichever client polls it. Advertised by
+/// a *broker*, so a client knows its new groups get `leader` there. Not in the
+/// baseline: a client that predates leader-held claims must keep durable ones.
+pub const FEATURE_LEADER_CLAIMS: u32 = 0x0000_0200;
+
 /// Every extended feature bit this version implements: bits that travel in
 /// `client_features_hi` / `server_features_hi` rather than the first word.
 pub const KNOWN_FEATURES_HI: u32 = FEATURE_INSPECT
@@ -469,7 +480,8 @@ pub const KNOWN_FEATURES_HI: u32 = FEATURE_INSPECT
     | FEATURE_LEASE_TOKEN
     | FEATURE_PUBLISH_ANSWER_ON_COMPLETION
     | FEATURE_SUBSCRIBE_END
-    | FEATURE_ACK_DURABILITY;
+    | FEATURE_ACK_DURABILITY
+    | FEATURE_LEADER_CLAIMS;
 
 /// The peer reads the other side's extended feature word.
 ///

@@ -273,6 +273,31 @@ impl Fixture {
                 Instant::now(),
                 None,
                 None,
+                DEFAULT_CLAIMS,
+                later(),
+            )
+            .await?;
+        Ok(claimed.iter().map(|c| c.offset).collect())
+    }
+
+    /// Poll for a client whose new groups get `new_claims`.
+    async fn poll_creating(
+        &self,
+        group: &str,
+        max: usize,
+        new_claims: ClaimsSetting,
+    ) -> Result<Vec<u64>> {
+        let claimed = self
+            .groups
+            .poll_below(
+                &key(group),
+                &self.log,
+                || Ok(u64::MAX),
+                max,
+                Instant::now(),
+                None,
+                None,
+                new_claims,
                 later(),
             )
             .await?;
@@ -296,6 +321,7 @@ impl Fixture {
                 now,
                 Some(consumer),
                 None,
+                DEFAULT_CLAIMS,
                 later(),
             )
             .await?;
@@ -353,7 +379,7 @@ async fn skipped_records_propose_nothing() {
     }
     publish(&fx.log, 1).await;
     fx.groups
-        .seek(&key(G), 0, false, later())
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
         .await
         .expect("seek");
     assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![50]);
@@ -395,7 +421,7 @@ async fn a_dropped_advance_retires_the_tracker() {
     let fx = fixture(5);
     publish(&fx.log, 3).await;
     fx.groups
-        .seek(&key(G), 0, false, later())
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
         .await
         .expect("seek");
     assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
@@ -426,7 +452,7 @@ async fn a_delete_elsewhere_keeps_a_new_groups_claims() {
     let fx = fixture(5);
     publish(&fx.log, 3).await;
     fx.groups
-        .seek(&key(OTHER), 0, false, later())
+        .seek(&key(OTHER), 0, false, DEFAULT_CLAIMS, later())
         .await
         .expect("other");
     assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
@@ -604,7 +630,7 @@ async fn a_seek_back_over_a_dead_letter_delivers_it_again_after_a_leader_change(
     }
     assert_eq!(fx.cursor(G), Some(10));
     fx.groups
-        .seek(&key(G), 0, false, later())
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
         .await
         .expect("seek");
     fx.fake().new_term();
@@ -625,7 +651,7 @@ async fn if_new_on_an_existing_group_proposes_nothing() {
     let before = fx.fake().written().len();
     let seek = fx
         .groups
-        .seek(&key(G), 2, true, later())
+        .seek(&key(G), 2, true, DEFAULT_CLAIMS, later())
         .await
         .expect("seek");
     assert_eq!(
@@ -651,7 +677,7 @@ async fn if_new_on_an_existing_group_proposes_nothing() {
         5,
     );
     let seek = successor
-        .seek(&key(G), 2, true, later())
+        .seek(&key(G), 2, true, DEFAULT_CLAIMS, later())
         .await
         .expect("seek");
     assert_eq!(
@@ -664,7 +690,7 @@ async fn if_new_on_an_existing_group_proposes_nothing() {
     assert!(successor.consensus().written().is_empty());
     let seek = fx
         .groups
-        .seek(&key(OTHER), 2, true, later())
+        .seek(&key(OTHER), 2, true, DEFAULT_CLAIMS, later())
         .await
         .expect("new");
     assert_eq!(
@@ -793,7 +819,7 @@ async fn a_seek_takes_the_tables_token() {
     publish(&fx.log, 2).await;
     fx.set(|s| s.fold_term = Some(7));
     fx.groups
-        .seek(&key(G), 0, false, later())
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
         .await
         .expect("seek");
     assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
@@ -808,7 +834,7 @@ async fn a_poll_racing_another_delete_retries() {
     let fx = fixture(5);
     publish(&fx.log, 2).await;
     fx.groups
-        .seek(&key(OTHER), 0, false, later())
+        .seek(&key(OTHER), 0, false, DEFAULT_CLAIMS, later())
         .await
         .expect("other");
     fx.set(|s| {
@@ -964,6 +990,7 @@ async fn a_record_above_the_commit_bound_waits_for_a_later_poll() {
                     Instant::now(),
                     None,
                     None,
+                    DEFAULT_CLAIMS,
                     later(),
                 )
                 .await
@@ -1574,6 +1601,7 @@ impl Fixture {
                 now,
                 None,
                 None,
+                DEFAULT_CLAIMS,
                 later(),
             )
             .await?;
@@ -1779,7 +1807,12 @@ async fn a_refused_seek_or_delete_keeps_the_leader_held_claims() {
     publish(&fx.log, 2).await;
     assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
     fx.set(|s| s.refuse_next = true);
-    assert!(fx.groups.seek(&key(G), 0, false, later()).await.is_err());
+    assert!(
+        fx.groups
+            .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
+            .await
+            .is_err()
+    );
     assert_eq!(
         fx.poll(G, 2).await.expect("poll"),
         Vec::<u64>::new(),
@@ -1803,7 +1836,10 @@ async fn a_seek_answered_unsettled_retires_the_tracker_when_it_applies() {
     publish(&fx.log, 3).await;
     assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
     fx.set(|s| s.stalled = true);
-    let sought = fx.groups.seek(&key(G), 0, false, later()).await;
+    let sought = fx
+        .groups
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
+        .await;
     assert!(
         matches!(sought, Err(BrokerError::WriteUnsettled { .. })),
         "{sought:?}"
@@ -2327,7 +2363,7 @@ async fn a_claims_setting_survives_seek_and_delete() {
 
     assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
     fx.groups
-        .seek(&key(G), 2, false, later())
+        .seek(&key(G), 2, false, DEFAULT_CLAIMS, later())
         .await
         .expect("seek");
     assert_eq!(describe(G).await, ClaimsSetting::Durable);
@@ -2339,4 +2375,104 @@ async fn a_claims_setting_survives_seek_and_delete() {
         .await
         .expect("configure leader");
     assert_eq!(describe(G).await, ClaimsSetting::Leader);
+}
+
+/// A group created for a client that asks for `durable` claims holds them
+/// from its first hand-out: the `Configure` goes in the proposal that
+/// creates the group, ahead of the creation, and the poll writes its claim.
+#[tokio::test]
+async fn a_group_created_durable_holds_its_first_claims_durably() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    let polled = fx
+        .poll_creating(G, 1, ClaimsSetting::Durable)
+        .await
+        .expect("poll");
+    assert_eq!(polled, vec![0]);
+    let proposals = fx.fake().state.lock().proposals.clone();
+    assert!(
+        matches!(
+            proposals.first().map(Vec::as_slice),
+            Some([
+                GroupOp::Configure {
+                    claims: ClaimsSetting::Durable
+                },
+                GroupOp::Advance { .. }
+            ])
+        ),
+        "not created durable: {proposals:?}"
+    );
+    assert!(
+        matches!(
+            proposals.last().map(Vec::as_slice),
+            Some([GroupOp::Claim { .. }])
+        ),
+        "the first hand-out was not written: {proposals:?}"
+    );
+    assert_eq!(
+        fx.fake().groups.read().table().setting(G),
+        Some(ClaimsSetting::Durable)
+    );
+}
+
+/// A group that exists keeps its setting whoever polls or seeks it: a
+/// client that would create `durable` groups writes no `Configure` and no
+/// claim on a `leader` group.
+#[tokio::test]
+async fn an_existing_group_keeps_its_setting_for_any_client() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    let polled = fx
+        .poll_creating(G, 1, ClaimsSetting::Leader)
+        .await
+        .expect("poll");
+    assert_eq!(polled, vec![0]);
+    let before = fx.proposals();
+    let polled = fx
+        .poll_creating(G, 1, ClaimsSetting::Durable)
+        .await
+        .expect("poll");
+    assert_eq!(polled, vec![1]);
+    fx.groups
+        .seek(&key(G), 0, false, ClaimsSetting::Durable, later())
+        .await
+        .expect("seek");
+    let after = fx.fake().state.lock().proposals[before..].to_vec();
+    assert!(
+        after
+            .iter()
+            .flatten()
+            .all(|op| !matches!(op, GroupOp::Configure { .. } | GroupOp::Claim { .. })),
+        "a client without leader claims changed a leader group: {after:?}"
+    );
+    assert_eq!(fx.fake().groups.read().table().setting(G), None);
+}
+
+/// A seek that creates a group for a client that asks for `durable` claims
+/// writes the setting in the same proposal, ahead of the seek.
+#[tokio::test]
+async fn a_seek_that_creates_a_group_records_its_setting() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    fx.groups
+        .seek(&key(G), 1, false, ClaimsSetting::Durable, later())
+        .await
+        .expect("seek");
+    let proposals = fx.fake().state.lock().proposals.clone();
+    assert!(
+        matches!(
+            proposals.last().map(Vec::as_slice),
+            Some([
+                GroupOp::Configure {
+                    claims: ClaimsSetting::Durable
+                },
+                GroupOp::Seek { .. }
+            ])
+        ),
+        "not created durable: {proposals:?}"
+    );
+    assert_eq!(
+        fx.fake().groups.read().table().setting(G),
+        Some(ClaimsSetting::Durable)
+    );
 }
